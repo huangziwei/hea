@@ -24,13 +24,13 @@ def today(tzone: str = ""):
     import datetime as _dt
 
     if not tzone:
-        return _dt.date.today()  # noqa: DTZ011 - R's tzone="" is system local time
+        return _dt.date.today()
     try:
         from zoneinfo import ZoneInfo
 
         return _dt.datetime.now(ZoneInfo(tzone)).date()
     except Exception:  # noqa: BLE001
-        return _dt.date.today()  # noqa: DTZ011 - R's tzone="" is system local time
+        return _dt.date.today()
 
 
 def _parse_lubridate(value, order: str, with_time: bool, tz: str = ""):
@@ -131,10 +131,10 @@ def now(tzone: str = ""):
     import datetime as _dt
 
     if not tzone:
-        return _dt.datetime.now()  # noqa: DTZ005 - R's tzone="" is system local time
+        return _dt.datetime.now()
     try:
         from zoneinfo import ZoneInfo
 
         return _dt.datetime.now(ZoneInfo(tzone))
     except Exception:  # noqa: BLE001
-        return _dt.datetime.now()  # noqa: DTZ005 - R's tzone="" is system local time
+        return _dt.datetime.now()

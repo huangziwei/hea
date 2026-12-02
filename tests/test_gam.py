@@ -4695,6 +4695,61 @@ def test_gam_fit5_tolerances_follow_gam_control(monkeypatch):
     assert seen == [(pytest.approx(1e-7), 200, 0)]
 
 
+@pytest.mark.parametrize("fail_on", [1, 2])
+def test_newton_fit_error_reaches_the_caller(fail_on):
+    # mgcv's newton guards none of its fits (gam.fit3.r:1360 the first,
+    # 1485/1530/1590/... the trials), so a family whose ll fails in one ends
+    # gam() with that error. Each newton evaluation at deriv 2 makes one ll
+    # call at deriv 4: the first is the starting fit, the second a trial.
+    from hea.family import gaulss
+
+    class FailsAtFourthOrder(gaulss):
+        calls = 0
+
+        def ll(self, y, X, coef, wt=None, *, lpi, deriv=0, **kw):
+            if deriv > 3:
+                type(self).calls += 1
+                if type(self).calls == fail_on:
+                    raise TypeError("fourth-order ll failed")
+            return super().ll(y, X, coef, wt, lpi=lpi, deriv=deriv, **kw)
+
+    df = _fit5_fixture()
+    with pytest.raises(TypeError, match="fourth-order ll failed"):
+        gam(
+            ["y ~ s(x) + w", "~ s(z)"],
+            df,
+            family=FailsAtFourthOrder(),
+            method="REML",
+        )
+    assert FailsAtFourthOrder.calls == fail_on
+
+
+def test_newton_first_fit_error_reaches_the_caller_without_gam_fit3(monkeypatch):
+    # The same on the route that scores through the fit and score callables
+    # (no gam.fit3 arguments): the first fit's error is the one raised, and
+    # the fit is not attempted again.
+    import sys
+
+    from hea.family import Poisson
+
+    G = sys.modules["hea.models.gam"]
+    real = G.gam._fit_given_rho
+    seen = []
+
+    def fails_once(self, *a, **kw):
+        seen.append(1)
+        if len(seen) == 1:
+            raise FloatingPointError("first fit failed")
+        return real(self, *a, **kw)
+
+    monkeypatch.setattr(G.gam, "_fit3_args", lambda self, sp, method: None)
+    monkeypatch.setattr(G.gam, "_fit_given_rho", fails_once)
+    df = _fit5_fixture().with_columns(pl.col("y").abs().round().alias("cnt"))
+    with pytest.raises(FloatingPointError, match="first fit failed"):
+        gam("cnt ~ s(x)", df, family=Poisson(), method="REML")
+    assert len(seen) == 1
+
+
 def test_gaulss_free_fit_through_gam_matches_mgcv():
     from hea.family import gaulss
 

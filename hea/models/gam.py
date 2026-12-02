@@ -4661,10 +4661,7 @@ def newton(
         def _eval(t, deriv=2):  # deriv: REML5-only hint, ignored here
             rho_t, lp_t = _split(t)
             _apply_family_theta(t)
-            try:
-                fit_t = fit_fn(rho_t)
-            except Exception:  # noqa: BLE001
-                return float("inf"), None
+            fit_t = fit_fn(rho_t)
             return score_fn(
                 rho_t,
                 lp_t,
@@ -4744,10 +4741,7 @@ def newton(
 
         def _eval(t, deriv=2):
             rho_t, _ = _split(t)
-            try:
-                fit_t = _fit5_at(rho_t, deriv)
-            except Exception:  # noqa: BLE001
-                return float("inf"), None
+            fit_t = _fit5_at(rho_t, deriv)
             return float(fit_t["REML"]), fit_t
 
         def _grad(rho, log_phi, fit):
@@ -4871,11 +4865,7 @@ def newton(
             )
 
         def _eval(t, deriv=2):
-            try:
-                fit_t = _fit3_at(t, deriv)
-            except Exception as err:  # noqa: BLE001
-                g3["error"] = err
-                return float("inf"), None
+            fit_t = _fit3_at(t, deriv)
             fit_t["theta"] = np.asarray(t, dtype=float).copy()
             return float(fit_t[sname3]), fit_t
 
@@ -4932,23 +4922,10 @@ def newton(
             return abs(np.log(scale_est_safe)) + abs(val)
         return abs(scale_est) + abs(val)
 
+    # None of newton's fits is guarded: an error in the first one
+    # (gam.fit3.r:1360) or in any trial (1485, 1530, 1590, ...) ends the
+    # fit, as in mgcv. A trial that returns a non-finite score is halved.
     f_prev, fit = _eval(theta)
-    if fit is None:
-        outer_info = {
-            "conv": "initial fit failed",
-            "iter": 0,
-            "grad": np.zeros_like(theta),
-            "hess": np.zeros((theta.size, theta.size)),
-            "score": float(f_prev),
-            "score_scale": float("nan"),
-        }
-        outer_fit = None
-        return {
-            "theta": theta,
-            "outer_info": outer_info,
-            "outer_fit": outer_fit,
-            "edge_theta1": edge_theta1,
-        }
 
     # Initial grad/hess at θ₀ and starting active set
     # (gam.fit3.r:1383-1385). Dimensions whose gradient is already
@@ -6765,7 +6742,7 @@ def estimate_gam(
             log_phi = float(theta_hat[0])
             fit = get_outer_fit()
             if fit is None:
-                raise G.g3.get("error") or RuntimeError("gam.fit3 failed")
+                raise RuntimeError("gam.fit3 failed")
         else:
             fit = _fit3_no_sps(G.g3, rho_hat, family)
         return {
@@ -6978,12 +6955,12 @@ def estimate_gam(
         # Build the final fit WITHOUT re-solving PIRLS at ρ̂: mgcv's gam.outer
         # reuses newton's accepted-step fit (object <- b$object, mgcv.r:1684).
         # magic builds from its cached QR; else use newton's cached fit; fall
-        # back to a solve only if the optimizer produced none (init failure).
+        # back to a solve only when no outer optimizer cached one.
         outer_fit = get_outer_fit()
         if outer_fit is not None:
             fit = outer_fit
         elif G.use_fit3:
-            raise G.g3.get("error") or RuntimeError("gam.fit3 failed")
+            raise RuntimeError("gam.fit3 failed")
         else:
             fit = fit_given_rho(rho_hat)
         if G.pearson_scale_criterion and not G.use_fit3:
@@ -7316,7 +7293,7 @@ class gam:
     # mgcv's gam.outer reuses newton's `object=b` as the final fit rather than
     # re-solving (mgcv.r:1684, gam.fit3.r:1718). Cached by `_outer_newton` so
     # the constructor never refits at the optimum. None ⇔ optimizer never ran
-    # (magic path) or its initial fit failed.
+    # (magic path).
     _outer_fit: _FitState | None = None
     # The n×q QR factor R of √w₀·X from the design-time structural rank drop,
     # reused by the magic path's getRpqr so √w·X is factored ONCE (magic.c:393).

@@ -114,7 +114,7 @@ def _make_id(kind: str, subject: str, source: str) -> str:
 
 
 def _today() -> str:
-    return _dt.date.today().isoformat()  # noqa: DTZ011 - local date for a dev log
+    return _dt.date.today().isoformat()
 
 
 def log_gap(

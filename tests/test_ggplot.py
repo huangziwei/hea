@@ -3297,9 +3297,9 @@ def test_scale_x_datetime_includes_time():
     df = pl.DataFrame(
         {
             "x": [
-                datetime.datetime(2020, 1, 1, 12, 30),  # noqa: DTZ001 - tz-naive is the fixture
-                datetime.datetime(2020, 1, 1, 13, 30),  # noqa: DTZ001
-                datetime.datetime(2020, 1, 1, 14, 30),  # noqa: DTZ001
+                datetime.datetime(2020, 1, 1, 12, 30),
+                datetime.datetime(2020, 1, 1, 13, 30),
+                datetime.datetime(2020, 1, 1, 14, 30),
             ],
             "y": [1.0, 2.0, 3.0],
         }
