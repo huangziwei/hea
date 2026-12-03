@@ -80,20 +80,23 @@ dev = [
     "ipykernel>=7.2.0",
     "nbconvert>=7.17.1",
     # Floor matters: [tool.ruff.lint] carries no `select`, so the rule set is
-    # whatever ruff defaults to. An older ruff defaults to far fewer rules and
-    # would pass while checking a fraction of what the tree is clean under.
-    "ruff>=0.16.1",
+    # whatever ruff defaults to, and releases both add and drop default rules.
+    # The floor is the release the tree is clean under, and the CI lint job
+    # pins exactly it. A ruff with other defaults checks a different rule set,
+    # and its RUF100 flags (and `--fix` deletes) `noqa` comments the pinned
+    # release needs.
+    "ruff>=0.17.6",
     "build",
     "twine",
 ]
 
 [tool.ruff.lint]
 # No `select`: the rule set is ruff's default, and the dev-group floor is what
-# pins how large that is. Nothing is silenced project-wide — the few places a
+# pins which rules that is. Nothing is silenced project-wide — the few places a
 # rule is genuinely wrong here (deliberate blind excepts in the
-# matplotlib/polars best-effort paths, `exec` in the translate runners, R's
-# local-time `Sys.Date()` semantics, …) carry an inline `# noqa: <CODE>` with
-# its reason, so the rule stays live for new code.
+# matplotlib/polars best-effort paths, `exec` in the translate runners, …)
+# carry an inline `# noqa: <CODE>` with its reason, so the rule stays live for
+# new code.
 
 [tool.ruff.lint.per-file-ignores]
 # ``__init__.py`` modules deliberately re-export their submodules' public

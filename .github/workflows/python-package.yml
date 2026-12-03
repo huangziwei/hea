@@ -17,7 +17,9 @@ jobs:
     - uses: actions/setup-python@v5
       with:
         python-version: "3.13"
-    - run: python -m pip install 'ruff==0.16.1'
+    # The `ruff` floor in pyproject.toml's dev group, exactly: the project
+    # lints with ruff's default rule set, which differs between releases.
+    - run: python -m pip install 'ruff==0.17.6'
     - run: ruff check .
     - run: ruff format --check .
 
