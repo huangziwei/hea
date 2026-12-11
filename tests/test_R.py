@@ -1,40 +1,94 @@
-"""Tests for ``hea.R`` — the R-like free-function namespace.
-
-The module is designed for ``from hea.R import *``, so we exercise it
-that way to confirm the public surface is what we advertise and that
-none of it shadows a Python builtin.
-"""
+"""hea.R: R's base, stats, cluster and grDevices functions, the
+optimisers and LAPACK ports beneath them, and hea.utils' formatters."""
 
 from __future__ import annotations
 
 import builtins
+import contextlib
 import importlib
+import io
 import math
+import platform
+import shutil
+import subprocess
 import sys
 
 import numpy as np
 import polars as pl
 import pytest
-from conftest import PINNED_ARITHMETIC, have_rscript, r_scalar_values
+from conftest import (
+    FIXTURE_ROOT,
+    PINNED_ARITHMETIC,
+    have_rscript,
+    load_dataset,
+    load_glm_oracle,
+    load_hex_fixture,
+    r_scalar_values,
+)
 
 import hea
 from hea import R as R_mod
+from hea._dispatch import HAVE_RS, rs_fn
+from hea._rlinalg import (
+    r_dgeqp3,
+    r_dormqr_left,
+    r_eigen_sym,
+    r_qr,
+    r_qr_coef,
+    r_qr_lapack,
+    r_qr_qy,
+    r_qr_qy_lapack,
+    r_qr_R,
+    r_solve,
+    r_svd,
+)
+from hea.family import Binomial, Gamma, Gaussian, Poisson
+from hea.formula import _tp_rlanczos
+from hea.models import gam, glm, lm
 from hea.R import (
+    AIC,
+    BIC,
+    DF2formula,
+    HTest,
+    MFclass,
+    NAAction,
+    Terms,
+    add1,
+    addmargins,
+    anova,
+    ansari_test,
     as_character,
+    as_formula,
     as_integer,
     as_logical,
     as_numeric,
+    bartlett_test,
+    binom_test,
+    chisq_test,
+    coef,
+    coefficients,
     colnames,
     complete_cases,
+    confint,
+    cooks_distance,
     cor,
+    cor_test,
     cov,
+    cov2cor,
+    covratio,
     cummax,
     cummin,
     cumprod,
     cumsum,
+    cut,
     dbinom,
     dcauchy,
     dchisq,
+    delete_response,
+    deviance,
+    df_residual,
+    dfbetas,
+    dffits,
     dgeom,
     dhyper,
     diff,
@@ -45,28 +99,63 @@ from hea.R import (
     dnbinom,
     dnorm,
     dpois,
+    drop1,
+    drop_terms,
     dsignrank,
     dt,
     duplicated,
     dweibull,
     dwilcox,
     factor,
+    findInterval,
+    fisher_test,
+    fitted,
+    fitted_values,
+    fixef,
+    fligner_test,
+    friedman_test,
+    get_all_vars,
+    hatvalues,
     head,
+    influence,
+    influence_measures,
     is_factor,
     is_finite,
     is_na,
     is_null,
     is_numeric,
+    ks_test,
     length,
     levels,
+    logLik,
+    ls_diag,
+    ls_print,
+    lsfit,
+    mantelhaen_test,
+    mcnemar_test,
     mean,
     median,
+    model_frame,
+    model_matrix,
+    mood_test,
+    na_exclude,
+    na_fail,
     na_omit,
+    na_pass,
     names,
+    napredict,
+    naprint,
+    naresid,
     ncol,
     nlevels,
+    nobs,
     nrow,
+    oneway_test,
     order,
+    p_adjust,
+    pairwise_prop_test,
+    pairwise_t_test,
+    pairwise_wilcox_test,
     pbeta,
     pbinom,
     pbirthday,
@@ -80,7 +169,17 @@ from hea.R import (
     plogis,
     pnbinom,
     pnorm,
+    poisson_test,
+    poly,
+    polym,
+    power_anova_test,
+    power_prop_test,
+    power_t_test,
     ppois,
+    predict_poly,
+    prop_table,
+    prop_test,
+    prop_trend_test,
     psignrank,
     psmirnov,
     pt,
@@ -103,11 +202,16 @@ from hea.R import (
     qsmirnov,
     qt,
     qtukey,
+    quade_test,
     quantile,
     qweibull,
     qwilcox,
     r2dtable,
+    ranef,
     rcauchy,
+    reformulate,
+    replications,
+    resid,
     rev,
     rgeom,
     rhyper,
@@ -116,6 +220,8 @@ from hea.R import (
     rnorm,
     rsignrank,
     rsmirnov,
+    rstandard,
+    rstudent,
     rweibull,
     rwilcox,
     rWishart,
@@ -124,21 +230,93 @@ from hea.R import (
     seq_along,
     seq_len,
     set_seed,
+    shapiro_test,
+    sigma,
     signed_rank,
     sort,
+    step,
     summary,
+    t_test,
+    table,
     tabulate,
     tail,
+    terms,
     unique,
+    update,
+    update_formula,
     var,
+    var_test,
+    vcov,
+    weighted_residuals,
     which,
     which_max,
     which_min,
+    wilcox_test,
+    xtabs,
 )
+from hea.R import AIC as R_AIC
+from hea.R import BIC as R_BIC
+from hea.R import factor as R_factor
+from hea.R import formula as R_formula
 from hea.R import nmath as _nm
-from hea.R import (
-    rank as R_rank,
+from hea.R import ordered as R_ordered
+from hea.R import predict as R_predict
+from hea.R import rank as R_rank
+from hea.R import residuals as R_residuals
+from hea.R._anova import Anova, AnovaGam
+from hea.R.add import _extract_aic
+from hea.R.clustering import (
+    Dendrogram,
+    Hclust,
+    Kmeans,
+    _unlist,
+    as_dendrogram,
+    as_hclust,
+    cophenetic,
+    cut_dendrogram,
+    cutree,
+    dendrapply,
+    fitted_kmeans,
+    hclust,
+    is_leaf,
+    kmeans,
+    labels_dendrogram,
+    merge_dendrogram,
+    nleaves,
+    nobs_dendrogram,
+    order_dendrogram,
+    print_dendrogram,
+    print_hclust,
+    print_kmeans,
+    reorder,
+    rev_dendrogram,
+    str_dendrogram,
 )
+from hea.R.distance import (
+    Dist,
+    as_dist,
+    as_matrix_dist,
+    cmdscale,
+    dist,
+    labels_dist,
+    mahalanobis,
+)
+from hea.R.optimize import nlm, optim, optimHess
+from hea.R.rng import RGenerator
+from hea.utils import format_pval, format_signif, format_signif_jointly
+
+try:
+    import hea._rs as _rs_mod
+except ImportError:
+    _rs_mod = None
+
+
+# ---------------------------------------------------------------------------
+# Tests for ``hea.R`` — the R-like free-function namespace.
+#
+# The module is designed for ``from hea.R import *``, so we exercise it
+# that way to confirm the public surface is what we advertise and that
+# none of it shadows a Python builtin.
 
 
 def test_no_builtin_collisions():
@@ -150,9 +328,12 @@ def test_no_builtin_collisions():
 
 
 def test_all_exports_are_defined():
-    """Every name in ``__all__`` must resolve to an attribute."""
+    """Every name in ``__all__`` must resolve to an attribute, and every
+    lazy export, private ones included, to the module it names."""
     for name in R_mod.__all__:
         assert hasattr(R_mod, name), f"R.{name} declared but not defined"
+    for name in R_mod._EXPORTS:
+        assert hasattr(R_mod, name), f"R.{name} is in the lazy table but not defined"
 
 
 @pytest.fixture
@@ -197,7 +378,7 @@ def test_summary_dispatches_on_hea_dataframe():
 
 def test_summary_raises_on_unsupported():
     with pytest.raises(TypeError, match="no .summary"):
-        summary(np.array([1, 2, 3]))
+        summary(np.array(["a", "b"]))
 
 
 def test_complete_cases_and_na_omit_on_dataframe():
@@ -272,6 +453,10 @@ def test_which_max_min():
 
 def test_cumulative():
     assert cumsum([1, 2, 3, 4]).tolist() == [1, 3, 6, 10]
+    # R 4.6.0: sprintf("%a", cumsum(c(-0, -0, 2, -2, -0))) is all +0 but 2
+    z = cumsum(np.array([-0.0, -0.0, 2.0, -2.0, -0.0]))
+    assert z.tolist() == [0.0, 0.0, 2.0, 0.0, 0.0]
+    assert not np.signbit(z).any()
     assert cumprod([1, 2, 3, 4]).tolist() == [1, 2, 6, 24]
     assert cummax([1, 3, 2, 4, 1]).tolist() == [1, 3, 3, 4, 4]
     assert cummin([4, 3, 5, 1, 2]).tolist() == [4, 3, 3, 1, 1]
@@ -407,20 +592,25 @@ def test_interaction_na_propagates():
 def test_interaction_no_args_raises():
     from hea.R import interaction
 
-    with pytest.raises(TypeError, match="at least one"):
+    with pytest.raises(ValueError, match="No factors specified"):
         interaction()
 
 
-def test_interaction_unequal_lengths_raises():
+def test_interaction_recycles_unequal_lengths():
+    """R's arithmetic recycles the shorter codes, warning when the lengths
+    are not multiples (R: levels a.1 b.1 a.2 b.2 a.3 b.3, codes 1 4 5)."""
     from hea.R import interaction
 
-    with pytest.raises(ValueError, match="same length"):
-        interaction(["a", "b"], [1, 2, 3])
+    with pytest.warns(RuntimeWarning, match="not a multiple of shorter"):
+        out = interaction(["a", "b"], [1, 2, 3])
+    assert out.to_list() == ["a.1", "b.2", "a.3"]
+    assert out.dtype.categories.to_list() == ["a.1", "b.1", "a.2", "b.2", "a.3", "b.3"]
 
 
 def test_interaction_expr_returns_categorical_expr():
-    """In Expr context, returns a Categorical-typed Expr that composes
-    with mutate / group_by / ggplot's group= aesthetic."""
+    """In Expr context, returns a Categorical-typed Expr of the eager
+    form's values that composes with mutate / group_by / ggplot's group=
+    aesthetic."""
     from hea.R import interaction
 
     df = pl.DataFrame({"day": [1, 2, 1, 2], "month": [1, 1, 2, 2]})
@@ -430,13 +620,13 @@ def test_interaction_expr_returns_categorical_expr():
 
 
 def test_IQR_non_type_7_on_expr_raises():
-    """Polars only has linear interpolation; other R types only work eager."""
+    """Polars only has linear interpolation, so an Expr takes type 7 only; a
+    Series is materialized and takes R's algorithm for any type."""
     from hea.R import IQR
 
     with pytest.raises(NotImplementedError, match="type=4"):
         IQR(pl.col("x"), type=4)
-    with pytest.raises(NotImplementedError, match="type=4"):
-        IQR(pl.Series([1.0, 2.0]), type=4)
+    assert IQR(pl.Series([1.0, 2.0]), type=4) == 0.5
 
 
 def test_quantile_default_probs():
@@ -738,6 +928,7 @@ _R_EXPR_SKIP = {
     "lsfit",
     "ls_diag",
     "ls_print",
+    "lowess",
     "replications",
     "emmeans",
     "EmmGrid",
@@ -804,6 +995,7 @@ _R_EXPR_SKIP = {
     "pgamma",
     "qgamma",
     "rgamma",
+    "rinvgauss",
     "dbeta",
     "pbeta",
     "qbeta",
@@ -902,10 +1094,21 @@ _R_EXPR_SKIP = {
     "seq",
     "seq_len",
     "seq_along",
+    "ppoints",
+    "pretty",
     "ts",
     "order",
     "cut",
     "findInterval",
+    "approx",
+    "approxfun",
+    "spline",
+    "splinefun",
+    "splinefunH",
+    "density",
+    "kde2d",
+    "fft",
+    "uniroot",
     "factor",
     "fct",
     "ordered",
@@ -1014,6 +1217,33 @@ def _assert_r_tol(checks, *, rel_tol=1e-12):
             assert math.isclose(got, fb, rel_tol=rel_tol), (
                 f"{expr}: {got!r} !~ R {fb!r}"
             )
+
+
+def test_round_is_nmath_fround():
+    """``round(x, digits)`` is nmath's ``fround``: the nearer of the two
+    decimal neighbours (even on a tie), and ``x`` itself once
+    ``log10|x| + digits`` passes 15, where Python's ``round`` and
+    ``np.round`` both move it; ``np.round(0.15, 1)`` scales to an exact
+    1.5 and rounds up, R keeps the nearer 0.1."""
+    from hea import R
+
+    _assert_r(
+        [
+            (
+                R.R_round(472334156667358.25, 1),
+                "round(472334156667358.25, 1)",
+                472334156667358.25,
+            ),
+            (R.R_round(0.15, 1), "round(0.15, 1)", 0.1),
+            (R.R_round(2.675, 2), "round(2.675, 2)", 2.67),
+            (R.R_round(2.5), "round(2.5)", 2.0),
+            (R.R_round(-1234.5678, -2), "round(-1234.5678, -2)", -1200.0),
+            (R.R_round(1e-300, 302), "round(1e-300, 302)", 1e-300),
+        ]
+    )
+    np.testing.assert_array_equal(
+        R.R_round(np.array([0.125, 2.5, -1.5, np.inf]), 0), [0.0, 2.0, -2.0, np.inf]
+    )
 
 
 def test_dnorm_pnorm_qnorm():
@@ -1844,40 +2074,6 @@ def test_rmvn_matches_r():
     assert v.shape == (3,) and np.array_equal(v, b_R)
 
 
-from hea.R import (
-    AIC as R_AIC,
-)
-from hea.R import (
-    BIC as R_BIC,
-)
-from hea.R import (
-    coef,
-    coefficients,
-    confint,
-    deviance,
-    df_residual,
-    fitted,
-    fitted_values,
-    fixef,
-    logLik,
-    model_frame,
-    model_matrix,
-    nobs,
-    ranef,
-    resid,
-    vcov,
-)
-from hea.R import (
-    formula as R_formula,
-)
-from hea.R import (
-    predict as R_predict,
-)
-from hea.R import (
-    residuals as R_residuals,
-)
-
-
 @pytest.fixture(scope="module")
 def gala():
     return hea.data("gala", package="faraway")
@@ -2088,6 +2284,22 @@ def test_nobs(m_lm, m_glm, m_gam, m_lme):
     assert nobs(m_lme) == 180
 
 
+def test_nobs_counts_nonzero_prior_weights():
+    """``nobs.lm`` and ``nobs.glm`` (a gam's method too) are
+    ``sum(w != 0)``: 8 of these 10 rows."""
+    d = pl.DataFrame(
+        {
+            "y": [1.0, 2, 3, 4, 5, 6, 3, 2, 5, 4],
+            "x": [1.0, 2, 3, 4, 5, 7, 2, 8, 3, 1],
+        }
+    )
+    w = np.array([1.0, 0, 1, 1, 0, 1, 1, 1, 1, 1])
+    pois = hea.family.poisson()
+    assert nobs(hea.models.lm("y ~ x", d, weights=w)) == 8
+    assert nobs(hea.models.glm("y ~ x", d, family=pois, weights=w)) == 8
+    assert nobs(hea.models.gam("y ~ x", d, family=pois, weights=w)) == 8
+
+
 def test_df_residual_lm(m_lm):
     assert df_residual(m_lm) == 27
 
@@ -2149,32 +2361,28 @@ def test_R_AIC_does_not_print_or_return_none(m_lm, capsys):
     assert out is not None
 
 
-from hea.R import (
-    cooks_distance,
-    dfbetas,
-    dffits,
-    hatvalues,
-    influence,
-    rstandard,
-    rstudent,
-)
-
-
 def test_hatvalues_sum_to_p_full_rank(m_lm):
     """For an unweighted full-rank lm, ``sum(h_ii) == p``."""
     assert hatvalues(m_lm).sum() == pytest.approx(m_lm.p)
 
 
 def test_hatvalues_in_unit_interval(m_lm, m_glm, m_gam):
-    for m in (m_lm, m_glm, m_gam):
+    for m in (m_lm, m_glm):
         h = hatvalues(m)
         assert (h >= -1e-9).all()
         assert (h <= 1 + 1e-9).all()
+    h = influence(m_gam)  # influence.gam: the fit's hat
+    assert (h >= -1e-9).all()
+    assert (h <= 1 + 1e-9).all()
 
 
 def test_rstandard_matches_cached_attribute(m_lm, m_glm):
+    """rstandard.glm defaults to Pearson residuals (R 4.6.0)."""
     np.testing.assert_array_equal(rstandard(m_lm), m_lm.std_residuals)
-    np.testing.assert_array_equal(rstandard(m_glm), m_glm.std_dev_residuals)
+    np.testing.assert_array_equal(rstandard(m_glm), m_glm.std_pearson_residuals)
+    np.testing.assert_array_equal(
+        rstandard(m_glm, type="deviance"), m_glm.std_dev_residuals
+    )
 
 
 def test_rstandard_pearson_dispatch(m_glm):
@@ -2265,11 +2473,12 @@ def test_dfbetas_matches_loo_refit_first_obs(m_lm, gala):
 
 
 def test_influence_returns_dict_with_four_keys(m_lm):
+    """lm.influence's components, in R's order and with R's names."""
     infl = influence(m_lm)
-    assert set(infl.keys()) == {"hat", "sigma", "coefficients", "residuals"}
+    assert list(infl.keys()) == ["hat", "coefficients", "sigma", "wt.res"]
     assert len(infl["hat"]) == 30
     assert len(infl["sigma"]) == 30
-    assert len(infl["residuals"]) == 30
+    assert len(infl["wt.res"]) == 30
     assert isinstance(infl["coefficients"], pl.DataFrame)
     assert infl["coefficients"].shape == (30, 3)
 
@@ -2292,8 +2501,16 @@ def test_dffits_glm_returns_array(m_glm):
 
 
 def test_influence_glm_returns_dict(m_glm):
+    """influence.glm: lm.influence's components, then pear.res and dev.res."""
     infl = influence(m_glm)
-    assert set(infl.keys()) == {"hat", "sigma", "coefficients", "residuals"}
+    assert list(infl.keys()) == [
+        "hat",
+        "coefficients",
+        "sigma",
+        "wt.res",
+        "pear.res",
+        "dev.res",
+    ]
 
 
 def test_weighted_lm_diagnostics_match_loo_refit(gala):
@@ -2332,39 +2549,6 @@ def test_weighted_lm_rstudent_dffits_consistent(gala):
     np.testing.assert_allclose(dffits(m_w), expected, rtol=1e-12)
 
 
-from hea.R import (
-    HTest,
-    ansari_test,
-    bartlett_test,
-    binom_test,
-    chisq_test,
-    cor_test,
-    fisher_test,
-    fligner_test,
-    friedman_test,
-    ks_test,
-    mantelhaen_test,
-    mcnemar_test,
-    mood_test,
-    oneway_test,
-    p_adjust,
-    pairwise_prop_test,
-    pairwise_t_test,
-    pairwise_wilcox_test,
-    poisson_test,
-    power_anova_test,
-    power_prop_test,
-    power_t_test,
-    prop_test,
-    prop_trend_test,
-    quade_test,
-    shapiro_test,
-    t_test,
-    var_test,
-    wilcox_test,
-)
-
-
 def test_consolidation_preserved_existing_tests():
     """The existing stats.py functions still work after the move."""
     out = t_test([1.0, 2.0, 3.0, 4.0, 5.0], mu=3.0)
@@ -2386,7 +2570,7 @@ def test_fisher_test_2x2_bit_exact_vs_r():
     tbl = np.array([[8, 2], [1, 5]])
     res = fisher_test(tbl)
     assert res.method == "Fisher's Exact Test for Count Data"
-    assert res.null_value == 1.0
+    assert res.null_value == {"odds ratio": 1.0}
     _assert_r(
         [
             (
@@ -2839,7 +3023,8 @@ def test_pairwise_tests_bit_exact_vs_r():
     ptb = pairwise_t_test(xv, gv, p_adjust_method="bonferroni", pool_sd=False)
     pw = pairwise_wilcox_test(xv, gv, p_adjust_method="BH")
     xs, ns = [83, 90, 129, 70], [86, 93, 136, 82]
-    pp = pairwise_prop_test(xs, ns)
+    with pytest.warns(UserWarning, match="Chi-squared approximation"):
+        pp = pairwise_prop_test(xs, ns)
     _assert_r(
         [
             (
@@ -2931,34 +3116,6 @@ def test_power_tests_vs_r():
         assert math.isclose(got, ref, rel_tol=1e-12), f"{got!r} !~ R {ref!r}"
     with pytest.raises(ValueError, match="exactly one"):
         power_t_test(n=20, delta=1.0, power=0.8)
-
-
-from hea.R import (
-    DF2formula,
-    MFclass,
-    NAAction,
-    as_formula,
-    delete_response,
-    drop_terms,
-    get_all_vars,
-    na_exclude,
-    na_fail,
-    na_pass,
-    napredict,
-    naprint,
-    naresid,
-    poly,
-    polym,
-    predict_poly,
-    reformulate,
-    update_formula,
-)
-from hea.R import (
-    factor as R_factor,
-)
-from hea.R import (
-    ordered as R_ordered,
-)
 
 
 def test_formula_algebra_helpers_vs_r():
@@ -3093,18 +3250,6 @@ def test_poly_polym_vs_r():
         ]
     )
 
-
-from hea.R import (
-    cov2cor,
-    covratio,
-    influence_measures,
-    ls_diag,
-    ls_print,
-    lsfit,
-    replications,
-    sigma,
-    weighted_residuals,
-)
 
 _AOV_Y = "c(5.1,6.3,4.0,9.9,9.1,12.2,6.8,7.7,14.0,11.1)"
 _AOV_X1 = "c(2.1,3.4,1.9,5.2,4.4,6.1,3.3,2.8,7.0,5.5)"
@@ -3299,7 +3444,8 @@ def test_chisq_test_simulate_p_value():
     r = chisq_test(m, simulate_p_value=True, B=2000)
     assert r.statistic["X-squared"] == pytest.approx(13.124269005847953)
     assert r.p_value == pytest.approx(0.00849575212393803)
-    assert "df" not in r.parameter  # df = NA for the MC test
+    assert math.isnan(r.parameter["df"])
+    assert "X-squared = 13.124, df = NA, p-value = 0.008496" in repr(r)
     set_seed(7)
     r2 = chisq_test(
         [12, 20, 8, 15], p=[0.25, 0.25, 0.25, 0.25], simulate_p_value=True, B=1000
@@ -3338,17 +3484,12 @@ def test_prop_test_two_sample_returns_chisq():
     from scipy import stats as ss
 
     tbl = np.array([[5, 5], [8, 2]])
-    res = prop_test([5, 8], [10, 10])
+    with pytest.warns(UserWarning, match="Chi-squared approximation"):
+        res = prop_test([5, 8], [10, 10])
     expected = ss.chi2_contingency(tbl, correction=True)
     assert res.statistic["X-squared"] == pytest.approx(expected.statistic)
     assert res.p_value == pytest.approx(expected.pvalue)
     assert res.estimate == {"prop 1": 0.5, "prop 2": 0.8}
-
-
-def test_prop_test_p_vector_not_supported():
-    """``p`` as a vector hypothesis (one prob per group) is still deferred."""
-    with pytest.raises(NotImplementedError, match="vector hypothesis"):
-        prop_test([1, 2, 3], [10, 10, 10], p=[0.1, 0.2, 0.3])
 
 
 def test_binom_test_exact_p_value():
@@ -3356,7 +3497,7 @@ def test_binom_test_exact_p_value():
     res = binom_test(8, 10, p=0.5)
     assert res.p_value == pytest.approx(0.109375, rel=1e-5)
     assert res.estimate == {"probability of success": 0.8}
-    assert res.null_value == 0.5
+    assert res.null_value == {"probability of success": 0.5}
 
 
 def test_binom_test_with_succ_fail_pair():
@@ -3418,7 +3559,7 @@ def test_bartlett_test_matches_scipy():
 
 
 def test_bartlett_test_requires_2_groups():
-    with pytest.raises(ValueError, match="at least 2"):
+    with pytest.raises(ValueError, match="all observations are in the same group"):
         bartlett_test([1.0, 2.0, 3.0], ["A", "A", "A"])
 
 
@@ -3674,8 +3815,8 @@ def test_mcnemar_test_continuity_correction():
     )
 
 
-def test_mcnemar_test_rejects_non_2x2():
-    with pytest.raises(ValueError, match="2x2"):
+def test_mcnemar_test_rejects_non_square():
+    with pytest.raises(ValueError, match="must be square"):
         mcnemar_test(np.array([[1, 2, 3], [4, 5, 6]]))
 
 
@@ -3707,16 +3848,6 @@ def test_htest_repr_contains_method_and_p():
     s = repr(out)
     assert "One Sample t-test" in s
     assert "p-value" in s
-
-
-from hea.R import (
-    addmargins,
-    cut,
-    findInterval,
-    prop_table,
-    table,
-    xtabs,
-)
 
 
 def test_cut_default_is_right_closed():
@@ -3771,14 +3902,61 @@ def test_cut_scalar_breaks_makes_n_equal_width_bins():
     assert len(cats) == 4
 
 
-def test_cut_breaks_must_be_increasing():
-    with pytest.raises(ValueError, match="strictly increasing"):
-        cut([1, 2, 3], breaks=[2, 1, 5])
+def test_cut_sorts_breaks_and_rejects_ties():
+    """``cut.default`` sorts the breaks it is given and refuses repeated
+    ones, as R does."""
+    assert cut([1, 2, 3], breaks=[2, 1, 5]).to_list() == [None, "(1,2]", "(2,5]"]
+    with pytest.raises(ValueError, match="'breaks' are not unique"):
+        cut([1, 2, 3], breaks=[1, 2, 2, 5])
 
 
 def test_cut_label_count_must_match_bins():
-    with pytest.raises(ValueError, match="2 labels but 3 bins"):
+    with pytest.raises(
+        ValueError, match="number of intervals and length of 'labels' differ"
+    ):
         cut([1, 2], breaks=[0, 2, 5, 10], labels=["a", "b"])
+
+
+def test_cut_labels_and_scalar_breaks_match_r():
+    """Labels come from ``formatC(breaks, digits = d)``, ``d`` raised from
+    ``dig.lab`` until adjacent breaks differ (106.2 prints as 106 at three
+    digits); scalar breaks are ``seq.int`` over the range, whose arm64
+    multiply-add is fused, with the end breaks pushed out by a thousandth of
+    it."""
+    x = [-34.8, 9.7, 10.8, 106.2, 1.0]
+    assert cut(x, breaks=[-34.8, 9.7, 10.8, 106.2], include_lowest=True).to_list() == [
+        "[-34.8,9.7]",
+        "[-34.8,9.7]",
+        "(9.7,10.8]",
+        "(10.8,106]",
+        "[-34.8,9.7]",
+    ]
+    assert cut(
+        [1.0, 1.0001, 1.0002], breaks=[1.0, 1.0001, 1.0002], include_lowest=True
+    ).dtype.categories.to_list() == ["[1,1.0001]", "(1.0001,1.0002]"]
+    assert cut([0.0, 10.0], breaks=4).dtype.categories.to_list() == [
+        "(-0.01,2.5]",
+        "(2.5,5]",
+        "(5,7.5]",
+        "(7.5,10]",
+    ]
+    with pytest.raises(ValueError, match="invalid number of intervals"):
+        cut([1.0, 2.0], breaks=1)
+
+
+def test_cut_one_break_is_a_number_of_intervals():
+    """``cut.default`` reads ``breaks`` of length one as the number of
+    intervals, a vector as much as a scalar: ``cut(c(1, 2, 3, 7), c(5),
+    labels = FALSE)`` is 1 1 2 5 in R."""
+    assert cut([1.0, 2.0, 3.0, 7.0], [5], labels=False).tolist() == [0, 0, 1, 4]
+    assert cut([1.0, 2.0, 3.0, 7.0], np.array([5.0]), labels=False).tolist() == [
+        0,
+        0,
+        1,
+        4,
+    ]
+    with pytest.raises(ValueError, match="invalid number of intervals"):
+        cut([1.0, 2.0], breaks=[1])
 
 
 def test_findInterval_basic():
@@ -3803,8 +3981,10 @@ def test_findInterval_left_open():
 
 
 def test_findInterval_rejects_unsorted_vec():
-    with pytest.raises(ValueError, match="non-decreasing"):
+    with pytest.raises(ValueError, match="sorted non-decreasingly"):
         findInterval([1.0], [3, 1, 2])
+    with pytest.raises(ValueError, match="not contain NAs"):
+        findInterval([1.0], [1, np.nan])
 
 
 def test_table_one_way_returns_value_n():
@@ -3938,13 +4118,6 @@ def test_addmargins_oneway_appends_sum_row():
     assert out["n"].to_list() == [3.0, 2.0, 1.0, 6.0]
 
 
-from hea.R import (
-    Terms,
-    terms,
-    update,
-)
-
-
 @pytest.fixture(scope="module")
 def m_glm_gauss(gala):
     """Gaussian glm — used to verify jackknife formulas reduce to lm's."""
@@ -3993,15 +4166,16 @@ def test_glm_dfbetas_closed_form_vs_loo_refit(gala, m_glm):
 
 def test_glm_influence_dict_shape(m_glm):
     infl = influence(m_glm)
-    assert set(infl.keys()) == {"hat", "sigma", "coefficients", "residuals"}
     assert len(infl["hat"]) == 30
     assert isinstance(infl["coefficients"], pl.DataFrame)
     assert infl["coefficients"].shape == (30, 3)
 
 
-def test_glm_known_scale_keeps_sigma_at_one(m_glm):
-    """Poisson is scale-known → ``influence(m)['sigma']`` is all 1s."""
-    np.testing.assert_array_equal(influence(m_glm)["sigma"], np.ones(30))
+def test_glm_known_scale_rstudent_is_rstandard_pearson(m_glm):
+    """Poisson fixes the dispersion, so rstudent.glm is rstandard.glm's
+    Pearson form and does not use lm.influence's leave-one-out sigma."""
+    np.testing.assert_array_equal(rstudent(m_glm), rstandard(m_glm, type="pearson"))
+    assert influence(m_glm)["sigma"].std() > 0
 
 
 def test_glm_unknown_scale_uses_loo_deviance(m_glm_gauss):
@@ -4011,18 +4185,20 @@ def test_glm_unknown_scale_uses_loo_deviance(m_glm_gauss):
     assert sigma.std() > 0  # not constant
 
 
-def test_gam_diagnostics_run_end_to_end():
-    """gam uses the penalized full design ``_X_full``; check shapes only."""
+def test_gam_diagnostics_stop_as_r_does():
+    """R's lm and glm diagnostics stop on a gam, which keeps no ``qr``;
+    ``influence`` and ``cooks.distance`` are mgcv's own."""
     mt = hea.data("mtcars", package="R")
     g = hea.models.gam("mpg ~ s(wt) + s(hp)", mt)
-    assert rstudent(g).shape == (32,)
-    assert dffits(g).shape == (32,)
-    db = dfbetas(g)
-    assert db.shape == (32, 19)
-    assert "(Intercept)" in db.columns
-    infl = influence(g)
-    assert infl["hat"].shape == (32,)
-    assert infl["sigma"].shape == (32,)
+    with pytest.raises(TypeError, match=r"\$ operator is invalid for atomic vectors"):
+        rstudent(g)
+    with pytest.raises(ValueError, match="does not have a proper 'qr' component"):
+        dffits(g)
+    with pytest.raises(ValueError, match="does not have a proper 'qr' component"):
+        dfbetas(g)
+    h = influence(g)
+    assert h.shape == (32,)
+    np.testing.assert_allclose(h.sum(), sum(g.edf), rtol=1e-12)
 
 
 def test_update_full_formula_returns_new_fit(gala, m_lm):
@@ -4131,20 +4307,26 @@ def test_terms_for_glm(m_glm):
 
 def test_prop_test_k_3_returns_chi_squared():
     """3-sample equality test produces a chi-squared with df=2."""
-    res = prop_test([5, 8, 9], [10, 10, 10])
+    with pytest.warns(UserWarning, match="Chi-squared approximation"):
+        res = prop_test([5, 8, 9], [10, 10, 10])
     assert res.parameter == {"df": 2}
-    assert "3-sample" in res.method
-    assert "continuity correction" not in res.method
+    assert res.method == (
+        "3-sample test for equality of proportions without continuity correction"
+    )
+    assert res.statistic["X-squared"] == pytest.approx(4.431818181818181, rel=1e-12)
+    assert res.p_value == pytest.approx(0.10905432887205845, rel=1e-12)
 
 
 def test_prop_test_k_2_still_supports_continuity_correction():
     """k=2 keeps R's default Yates continuity correction."""
-    res = prop_test([5, 8], [10, 10])
+    with pytest.warns(UserWarning, match="Chi-squared approximation"):
+        res = prop_test([5, 8], [10, 10])
     assert "continuity correction" in res.method
 
 
 def test_prop_test_estimates_for_k_3():
-    res = prop_test([3, 7, 8], [10, 10, 10])
+    with pytest.warns(UserWarning, match="Chi-squared approximation"):
+        res = prop_test([3, 7, 8], [10, 10, 10])
     assert res.estimate == {"prop 1": 0.3, "prop 2": 0.7, "prop 3": 0.8}
 
 
@@ -4263,3 +4445,3386 @@ def test_kappa_matches_r():
         ]
     )
     assert 1.0 / _dtrco(r_factor, 6, 1) == pin(61143998.238278121, 1e-13)
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact parity for ``hea.R.clustering`` against R's ``stats``.
+#
+# Committed pins (always run) plus a live-R differential (skipped without
+# ``Rscript``). ``merge``/``order`` are integer encodings (exact on every
+# platform); ``height`` is strict 0-ulp on macOS (shared Apple libm) and a few-ulp
+# tolerance off macOS — same rationale as ``test_distance`` / ``test_rs_parity``.
+# On arm64 macOS R's gfortran fuses the Lance-Williams update to ``fmadd`` (hea
+# mirrors it per-arch via ``_rfma``), so fma-affected committed heights use a
+# small arm64 pin branch (``_HEIGHT_ARM64``); see that table.
+
+
+_STRICT = sys.platform == "darwin"
+_ARM64 = platform.machine().lower() in ("arm64", "aarch64")
+_HCLUST_RTOL = 1e-13
+_METHODS = [
+    "ward.D",
+    "single",
+    "complete",
+    "average",
+    "mcquitty",
+    "median",
+    "centroid",
+    "ward.D2",
+]
+
+_X = np.array([[0, 0], [1, 0], [0, 1], [5, 5], [6, 5], [5, 6]], dtype=float)
+
+_HCLUST_PINS = {
+    "ward.D": (
+        [-1, -4, -3, -6, 3, -2, -5, 1, 2, 4],
+        [1, 1, 1.2761423749153966, 1.2761423749153966, 19.077909746461739],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "single": (
+        [-1, -3, -4, -6, 2, -2, 1, -5, 3, 4],
+        [1, 1, 1, 1, 6.4031242374328485],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "complete": (
+        [-1, -4, -3, -6, 3, -2, -5, 1, 2, 4],
+        [1, 1, 1.4142135623730951, 1.4142135623730951, 7.810249675906654],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "average": (
+        [-1, -4, -3, -6, 3, -2, -5, 1, 2, 4],
+        [1, 1, 1.2071067811865475, 1.2071067811865475, 7.1180173737923766],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "mcquitty": (
+        [-1, -4, -3, -6, 3, -2, -5, 1, 2, 4],
+        [1, 1, 1.2071067811865475, 1.2071067811865475, 7.1194336759327044],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "median": (
+        [-1, -3, -4, -6, 2, -2, 1, -5, 3, 4],
+        [1, 0.95710678118654746, 1, 0.95710678118654746, 6.3908802853394313],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "centroid": (
+        [-1, -3, -4, -6, 2, -2, 1, -5, 3, 4],
+        [1, 0.95710678118654746, 1, 0.95710678118654746, 6.3593032488205781],
+        [3, 1, 2, 6, 4, 5],
+    ),
+    "ward.D2": (
+        [-1, -4, -3, -6, 3, -2, -5, 1, 2, 4],
+        [1, 1, 1.2909944487358058, 1.2909944487358058, 12.247448713915889],
+        [3, 1, 2, 6, 4, 5],
+    ),
+}
+
+
+_HEIGHT_ARM64 = {
+    "ward.D2": [1.0, 1.0, 1.2909944487358058, 1.2909944487358058, 12.24744871391589],
+}
+
+
+def _assert_height(got, exp):
+    got = np.asarray(got, dtype=float)
+    exp = np.asarray(exp, dtype=float)
+    if _STRICT:
+        assert np.array_equal(got.view(np.int64), exp.view(np.int64)), (got, exp)
+    else:
+        np.testing.assert_allclose(got, exp, rtol=_HCLUST_RTOL)
+
+
+@pytest.mark.parametrize("method", _METHODS)
+def test_hclust_pins(method):
+    merge_exp, height_exp, order_exp = _HCLUST_PINS[method]
+    if _ARM64 and method in _HEIGHT_ARM64:
+        height_exp = _HEIGHT_ARM64[method]
+    h = hclust(dist(_X), method=method)
+    assert h.merge.ravel(order="F").tolist() == merge_exp
+    assert h.order.tolist() == order_exp
+    _assert_height(h.height, height_exp)
+    assert h.method == method
+    assert h.dist_method == "euclidean"
+
+
+def test_ward_alias_warns_and_maps():
+    with pytest.warns(UserWarning, match="renamed"):
+        h = hclust(dist(_X), method="ward")
+    assert h.method == "ward.D"
+
+
+def test_hclust_invalid_method_raises():
+    with pytest.raises(ValueError, match="invalid clustering method"):
+        hclust(dist(_X), method="nope")
+
+
+def test_n_too_small_raises():
+    with pytest.raises(ValueError, match="n >= 2"):
+        hclust(dist(np.array([[1.0, 2.0]])))
+
+
+def test_as_hclust_identity_and_error():
+    h = hclust(dist(_X))
+    assert as_hclust(h) is h
+    with pytest.raises(TypeError, match="cannot be coerced"):
+        as_hclust(object())
+
+
+def test_print_hclust_summary():
+    h = hclust(dist(_X), method="average")
+    s = print_hclust(h, _return=True)
+    assert "Cluster method   : average" in s
+    assert "Distance         : euclidean" in s
+    assert "Number of objects: 6" in s
+
+
+def test_invalid_members_length():
+    with pytest.raises(ValueError, match="invalid length of members"):
+        hclust(dist(_X), members=np.ones(3))
+
+
+def test_hclust_object_shapes():
+    h = hclust(dist(_X))
+    assert isinstance(h, Hclust)
+    assert h.merge.shape == (5, 2)
+    assert h.height.shape == (5,)
+    assert h.order.shape == (6,)
+
+
+@pytest.mark.parametrize(
+    "k,expected",
+    [
+        (2, [1, 1, 1, 2, 2, 2]),
+        (3, [1, 1, 1, 2, 2, 3]),
+        (1, [1, 1, 1, 1, 1, 1]),
+        (6, [1, 2, 3, 4, 5, 6]),
+    ],
+)
+def test_cutree_by_k(k, expected):
+    h = hclust(dist(_X), method="complete")
+    assert cutree(h, k=k).tolist() == expected
+
+
+@pytest.mark.parametrize(
+    "hcut,expected",
+    [
+        (2, [1, 1, 1, 2, 2, 2]),
+        (5, [1, 1, 1, 2, 2, 2]),
+    ],
+)
+def test_cutree_by_h(hcut, expected):
+    h = hclust(dist(_X), method="complete")
+    assert cutree(h, h=hcut).tolist() == expected
+
+
+def test_cutree_matrix_multi_k():
+    h = hclust(dist(_X), method="complete")
+    got = cutree(h, k=[2, 3, 4])
+    assert got.shape == (6, 3)
+    assert got.ravel(order="F").tolist() == [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        2,
+        2,
+        3,
+        1,
+        1,
+        2,
+        3,
+        3,
+        4,
+    ]
+
+
+def test_cutree_matrix_multi_h():
+    h = hclust(dist(_X), method="complete")
+    got = cutree(h, h=[1.5, 3, 8])
+    assert got.ravel(order="F").tolist() == [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+    ]
+
+
+def test_cutree_requires_k_or_h():
+    with pytest.raises(ValueError, match="either 'k' or 'h'"):
+        cutree(hclust(dist(_X)))
+
+
+def test_cutree_k_out_of_range():
+    with pytest.raises(ValueError, match="between 1 and"):
+        cutree(hclust(dist(_X)), k=99)
+
+
+def test_compose_dist_hclust_cutree():
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((20, 3))
+    h = hclust(dist(x), method="average")
+    labels = cutree(h, k=4)
+    assert set(labels.tolist()) == {1, 2, 3, 4}
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("method", ["complete", "average", "ward.D2"])
+def test_cutree_vs_live_R(method):
+    rng = np.random.default_rng(42)
+    x = rng.standard_normal((16, 4))
+    d = dist(x)
+    h = hclust(d, method=method)
+    elems = ",".join(float(v).hex() for v in d.data)
+    rexpr = (
+        f"d<-structure(c({elems}),Size={d.Size}L,Diag=FALSE,Upper=FALSE,"
+        f'method="euclidean",class="dist");h<-hclust(d,method="{method}");'
+        'cat(as.integer(cutree(h,k=c(2,5,8))),sep=" ");cat("\\n##\\n");'
+        'cat(as.integer(cutree(h,h=stats::median(h$height))),sep=" ")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    ksec, hsec = out.split("\n##\n")
+    kmat = np.array([int(v) for v in ksec.split()]).reshape(d.Size, 3, order="F")
+    hvec = [int(v) for v in hsec.split()]
+    assert np.array_equal(cutree(h, k=[2, 5, 8]), kmat)
+    assert cutree(h, h=float(np.median(h.height))).tolist() == hvec
+
+
+_COPH_PINS = {
+    "complete": [
+        1,
+        1.4142135623730951,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        1.4142135623730951,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        1,
+        1.4142135623730951,
+        1.4142135623730951,
+    ],
+    "single": [
+        1,
+        1,
+        6.4031242374328485,
+        6.4031242374328485,
+        6.4031242374328485,
+        1,
+        6.4031242374328485,
+        6.4031242374328485,
+        6.4031242374328485,
+        6.4031242374328485,
+        6.4031242374328485,
+        6.4031242374328485,
+        1,
+        1,
+        1,
+    ],
+}
+
+
+@pytest.mark.parametrize("method", list(_COPH_PINS))
+def test_cophenetic_pins(method):
+    h = hclust(dist(_X), method=method)
+    _assert_height(cophenetic(h), _COPH_PINS[method])
+
+
+def test_compose_dist_hclust_cophenetic():
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((12, 3))
+    h = hclust(dist(x), method="average")
+    coph = cophenetic(h)
+    assert coph.Size == 12
+    assert len(coph) == 12 * 11 // 2
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("method", ["complete", "average", "centroid", "ward.D"])
+def test_cophenetic_vs_live_R(method):
+    rng = np.random.default_rng(123)
+    x = rng.standard_normal((13, 4))
+    d = dist(x)
+    h = hclust(d, method=method)
+    elems = ",".join(float(v).hex() for v in d.data)
+    rexpr = (
+        f"d<-structure(c({elems}),Size={d.Size}L,Diag=FALSE,Upper=FALSE,"
+        f'method="euclidean",class="dist");h<-hclust(d,method="{method}");'
+        'cat(sprintf("%.17g",as.vector(cophenetic(h))),sep="\\n")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    expected = np.array([float(s) for s in out.split()])
+    _assert_height(cophenetic(h), expected)
+
+
+def _r_hclust(packed, n, method, members=None):
+    """``stats::hclust`` on this machine; returns ``(merge, height, order)``."""
+    elems = ",".join(float(v).hex() for v in packed)
+    mem = (
+        f"members=c({','.join(float(v).hex() for v in members)})"
+        if members is not None
+        else ""
+    )
+    rexpr = (
+        f"d<-structure(c({elems}),Size={n}L,Diag=FALSE,Upper=FALSE,"
+        f'method="euclidean",class="dist");'
+        f'h<-hclust(d,method="{method}"{("," + mem) if mem else ""});'
+        'cat(as.integer(h$merge),sep=" ");cat("\\n##\\n");'
+        'cat(sprintf("%.17g",h$height),sep=" ");cat("\\n##\\n");'
+        'cat(as.integer(h$order),sep=" ")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    msec, hsec, osec = out.split("\n##\n")
+    merge = np.array([int(v) for v in msec.split()]).reshape(n - 1, 2, order="F")
+    height = np.array([float(v) for v in hsec.split()])
+    order = [int(v) for v in osec.split()]
+    return merge, height, order
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("method", _METHODS)
+def test_hclust_vs_live_R(method):
+    rng = np.random.default_rng(31)
+    x = rng.standard_normal((14, 4))
+    d = dist(x)
+    h = hclust(d, method=method)
+    merge, height, order = _r_hclust(d.data, d.Size, method)
+    assert np.array_equal(h.merge, merge)
+    assert h.order.tolist() == order
+    _assert_height(h.height, height)
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+def test_hclust_members_vs_live_R():
+    rng = np.random.default_rng(99)
+    x = rng.standard_normal((10, 3))
+    d = dist(x)
+    members = np.array([1.0, 2, 1, 3, 1, 2, 1, 1, 2, 1])
+    h = hclust(d, method="centroid", members=members)
+    merge, height, order = _r_hclust(d.data, d.Size, "centroid", members=members)
+    assert np.array_equal(h.merge, merge)
+    assert h.order.tolist() == order
+    _assert_height(h.height, height)
+
+
+_HAS_RS_HCLUST = hasattr(_rs_mod, "hclust")
+
+
+def _py_hclust_cols(n, data, iopt, members):
+    """Pure-Python reference: ``_hclust_fortran`` + ``_hcass2`` -> the same
+    ``(merge_a, merge_b, height, order)`` columns the Rust kernel returns."""
+    from hea.R.clustering import _hcass2, _hclust_fortran
+
+    ia, ib, crit = _hclust_fortran(n, data, iopt, members)
+    iorder, iia, iib = _hcass2(n, ia, ib)
+    return (
+        list(iia[1:n]),
+        list(iib[1:n]),
+        np.asarray(crit[1:n], dtype=float),
+        list(iorder[1 : n + 1]),
+    )
+
+
+@pytest.mark.skipif(not _HAS_RS_HCLUST, reason="hea._rs.hclust not built")
+@pytest.mark.parametrize("method", _METHODS)
+def test_rs_hclust_matches_python(method):
+    rng = np.random.default_rng(314)
+    x = rng.standard_normal((22, 5))
+    d = dist(x)
+    data = np.ascontiguousarray(d.data, dtype=float)
+    n = d.Size
+    iopt = _METHODS.index(method) + 1
+    members = np.ones(n)
+    p_a, p_b, p_h, p_o = _py_hclust_cols(n, data, iopt, members)
+    r_a, r_b, r_h, r_o = _rs_mod.hclust(n, data, iopt, members)
+    assert list(r_a) == p_a
+    assert list(r_b) == p_b
+    assert list(r_o) == p_o
+    _assert_height(np.asarray(r_h), p_h)
+
+
+@pytest.mark.skipif(not hasattr(_rs_mod, "cutree"), reason="hea._rs.cutree not built")
+def test_rs_cutree_matches_python():
+    from hea.R.clustering import _cutree_c
+
+    rng = np.random.default_rng(11)
+    x = rng.standard_normal((60, 4))
+    h = hclust(dist(x), method="average")
+    merge = np.ascontiguousarray(h.merge, dtype=np.int64)
+    which = np.array([2, 3, 5, 7, 12, 30, 60], dtype=np.int64)
+    py = _cutree_c(merge, which)
+    rs = np.asarray(_rs_mod.cutree(merge, which))
+    assert np.array_equal(rs, py)
+
+
+@pytest.mark.skipif(not _HAS_RS_HCLUST, reason="hea._rs.hclust not built")
+def test_rs_hclust_members_matches_python():
+    rng = np.random.default_rng(2718)
+    x = rng.standard_normal((12, 3))
+    d = dist(x)
+    n = d.Size
+    data = np.ascontiguousarray(d.data, dtype=float)
+    members = np.array([1.0, 2, 1, 3, 1, 2, 1, 1, 2, 1, 1, 2])
+    for method in ("ward.D", "centroid", "ward.D2"):
+        iopt = _METHODS.index(method) + 1
+        p_a, p_b, p_h, p_o = _py_hclust_cols(n, data, iopt, members)
+        r_a, r_b, r_h, r_o = _rs_mod.hclust(n, data, iopt, members)
+        assert list(r_a) == p_a
+        assert list(r_b) == p_b
+        assert list(r_o) == p_o
+        _assert_height(np.asarray(r_h), p_h)
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact parity for the ``hea.R.clustering`` dendrogram subsystem against R's
+# ``stats`` (port of ``cluster_dendrogram.R``, non-graphics surface).
+#
+# Committed pins (always run) plus live-R differentials (skipped without
+# ``Rscript``). The dendrogram is a tree of integers + float attributes:
+# ``members``/``order``/``merge`` are integer encodings (exact on every platform);
+# ``height``/``midpoint``/cophenetic values are strict 0-ulp on macOS (shared Apple
+# libm) and a tolerance off macOS — same rationale as ``test_clustering``.
+#
+# ``as.hclust(as.dendrogram(h))`` is **not** an identity on ``merge``: the reverse
+# coercion re-derives the merge order from a stable height sort, so equal-height
+# merges can swap. The oracle is therefore R's *own* round-trip, not the original
+# ``hclust`` — verified to agree bit-for-bit below.
+
+_DENDRO_RTOL = 1e-13
+
+
+def _assert_close(got, exp):
+    got = np.asarray(got, dtype=float)
+    exp = np.asarray(exp, dtype=float)
+    if _STRICT:
+        assert np.array_equal(got.view(np.int64), exp.view(np.int64)), (got, exp)
+    else:
+        np.testing.assert_allclose(got, exp, rtol=_DENDRO_RTOL)
+
+
+def _dd_X():
+    return as_dendrogram(hclust(dist(_X), method="complete"))
+
+
+def _preorder_nodes(d, acc):
+    """(members, midpoint, height) for each internal node, pre-order."""
+    if d.children is None:
+        return
+    acc.append((d.attrs["members"], d.attrs["midpoint"], d.attrs["height"]))
+    for c in d.children:
+        _preorder_nodes(c, acc)
+
+
+def test_as_dendrogram_root_attrs():
+    dd = _dd_X()
+    assert isinstance(dd, Dendrogram)
+    assert not is_leaf(dd)
+    assert nobs_dendrogram(dd) == 6
+    assert nleaves(dd) == 6
+    assert len(dd) == 2  # binary root
+    assert dd.attrs["midpoint"] == 2.25
+    _assert_close([dd.attrs["height"]], [7.810249675906654])
+
+
+def test_as_dendrogram_preorder_members_and_midpoints():
+    dd = _dd_X()
+    acc = []
+    _preorder_nodes(dd, acc)
+    members = [a[0] for a in acc]
+    midpoints = [a[1] for a in acc]
+    heights = [a[2] for a in acc]
+    assert members == [6, 3, 2, 3, 2]
+    assert midpoints == [2.25, 0.75, 0.5, 0.75, 0.5]
+    _assert_close(
+        heights, [7.810249675906654, 1.4142135623730951, 1.0, 1.4142135623730951, 1.0]
+    )
+
+
+def test_order_and_labels_dendrogram():
+    dd = _dd_X()
+    assert order_dendrogram(dd).tolist() == [3, 1, 2, 6, 4, 5]
+    assert labels_dendrogram(dd).tolist() == [3, 1, 2, 6, 4, 5]
+
+
+def test_labels_dendrogram_string_labels():
+    h = hclust(dist(_X), method="complete")
+    h.labels = ["a", "b", "c", "d", "e", "f"]
+    dd = as_dendrogram(h)
+    assert labels_dendrogram(dd).tolist() == ["c", "a", "b", "f", "d", "e"]
+
+
+def test_leaf_is_leaf_and_int():
+    dd = _dd_X()
+    leaf = dd[(1, 1)]  # R dd[[1]][[1]] -> the leaf labelled 3
+    assert is_leaf(leaf)
+    assert int(leaf) == 3
+    assert leaf.attrs["members"] == 1
+    assert leaf.attrs["height"] == 0
+
+
+def test_as_hclust_dendrogram_roundtrip_pins():
+    dd = _dd_X()
+    h2 = as_hclust(dd)
+    assert h2.merge.ravel(order="F").tolist() == [-4, -1, -6, -3, 4, -5, -2, 1, 2, 3]
+    assert h2.order.tolist() == [3, 1, 2, 6, 4, 5]
+    _assert_close(
+        h2.height, [1.0, 1.0, 1.4142135623730951, 1.4142135623730951, 7.810249675906654]
+    )
+    assert h2.method is None  # NA in R
+
+
+def test_cut_dendrogram_pins():
+    dd = _dd_X()
+    ct = cut_dendrogram(dd, 2.0)
+    assert ct["upper"].attrs["members"] == 2
+    assert order_dendrogram(ct["upper"]).tolist() == [1, 2]
+    assert len(ct["lower"]) == 2
+    assert [low.attrs["members"] for low in ct["lower"]] == [3, 3]
+    assert nleaves(ct["lower"][0]) == 3
+    assert [is_leaf(c) for c in ct["upper"].children] == [True, True]
+    assert ct["upper"].children[0].attrs["label"] == "Branch 1"
+
+
+def test_reorder_dendrogram_pins():
+    dd = _dd_X()
+    rr = reorder(dd, np.array([6.0, 5, 4, 3, 2, 1]))
+    assert order_dendrogram(rr).tolist() == [6, 5, 4, 3, 2, 1]
+
+
+def test_rev_dendrogram_pins():
+    dd = _dd_X()
+    rv = rev_dendrogram(dd)
+    assert order_dendrogram(rv).tolist() == [5, 4, 6, 2, 1, 3]
+    assert order_dendrogram(rev_dendrogram(rv)).tolist() == [3, 1, 2, 6, 4, 5]
+
+
+def test_merge_dendrogram_add_max_pins():
+    xa = np.array([[0.0, 0], [0, 1], [1, 1]])
+    xb = np.array([[0.0, 0], [5, 5], [6, 5]])
+    da = as_dendrogram(hclust(dist(xa)))
+    db = as_dendrogram(hclust(dist(xb)))
+    m = merge_dendrogram(da, db)
+    assert m.attrs["members"] == 6
+    assert _unlist(m) == [3, 1, 2, 4, 5, 6]
+    assert sorted(_unlist(m)) == [1, 2, 3, 4, 5, 6]
+    hmax = max(da.attrs["height"], db.attrs["height"])
+    _assert_close([m.attrs["height"]], [1.1 * hmax])
+
+
+def test_merge_dendrogram_height_too_small_raises():
+    da = as_dendrogram(hclust(dist(_X[:3])))
+    db = as_dendrogram(hclust(dist(_X[3:])))
+    with pytest.raises(ValueError, match="must be at least"):
+        merge_dendrogram(da, db, height=0.0)
+
+
+def test_cophenetic_dendrogram_pins():
+    h = hclust(dist(_X), method="complete")
+    h.labels = ["a", "b", "c", "d", "e", "f"]
+    dd = as_dendrogram(h)
+    cd = cophenetic(dd)
+    exp = [
+        1.4142135623730951,
+        1.4142135623730951,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        1.0,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        7.810249675906654,
+        1.4142135623730951,
+        1.4142135623730951,
+        1.0,
+    ]
+    _assert_close(np.asarray(cd), exp)
+    assert cd.Labels == ["c", "a", "b", "f", "d", "e"]
+
+
+def test_cophenetic_dendrogram_needs_labels():
+    leaf = Dendrogram(value=1, attrs={"leaf": True, "members": 1, "height": 0})
+    root = Dendrogram(children=[leaf, leaf], attrs={"members": 2, "height": 1})
+    with pytest.raises(ValueError, match="all leaves have labels"):
+        cophenetic(root)
+
+
+def test_dendrapply_visits_every_node():
+    dd = _dd_X()
+    seen = []
+
+    def tag(node):
+        seen.append(is_leaf(node))
+        return node
+
+    out = dendrapply(dd, tag)
+    assert isinstance(out, Dendrogram)
+    assert len(seen) == 11
+    assert sum(seen) == 6  # six leaves
+
+
+def test_dendrapply_can_transform_attrs():
+    dd = _dd_X()
+
+    def bump(node):
+        if not is_leaf(node):
+            node = Dendrogram(
+                children=node.children, value=node.value, attrs=dict(node.attrs)
+            )
+            node.attrs["height"] = node.attrs["height"] + 100.0
+        return node
+
+    out = dendrapply(dd, bump)
+    assert out.attrs["height"] == pytest.approx(107.810249675906654)
+    assert order_dendrogram(out).tolist() == [3, 1, 2, 6, 4, 5]
+
+
+def test_getitem_recursive_1based():
+    dd = _dd_X()
+    assert dd[2].attrs["members"] == 3
+    assert order_dendrogram(dd[(2, 2)]).tolist() == [4, 5]
+
+
+def test_print_and_str_dendrogram_text():
+    dd = _dd_X()
+    s = print_dendrogram(dd, _return=True)
+    assert "'dendrogram'" in s
+    assert "6 members total" in s
+    st = str_dendrogram(dd, _return=True)
+    assert "dendrogram w/ 2 branches and 6 members" in st
+    assert st.count("leaf") == 6
+
+
+def test_as_dendrogram_identity():
+    dd = _dd_X()
+    assert as_dendrogram(dd) is dd
+
+
+def test_order_dendrogram_type_error():
+    with pytest.raises(TypeError, match="requires a dendrogram"):
+        order_dendrogram(object())
+
+
+def _r_dend_diff(d, method):
+    """Build the same hclust->dendrogram in R; return its accessors."""
+    elems = ",".join(float(v).hex() for v in d.data)
+    rexpr = (
+        f"d<-structure(c({elems}),Size={d.Size}L,Diag=FALSE,Upper=FALSE,"
+        f'method="euclidean",class="dist");h<-hclust(d,method="{method}");'
+        "dd<-as.dendrogram(h);"
+        'cat(order.dendrogram(dd),sep=" ");cat("\\n##\\n");'
+        'h2<-as.hclust(dd);cat(as.vector(h2$merge),sep=" ");cat("\\n##\\n");'
+        'cat(sprintf("%.17g",h2$height),sep=" ");cat("\\n##\\n");'
+        'cat(h2$order,sep=" ");cat("\\n##\\n");'
+        "ct<-cut(dd,h=stats::median(h$height));"
+        'cat(attr(ct$upper,"members"),length(ct$lower),sep=" ");cat("\\n##\\n");'
+        'cat(sapply(ct$lower,function(z)attr(z,"members")),sep=" ");cat("\\n##\\n");'
+        'cat(order.dendrogram(reorder(dd,as.double(1:attr(dd,"members")))),sep=" ");'
+        'cat("\\n##\\n");'
+        'cat(sprintf("%.17g",as.vector(cophenetic(dd))),sep=" ")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    return out.split("\n##\n")
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("method", ["complete", "average", "ward.D2", "single"])
+def test_dendrogram_vs_live_R(method):
+    rng = np.random.default_rng(2026)
+    x = rng.standard_normal((14, 3))
+    d = dist(x)
+    h = hclust(d, method=method)
+    dd = as_dendrogram(h)
+    (r_ord, r_merge, r_height, r_rtord, r_cut, r_lowmem, r_reord, r_coph) = (
+        _r_dend_diff(d, method)
+    )
+
+    assert order_dendrogram(dd).tolist() == [int(v) for v in r_ord.split()]
+
+    h2 = as_hclust(dd)
+    assert h2.merge.ravel(order="F").tolist() == [int(v) for v in r_merge.split()]
+    _assert_close(h2.height, [float(v) for v in r_height.split()])
+    assert h2.order.tolist() == [int(v) for v in r_rtord.split()]
+
+    ct = cut_dendrogram(dd, float(np.median(h.height)))
+    up_mem, n_low = (int(v) for v in r_cut.split())
+    assert ct["upper"].attrs["members"] == up_mem
+    assert len(ct["lower"]) == n_low
+    assert [low.attrs["members"] for low in ct["lower"]] == [
+        int(v) for v in r_lowmem.split()
+    ]
+
+    wts = np.arange(1, h.merge.shape[0] + 2, dtype=float)
+    assert order_dendrogram(reorder(dd, wts)).tolist() == [
+        int(v) for v in r_reord.split()
+    ]
+
+    _assert_close(np.asarray(cophenetic(dd)), [float(v) for v in r_coph.split()])
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+def test_merge_dendrogram_vs_live_R():
+    rng = np.random.default_rng(7)
+    xa = rng.standard_normal((5, 2))
+    xb = rng.standard_normal((4, 2)) + 10
+    da = as_dendrogram(hclust(dist(xa)))
+    db = as_dendrogram(hclust(dist(xb)))
+    m = merge_dendrogram(da, db)
+
+    ea = ",".join(float(v).hex() for v in dist(xa).data)
+    eb = ",".join(float(v).hex() for v in dist(xb).data)
+    rexpr = (
+        f"da<-as.dendrogram(hclust(structure(c({ea}),Size=5L,Diag=FALSE,"
+        'Upper=FALSE,method="euclidean",class="dist")));'
+        f"db<-as.dendrogram(hclust(structure(c({eb}),Size=4L,Diag=FALSE,"
+        'Upper=FALSE,method="euclidean",class="dist")));'
+        "m<-merge(da,db);"
+        'cat(attr(m,"members"),sep=" ");cat("\\n##\\n");'
+        'cat(sprintf("%.17g",attr(m,"height")));cat("\\n##\\n");'
+        'cat(order.dendrogram(m),sep=" ");cat("\\n##\\n");cat(unlist(m),sep=" ")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    mem, hgt, ordr, unl = out.split("\n##\n")
+    assert m.attrs["members"] == int(mem)
+    _assert_close([m.attrs["height"]], [float(hgt)])
+    assert order_dendrogram(m).tolist() == [int(v) for v in ordr.split()]
+    assert _unlist(m) == [int(v) for v in unl.split()]
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact parity for ``hea.R.distance`` against R's ``stats``.
+#
+# Two layers, mirroring the project idiom:
+#
+# * **Committed pins** (always run): values captured from ``stats::dist`` /
+#   ``as.dist`` / ``as.matrix`` on fixed inputs, asserted bit-for-bit. Strict
+#   (0-ulp) on macOS where hea and R share Apple libm; a few-ulp tolerance off
+#   macOS (the glibc/numpy libm floor — same rationale as ``test_rs_parity``).
+# * **Live-R differential** (skipped without ``Rscript``): random matrices, all
+#   six metrics, compared to ``stats::dist`` on this machine.
+#
+# The R snippet that produced the pins is in :func:`_r_dist` / the docstrings.
+
+_DIST_RTOL = 1e-14
+
+
+def _assert_eq(got, exp):
+    got = np.asarray(got, dtype=float)
+    exp = np.asarray(exp, dtype=float)
+    if _STRICT:
+        gb = got.view(np.int64)
+        eb = exp.view(np.int64)
+        nan_g, nan_e = np.isnan(got), np.isnan(exp)
+        assert np.array_equal(nan_g, nan_e), (got, exp)
+        mask = ~nan_g
+        assert np.array_equal(gb[mask], eb[mask]), (got, exp)
+    else:
+        np.testing.assert_allclose(got, exp, rtol=_DIST_RTOL, equal_nan=True)
+
+
+def _assert_tol(got, exp):
+    """Tolerance compare for BLAS/LAPACK-bound results (mahalanobis): R and numpy
+    use different BLAS builds, so ``solve``/matmul drift ~1 ulp even on one
+    machine — not 0-ulp like the pure-arithmetic ``dist`` kernels."""
+    np.testing.assert_allclose(
+        np.asarray(got, float), np.asarray(exp, float), rtol=1e-12, equal_nan=True
+    )
+
+
+_X1 = np.array([[1, 2, 3], [4, 6, 8], [1, 0, 0], [2, 2, 2]], dtype=float)
+_X2 = np.array([[1, 2, np.nan], [4, 6, 8], [1, 0, 0], [2, np.nan, 2]], dtype=float)
+_X3 = np.array([[1, 0, 1, 0], [1, 1, 0, 0], [0, 0, 1, 1]], dtype=float)
+
+_DIST_PINS = {
+    "euclidean": (
+        _X1,
+        "euclidean",
+        2,
+        [
+            7.0710678118654755,
+            3.6055512754639891,
+            1.4142135623730951,
+            10.440306508910551,
+            7.4833147735478827,
+            3,
+        ],
+    ),
+    "maximum": (_X1, "maximum", 2, [5, 3, 1, 8, 6, 2]),
+    "manhattan": (_X1, "manhattan", 2, [12, 5, 2, 17, 12, 5]),
+    "canberra": (
+        _X1,
+        "canberra",
+        2,
+        [
+            1.5545454545454547,
+            2,
+            0.53333333333333333,
+            2.6000000000000001,
+            1.4333333333333331,
+            2.333333333333333,
+        ],
+    ),
+    "binary": (
+        _X1,
+        "binary",
+        2,
+        [0, 0.66666666666666663, 0, 0.66666666666666663, 0, 0.66666666666666663],
+    ),
+    "minkowski_p3": (
+        _X1,
+        "minkowski",
+        3,
+        [
+            5.9999999999999991,
+            3.2710663101885897,
+            1.2599210498948732,
+            9.1057484912345714,
+            6.6038544977892526,
+            2.5712815906582351,
+        ],
+    ),
+    "minkowski_p1.5": (
+        _X1,
+        "minkowski",
+        1.5,
+        [
+            8.4071244231919309,
+            4.0081889926881784,
+            1.5874010519681994,
+            12.182384301187385,
+            8.6692457442272186,
+            3.5387186276812526,
+        ],
+    ),
+    "NA_euclidean": (
+        _X2,
+        "euclidean",
+        2,
+        [
+            6.1237243569579451,
+            2.4494897427831779,
+            1.7320508075688772,
+            10.440306508910551,
+            7.745966692414834,
+            2.7386127875258306,
+        ],
+    ),
+    "NA_manhattan": (_X2, "manhattan", 2, [10.5, 3, 3, 17, 12, 4.5]),
+    "NA_canberra": (
+        _X2,
+        "canberra",
+        2,
+        [1.6500000000000001, 1.5, 1, 2.6000000000000001, 1.4000000000000001, 2],
+    ),
+    "NA_binary": (_X2, "binary", 2, [0, 0.5, 0, 0.66666666666666663, 0, 0.5]),
+    "NA_maximum": (_X2, "maximum", 2, [4, 2, 1, 8, 6, 2]),
+    "binary3": (_X3, "binary", 2, [0.66666666666666663, 0.66666666666666663, 1]),
+}
+
+
+@pytest.mark.parametrize("name", list(_DIST_PINS))
+def test_dist_pins(name):
+    x, method, p, expected = _DIST_PINS[name]
+    _assert_eq(dist(x, method=method, p=p), expected)
+
+
+def test_as_dist_pin():
+    m = np.array([[0, 2, 3], [2, 0, 4], [3, 4, 0]], dtype=float)
+    _assert_eq(as_dist(m), [2, 3, 4])
+
+
+def test_as_matrix_dist_pin():
+    expected = [
+        0,
+        7.0710678118654755,
+        3.6055512754639891,
+        1.4142135623730951,
+        7.0710678118654755,
+        0,
+        10.440306508910551,
+        7.4833147735478827,
+        3.6055512754639891,
+        10.440306508910551,
+        0,
+        3,
+        1.4142135623730951,
+        7.4833147735478827,
+        3,
+        0,
+    ]
+    _assert_eq(as_matrix_dist(dist(_X1, "euclidean")).ravel(order="F"), expected)
+
+
+_MX = np.array([[2, 1], [3, 4], [5, 2], [1, 1]], dtype=float)
+_MCENTER = np.array([2.5, 2.0])
+_MCOV = np.array([[2, 0.5], [0.5, 1]], dtype=float)
+
+
+def test_mahalanobis_pin():
+    _assert_tol(
+        mahalanobis(_MX, _MCENTER, _MCOV),
+        [1, 4.1428571428571423, 3.5714285714285712, 1.5714285714285712],
+    )
+
+
+def test_mahalanobis_inverted_pin():
+    _assert_tol(
+        mahalanobis(_MX, _MCENTER, np.linalg.inv(_MCOV), inverted=True),
+        [1, 4.1428571428571423, 3.5714285714285712, 1.5714285714285712],
+    )
+
+
+def test_mahalanobis_center_false_pin():
+    _assert_tol(
+        mahalanobis(_MX, False, _MCOV),
+        [
+            2.2857142857142856,
+            16.571428571428569,
+            13.142857142857142,
+            1.1428571428571428,
+        ],
+    )
+
+
+def test_mahalanobis_vector_input():
+    _assert_tol(
+        mahalanobis(np.array([4.0, 3.0]), _MCENTER, _MCOV), [1.5714285714285712]
+    )
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+def test_mahalanobis_vs_live_R():
+    rng = np.random.default_rng(7)
+    x = rng.standard_normal((10, 3))
+    center = x.mean(axis=0)
+    cov = np.cov(x, rowvar=False)
+    n, k = x.shape
+    xs = ",".join(float(v).hex() for v in x.flatten(order="F"))
+    cs = ",".join(float(v).hex() for v in center)
+    ss = ",".join(float(v).hex() for v in cov.flatten(order="F"))
+    rexpr = (
+        f"x<-matrix(c({xs}),{n},{k});ctr<-c({cs});S<-matrix(c({ss}),{k},{k});"
+        f'cat(sprintf("%.17g",as.double(mahalanobis(x,ctr,S))),sep="\\n")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    expected = np.array([float(s) for s in out.split()])
+    _assert_tol(mahalanobis(x, center, cov), expected)
+
+
+def _assert_points_up_to_sign(got, exp, atol=1e-8):
+    got = np.asarray(got, float)
+    exp = np.asarray(exp, float)
+    assert got.shape == exp.shape, (got.shape, exp.shape)
+    for j in range(exp.shape[1]):
+        ok = np.allclose(got[:, j], exp[:, j], atol=atol) or np.allclose(
+            got[:, j], -exp[:, j], atol=atol
+        )
+        assert ok, f"column {j}: {got[:, j]} vs +/-{exp[:, j]}"
+
+
+_XC = np.array([[0, 0], [1, 0], [0, 1], [5, 5], [6, 5], [5, 6]], dtype=float)
+_CMD_PTS = np.array(
+    [
+        -4.0069384267237682,
+        -3.2998316455372239,
+        -3.2998316455372234,
+        3.0641293851417086,
+        3.7712361663282552,
+        3.7712361663282552,
+        0,
+        0.7071067811865458,
+        -0.70710678118655224,
+        -1.1591903465957709e-14,
+        0.70710678118654446,
+        -0.70710678118654113,
+    ]
+).reshape(6, 2, order="F")
+_CMD_EIG = np.array(
+    [
+        75.666666666666686,
+        1.9999999999999907,
+        4.2632564145606011e-14,
+        7.9936057773011271e-15,
+        1.1899071437799712e-15,
+        5.4161430964655891e-16,
+    ]
+)
+
+
+def test_cmdscale_points_pin():
+    _assert_points_up_to_sign(cmdscale(dist(_XC), k=2), _CMD_PTS)
+
+
+def test_cmdscale_eig_and_gof():
+    res = cmdscale(dist(_XC), k=2, eig=True)
+    np.testing.assert_allclose(res["eig"], _CMD_EIG, atol=1e-8)
+    np.testing.assert_allclose(res["GOF"], [0.99999999999999922] * 2, atol=1e-12)
+    _assert_points_up_to_sign(res["points"], _CMD_PTS)
+
+
+def test_cmdscale_from_matrix():
+    m = as_matrix_dist(dist(_XC))
+    _assert_points_up_to_sign(cmdscale(m, k=2), _CMD_PTS)
+
+
+def test_cmdscale_add_constant():
+    res = cmdscale(dist(_XC), k=2, add=True)
+    _assert_points_up_to_sign(res["points"], _CMD_PTS, atol=1e-6)
+    assert abs(res["ac"]) < 1e-6
+
+
+def test_cmdscale_k_out_of_range():
+    with pytest.raises(ValueError, match=r"'k' must be in"):
+        cmdscale(dist(_XC), k=6)  # n-1 == 5
+    with pytest.raises(ValueError, match=r"'k' must be in"):
+        cmdscale(dist(_XC), k=0)
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+def test_cmdscale_vs_live_R():
+    rng = np.random.default_rng(2024)
+    x = rng.standard_normal((10, 4))
+    d = dist(x)
+    res = cmdscale(d, k=3, eig=True)
+    elems = ",".join(float(v).hex() for v in d.data)
+    rexpr = (
+        f"d<-structure(c({elems}),Size={d.Size}L,Diag=FALSE,Upper=FALSE,"
+        f'method="euclidean",class="dist");r<-cmdscale(d,k=3,eig=TRUE);'
+        'cat(sprintf("%.17g",as.vector(r$points)),sep=" ");cat("\\n##\\n");'
+        'cat(sprintf("%.17g",r$eig),sep=" ")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    psec, esec = out.split("\n##\n")
+    pts = np.array([float(v) for v in psec.split()]).reshape(d.Size, 3, order="F")
+    eig = np.array([float(v) for v in esec.split()])
+    _assert_points_up_to_sign(res["points"], pts, atol=1e-8)
+    np.testing.assert_allclose(res["eig"], eig, atol=1e-8)
+
+
+def test_dist_object_is_vector_like():
+    d = dist(_X1, "euclidean")
+    assert isinstance(d, Dist)
+    assert len(d) == 6
+    assert d.Size == 4
+    assert d.method == "euclidean"
+    assert d.p is None
+    assert np.asarray(d).shape == (6,)
+    assert list(d) == list(d.data)
+
+
+def test_minkowski_p_stored():
+    d = dist(_X1, "minkowski", p=3)
+    assert d.p == 3.0
+
+
+def test_as_matrix_dist_roundtrip_as_dist():
+    d = dist(_X1, "manhattan")
+    m = as_matrix_dist(d)
+    _assert_eq(as_dist(m), d.data)
+
+
+def test_as_dist_passthrough_sets_diag_upper():
+    d = dist(_X1, "euclidean")
+    d2 = as_dist(d, diag=True, upper=True)
+    assert d2.Diag is True and d2.Upper is True
+    _assert_eq(d2, d.data)
+
+
+def test_labels_dist_default_none():
+    assert labels_dist(dist(_X1, "euclidean")) is None
+
+
+def test_method_partial_match_and_alias():
+    _assert_eq(dist(_X1, "euclidian"), dist(_X1, "euclidean").data)
+    _assert_eq(dist(_X1, "man"), dist(_X1, "manhattan").data)
+
+
+def test_dist_invalid_method_raises():
+    with pytest.raises(ValueError, match="invalid distance method"):
+        dist(_X1, "nope")
+    # pmatch's empty string matches nothing, not even the "euclidian" alias
+    with pytest.raises(ValueError, match="invalid distance method"):
+        dist(_X1, "")
+
+
+def test_invalid_minkowski_p_raises():
+    with pytest.raises(ValueError, match="invalid p"):
+        dist(_X1, "minkowski", p=0)
+    with pytest.raises(ValueError, match="invalid p"):
+        dist(_X1, "minkowski", p=-1)
+
+
+def test_single_row_empty_dist():
+    d = dist(np.array([[1.0, 2.0, 3.0]]), "euclidean")
+    assert len(d) == 0
+    assert d.Size == 1
+
+
+def _r_dist(mat, method, p=2):
+    """``as.vector(stats::dist(mat, method, p))`` via Rscript on this machine."""
+    n, k = mat.shape
+    flat = mat.flatten(order="F")
+    elems = ",".join("NA" if np.isnan(v) else float(v).hex() for v in flat)
+    rexpr = (
+        f"x<-matrix(c({elems}),{n},{k});"
+        f'cat(sprintf("%.17g",as.double(as.vector('
+        f'dist(x,method="{method}",p={p})))),sep="\\n")'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    return np.array([float(s) for s in out.split()]) if out.strip() else np.empty(0)
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize(
+    "method", ["euclidean", "maximum", "manhattan", "canberra", "binary", "minkowski"]
+)
+@pytest.mark.parametrize("with_na", [False, True])
+def test_dist_vs_live_R(method, with_na):
+    rng = np.random.default_rng(20260621)
+    x = rng.standard_normal((9, 5))
+    x[0, 0] = 0.0
+    x[3, 2] = 0.0
+    if with_na:
+        x[1, 1] = np.nan
+        x[7, 4] = np.nan
+    p = 1.7 if method == "minkowski" else 2
+    _assert_eq(dist(x, method=method, p=p), _r_dist(x, method, p))
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("p", [1.5, 2.0, 3.0, 4.0, 5.0])
+def test_minkowski_pow_vs_live_R(p):
+    """``R_pow`` parity across both regimes. For integer ``p in {3,4}`` R uses the
+    naive products ``x*x*x``/``x*x*x*x`` (up to 1 ulp off libm ``pow``) when
+    ``|dev|<=11``, and falls back to ``pow`` for larger deviations; ``p in {2}``
+    is ``x*x`` and non-integer/``p>=5`` is plain ``pow``. The deviations are
+    non-integer so the products genuinely differ from ``pow``; large rows force
+    the fallback. Caught nothing before because the only integer-p pin used
+    integer-valued inputs (``x*x*x == pow`` exactly there)."""
+    rng = np.random.default_rng(0xB16B00B5)
+    x = np.vstack(
+        [
+            rng.standard_normal((6, 5)),  # |dev| <= 11  -> naive products
+            rng.standard_normal((3, 5)) * 25.0,  # |dev| >  11  -> libm pow fallback
+        ]
+    )
+    _assert_eq(dist(x, method="minkowski", p=p), _r_dist(x, "minkowski", p))
+
+
+_HAS_CDIST = hasattr(_rs_mod, "cdist")
+
+
+def _ab_inputs():
+    rng = np.random.default_rng(424242)
+    x = rng.standard_normal((40, 7))
+    x[3, 2] = np.nan
+    x[10, 0] = np.nan
+    x[25, 5] = np.nan
+    x[0, 0] = 0.0  # zeros for binary/canberra signal
+    b = (rng.standard_normal((30, 6)) > 0.3).astype(float)
+    b[2, 1] = np.nan
+    return x, b
+
+
+@pytest.mark.skipif(not _HAS_CDIST, reason="hea._rs.cdist not built")
+@pytest.mark.parametrize(
+    "mi,method,p",
+    [
+        (0, "euclidean", 2.0),
+        (1, "maximum", 2.0),
+        (2, "manhattan", 2.0),
+        (3, "canberra", 2.0),
+        (5, "minkowski", 1.7),
+        (5, "minkowski", 3.0),
+        (5, "minkowski", 4.0),
+    ],
+)
+def test_rs_cdist_matches_python(mi, method, p):
+    from hea.R.distance import _cdist
+
+    x, _ = _ab_inputs()
+    arr = np.ascontiguousarray(x, dtype=float)
+    py = _cdist(arr, mi, p)
+    rs = np.asarray(_rs_mod.cdist(arr, mi, float(p)))
+    _assert_eq(rs, py)
+
+
+@pytest.mark.skipif(not _HAS_CDIST, reason="hea._rs.cdist not built")
+def test_rs_cdist_binary_matches_python():
+    from hea.R.distance import _cdist
+
+    _, b = _ab_inputs()
+    arr = np.ascontiguousarray(b, dtype=float)
+    py = _cdist(arr, 4, 2.0)
+    rs = np.asarray(_rs_mod.cdist(arr, 4, 2.0))
+    _assert_eq(rs, py)
+
+
+@pytest.mark.skipif(not _HAS_CDIST, reason="hea._rs.cdist not built")
+def test_rs_cdist_n1_empty():
+    arr = np.ascontiguousarray(np.array([[1.0, 2.0, 3.0]]))
+    rs = np.asarray(_rs_mod.cdist(arr, 0, 2.0))
+    assert rs.size == 0
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact parity for ``hea.R.clustering.kmeans`` against ``stats::kmeans``.
+#
+# The algorithm itself (Hartigan-Wong / Lloyd / MacQueen) is bit-exact: with
+# explicit initial centres the C/Fortran kernels are ported 1:1, so ``cluster`` /
+# ``centers`` / ``withinss`` / ``iter`` are 0-ulp on macOS (Apple libm), tolerance
+# off macOS.
+#
+# The ``nstart`` *selection* criterion is ``sum(withinss)``, which R accumulates
+# in **long double** while numpy sums in double — so when two starts tie to within
+# ~1 ulp, R and hea may pick different (equal-cost) starts. The ``nstart`` tests
+# therefore check that the RNG draws match R's ``sample.int`` stream and that the
+# achieved ``tot.withinss`` matches (tolerance), not that a near-tied partition is
+# reproduced. Same long-double-vs-double reason makes ``totss`` tolerance-bound.
+
+_ALGOS = ["Hartigan-Wong", "Lloyd", "Forgy", "MacQueen"]
+
+
+def _bits_equal(got, exp):
+    got = np.asarray(got, float)
+    exp = np.asarray(exp, float)
+    return np.array_equal(got.view(np.int64), exp.view(np.int64))
+
+
+def _assert_centers(got, exp):
+    if _STRICT:
+        assert _bits_equal(got, exp), (got, exp)
+    else:
+        np.testing.assert_allclose(got, exp, rtol=1e-13)
+
+
+def _blobs():
+    rng = np.random.default_rng(2026)
+    return np.vstack(
+        [
+            rng.normal(0, 0.5, (8, 2)),
+            rng.normal(5, 0.5, (8, 2)),
+            rng.normal([0, 5], 0.5, (8, 2)),
+        ]
+    )
+
+
+_CENTERS = np.array([[0.2, 0.1], [4.8, 5.1], [0.1, 4.9]])
+
+
+def _r_kmeans_explicit(x, centers, algo):
+    n, p = x.shape
+    k = centers.shape[0]
+    xs = ",".join(float(v).hex() for v in x.flatten(order="F"))
+    cs = ",".join(float(v).hex() for v in centers.flatten(order="F"))
+    rexpr = (
+        f"x<-matrix(c({xs}),{n},{p});C<-matrix(c({cs}),{k},{p});"
+        f'z<-kmeans(x,C,algorithm="{algo}");'
+        'cat(z$cluster,sep=" ");cat("\\n##\\n");'
+        'cat(sprintf("%.17g",as.vector(z$centers)),sep=" ");cat("\\n##\\n");'
+        'cat(sprintf("%.17g",z$withinss),sep=" ");cat("\\n##\\n");cat(z$iter)'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    cl, ce, ws, it = out.split("\n##\n")
+    return (
+        np.array([int(v) for v in cl.split()]),
+        np.array([float(v) for v in ce.split()]).reshape(k, p, order="F"),
+        np.array([float(v) for v in ws.split()]),
+        int(it),
+    )
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("algo", _ALGOS)
+def test_kmeans_explicit_centers_vs_R(algo):
+    x = _blobs()
+    z = kmeans(x, _CENTERS, algorithm=algo)
+    rcl, rce, rws, rit = _r_kmeans_explicit(x, _CENTERS, algo)
+    assert np.array_equal(z.cluster, rcl)
+    _assert_centers(z.centers, rce)
+    if _STRICT:
+        assert _bits_equal(z.withinss, rws)
+    else:
+        np.testing.assert_allclose(z.withinss, rws, rtol=1e-13)
+    assert z.iter == rit
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize("algo", _ALGOS)
+def test_kmeans_explicit_larger_vs_R(algo):
+    rng = np.random.default_rng(55)
+    x = np.vstack([rng.normal(c, 0.8, (12, 4)) for c in (-4, 0, 4, 8)])
+    centers = np.array([x[0], x[15], x[28], x[40]])
+    z = kmeans(x, centers, algorithm=algo, iter_max=50)
+    rcl, rce, _rws, rit = _r_kmeans_explicit(x, centers, algo)
+    assert np.array_equal(z.cluster, rcl)
+    _assert_centers(z.centers, rce)
+    assert z.iter == rit
+
+
+def test_totss_is_sum_of_within_plus_between():
+    x = _blobs()
+    z = kmeans(x, _CENTERS, algorithm="Lloyd")
+    np.testing.assert_allclose(z.tot_withinss + z.betweenss, z.totss, rtol=1e-12)
+    np.testing.assert_allclose(z.withinss.sum(), z.tot_withinss, rtol=1e-12)
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+@pytest.mark.parametrize(
+    "algo,seed,k,nstart",
+    [
+        ("Hartigan-Wong", 42, 3, 5),
+        ("Lloyd", 1, 4, 3),
+        ("MacQueen", 99, 3, 4),
+    ],
+)
+def test_kmeans_nstart_cost_vs_R(algo, seed, k, nstart):
+    rng = np.random.default_rng(7)
+    x = np.vstack(
+        [
+            rng.normal(0, 1, (15, 3)),
+            rng.normal(4, 1, (15, 3)),
+            rng.normal(-3, 1, (15, 3)),
+        ]
+    )
+    n, p = x.shape
+    set_seed(seed)
+    z = kmeans(x, k, nstart=nstart, algorithm=algo)
+    xs = ",".join(float(v).hex() for v in x.flatten(order="F"))
+    rexpr = (
+        f"set.seed({seed});x<-matrix(c({xs}),{n},{p});"
+        f'z<-kmeans(x,{k},nstart={nstart},algorithm="{algo}");'
+        'cat(sprintf("%.17g",z$tot.withinss))'
+    )
+    out = subprocess.run(
+        ["Rscript", "-e", rexpr],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    ).stdout
+    np.testing.assert_allclose(z.tot_withinss, float(out), rtol=1e-12)
+
+
+@pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
+def test_kmeans_nstart_draws_match_R():
+    from hea.R.distributions import _r_rng
+
+    set_seed(99)
+    draws = np.concatenate([_r_rng().sample_int(45, 3) for _ in range(4)]) + 1
+    out = subprocess.run(
+        [
+            "Rscript",
+            "-e",
+            "set.seed(99);cat(as.vector(replicate(4, sample.int(45,3))),sep=' ')",
+        ],
+        stdin=subprocess.DEVNULL,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    r_draws = np.array([int(v) for v in out.split()])
+    assert np.array_equal(draws, r_draws)
+
+
+def test_kmeans_k1_uses_macqueen():
+    x = _blobs()
+    z = kmeans(x, np.array([[2.0, 2.0]]))
+    assert isinstance(z, Kmeans)
+    assert set(z.cluster.tolist()) == {1}
+    assert z.size.tolist() == [len(x)]
+
+
+def test_fitted_kmeans_centers_and_classes():
+    x = _blobs()
+    z = kmeans(x, _CENTERS, algorithm="Lloyd")
+    fc = fitted_kmeans(z, "centers")
+    assert fc.shape == x.shape
+    np.testing.assert_array_equal(fc, z.centers[z.cluster - 1, :])
+    assert np.array_equal(fitted_kmeans(z, "classes"), z.cluster)
+
+
+def test_print_kmeans_summary():
+    x = _blobs()
+    z = kmeans(x, _CENTERS, algorithm="Lloyd")
+    s = print_kmeans(z, _return=True)
+    assert "K-means clustering with 3 clusters" in s
+    assert "Cluster means:" in s
+    assert "between_SS / total_SS" in s
+
+
+def test_kmeans_duplicate_explicit_centers_raises():
+    x = _blobs()
+    with pytest.raises(ValueError, match="not distinct"):
+        kmeans(x, np.array([[0.0, 0.0], [0.0, 0.0], [1.0, 1.0]]))
+
+
+def test_kmeans_more_centers_than_points_raises():
+    x = np.array([[0.0, 0.0], [1.0, 1.0]])
+    with pytest.raises(ValueError, match="more cluster centers than data points"):
+        kmeans(x, np.array([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0]]))
+
+
+def test_kmeans_bad_itermax_raises():
+    x = _blobs()
+    with pytest.raises(ValueError, match="must be positive"):
+        kmeans(x, _CENTERS, iter_max=0)
+
+
+def test_kmeans_column_mismatch_raises():
+    x = _blobs()
+    with pytest.raises(ValueError, match="same number of columns"):
+        kmeans(x, np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]]))
+
+
+_HAS_RS_KMNS = hasattr(_rs_mod, "kmns")
+
+
+def _hw_fixture():
+    rng = np.random.default_rng(2026)
+    x = np.vstack(
+        [
+            rng.normal(0, 0.5, (15, 4)),
+            rng.normal(5, 0.5, (15, 4)),
+            rng.normal([0, 5, 0, 5], 0.5, (15, 4)),
+            rng.normal(-4, 0.6, (15, 4)),
+        ]
+    )
+    centers = np.array([x[0], x[16], x[31], x[46]])
+    return x, centers, 4
+
+
+@pytest.mark.skipif(not _HAS_RS_KMNS, reason="hea._rs.kmns not built")
+@pytest.mark.parametrize("iter_max", [10, 50])
+def test_rs_kmns_matches_python(iter_max):
+    from hea.R.clustering import _kmns
+
+    x, centers, k = _hw_fixture()
+    py = _kmns(x, centers, k, iter_max)
+    ifault, cluster, cen_flat, nc, wss, it = _rs_mod.kmns(
+        np.ascontiguousarray(x), np.ascontiguousarray(centers), k, iter_max
+    )
+    assert int(ifault) == py["ifault"]
+    assert np.array_equal(np.asarray(cluster), py["cluster"])
+    assert np.array_equal(np.asarray(nc), py["nc"])
+    assert int(it) == py["iter"]
+    cen = np.asarray(cen_flat, dtype=float).reshape(k, x.shape[1])
+    assert _bits_equal(cen, py["centers"])  # 0-ulp (pure arithmetic)
+    assert _bits_equal(np.asarray(wss), py["wss"])
+
+
+@pytest.mark.skipif(not _HAS_RS_KMNS, reason="hea._rs.kmns not built")
+def test_rs_kmns_ifault3_k_out_of_range():
+    x = np.ascontiguousarray(_blobs())
+    centers = np.ascontiguousarray(x[:1])
+    ifault, cluster, _cen_flat, _nc, _wss, _it = _rs_mod.kmns(x, centers, 1, 10)
+    assert int(ifault) == 3
+    assert np.asarray(cluster).size == 0
+
+
+@pytest.mark.skipif(not hasattr(_rs_mod, "lloyd"), reason="hea._rs.lloyd not built")
+@pytest.mark.parametrize(
+    "algo,rs_name,py_name",
+    [
+        ("Lloyd", "lloyd", "_kmeans_lloyd"),
+        ("MacQueen", "macqueen", "_kmeans_macqueen"),
+    ],
+)
+def test_rs_lloyd_macqueen_matches_python(algo, rs_name, py_name):
+    import hea.R.clustering as C
+
+    x, centers, k = _hw_fixture()
+    py_kernel = getattr(C, py_name)
+    cl, cen, nc, wss, it = py_kernel(x, centers, k, 50)
+    r_cl, r_cen, r_nc, r_wss, r_it = getattr(_rs_mod, rs_name)(
+        np.ascontiguousarray(x), np.ascontiguousarray(centers), k, 50
+    )
+    assert np.array_equal(np.asarray(r_cl), cl)
+    assert np.array_equal(np.asarray(r_nc), nc)
+    assert int(r_it) == it
+    assert _bits_equal(np.asarray(r_cen).reshape(k, x.shape[1]), cen)
+    assert _bits_equal(np.asarray(r_wss), wss)
+
+
+# ---------------------------------------------------------------------------
+# Bit-exact tests for hea.R.optimize (R's ``nlm`` / ``optim`` ports).
+#
+# Every float is asserted EXACTLY (``==``, not allclose): the ports were
+# validated instruction-order-faithful against R's own compiled ``optif9``
+# and ``lbfgsb`` entry points (driven via ctypes) over randomized
+# batteries — 72/72 identical full trajectories for uncmin (n ≤ 4) and
+# 48/48 for L-BFGS-B with 2 parameters.
+#
+# The expected values are platform-dependent, because they are *R's*
+# values and R's arithmetic differs by platform: clang fuses ``a ± b*c``
+# on arm64, Accelerate vs reference BLAS ordering (see
+# ``hea/R/_linpack.py`` / ``hea/R/_shared.py``), and libm — uncmin's
+# ``qraux2``/``qrupdt`` call ``hypot`` (uncmin.c:364) and ``optdrv``
+# calls ``pow`` for ``rnf``, which hea mirrors by delegating to the same
+# platform libm (``np.hypot`` / ``**``), so Apple-vs-glibc 1-ulp
+# differences legitimately fork trajectories across platforms while
+# hea == R holds on each. Two sources:
+#
+# * darwin/arm64 — the ``_PINS`` below, produced by R 4.6.0 (CRAN arm64
+#   build with the Accelerate ``libRblas.vecLib`` symlink). No R needed
+#   at test time.
+# * everywhere else — a live-R oracle: ``_R_ORACLE`` runs the identical
+#   problems in Rscript and ships every result as ``%a`` hex floats
+#   (decimal round-trips would hide 1-ulp gaps). Skipped when Rscript is
+#   absent. Against R's unfused reference BLAS (Linux CI) the sequential
+#   dot order makes the emulation exact at every length, so bit-parity is
+#   expected there too. An R whose BLAS fuses multiply-adds (Ubuntu
+#   26.04's x86-64-v3 ``libblas3``) rounds differently; the oracle probes
+#   for it and skips there.
+#
+# The Rosenbrock problems, verbatim (the Python objectives below must
+# stay literal-for-literal identical — R parses these decimal literals
+# to the same doubles Python does)::
+#
+#     fr <- function(x) {
+#         v <- 100 * (x[2] - x[1]^2)^2 + (1 - x[1])^2
+#         attr(v, "gradient") <- c(-400*x[1]*(x[2]-x[1]^2) - 2*(1-x[1]),
+#                                  200*(x[2]-x[1]^2))
+#         v
+#     }
+#     nlm(fr, c(-1.2, 1))                          # default config
+#     nlm(fr, p0, typsize=p0, fscale=3.5, stepmax=2, ndigit=7,
+#         gradtol=1e-6, steptol=1e-4, iterlim=200,
+#         check.analyticals=FALSE)                 # mgcv gam.control style
+#     nlm(frv, c(-1.2, 1))                         # no gradient → FD path
+#     optim(c(-1.2, 1), frv, grv, method="L-BFGS-B",
+#           control=list(fnscale=3.7, factr=1e7, lmm=2))
+#     optim(c(-1.2, 1), frv, grv, method="L-BFGS-B",
+#           lower=c(-2, .3), upper=c(.5, .6), control=list(factr=1e7))
+#     nlm(fr, c(-1.2, 1), hessian=TRUE)
+#     optimHess(c(-1.2, 1), frv, grv)
+
+
+_DARWIN_ARM64 = sys.platform == "darwin" and platform.machine() == "arm64"
+
+_OPTIM_PINS = {
+    "nlm_default": [
+        1.1820961652299623e-20,
+        1.0000000000906322,
+        1.0000000001752587,
+        2.5835205088543604e-09,
+        -1.2011280858814644e-09,
+        1,
+        24,
+    ],
+    "nlm_mgcv": [
+        5.7433811131008786e-16,
+        1.0000000207487953,
+        1.000000040298318,
+        5.2120685075120562e-07,
+        -2.3985462505038413e-07,
+        1,
+        42,
+    ],
+    "nlm_fd": [3.9737658773242689e-12, 0.9999980066391061, 0.99999601495019041, 1, 23],
+    "nlm_hess": [
+        802.24001414660472,
+        -400.02000003629195,
+        -400.02000003629195,
+        200.00000000000011,
+    ],
+    "optim_unb": [
+        1.0000001654856896,
+        1.0000003405957025,
+        3.6648220862233968e-14,
+        51,
+        51,
+        0,
+    ],
+    "optim_unb_msg": "CONVERGENCE: REL_REDUCTION_OF_F <= FACTR*EPSMCH",
+    "optim_bnd": [0.5, 0.29999999999999999, 0.49999999999999989, 4, 4, 0],
+    "optim_bnd_msg": "CONVERGENCE: NORM OF PROJECTED GRADIENT <= PGTOL",
+    "opthess": [
+        1330.0004000000313,
+        480.0000000000075,
+        480.0000000000075,
+        200.00000000000284,
+    ],
+}
+
+_R_ORACLE = r"""
+fr <- function(x) {
+    v <- 100 * (x[2] - x[1]^2)^2 + (1 - x[1])^2
+    attr(v, "gradient") <- c(-400*x[1]*(x[2]-x[1]^2) - 2*(1-x[1]),
+                             200*(x[2]-x[1]^2))
+    v
+}
+frv <- function(x) 100 * (x[2] - x[1]^2)^2 + (1 - x[1])^2
+grv <- function(x) c(-400*x[1]*(x[2]-x[1]^2) - 2*(1-x[1]),
+                     200*(x[2]-x[1]^2))
+emit <- function(key, ...) cat(key, sprintf("%a", as.double(c(...))), "\n")
+
+# whether this R's BLAS fuses its multiply-adds: dgemv's second update,
+# -1 + (1 + 2^-27)^2, is 2^-26 + 2^-54 fused and 2^-26 rounded twice
+emit("blas_probe", drop(matrix(c(-1, 1 + 2^-27), 1) %*% c(1, 1 + 2^-27)))
+
+r <- nlm(fr, c(-1.2, 1))
+emit("nlm_default", r$minimum, r$estimate, r$gradient, r$code, r$iterations)
+
+p0 <- c(-1.2, 1)
+r <- nlm(fr, p0, typsize=p0, fscale=3.5, stepmax=2, ndigit=7,
+         gradtol=1e-6, steptol=1e-4, iterlim=200, check.analyticals=FALSE)
+emit("nlm_mgcv", r$minimum, r$estimate, r$gradient, r$code, r$iterations)
+
+r <- nlm(frv, c(-1.2, 1))
+emit("nlm_fd", r$minimum, r$estimate, r$code, r$iterations)
+
+r <- nlm(fr, c(-1.2, 1), hessian=TRUE)
+emit("nlm_hess", r$hessian)
+
+r <- optim(c(-1.2, 1), frv, grv, method="L-BFGS-B",
+           control=list(fnscale=3.7, factr=1e7, lmm=2))
+emit("optim_unb", r$par, r$value, r$counts, r$convergence)
+cat("optim_unb_msg", r$message, "\n")
+
+r <- optim(c(-1.2, 1), frv, grv, method="L-BFGS-B",
+           lower=c(-2, .3), upper=c(.5, .6), control=list(factr=1e7))
+emit("optim_bnd", r$par, r$value, r$counts, r$convergence)
+cat("optim_bnd_msg", r$message, "\n")
+
+h <- optimHess(c(-1.2, 1), frv, grv)
+emit("opthess", h)
+"""
+
+
+@pytest.fixture(scope="module")
+def rv(tmp_path_factory):
+    """Expected R values: the darwin/arm64 pins, or the live-R oracle."""
+    if _DARWIN_ARM64:
+        return _OPTIM_PINS
+    if shutil.which("Rscript") is None:
+        pytest.skip(
+            "pins are darwin/arm64 receipts; elsewhere the "
+            "live-R oracle needs Rscript on PATH"
+        )
+    rf = tmp_path_factory.mktemp("r_optimize") / "oracle.R"
+    rf.write_text(_R_ORACLE)
+    out = subprocess.run(
+        ["Rscript", "--vanilla", str(rf)],
+        check=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+    ).stdout
+    vals = {}
+    for line in out.splitlines():
+        key, _, rest = line.partition(" ")
+        if not key:
+            continue
+        if key.endswith("_msg"):
+            vals[key] = rest.strip()
+        else:
+            vals[key] = [float.fromhex(tok) for tok in rest.split()]
+    # hea's dot products off darwin are the unfused in-order loop of the
+    # reference BLAS; an R whose BLAS fuses them (Ubuntu 26.04's x86-64-v3
+    # libblas3, for one) takes other rounding at every step, so the two
+    # trajectories are not meant to agree to the bit
+    if vals["blas_probe"][0] != 2.0**-26:
+        pytest.skip(
+            "this R's BLAS fuses multiply-adds; the bit-exact oracle needs "
+            "the unfused reference BLAS hea's dot products follow"
+        )
+    return vals
+
+
+def _fr(x):
+    v = 100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2
+    g = np.array(
+        [-400 * x[0] * (x[1] - x[0] ** 2) - 2 * (1 - x[0]), 200 * (x[1] - x[0] ** 2)]
+    )
+    return float(v), g
+
+
+def _frv(x):
+    return float(100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2)
+
+
+def _grv(x):
+    return np.array(
+        [-400 * x[0] * (x[1] - x[0] ** 2) - 2 * (1 - x[0]), 200 * (x[1] - x[0] ** 2)]
+    )
+
+
+def test_nlm_rosenbrock_default_bitexact_vs_r(rv):
+    e = rv["nlm_default"]
+    r = nlm(_fr, [-1.2, 1])
+    assert r["minimum"] == e[0]
+    assert r["estimate"][0] == e[1]
+    assert r["estimate"][1] == e[2]
+    assert r["gradient"][0] == e[3]
+    assert r["gradient"][1] == e[4]
+    assert r["code"] == int(e[5]) and r["iterations"] == int(e[6])
+
+
+def test_nlm_rosenbrock_mgcv_config_bitexact_vs_r(rv):
+    # the exact knob set mgcv's gam.outer uses (mgcv.r:1697-1703 with
+    # gam.control defaults): typsize = initial lsp (negative entries —
+    # optchk takes |.|), small stepmax, loose steptol, no analytic
+    # checks (msg 15)
+    e = rv["nlm_mgcv"]
+    p0 = np.array([-1.2, 1.0])
+    r = nlm(
+        _fr,
+        p0,
+        typsize=p0,
+        fscale=3.5,
+        stepmax=2,
+        ndigit=7,
+        gradtol=1e-6,
+        steptol=1e-4,
+        iterlim=200,
+        check_analyticals=False,
+    )
+    assert r["minimum"] == e[0]
+    assert r["estimate"][0] == e[1]
+    assert r["estimate"][1] == e[2]
+    assert r["gradient"][0] == e[3]
+    assert r["gradient"][1] == e[4]
+    assert r["code"] == int(e[5]) and r["iterations"] == int(e[6])
+
+
+def test_nlm_rosenbrock_fd_gradient_bitexact_vs_r(rv):
+    e = rv["nlm_fd"]
+    r = nlm(_frv, [-1.2, 1])
+    assert r["minimum"] == e[0]
+    assert r["estimate"][0] == e[1]
+    assert r["estimate"][1] == e[2]
+    assert r["code"] == int(e[3]) and r["iterations"] == int(e[4])
+
+
+def test_nlm_hessian_true_bitexact_vs_r(rv):
+    e = rv["nlm_hess"]  # column-major
+    r = nlm(_fr, [-1.2, 1], hessian=True)
+    h = r["hessian"]
+    assert h[0, 0] == e[0]
+    assert h[1, 0] == e[1]
+    assert h[0, 1] == e[2]
+    assert h[1, 1] == e[3]
+
+
+def test_optim_lbfgsb_unbounded_bitexact_vs_r(rv):
+    e = rv["optim_unb"]
+    r = optim(
+        [-1.2, 1],
+        _frv,
+        _grv,
+        method="L-BFGS-B",
+        control={"fnscale": 3.7, "factr": 1e7, "lmm": 2},
+    )
+    assert r["par"][0] == e[0]
+    assert r["par"][1] == e[1]
+    assert r["value"] == e[2]
+    assert r["counts"] == {"function": int(e[3]), "gradient": int(e[4])}
+    assert r["convergence"] == int(e[5])
+    assert r["message"] == rv["optim_unb_msg"]
+
+
+def test_optim_lbfgsb_bounded_bitexact_vs_r(rv):
+    e = rv["optim_bnd"]
+    r = optim(
+        [-1.2, 1],
+        _frv,
+        _grv,
+        method="L-BFGS-B",
+        lower=[-2, 0.3],
+        upper=[0.5, 0.6],
+        control={"factr": 1e7},
+    )
+    assert r["par"][0] == e[0]
+    assert r["par"][1] == e[1]
+    assert r["value"] == e[2]
+    assert r["counts"] == {"function": int(e[3]), "gradient": int(e[4])}
+    assert r["convergence"] == int(e[5])
+    assert r["message"] == rv["optim_bnd_msg"]
+
+
+def test_optim_maxit_and_method_validation():
+    r = optim([-1.2, 1], _frv, _grv, method="L-BFGS-B", control={"maxit": 2})
+    assert r["convergence"] == 1
+    with pytest.raises(NotImplementedError, match="L-BFGS-B"):
+        optim([0.0], _frv, _grv, method="BFGS")
+
+
+def test_optimHess_matches_r(rv):
+    e = rv["opthess"]  # column-major
+    h = optimHess([-1.2, 1], _frv, _grv)
+    assert h[0, 0] == e[0]
+    assert h[1, 0] == e[1]
+    assert h[0, 1] == e[2]
+    assert h[1, 1] == e[3]
+
+
+def test_nlm_nonfinite_value_mapping():
+    def f(x):
+        v = _frv(x)
+        if x[0] > 1.5:
+            return math.inf, _grv(x)
+        return v, _grv(x)
+
+    with pytest.warns(UserWarning, match="replaced by maximum positive"):
+        r = nlm(f, [1.6, 1.0])
+    assert r["code"] in (1, 2, 3)
+    assert np.isfinite(r["minimum"])
+
+
+# ---------------------------------------------------------------------------
+# R's ``optim(method = "L-BFGS-B")`` on problems of 3 and 4 parameters, from
+# ``tests/fixtures/lbfgsb`` (written by ``tests/scripts/make_lbfgsb_fixtures.R``).
+# With three or more stored corrections the ``2 col``-term dot products reach
+# five terms, which R hands to its BLAS. Under the arithmetic the fixtures were
+# written with (``PINNED_ARITHMETIC``) hea evaluates the objective at R's
+# points, to the bit; elsewhere it reaches R's optimum. Both the extension's
+# L-BFGS-B and the Python copy in :mod:`hea.R.lbfgsb` run.
+
+
+_DIR = FIXTURE_ROOT / "lbfgsb"
+# off the pinned arithmetic: the optimum, relative to its scale
+_OFF_PAR = 1e-9
+
+
+def _quartic3():
+    def fn(x):
+        a = x[0] - 1
+        b = x[1] + 2
+        c3 = x[2] - 3
+        e = x[0] * x[1] - 1
+        return float(
+            ((((a * a) * (a * a) + (b * b) * (b * b)) + (c3 * c3) * (c3 * c3)) + e * e)
+            + 0.5 * x[2]
+        )
+
+    def gr(x):
+        a = x[0] - 1
+        b = x[1] + 2
+        c3 = x[2] - 3
+        e = x[0] * x[1] - 1
+        return np.array(
+            [
+                4 * ((a * a) * a) + 2 * (e * x[1]),
+                4 * ((b * b) * b) + 2 * (e * x[0]),
+                4 * ((c3 * c3) * c3) + 0.5,
+            ]
+        )
+
+    return fn, gr
+
+
+def _rosen4():
+    def fn(x):
+        s = 0.0
+        for i in range(3):
+            t = x[i + 1] - x[i] * x[i]
+            u = 1 - x[i]
+            s = s + (100 * (t * t) + u * u)
+        return float(s)
+
+    def gr(x):
+        g = np.zeros(4)
+        for i in range(3):
+            t = x[i + 1] - x[i] * x[i]
+            g[i] = g[i] + (-400 * x[i] * t - 2 * (1 - x[i]))
+            g[i + 1] = g[i + 1] + 200 * t
+        return g
+
+    return fn, gr
+
+
+_CASES = {
+    "quartic3_m3": (_quartic3, [0.3, 0.2, -0.5], 3, None),
+    "quartic3_m5": (_quartic3, [0.3, 0.2, -0.5], 5, None),
+    "rosen4_m5": (_rosen4, [-1.2, 1.0, -0.5, 0.8], 5, None),
+    "rosen4_box": (
+        _rosen4,
+        [-1.2, 1.0, -0.5, 0.8],
+        4,
+        ([-1.5, -1.0, -2.0, 0.0], [2.0, 2.0, 1.5, 3.0]),
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    "impl",
+    [
+        pytest.param(
+            "rs",
+            marks=pytest.mark.skipif(not HAVE_RS, reason="the extension is absent"),
+        ),
+        "py",
+    ],
+)
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_lbfgsb_follows_r(case, impl, monkeypatch):
+    """The points L-BFGS-B evaluates the objective at, and the optimum it
+    reports, are R's."""
+    if impl == "py":
+        monkeypatch.setattr("hea.R.optimize._rs_lbfgsb", None)
+    make, x0, lmm, box = _CASES[case]
+    fn0, gr = make()
+    xs: list[np.ndarray] = []
+
+    def fn(x):
+        xs.append(np.array(x, dtype=float, copy=True))
+        return fn0(x)
+
+    kw = {}
+    if box is not None:
+        kw = {"lower": np.array(box[0]), "upper": np.array(box[1])}
+    res = optim(
+        np.array(x0),
+        fn,
+        gr,
+        method="L-BFGS-B",
+        control={"lmm": lmm, "fnscale": 2.5, "factr": 1e7},
+        **kw,
+    )
+    want = load_hex_fixture(_DIR / f"{case}.txt.gz")
+    par = np.ravel(want["par"])
+    if PINNED_ARITHMETIC:
+        np.testing.assert_array_equal(np.array(xs), np.asarray(want["xs"], dtype=float))
+        np.testing.assert_array_equal(res["par"], par)
+        assert res["value"] == float(np.ravel(want["value"])[0])
+        return
+    scale = max(1.0, float(np.max(np.abs(par))))
+    np.testing.assert_allclose(res["par"], par, rtol=0, atol=_OFF_PAR * scale)
+
+
+# ---------------------------------------------------------------------------
+# R's bundled LAPACK as hea reproduces it: base R's ``eigen(symmetric =
+# TRUE)`` (``dsyevr``), ``qr(x, LAPACK = TRUE)`` with ``qr.qty``/``qr.qy``
+# (``dgeqp3``, ``dormqr``) and ``solve`` (``dgesv``), the default LINPACK
+# ``qr`` with ``qr.coef``/``qr.qy``, ``lm.fit``'s ``Cdqrls`` and ``svd``
+# (``dgesdd``), and mgcv's ``slanczos`` (Lanczos with
+# ``dstedc`` on its tridiagonal), against R's own outputs in
+# ``tests/fixtures/lapack`` (written by ``tests/scripts/make_lapack_fixtures.R``).
+#
+# The inputs are rebuilt here from R's generator (``set.seed``/``runif``
+# reproduced by :mod:`hea.R.rng`) or from integer arithmetic, so they hold the
+# same bits R used. With the compiled port and the arithmetic the fixtures were
+# written under (``PINNED_ARITHMETIC``) every output must be R's to the bit.
+# Elsewhere the BLAS rounds differently, so eigenvalues are compared to a
+# tolerance and eigenvectors through the residual and orthogonality they must
+# satisfy.
+
+
+FIX = FIXTURE_ROOT / "lapack"
+EXACT_EIGEN = PINNED_ARITHMETIC and rs_fn("r_dsyevr") is not None
+EXACT_LANCZOS = PINNED_ARITHMETIC and rs_fn("r_dstedc") is not None
+EXACT_QR = PINNED_ARITHMETIC and rs_fn("r_dgeqp3") is not None
+EXACT_SOLVE = PINNED_ARITHMETIC and rs_fn("r_dgesv") is not None
+EXACT_SVD = PINNED_ARITHMETIC and rs_fn("r_dgesdd") is not None
+
+
+def _unif_sym(seed: int, n: int) -> np.ndarray:
+    U = RGenerator(seed).uniform(size=n * n).reshape(n, n, order="F")
+    return U + U.T
+
+
+def _diffpen50() -> np.ndarray:
+    D = np.diff(np.eye(50), 2, axis=0)
+    return D.T @ D
+
+
+def _clus36() -> np.ndarray:
+    u = RGenerator(4).uniform(size=36)
+    return np.kron(np.eye(12), np.ones((3, 3))) + np.diag(u) * 1e-10
+
+
+def _asym45() -> np.ndarray:
+    """Not symmetric: ``eigen(symmetric = TRUE)`` reads the lower triangle."""
+    return RGenerator(9).uniform(size=45 * 45).reshape(45, 45, order="F")
+
+
+CASES = {
+    "rand6": lambda: _unif_sym(1, 6),
+    "rand40": lambda: _unif_sym(2, 40),
+    "rand140": lambda: _unif_sym(3, 140),
+    "diffpen50": _diffpen50,
+    "clus36": _clus36,
+    "asym45": _asym45,
+}
+
+
+def _read(name: str, shape=None) -> np.ndarray:
+    x = np.fromfile(FIX / name, dtype="<f8")
+    return x if shape is None else x.reshape(shape, order="F")
+
+
+@pytest.mark.parametrize("name", sorted(CASES))
+def test_eigen_symmetric_matches_r(name: str):
+    A = CASES[name]()
+    n = A.shape[0]
+    vals_r = _read(f"eigen_{name}_values.bin")
+    vecs_r = _read(f"eigen_{name}_vectors.bin", (n, n))
+    only_r = _read(f"eigen_{name}_onlyvalues.bin")
+    w, V = r_eigen_sym(A)
+    w_only = r_eigen_sym(A, only_values=True)
+    if EXACT_EIGEN:
+        np.testing.assert_array_equal(w, vals_r)
+        np.testing.assert_array_equal(V, vecs_r)
+        np.testing.assert_array_equal(w_only, only_r)
+        return
+    scale = max(1.0, float(np.abs(vals_r).max()))
+    np.testing.assert_allclose(w, vals_r, rtol=0, atol=1e-12 * scale)
+    np.testing.assert_allclose(w_only, only_r, rtol=0, atol=1e-12 * scale)
+    lower = np.tril(A) + np.tril(A, -1).T
+    np.testing.assert_allclose(lower @ V, V * w, rtol=0, atol=1e-11 * scale)
+    np.testing.assert_allclose(V.T @ V, np.eye(n), rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("path", ["rs", "py"])
+@pytest.mark.parametrize(("seed", "n", "k"), [(5, 120, 10), (6, 300, 20)])
+def test_slanczos_matches_mgcv(seed: int, n: int, k: int, path: str, monkeypatch):
+    """mgcv's Rlanczos, through the extension's port and through the Python
+    loop it falls back to."""
+    if path == "rs" and rs_fn("tp_rlanczos") is None:
+        pytest.skip("the Rlanczos port lives in hea._rs")
+    if path == "py":
+        monkeypatch.setattr("hea.formula._tp_rlanczos_rs", None)
+    A = _unif_sym(seed, n)
+    vals_r = _read(f"slanczos_{n}_{k}_values.bin")
+    vecs_r = _read(f"slanczos_{n}_{k}_vectors.bin", (n, k))
+    vals, vecs = _tp_rlanczos(A, k, -1, tol=float(np.finfo(float).eps) ** 0.5)
+    if EXACT_LANCZOS:
+        np.testing.assert_array_equal(vals, vals_r)
+        np.testing.assert_array_equal(vecs, vecs_r)
+        return
+    scale = float(np.abs(vals_r).max())
+    np.testing.assert_allclose(vals, vals_r, rtol=0, atol=1e-10 * scale)
+    np.testing.assert_allclose(A @ vecs, vecs * vals, rtol=0, atol=1e-6 * scale)
+
+
+def _unif_mat(g: RGenerator, n: int, p: int) -> np.ndarray:
+    return g.uniform(size=n * p).reshape(n, p, order="F")
+
+
+def _close(got, ref, scale: float = 1.0) -> None:
+    np.testing.assert_allclose(got, ref, rtol=0, atol=1e-12 * max(1.0, scale))
+
+
+def test_qr_lapack_matches_r():
+    g = RGenerator(41)
+    X = _unif_mat(g, 150, 140)
+    Y = _unif_mat(g, 150, 3)
+    q = r_qr_lapack(X)
+    qty = r_qr_qy_lapack(q, Y, transpose=True)
+    qy = r_qr_qy_lapack(q, Y)
+    R = r_qr_R(q)
+    if EXACT_QR:
+        np.testing.assert_array_equal(q["qr"], _read("qrl_qr.bin", (150, 140)))
+        np.testing.assert_array_equal(q["qraux"], _read("qrl_qraux.bin", None))
+        np.testing.assert_array_equal(
+            q["pivot"], _read("qrl_pivot.bin", None).astype(int)
+        )
+        np.testing.assert_array_equal(qty, _read("qrl_qty.bin", (150, 3)))
+        np.testing.assert_array_equal(qy, _read("qrl_qy.bin", (150, 3)))
+        np.testing.assert_array_equal(R, _read("qrl_R.bin", (140, 140)))
+        return
+    full = np.vstack([R, np.zeros((10, 140))])
+    _close(r_qr_qy_lapack(q, full), X[:, q["pivot"] - 1], 140.0)
+    _close(r_qr_qy_lapack(q, qty), Y, 150.0)
+
+
+def _dgeqp3_fixed(path: str, monkeypatch) -> tuple:
+    if path == "rs" and rs_fn("r_dgeqp3_jpvt") is None:
+        pytest.skip("the dgeqp3 port lives in hea._rs")
+    if path == "py":
+        monkeypatch.setattr("hea._rlinalg._r_dgeqp3_jpvt_rs", None)
+        monkeypatch.setattr("hea._rlinalg._r_dormqr_rs", None)
+    X = _unif_mat(RGenerator(43), 30, 8)
+    X[:, 4] *= 10.0
+    # non-zero entries fix columns 0, 2, 3, 5 and 6, as gdiPK's second QR
+    # passes the first one's 0-based pivots
+    jp = np.array([3, 0, 1, 7, 0, 5, 2, 0])
+    return X, jp, r_dgeqp3(X, jp)
+
+
+@pytest.mark.parametrize("path", ["rs", "py"])
+def test_dgeqp3_fixed_columns(path: str, monkeypatch):
+    """LAPACK's dgeqp3 with columns fixed through ``JPVT``, through the
+    extension's port of R's and through the driver over SciPy's LAPACK it
+    falls back to: the fixed columns move to the front in their order, the
+    free ones follow by norm (the scaled column first), and ``Q R`` is the
+    permuted matrix, ``Q`` applied by ``r_dormqr_left``."""
+    X, _, (qr, tau, jpvt) = _dgeqp3_fixed(path, monkeypatch)
+    perm = (jpvt - 1).tolist()
+    assert perm[:5] == [0, 2, 3, 5, 6]
+    assert perm[5] == 4
+    assert sorted(perm) == list(range(8))
+    R = np.vstack([np.triu(qr[:8]), np.zeros((22, 8))])
+    _close(r_dormqr_left(qr, tau, R, False), X[:, jpvt - 1], 10.0)
+    _close(r_dormqr_left(qr, tau, X[:, jpvt - 1], True), R, 10.0)
+
+
+def test_dgeqp3_fixed_columns_paths_agree(monkeypatch):
+    """The extension's dgeqp3 and the SciPy driver pick the same
+    permutation and the same factor."""
+    if rs_fn("r_dgeqp3_jpvt") is None:
+        pytest.skip("the dgeqp3 port lives in hea._rs")
+    _, _, (qr_rs, tau_rs, jp_rs) = _dgeqp3_fixed("rs", monkeypatch)
+    _, _, (qr_py, tau_py, jp_py) = _dgeqp3_fixed("py", monkeypatch)
+    np.testing.assert_array_equal(jp_rs, jp_py)
+    _close(qr_py, qr_rs, 10.0)
+    _close(tau_py, tau_rs)
+
+
+def test_qr_linpack_matches_r():
+    g = RGenerator(42)
+    Z = _unif_mat(g, 40, 9)
+    Z[:, 8] = Z[:, 0] + Z[:, 1]
+    W = _unif_mat(g, 40, 2)
+    q = r_qr(Z)
+    assert q["rank"] == int(_read("qr_rank.bin", None)[0]) == 8
+    np.testing.assert_array_equal(q["pivot"], _read("qr_pivot.bin", None).astype(int))
+    coef = r_qr_coef(q, W)
+    coef_r = _read("qr_coef.bin", (9, 2))
+    np.testing.assert_array_equal(np.isnan(coef), np.isnan(coef_r))
+    if EXACT_QR:
+        np.testing.assert_array_equal(q["qr"], _read("qr_qr.bin", (40, 9)))
+        np.testing.assert_array_equal(q["qraux"], _read("qr_qraux.bin", None))
+        np.testing.assert_array_equal(np.nan_to_num(coef), np.nan_to_num(coef_r))
+        np.testing.assert_array_equal(r_qr_qy(q, W), _read("qr_qy.bin", (40, 2)))
+        return
+    _close(np.nan_to_num(coef), np.nan_to_num(coef_r), 10.0)
+    _close(r_qr_qy(q, W), _read("qr_qy.bin", (40, 2)), 10.0)
+
+
+def test_solve_matches_r():
+    g = RGenerator(43)
+    A = _unif_mat(g, 70, 70)
+    B = _unif_mat(g, 70, 2)
+    x, inv = r_solve(A, B), r_solve(A)
+    if EXACT_SOLVE:
+        np.testing.assert_array_equal(x, _read("solve_ab.bin", (70, 2)))
+        np.testing.assert_array_equal(inv, _read("solve_inv.bin", (70, 70)))
+        return
+    _close(A @ x, B, 70.0)
+    _close(A @ inv, np.eye(70), 70.0)
+
+
+def test_solve_reports_singularity_as_r():
+    with pytest.raises(np.linalg.LinAlgError, match=r"exactly singular: U\[2,2\] = 0"):
+        r_solve(np.array([[1.0, 2.0], [2.0, 4.0]]))
+
+
+@pytest.mark.parametrize(
+    ("name", "n", "p", "deficient"), [("s", 12, 4, False), ("d", 60, 6, True)]
+)
+def test_cdqrls_matches_r(name: str, n: int, p: int, deficient: bool):
+    from hea.R.linalg import Cdqrls
+
+    g = RGenerator(44)
+    Xs, ys = _unif_mat(g, 12, 4), g.uniform(size=12)
+    Xd, yd = _unif_mat(g, 60, 6), g.uniform(size=60)
+    Xd[:, 5] = Xd[:, 0] - Xd[:, 1]
+    X, y = (Xs, ys) if name == "s" else (Xd, yd)
+    z = Cdqrls(X, y, 1e-7)
+    assert z["rank"] == (p - 1 if deficient else p)
+    got = np.concatenate(
+        [
+            np.asarray(z["coefficients"], float),
+            np.asarray(z["residuals"], float),
+            np.asarray(z["effects"], float),
+            np.asarray(z["qraux"], float),
+            np.asarray(z["qr"], float).ravel(order="F"),
+        ]
+    )
+    ref = np.fromfile(FIX / f"cdqrls_{name}.bin", dtype="<f8")
+    if PINNED_ARITHMETIC:
+        np.testing.assert_array_equal(got, ref)
+    else:
+        # dqrdc2 still builds a Householder reflector for each column it moved
+        # past the rank, from what rounding left of that column, scaled to
+        # unit length: those rows of qr and that qraux are the residue of
+        # this BLAS's rounding, not the data's.
+        rank = int(z["rank"])
+        keep = np.ones(got.size, dtype=bool)
+        at_qraux = p + 2 * n
+        keep[at_qraux + rank : at_qraux + p] = False
+        at_qr = at_qraux + p
+        for j in range(rank, p):
+            keep[at_qr + j * n + rank : at_qr + (j + 1) * n] = False
+        np.testing.assert_allclose(got[keep], ref[keep], rtol=0, atol=1e-11)
+
+
+@pytest.mark.parametrize(
+    "seed, n, p",
+    [
+        (51, 12, 8),
+        (52, 40, 40),
+        (53, 30, 70),
+        (54, 200, 30),
+        (55, 7, 5),
+        (56, 3, 3),
+        (57, 140, 140),
+    ],
+)
+def test_svd_matches_r(seed: int, n: int, p: int):
+    """``svd(X)`` (``jobu = 'S'``), ``svd(X, 0, 0)`` (``'N'``) and
+    ``svd(X, nrow(X), ncol(X))`` (``'A'``): tall, wide and square, past the
+    divide-and-conquer threshold and the QR/LQ-first ratio."""
+    X = _unif_mat(RGenerator(seed), n, p)
+    k = min(n, p)
+    for job, nu, nv in (("S", None, None), ("N", 0, 0), ("A", n, p)):
+        sv = r_svd(X, nu, nv)
+        ref = _read(f"svd_{n}x{p}_{job}.bin", None)
+        if job == "N":
+            if EXACT_SVD:
+                np.testing.assert_array_equal(sv["d"], ref)
+            else:
+                np.testing.assert_allclose(sv["d"], ref, rtol=1e-12, atol=1e-12)
+            continue
+        uc, vc = (k, k) if job == "S" else (n, p)
+        d = ref[:k]
+        u = ref[k : k + n * uc].reshape(n, uc, order="F")
+        v = ref[k + n * uc :].reshape(p, vc, order="F")
+        if EXACT_SVD:
+            np.testing.assert_array_equal(sv["d"], d)
+            np.testing.assert_array_equal(sv["u"], u)
+            np.testing.assert_array_equal(sv["v"], v)
+            continue
+        np.testing.assert_allclose(sv["d"], d, rtol=1e-12, atol=1e-12)
+        recon = sv["u"][:, :k] @ np.diag(sv["d"]) @ sv["v"][:, :k].T
+        _close(recon, X, float(d[0]))
+        _close(sv["u"].T @ sv["u"], np.eye(uc))
+        _close(sv["v"].T @ sv["v"], np.eye(vc))
+
+
+@pytest.mark.parametrize(
+    ("a", "flag"),
+    [
+        ([1.0, 2.0, 3.0], False),
+        ([1e308, 1e308], True),
+        ([0.0, 1e308, 1e308], True),
+        ([1e308, 0.0, 1e308], False),
+        ([np.nan], True),
+        ([[1e308, 1.0], [1e308, 1.0]], True),
+        ([[1e308, 1e308], [1.0, 1.0]], False),
+    ],
+)
+def test_matprod_nan_screen_is_rs(a, flag):
+    """R's ``%*%`` hands the BLAS only operands its ``mayHaveNaNOrInf``
+    (array.c:643) passes: an odd first element, then each pair's sum, taken
+    in column-major order, must be finite - so two huge finite entries whose
+    sum overflows send the product to the plain loop too."""
+    from hea._rlinalg import r_may_have_nan_or_inf
+
+    assert r_may_have_nan_or_inf(np.array(a)) is flag
+
+
+def test_matprod_safe_covers_every_arrangement():
+    """A matrix whose own pairs pass R's screen can still fail it transposed
+    or subset; ``r_matprod_safe`` answers for every arrangement, so a caller
+    may skip the scans of ``t(x)`` and ``x[good, ]`` too."""
+    from hea._rlinalg import r_matprod_safe, r_may_have_nan_or_inf
+
+    a = np.array([[1e308, 1e308], [1.0, 1.0]])
+    assert not r_may_have_nan_or_inf(a)
+    assert r_may_have_nan_or_inf(np.asfortranarray(a.T))
+    assert not r_matprod_safe(a)
+    assert r_matprod_safe(np.array([[1.0, -2.0], [3.0, 4.0]]))
+    assert not r_matprod_safe(np.array([[1.0, np.inf]]))
+
+
+# ---------------------------------------------------------------------------
+# Model comparison: ``anova``, ``AIC``/``BIC``, ``add1``/``drop1``/``step``.
+#
+# * ``anova(...)`` — multi-model tables across the lm, glm, gam and gmm
+#   dispatch branches, and the single-model forms (``anova(lm)`` Type I,
+#   ``anova(gam)`` parametric and smooth tables).
+# * ``AIC()`` / ``BIC()`` — printed comparison tables.
+# * ``drop1``/``add1``/``step`` — R's printed tables for lm and glm.
+#
+# Numerical pins come from R / mgcv. The comment next to each test names
+# the R behaviour it locks in (denominator choice, label flip, recalibrated
+# AIC, marginality scope, …).
+
+
+# R 4.6.0's printed tables for the calls the tests below make.
+R_D_LM_F = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ Petal.Length + Species
+             Df Sum of Sq    RSS     AIC F value    Pr(>F)    
+<none>                    16.682 -321.45                      
+Petal.Length  1   22.2745 38.956 -196.23 194.950 < 2.2e-16 ***
+Species       2    7.8434 24.525 -267.64  34.323 6.053e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_GLM_F = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ Petal.Length + Species
+             Df Deviance    AIC F value    Pr(>F)    
+<none>            16.682 106.23                      
+Petal.Length  1   38.956 231.45 194.950 < 2.2e-16 ***
+Species       2   24.525 160.04  34.323 6.053e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_GLM_CHISQ = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ Petal.Length + Species
+             Df Deviance    AIC scaled dev. Pr(>Chi)    
+<none>            16.682 106.23                         
+Petal.Length  1   38.956 231.45     127.219  < 2e-16 ***
+Species       2   24.525 160.04      57.808  2.8e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_QUINE_CHISQ = """\
+Single term deletions
+
+Model:
+Days ~ Sex + Age + Eth + Lrn
+       Df Deviance    AIC     LRT  Pr(>Chi)    
+<none>      1696.7 2299.2                      
+Sex     1   1711.1 2311.6  14.404 0.0001475 ***
+Age     3   1865.0 2461.5 168.324 < 2.2e-16 ***
+Eth     1   1863.5 2464.0 166.845 < 2.2e-16 ***
+Lrn     1   1742.5 2343.0  45.798 1.311e-11 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_TREES_CHISQ = """\
+Single term deletions
+
+Model:
+Volume ~ log(Girth) + log(Height)
+            Df Deviance    AIC scaled dev. Pr(>Chi)    
+<none>           0.8002 185.65                         
+log(Girth)   1   4.8617 336.33     152.678   <2e-16 ***
+log(Height)  1   0.8592 185.87       2.219   0.1363    
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_LM_K = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ Petal.Length + Species
+             Df Sum of Sq    RSS     AIC F value    Pr(>F)    
+<none>                    16.682 -309.41                      
+Petal.Length  1   22.2745 38.956 -187.20 194.950 < 2.2e-16 ***
+Species       2    7.8434 24.525 -261.62  34.323 6.053e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_GLM_RAO = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ Petal.Length + Species
+             Df Deviance    AIC scaled Rao sc.  Pr(>Chi)    
+<none>            16.682 106.23                             
+Petal.Length  1   38.956 231.45        194.950 < 2.2e-16 ***
+Species       2   24.525 160.04         68.646 1.241e-15 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_LM_CHISQ = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ Petal.Length + Species
+             Df Sum of Sq    RSS     AIC Pr(>Chi)    
+<none>                    16.682 -321.45             
+Petal.Length  1   22.2745 38.956 -196.23  < 2e-16 ***
+Species       2    7.8434 24.525 -267.64  2.8e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_D_LM_1 = """\
+Single term deletions
+
+Model:
+Sepal.Length ~ 1
+       Df Sum of Sq    RSS     AIC
+<none>              102.17 -55.602
+"""
+R_A_LM_F = """\
+Single term additions
+
+Model:
+Sepal.Length ~ Petal.Length
+            Df Sum of Sq    RSS     AIC F value    Pr(>F)    
+<none>                   24.525 -267.64                      
+Petal.Width  1    0.6443 23.881 -269.63  3.9663   0.04827 *  
+Species      2    7.8434 16.682 -321.45 34.3231 6.053e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_A_GLM_CHISQ = """\
+Single term additions
+
+Model:
+Sepal.Length ~ Petal.Length
+            Df Deviance    AIC scaled dev. Pr(>Chi)    
+<none>           24.525 160.04                         
+Petal.Width  1   23.881 158.05       3.994  0.04567 *  
+Species      2   16.682 106.23      57.808  2.8e-13 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_A_QUINE_CHISQ = """\
+Single term additions
+
+Model:
+Days ~ Sex
+       Df Deviance    AIC     LRT  Pr(>Chi)    
+<none>      2057.2 2649.7                      
+Age     3   1908.3 2506.8 148.955 < 2.2e-16 ***
+Eth     1   1875.1 2469.6 182.139 < 2.2e-16 ***
+Lrn     1   2049.2 2643.7   8.032  0.004595 ** 
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_NA_DROP1 = """\
+Single term deletions
+
+Model:
+y ~ a + b + c + d + e
+       Df Deviance    AIC    LRT Pr(>Chi)  
+<none>      586.03 598.03                  
+a       1   586.85 596.85 0.8208  0.36494  
+b       1   589.37 599.37 3.3392  0.06765 .
+c       1   586.67 596.67 0.6390  0.42408  
+d       1   588.76 598.76 2.7371  0.09804 .
+e       1   586.21 596.21 0.1870  0.66541  
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1
+"""
+R_NA_ADD1 = """\
+Single term additions
+
+Model:
+y ~ a + b
+       Df Deviance    AIC     LRT Pr(>Chi)
+<none>      589.54 619.18                 
+c       1   589.00 620.64 0.53999   0.4624
+d       1   586.90 618.54 2.64101   0.1041
+e       1   589.26 620.90 0.27900   0.5974
+"""
+
+
+def _capture(fn, *args, **kwargs) -> str:
+    """Run ``fn(*args, **kwargs)`` and return what it printed to stdout,
+    followed by its value when that is an anova table, as R's top level
+    prints it."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        v = fn(*args, **kwargs)
+        if isinstance(v, (Anova, AnovaGam)):
+            print(v)
+    return buf.getvalue()
+
+
+def _fits_anova_poisson_quine():
+    d = load_dataset("MASS", "quine")
+    fam = Poisson(link="log")
+    return [
+        glm("Days ~ Sex + Age", d, family=fam),
+        glm("Days ~ Sex + Age + Eth + Lrn", d, family=fam),
+    ]
+
+
+def _fits_anova_gamma_trees():
+    d = load_dataset("R", "trees")
+    fam = Gamma(link="inverse")
+    return [
+        glm("Volume ~ log(Girth)", d, family=fam),
+        glm("Volume ~ log(Height) + log(Girth)", d, family=fam),
+    ]
+
+
+def _fits_anova_gaussian_iris():
+    d = load_dataset("R", "iris")
+    fam = Gaussian()
+    return [
+        glm("Sepal.Length ~ 1", d, family=fam),
+        glm("Sepal.Length ~ Petal.Length", d, family=fam),
+        glm("Sepal.Length ~ Petal.Length + Species", d, family=fam),
+    ]
+
+
+def _fits_anova_binomial_menarche():
+    d = load_dataset("MASS", "menarche")
+    p = (d["Menarche"] / d["Total"]).rename("p")
+    d2 = d.with_columns(p)
+    w = d["Total"].to_numpy().astype(float)
+    fam = Binomial(link="logit")
+    return [
+        glm("p ~ 1", d2, family=fam, weights=w),
+        glm("p ~ Age", d2, family=fam, weights=w),
+    ]
+
+
+ANOVA_CASES = {
+    "anova_poisson_quine": _fits_anova_poisson_quine,
+    "anova_gamma_trees": _fits_anova_gamma_trees,
+    "anova_gaussian_iris": _fits_anova_gaussian_iris,
+    "anova_binomial_menarche": _fits_anova_binomial_menarche,
+}
+
+
+@pytest.mark.parametrize("oid", list(ANOVA_CASES.keys()))
+def test_anova_glm(oid: str):
+    """``anova.glmlist`` on the oracle's fits, in the order given: residual
+    df and deviance, the changes, and the default test's columns (Chisq
+    for a family whose dispersion is 1, F for one whose is NA)."""
+    o = load_glm_oracle(oid)
+    t = anova(*ANOVA_CASES[oid]()).table
+
+    np.testing.assert_array_equal(
+        t["Resid. Df"].to_numpy(), np.asarray(o["resid_df"], dtype=float)
+    )
+    np.testing.assert_allclose(t["Resid. Dev"].to_numpy(), o["resid_dev"], atol=5e-3)
+    test = o["test"]
+    stat_col = "F" if test == "F" else "Deviance"
+    p_col = "Pr(>F)" if test == "F" else "Pr(>Chi)"
+    assert p_col in t.columns
+    for i in range(len(o["df"])):
+        if o["df"][i] is None:
+            assert t["Df"][i] is None and t["Deviance"][i] is None
+            assert t[stat_col][i] is None and t[p_col][i] is None
+            continue
+        assert t["Df"][i] == o["df"][i]
+        np.testing.assert_allclose(t["Deviance"][i], o["deviance"][i], atol=5e-3)
+        np.testing.assert_allclose(t[stat_col][i], o["stat"][i], atol=5e-3)
+        if o["pvalue"][i] > 1e-10:
+            np.testing.assert_allclose(t[p_col][i], o["pvalue"][i], atol=5e-3)
+        else:
+            assert t[p_col][i] < 1e-6
+
+
+def test_anova_glm_test_argument():
+    """`test=` switches the statistic: Chisq (the binomial default) and LRT
+    are the same test; F on a binomial warns as R's ``anova.glmlist``
+    does. Wood's heart data, ``cbind(ha, ok) ~ ck`` in the proportion +
+    weights form; R's deviance is 234.78."""
+    heart = pl.DataFrame(
+        {
+            "ck": [20, 60, 100, 140, 180, 220, 260, 300, 340, 380, 420, 460],
+            "ha": [2, 13, 30, 30, 21, 19, 18, 13, 19, 15, 7, 8],
+            "ok": [88, 26, 8, 5, 0, 1, 1, 1, 1, 0, 0, 0],
+        }
+    ).with_columns(
+        n=pl.col("ha") + pl.col("ok"),
+        p=pl.col("ha") / (pl.col("ha") + pl.col("ok")),
+    )
+    n = heart["n"].to_numpy()
+    m0 = glm("p ~ 1", data=heart, family=Binomial(link="logit"), weights=n)
+    m1 = glm("p ~ ck", data=heart, family=Binomial(link="logit"), weights=n)
+
+    outs = [
+        _capture(anova, m0, m1, **kw) for kw in [{}, {"test": "Chisq"}, {"test": "LRT"}]
+    ]
+    assert outs[0] == outs[1] == outs[2]
+    assert "Pr(>Chi)" in outs[0] and "234.78" in outs[0]
+
+    with pytest.warns(UserWarning, match="using F test with a 'binomial' family"):
+        out = _capture(anova, m0, m1, test="F")
+    assert "Pr(>F)" in out and "234.78" in out
+
+
+def test_anova_glm_F_on_scale_known_pins_to_R():
+    """`test='F'` on a Poisson fit: F = Δdev / Δdf against dispersion 1 on
+    infinite df, with R's warning. Pinned to R's ``anova(m0, m1, test='F')``
+    on MASS::quine."""
+    d = load_dataset("MASS", "quine")
+    fam = Poisson(link="log")
+    m0 = glm("Days ~ Sex + Age", d, family=fam)
+    m1 = glm("Days ~ Sex + Age + Eth + Lrn", d, family=fam)
+    with pytest.warns(UserWarning, match="using F test with a 'poisson' family"):
+        t = anova(m0, m1, test="F").table
+    assert "F" in t.columns and "Pr(>F)" in t.columns
+    assert "Pr(>Chi)" not in t.columns
+    assert t["Df"][1] == 2
+    np.testing.assert_allclose(t["Deviance"][1], 211.5687, atol=5e-3)
+    np.testing.assert_allclose(t["F"][1], 105.78436, atol=5e-3)
+    assert t["Pr(>F)"][1] < 1e-20
+
+
+def test_anova_glm_F_three_model_uses_full_dispersion():
+    """3+ models with ``test='F'``: every row's denominator is the
+    dispersion of the model with the fewest residual df. Pinned to R's
+    ``anova(m0, m1, m2, test='F')`` on Gamma trees."""
+    d = load_dataset("R", "trees")
+    fam = Gamma(link="inverse")
+    m0 = glm("Volume ~ 1", d, family=fam)
+    m1 = glm("Volume ~ log(Girth)", d, family=fam)
+    m2 = glm("Volume ~ log(Height) + log(Girth)", d, family=fam)
+    t = anova(m0, m1, m2, test="F").table
+    assert t["Resid. Df"].to_list() == [30, 29, 28]
+    np.testing.assert_allclose(
+        t["Resid. Dev"].to_numpy(), [8.3172, 0.8592, 0.8002], atol=5e-4
+    )
+    assert t["Df"][1] == 1
+    np.testing.assert_allclose(t["Deviance"][1], 7.4580, atol=5e-4)
+    np.testing.assert_allclose(t["F"][1], 280.35781, atol=5e-3)
+    np.testing.assert_allclose(t["Pr(>F)"][1], 4.0473e-16, rtol=5e-2)
+    assert t["Df"][2] == 1
+    np.testing.assert_allclose(t["Deviance"][2], 0.05902, atol=5e-4)
+    np.testing.assert_allclose(t["F"][2], 2.21882, atol=5e-4)
+    np.testing.assert_allclose(t["Pr(>F)"][2], 0.14752, atol=5e-4)
+
+
+def test_anova_glm_F_explicit_matches_auto_on_unknown_scale():
+    """A Gamma family's dispersion is NA, so the default test is F: the
+    default and ``test='F'`` give the same table."""
+    d = load_dataset("R", "trees")
+    fam = Gamma(link="inverse")
+    m0 = glm("Volume ~ log(Girth)", d, family=fam)
+    m1 = glm("Volume ~ log(Height) + log(Girth)", d, family=fam)
+    t_auto = anova(m0, m1).table
+    t_f = anova(m0, m1, test="F").table
+    assert t_auto.columns == t_f.columns
+    assert t_auto.equals(t_f, null_equal=True)
+
+
+def test_anova_glm_F_printed_table_has_F_and_Pr_columns():
+    """The printed ``anova(..., test='F')`` table has the F-test columns."""
+    d = load_dataset("R", "trees")
+    fam = Gamma(link="inverse")
+    m0 = glm("Volume ~ log(Girth)", d, family=fam)
+    m1 = glm("Volume ~ log(Height) + log(Girth)", d, family=fam)
+    out = _capture(anova, m0, m1, test="F")
+    assert "F" in out and "Pr(>F)" in out
+    assert "Pr(>Chi)" not in out
+    assert "2.2188" in out
+
+
+def test_anova_lm_test_argument_is_anova_lmlists():
+    """``anova.lmlist``'s ``test=``: ``"Chisq"`` replaces the F columns with
+    ``Pr(>Chi)``, ``None`` drops the test, a bad name is ``match.arg``'s
+    error, and a single lm ignores it."""
+    d = load_dataset("R", "iris")
+    m1 = lm("Sepal.Length ~ Petal.Length", d)
+    m2 = lm("Sepal.Length ~ Petal.Length + Petal.Width", d)
+    assert anova(m1, m2, test="Chisq").table.columns[-1] == "Pr(>Chi)"
+    assert anova(m1, m2, test=None).table.columns[-1] == "Sum of Sq"
+    with pytest.raises(ValueError, match="'arg' should be one of"):
+        anova(m1, m2, test="bogus")
+    assert repr(anova(m2, test="Chisq")) == repr(anova(m2))
+
+
+def test_anova_gam_single_pins_to_mgcv_on_trees():
+    """``anova(gam_single)`` should produce mgcv's anova.gam single-model
+    output: parametric Terms F-table + smooth significance table."""
+    trees = load_dataset("mgcv", "trees").with_columns(
+        Hclass=((pl.col("Height") / 10).floor() - 5)
+        .cast(pl.Int64)
+        .replace_strict(
+            [1, 2, 3],
+            ["small", "medium", "large"],
+            return_dtype=pl.Enum(["small", "medium", "large"]),
+        ),
+    )
+    ct7 = gam("Volume ~ Hclass + s(Girth)", family=Gamma(link="log"), data=trees)
+    out = _capture(anova, ct7)
+    assert "Family: Gamma" in out
+    assert "Volume ~ Hclass + s(Girth)" in out
+    assert "Parametric Terms:" in out
+    assert "Hclass" in out
+    assert "6.802" in out  # F-stat
+    assert "0.00428" in out  # p-value
+    assert "Approximate significance of smooth terms:" in out
+    assert "s(Girth)" in out
+    assert "2.444" in out
+    assert "3.076" in out
+    assert "152.7" in out
+
+
+def test_anova_gam_two_model_F_pins_to_mgcv_on_trees():
+    """`anova(gam1, gam2)` on Gamma family auto-picks F (unknown-scale)
+    and matches mgcv's ``anova.gam`` numerics. Locks the residual-df
+    convention (``n - sum(edf1)``, not ``n - sum(edf)``), the F denom
+    (the *full* model's ``scale``), and the F-test against
+    ``F(Δdf, df_residual_full)``.
+    """
+    trees = load_dataset("R", "trees")
+    fam = Gamma(link="log")
+    g1 = gam("Volume ~ s(Girth)", data=trees, family=fam)
+    g2 = gam("Volume ~ s(Girth) + s(Height)", data=trees, family=fam)
+    df = anova(g1, g2).table
+    assert "F" in df.columns and "Pr(>F)" in df.columns
+    np.testing.assert_allclose(
+        df["Resid. Df"].to_numpy(), [26.6424, 25.9560], atol=5e-4
+    )
+    np.testing.assert_allclose(df["Resid. Dev"].to_numpy(), [0.3787, 0.1842], atol=5e-4)
+    np.testing.assert_allclose(df["Df"][1], 0.6864, atol=5e-4)
+    np.testing.assert_allclose(df["Deviance"][1], 0.1945, atol=5e-4)
+    np.testing.assert_allclose(df["F"][1], 41.0742, atol=5e-3)
+    np.testing.assert_allclose(df["Pr(>F)"][1], 7.487e-06, rtol=1e-3)
+
+
+def test_anova_gam_three_model_F_walk_pins_to_mgcv_on_trees():
+    """3-model F walk: each row's F denom is the *full* model's scale,
+    not the immediately-preceding row's. Pinned to mgcv.
+    """
+    trees = load_dataset("R", "trees")
+    fam = Gamma(link="log")
+    g0 = gam("Volume ~ 1", data=trees, family=fam)
+    g1 = gam("Volume ~ s(Girth)", data=trees, family=fam)
+    g2 = gam("Volume ~ s(Girth) + s(Height)", data=trees, family=fam)
+    df = anova(g0, g1, g2, test="F").table
+    np.testing.assert_allclose(
+        df["Resid. Df"].to_numpy(), [30.0, 26.6424, 25.9560], atol=5e-4
+    )
+    np.testing.assert_allclose(df["Df"][1], 3.3576, atol=5e-4)
+    np.testing.assert_allclose(df["Deviance"][1], 7.9385, atol=5e-4)
+    np.testing.assert_allclose(df["F"][1], 342.7106, atol=5e-2)
+    assert df["Pr(>F)"][1] < 1e-15
+    np.testing.assert_allclose(df["F"][2], 41.0742, atol=5e-3)
+    np.testing.assert_allclose(df["Pr(>F)"][2], 7.487e-06, rtol=1e-3)
+
+
+def test_anova_gam_explicit_chisq_on_unknown_scale():
+    """`test='Chisq'` overrides the default F for unknown-scale families.
+    Stat = Δdev / dispersion_full, p from chi-square. Pinned to mgcv.
+    """
+    trees = load_dataset("R", "trees")
+    fam = Gamma(link="log")
+    g1 = gam("Volume ~ s(Girth)", data=trees, family=fam)
+    g2 = gam("Volume ~ s(Girth) + s(Height)", data=trees, family=fam)
+    df = anova(g1, g2, test="Chisq").table
+    assert "F" not in df.columns
+    assert "Pr(>Chi)" in df.columns
+    np.testing.assert_allclose(df["Deviance"][1], 0.1945, atol=5e-4)
+    np.testing.assert_allclose(df["Pr(>Chi)"][1], 4.8926e-08, rtol=1e-3)
+
+
+def test_anova_gam_residual_df_uses_edf1_not_edf():
+    """anova.gam gives each fit the residual df ``n - sum(edf1)`` (a GCV
+    fit has no edf2), not its own ``n - sum(edf)`` (``g.df_residuals``):
+    edf1 is the 1-step effective df designed for hypothesis testing.
+    """
+    trees = load_dataset("R", "trees")
+    fam = Gamma(link="log")
+    g = gam("Volume ~ s(Girth)", data=trees, family=fam)
+    g2 = gam("Volume ~ s(Girth) + s(Height)", data=trees, family=fam)
+    rdf_anova = anova(g, g2).table["Resid. Df"][0]
+    rdf_naive = g.n - float(np.sum(g.edf))
+    rdf_edf1 = g.n - float(np.sum(g.edf1))
+    np.testing.assert_allclose(rdf_anova, rdf_edf1, rtol=1e-12)
+    assert abs(rdf_anova - rdf_naive) > 0.5  # they really differ
+    np.testing.assert_allclose(rdf_anova, 26.6424, atol=5e-4)
+
+
+def test_anova_gam_test_argument_validation():
+    """LRT gives Chisq's p-values; anova.gam refuses any test but Chisq,
+    LRT and F among several fits ("un-supported test")."""
+    trees = load_dataset("R", "trees")
+    fam = Gamma(link="log")
+    g1 = gam("Volume ~ s(Girth)", data=trees, family=fam)
+    g2 = gam("Volume ~ s(Girth) + s(Height)", data=trees, family=fam)
+
+    df_chi = anova(g1, g2, test="Chisq").table
+    df_lrt = anova(g1, g2, test="LRT").table
+    assert df_chi.columns == df_lrt.columns
+    np.testing.assert_allclose(
+        df_chi["Pr(>Chi)"].to_list()[1:],
+        df_lrt["Pr(>Chi)"].to_list()[1:],
+        rtol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="un-supported test"):
+        anova(g1, g2, test="Rao")
+    with pytest.raises(ValueError, match="un-supported test"):
+        anova(g1, g2, test="bogus")
+
+
+def test_aic_bic_dispatch_on_glm():
+    fits = _fits_anova_gaussian_iris()
+    aic_table = AIC(*fits)
+    bic_table = BIC(*fits)
+    assert aic_table["AIC"].to_list() == pytest.approx([m.AIC for m in fits])
+    assert bic_table["BIC"].to_list() == pytest.approx([m.BIC for m in fits])
+
+
+def test_drop1_lm_F_test_pins_to_R_on_iris():
+    """`drop1(lm, test="F")` prints R's drop1.lm table on iris: the
+    extractAIC column and the F tests."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length + Species", iris)
+    assert _capture(drop1, m, test="F") == R_D_LM_F
+
+
+def test_drop1_lm_no_test_omits_F_columns():
+    """`drop1(lm)` (no test) shows just Df/Sum of Sq/RSS/AIC."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length + Species", iris)
+    out = _capture(drop1, m)
+    assert "F value" not in out
+    assert "Pr(>F)" not in out
+    for col in ("Df", "Sum of Sq", "RSS", "AIC"):
+        assert col in out
+
+
+def test_drop1_lm_AIC_uses_extractAIC_not_AIC_lm():
+    """The AIC column is ``extractAIC.lm``'s ``n*log(RSS/n) + 2*edf``, not
+    ``AIC.lm``; the two differ by a constant (R: -321.44881801365727 and
+    106.23274194774459)."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length + Species", iris)
+    edf, aic = _extract_aic(m)
+    assert edf == 4.0
+    np.testing.assert_allclose(aic, -321.44881801365727, rtol=1e-13)
+    np.testing.assert_allclose(m.AIC, 106.23274194774459, rtol=1e-13)
+
+
+def test_drop1_glm_F_pins_to_R_on_iris_gaussian():
+    """`drop1(glm, test="F")` on a gaussian iris fit: the F values of the lm
+    path, with the glm's Deviance and AIC columns, as R prints them."""
+    iris = load_dataset("R", "iris")
+    g = glm("Sepal.Length ~ Petal.Length + Species", iris, family=Gaussian())
+    assert _capture(drop1, g, test="F") == R_D_GLM_F
+
+
+def test_drop1_glm_Chisq_gaussian_uses_n_log_dev_ratio():
+    """Gaussian Chisq is ``n*log(dev_drop/dev_full)`` under the label
+    ``scaled dev.``, not ``Δdev/dispersion``."""
+    iris = load_dataset("R", "iris")
+    g = glm("Sepal.Length ~ Petal.Length + Species", iris, family=Gaussian())
+    assert _capture(drop1, g, test="Chisq") == R_D_GLM_CHISQ
+
+
+def test_drop1_glm_Chisq_poisson_uses_LRT_label():
+    """A family with dispersion 1 labels the deviance change ``LRT``."""
+    quine = load_dataset("MASS", "quine")
+    g = glm("Days ~ Sex + Age + Eth + Lrn", quine, family=Poisson(link="log"))
+    assert _capture(drop1, g, test="Chisq") == R_D_QUINE_CHISQ
+
+
+def test_drop1_glm_Chisq_gamma_pins_to_R_on_trees():
+    """Gamma Chisq: ``Δdev/dispersion`` of the full fit, labelled
+    ``scaled dev.``."""
+    trees = load_dataset("R", "trees")
+    g = glm("Volume ~ log(Girth) + log(Height)", trees, family=Gamma(link="inverse"))
+    assert _capture(drop1, g, test="Chisq") == R_D_TREES_CHISQ
+
+
+def test_drop1_glm_F_gamma_uses_residual_mean_deviance_denom():
+    """Gamma F-test denom is dev_full/df_full (residual mean deviance),
+    not Pearson dispersion. The two values would give F=152.68 vs the
+    correct R-matching F=142.12 — easy to distinguish."""
+    trees = load_dataset("R", "trees")
+    g = glm("Volume ~ log(Girth) + log(Height)", trees, family=Gamma(link="inverse"))
+    out = _capture(drop1, g, test="F")
+    assert "142.1225" in out
+    assert "2.0654" in out
+
+
+def test_drop1_glm_AIC_for_Gamma_holds_dispersion_fixed():
+    """For Gamma, the drop1.glm AIC of a dropped term is not that model's
+    own AIC: R holds the full model's dispersion fixed, so dropping
+    log(Girth) gives 336.33 where the refit's AIC is 240.26."""
+    trees = load_dataset("R", "trees")
+    g = glm("Volume ~ log(Girth) + log(Height)", trees, family=Gamma(link="inverse"))
+    g_dropped = glm("Volume ~ log(Height)", trees, family=Gamma(link="inverse"))
+    np.testing.assert_allclose(g_dropped.AIC, 240.26246483335962, rtol=1e-13)
+    assert _capture(drop1, g, test="Chisq") == R_D_TREES_CHISQ
+
+
+def test_drop1_none_row_AIC_matches_full_model():
+    """The ``<none>`` row's AIC is the full model's ``extractAIC``: for a
+    glm its AIC (R: 106.23274194774451)."""
+    iris = load_dataset("R", "iris")
+    g = glm("Sepal.Length ~ Petal.Length + Species", iris, family=Gaussian())
+    np.testing.assert_allclose(g.AIC, 106.23274194774451, rtol=1e-13)
+    np.testing.assert_allclose(drop1(g, test="F").table["AIC"][0], g.AIC, rtol=1e-13)
+
+
+def test_drop1_lm_k_log_n_gives_BIC_style_AIC():
+    """``k=log(n)`` puts the BIC penalty in extractAIC's formula, as R's
+    ``drop1.lm(..., k = log(150))`` does."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length + Species", iris)
+    assert _capture(drop1, m, test="F", k=float(np.log(m.n))) == R_D_LM_K
+
+
+def test_drop1_glm_LRT_alias_matches_Chisq():
+    """test='LRT' must give the same numerics as test='Chisq'."""
+    iris = load_dataset("R", "iris")
+    g = glm("Sepal.Length ~ Petal.Length + Species", iris, family=Gaussian())
+    out_chi = _capture(drop1, g, test="Chisq")
+    out_lrt = _capture(drop1, g, test="LRT")
+    assert out_chi == out_lrt
+
+
+def test_drop1_glm_Rao_and_invalid_test():
+    """test='Rao' adds the score test; an unknown test is match.arg's
+    error."""
+    iris = load_dataset("R", "iris")
+    g = glm("Sepal.Length ~ Petal.Length + Species", iris, family=Gaussian())
+    assert _capture(drop1, g, test="Rao") == R_D_GLM_RAO
+    msg = "'arg' should be one of “none”, “Rao”, “LRT”, “Chisq”, “F”"
+    with pytest.raises(ValueError) as exc:
+        drop1(g, test="bogus")
+    assert str(exc.value) == msg
+
+
+def test_drop1_lm_Chisq_test():
+    """drop1.lm's Chisq test: ``n*log(RSS/RSS_full)`` against chi-squared."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length + Species", iris)
+    assert _capture(drop1, m, test="Chisq") == R_D_LM_CHISQ
+
+
+def test_drop1_intercept_only_model():
+    """An intercept-only fit has no term to drop: the table is its
+    ``<none>`` row."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ 1", iris)
+    assert _capture(drop1, m) == R_D_LM_1
+
+
+def test_drop1_respects_marginality_on_gavote():
+    """When an interaction is in the model, R's ``drop1`` (via
+    ``drop.scope``) refuses to drop a main effect that participates in
+    that interaction. This is the Faraway (2016) Ch.1 ``gavote`` model:
+    ``cperAA + cpergore*usage + equip`` should drop only ``cperAA``,
+    ``equip``, and ``cpergore:usage`` — never ``cpergore`` or ``usage``
+    alone, because they're "marginal to" the interaction.
+    """
+    from hea import data
+
+    g = data("gavote", package="faraway")
+    g = g.mutate(usage=pl.col("rural")).select(pl.exclude("rural"))
+    g = g.mutate(
+        undercount=(pl.col("ballots") - pl.col("votes")) / pl.col("ballots"),
+        pergore=pl.col("gore") / pl.col("votes"),
+    )
+    g = g.mutate(
+        cpergore=pl.col("pergore") - pl.col("pergore").mean(),
+        cperAA=pl.col("perAA") - pl.col("perAA").mean(),
+    )
+    m = lm("undercount ~ cperAA + cpergore*usage + equip", data=g)
+    out = _capture(drop1, m, test="F")
+    assert "cperAA" in out
+    assert "equip" in out
+    assert "cpergore:usage" in out
+    lines = out.splitlines()
+    drop_rows = [
+        ln for ln in lines if ln.startswith(("cperAA", "equip", "cpergore", "usage"))
+    ]
+    starts = {ln.split()[0] for ln in drop_rows}
+    assert starts == {"cperAA", "equip", "cpergore:usage"}
+    assert "0.8264" in out
+    assert "2.4964" in out
+    assert "0.0517" in out
+
+
+def test_drop1_gam_not_implemented():
+    """drop1(gam) raises NotImplementedError: mgcv's drop1.gam has
+    smoothing-parameter semantics that are not ported."""
+    trees = load_dataset("R", "trees")
+    g = gam("Volume ~ s(Girth)", data=trees, family=Gamma(link="log"))
+    with pytest.raises(NotImplementedError, match="gam"):
+        drop1(g)
+
+
+def test_add1_lm_F_pins_to_R_on_iris():
+    """`add1(lm, test='F')` on iris prints R's add1.lm table: each
+    augmented fit's own residual mean square in the F denominator."""
+    iris = load_dataset("R", "iris")
+    m0 = lm("Sepal.Length ~ Petal.Length", iris)
+    out = _capture(add1, m0, "Petal.Length + Petal.Width + Species", test="F")
+    assert out == R_A_LM_F
+
+
+def test_add1_glm_Chisq_gaussian_uses_n_log_dev_ratio():
+    """add1's gaussian Chisq mirrors drop1's: ``n*log(dev_cur/dev_aug)``,
+    150*log(24.525/23.881) = 3.994 for Petal.Width."""
+    iris = load_dataset("R", "iris")
+    g0 = glm("Sepal.Length ~ Petal.Length", iris, family=Gaussian())
+    out = _capture(add1, g0, "Petal.Length + Petal.Width + Species", test="Chisq")
+    assert out == R_A_GLM_CHISQ
+
+
+def test_add1_glm_Chisq_poisson_uses_LRT_label():
+    """A family with dispersion 1 labels add1's deviance change ``LRT``."""
+    quine = load_dataset("MASS", "quine")
+    g0 = glm("Days ~ Sex", quine, family=Poisson(link="log"))
+    out = _capture(add1, g0, "Sex + Age + Eth + Lrn", test="Chisq")
+    assert out == R_A_QUINE_CHISQ
+
+
+def test_add1_glm_Chisq_gamma_uses_current_dispersion():
+    """For non-Gaussian unknown-scale, R uses the *current* model's
+    Pearson dispersion as the Chisq normalizer (different from drop1
+    which also uses the current/full model's dispersion — both are
+    consistent: 'the smaller-residual side's dispersion'). Pin to R.
+    """
+    trees = load_dataset("R", "trees")
+    g0 = glm("Volume ~ log(Girth)", trees, family=Gamma(link="inverse"))
+    out = _capture(add1, g0, "log(Girth) + log(Height)", test="Chisq")
+    assert "2.0921" in out
+    assert "2.2188" not in out
+
+
+def test_add1_glm_F_gamma_uses_aug_residual_mean_deviance():
+    """add1 F-denom is the *augmented* model's dev/df_resid (mirror of
+    drop1's "current model's dev/df_resid"). On Gamma trees adding
+    log(Height): F = 2.0654, not 2.2188 (Pearson dispersion alt).
+    """
+    trees = load_dataset("R", "trees")
+    g0 = glm("Volume ~ log(Girth)", trees, family=Gamma(link="inverse"))
+    out = _capture(add1, g0, "log(Girth) + log(Height)", test="F")
+    assert "2.0654" in out
+
+
+def test_add1_respects_marginality():
+    """add.scope blocks adding ``a:b`` unless both ``a`` and ``b`` are
+    already present. With current=``y~a`` and scope=``y~a*b``, only
+    ``b`` is addable; ``a:b`` is held until ``b`` is in.
+    """
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length", iris)
+    out = _capture(add1, m, "Petal.Length * Petal.Width")
+    assert "Petal.Width" in out
+    rows = [ln for ln in out.splitlines() if ":" in ln and ln.startswith("Petal")]
+    assert not rows, f"unexpected interaction rows: {rows}"
+
+
+def test_add1_raises_on_empty_scope():
+    """If scope adds nothing (already in current), R errors —
+    we match with a ValueError."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length", iris)
+    with pytest.raises(ValueError, match="no terms in scope"):
+        add1(m, "Petal.Length")
+
+
+def test_add1_gam_not_implemented():
+    """add1(gam) raises — same boundary as drop1(gam)."""
+    trees = load_dataset("R", "trees")
+    g = gam("Volume ~ s(Girth)", data=trees, family=Gamma(link="log"))
+    with pytest.raises(NotImplementedError, match="gam"):
+        add1(g, "s(Girth) + s(Height)")
+
+
+def test_step_backward_on_gavote_matches_R():
+    """Faraway (2016) Ch.1: starting from the saturated two-way
+    interaction model on gavote, ``step(biglm, trace=FALSE)`` reduces
+    to a smaller model. Pinned against R's actual output (the book
+    text has a typo describing the chosen interactions; R's real
+    output has ``equip:perAA`` not ``econ:perAA``).
+    """
+    from hea import data
+
+    g = data("gavote", package="faraway")
+    g = g.mutate(usage=pl.col("rural")).select(pl.exclude("rural"))
+    g = g.mutate(
+        undercount=(pl.col("ballots") - pl.col("votes")) / pl.col("ballots"),
+        pergore=pl.col("gore") / pl.col("votes"),
+    )
+    biglm = lm(
+        "undercount ~ (equip+econ+usage+atlanta)^2 + "
+        "(equip+econ+usage+atlanta)*(perAA+pergore)",
+        g,
+    )
+    smallm = step(biglm, trace=False)
+    final_terms = {t.label for t in smallm._expanded.terms}
+    assert final_terms == {
+        "equip",
+        "econ",
+        "usage",
+        "perAA",
+        "equip:econ",
+        "equip:perAA",
+        "usage:perAA",
+    }
+    assert "atlanta" not in final_terms
+    assert "pergore" not in final_terms
+
+
+def test_step_forward_from_intercept_on_iris():
+    """Forward selection from intercept-only adds Petal.Length and
+    Species (the two strong predictors); Petal.Width's marginal benefit
+    over Petal.Length isn't enough to enter."""
+    iris = load_dataset("R", "iris")
+    m0 = lm("Sepal.Length ~ 1", iris)
+    m_final = step(
+        m0,
+        scope="Petal.Length + Petal.Width + Species",
+        direction="forward",
+        trace=False,
+    )
+    final_terms = {t.label for t in m_final._expanded.terms}
+    assert final_terms == {"Petal.Length", "Species"}
+
+
+def test_step_glm_poisson_keeps_full_when_no_drop_helps():
+    """On quine + Poisson, every term is significant; backward step
+    should keep the full model. Returned model should be ``isinstance``
+    of glm and have the same formula (after step's intercept-explicit
+    rewrite)."""
+    quine = load_dataset("MASS", "quine")
+    g_full = glm("Days ~ Sex + Age + Eth + Lrn", quine, family=Poisson(link="log"))
+    g_step = step(g_full, trace=False)
+    final_terms = {t.label for t in g_step._expanded.terms}
+    assert final_terms == {"Sex", "Age", "Eth", "Lrn"}
+    assert isinstance(g_step, glm)
+
+
+def test_step_trace_prints_expected_output():
+    """trace=True prints a header (Start: AIC=...), the formula, the
+    candidate table, and "Step: AIC=..." for each move. Pinned to R's
+    backward step on iris."""
+    iris = load_dataset("R", "iris")
+    m_full = lm("Sepal.Length ~ Petal.Length + Petal.Width + Species", iris)
+    out = _capture(step, m_full, direction="backward", trace=True)
+    assert "Start:  AIC=" in out
+    assert "-319.45" in out
+    assert "- Petal.Width" in out
+    assert "Step:  AIC=-321.45" in out
+    assert "Petal.Length + Species" in out
+
+
+def test_step_trace_false_is_silent():
+    """trace=False prints nothing; only the final model is returned."""
+    iris = load_dataset("R", "iris")
+    m_full = lm("Sepal.Length ~ Petal.Length + Petal.Width + Species", iris)
+    out = _capture(step, m_full, trace=False)
+    assert out == ""
+
+
+def test_step_with_BIC_penalty():
+    """Custom k swaps AIC for BIC (k=log(n)). BIC penalizes models
+    more, so step should retain at least as few terms as default AIC.
+    """
+    iris = load_dataset("R", "iris")
+    m_full = lm("Sepal.Length ~ Petal.Length + Petal.Width + Species", iris)
+    n_log = float(np.log(m_full.n))
+    m_aic = step(m_full, trace=False)
+    m_bic = step(m_full, k=n_log, trace=False)
+    aic_terms = {t.label for t in m_aic._expanded.terms}
+    bic_terms = {t.label for t in m_bic._expanded.terms}
+    assert "Petal.Width" not in aic_terms
+    assert "Petal.Width" not in bic_terms
+    assert len(bic_terms) <= len(aic_terms)
+
+
+def test_step_dict_scope_with_lower_bound():
+    """A dict scope with both ``lower`` and ``upper`` constrains the
+    walk on both sides. A term in ``lower`` can never be dropped, even
+    if dropping would improve AIC."""
+    iris = load_dataset("R", "iris")
+    m_full = lm("Sepal.Length ~ Petal.Length + Petal.Width + Species", iris)
+    m_kept = step(
+        m_full,
+        scope={"lower": "Petal.Width", "upper": "Petal.Length + Petal.Width + Species"},
+        trace=False,
+    )
+    final_terms = {t.label for t in m_kept._expanded.terms}
+    assert "Petal.Width" in final_terms
+
+
+def test_step_rejects_invalid_direction():
+    """An unknown direction is match.arg's error."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length", iris)
+    with pytest.raises(ValueError) as exc:
+        step(m, direction="sideways")
+    assert str(exc.value) == "'arg' should be one of “both”, “backward”, “forward”"
+
+
+def test_step_unsupported_model_type():
+    """step(gam) and step(gmm) intentionally raise NotImplementedError."""
+    trees = load_dataset("R", "trees")
+    g = gam("Volume ~ s(Girth)", data=trees, family=Gamma(link="log"))
+    with pytest.raises(NotImplementedError, match="gam"):
+        step(g)
+
+
+def test_step_stops_when_a_move_changes_the_rows():
+    """With NAs in one predictor only, the fit drops those rows, and
+    dropping that predictor would bring them back: R's step stops there
+    ("number of rows in use has changed"). drop1 refits on the fit's own
+    rows; add1 fits the combined formula on the rows complete for it, and
+    warns."""
+    np.random.seed(42)
+    n = 500
+    df = pl.DataFrame(
+        {
+            "y": np.random.binomial(1, 0.3, n).astype(float),
+            "a": np.random.randn(n),
+            "b": np.random.randn(n),
+            "c": np.random.randn(n),
+            "d": np.random.randn(n),
+            "e": [None if i % 30 == 0 else float(np.random.randn()) for i in range(n)],
+        }
+    )
+    m = glm("y ~ a + b + c + d + e", data=df, family=Binomial())
+    assert m.n == 483
+    with pytest.raises(ValueError) as exc:
+        step(m, trace=False)
+    assert str(exc.value) == "number of rows in use has changed: remove missing values?"
+    assert _capture(drop1, m, test="Chisq") == R_NA_DROP1
+    m_small = glm("y ~ a + b", data=df, family=Binomial())
+    with pytest.warns(UserWarning) as rec:
+        out = _capture(add1, m_small, "a + b + c + d + e", test="Chisq")
+    assert [str(w.message) for w in rec] == [
+        "using the 483/500 rows from a combined fit"
+    ]
+    assert out == R_NA_ADD1
+
+
+def test_step_already_minimal_returns_input():
+    """If no move improves AIC (the input is already the minimum),
+    step returns the input (or an equivalent fit). The returned
+    model should at least share the same term set."""
+    iris = load_dataset("R", "iris")
+    m = lm("Sepal.Length ~ Petal.Length", iris)
+    m_out = step(m, trace=False)
+    assert {t.label for t in m_out._expanded.terms} == {
+        t.label for t in m._expanded.terms
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tests for the R-style numeric/p-value formatters in hea.utils.
+#
+# Each case is anchored to what R's ``format()`` / ``format.pval()`` produce
+# (the targets of these helpers).
+
+
+def test_signif_jointly_smaller_drives_decimals():
+    est, se = format_signif_jointly([[470.4444], [4.0817]], digits=4)
+    assert est == ["470.444"]
+    assert se == ["4.082"]
+
+
+def test_signif_single_element():
+    assert format_signif([115.2562], digits=4) == ["115.3"]
+
+
+def test_signif_switches_to_scientific_below_1e_minus_4():
+    out = format_signif([1e-7, 5.0], digits=4)
+    assert out[0].endswith("e-07")
+    assert out[1] == "5.000"
+
+
+def test_signif_handles_none_nan_inf():
+    out = format_signif([1.5, None, math.nan, math.inf, -math.inf, 0.0], digits=4)
+    assert out == ["1.500", "", "NaN", "Inf", "-Inf", "0.000"]
+
+
+def test_pval_caps_below_machine_eps():
+    out = format_pval([0.0], digits=4)
+    assert out[0].startswith("<")
+    assert out[0].lstrip("<").lstrip() == "2.2e-16"
+
+
+def test_pval_printcoefmat_style_eps_display():
+    out = format_pval([0.0], digits=3)
+    assert out[0] == "<2e-16"
+
+
+def test_pval_mixed_with_eps_and_big():
+    out = format_pval([1e-300, 0.000213, 0.5], digits=3)
+    assert out[0] == "< 2e-16"
+    assert out[1] == "0.000213"
+    assert out[2] == "0.500000"
+
+
+def test_pval_scientific_below_1e_minus_4():
+    out = format_pval([3.8e-11], digits=4)
+    assert out[0] == "3.800e-11"

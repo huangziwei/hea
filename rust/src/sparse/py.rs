@@ -327,6 +327,93 @@ impl CholFactor {
     }
 }
 
+impl CholFactor {
+    /// `cholmod_factorize_p (A, beta, NULL, 0, L)` against this factor's
+    /// symbolic analysis, `A` of any `stype`; the numeric half of
+    /// [`CholFactor::refactorize_from`] for callers inside the crate.
+    pub(crate) fn factorize_matrix(&mut self, a: &Sparse<'_>, beta: f64) -> Result<(), String> {
+        let CholFactor { kind, work, fl, .. } = self;
+        match kind {
+            Kind::Simplicial(k) => {
+                *fl = numeric::factorize(a, beta, &mut k.l, &k.params, work)
+                    .map_err(|e| e.to_string())?;
+            }
+            Kind::Supernodal(k) => {
+                super_numeric::super_factorize(a, beta, &mut k.l, work, &mut k.cwork)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `cholmod_solve (sys, L, B)` into `x`, `b` and `x` column-major
+    /// `n`-by-`nrhs`.
+    pub(crate) fn solve_into(
+        &mut self,
+        sys: Sys,
+        b: &[f64],
+        nrhs: usize,
+        x: &mut [f64],
+    ) -> Result<(), String> {
+        match &mut self.kind {
+            Kind::Simplicial(k) => solve::solve(sys, &k.l, b, nrhs, x, &mut k.ywork),
+            Kind::Supernodal(k) => super_solve::super_solve(sys, &k.l, b, nrhs, x, &mut k.ywork),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Matrix's `cholmod_factor_ldetA` (`cholmod-common.c`), the
+    /// `M_chm_factor_ldetL2` lme4 reads: `log det(L L')` summed column by
+    /// column, `2 log|d|` on a supernodal factor and `log(d*d)` on a
+    /// simplicial `LL'` one (`log d` on an `LDL'`).
+    pub(crate) fn ldet_a(&self) -> f64 {
+        let mut ans = 0.0f64;
+        match &self.kind {
+            Kind::Simplicial(k) => {
+                let l = &k.l;
+                let ll = self.is_ll();
+                for j in 0..l.n {
+                    let d = l.x[l.p[j] as usize];
+                    ans += (d * if ll { d } else { 1.0 }).ln();
+                }
+            }
+            Kind::Supernodal(k) => {
+                let l = &k.l;
+                for t in 0..l.sym.nsuper {
+                    let psx = l.sym.px[t] as usize;
+                    let nrp1 = (l.sym.pi[t + 1] - l.sym.pi[t]) as usize + 1;
+                    let nc = (l.sym.sup[t + 1] - l.sym.sup[t]) as usize;
+                    for jj in 0..nc {
+                        ans += 2.0 * l.x[psx + jj * nrp1].abs().ln();
+                    }
+                }
+            }
+        }
+        ans
+    }
+
+    /// The order `n` of the factor.
+    pub(crate) fn order_n(&self) -> usize {
+        self.n()
+    }
+
+    /// The factor, when it is simplicial.
+    pub(crate) fn simplicial(&self) -> Option<&Factor> {
+        match &self.kind {
+            Kind::Simplicial(k) => Some(&k.l),
+            Kind::Supernodal(_) => None,
+        }
+    }
+
+    /// The factor, when it is supernodal.
+    pub(crate) fn supernodal(&self) -> Option<&SuperFactor> {
+        match &self.kind {
+            Kind::Supernodal(k) => Some(&k.l),
+            Kind::Simplicial(_) => None,
+        }
+    }
+}
+
 #[pymethods]
 impl CholFactor {
     /// `cholmod_analyze` followed by `cholmod_factorize_p`.
@@ -501,6 +588,74 @@ impl CholFactor {
                 }
             }
             Ok(())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    /// `cholmod_factorize_p (A, beta, NULL, 0, L)` with an `A` that is not the
+    /// matrix analyzed: its own `stype`, and for `stype == 0` its own column
+    /// count. CHOLMOD takes the ordering and the supernodes from `L` and reads
+    /// `stype` off `A` (`cholmod_factorize.c:201-250`), so the two need only
+    /// agree on the pattern of what is factorized — `A` for a symmetric `A`,
+    /// `A A'` for `stype == 0`. lme4's `merPredD` is the caller this serves: it
+    /// analyzes the formed `LamtUt LamtUt'` with `stype` -1 once and
+    /// factorizes `LamtUt` itself, `stype` 0 and `beta` 1, at every `theta`
+    /// (`predModule.cpp:65`, `:158`).
+    ///
+    /// The analyzed pattern is kept as it was, since it is the one the
+    /// symbolic factor describes.
+    #[pyo3(signature = (nrow, ncol, indptr, indices, data, stype, beta=0.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn refactorize_from(
+        &mut self,
+        py: Python<'_>,
+        nrow: usize,
+        ncol: usize,
+        indptr: PyReadonlyArray1<'_, i64>,
+        indices: PyReadonlyArray1<'_, i64>,
+        data: PyReadonlyArray1<'_, f64>,
+        stype: i32,
+        beta: f64,
+    ) -> PyResult<()> {
+        let (indptr, indices, data) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
+        let n = self.n();
+        if nrow != n {
+            return Err(PyValueError::new_err(format!(
+                "A has {nrow} rows, expected n = {n}"
+            )));
+        }
+        if stype != 0 && ncol != nrow {
+            return Err(PyValueError::new_err(format!(
+                "a symmetric A must be square, got {nrow} x {ncol}"
+            )));
+        }
+        if indptr.len() != ncol + 1 {
+            return Err(PyValueError::new_err(format!(
+                "indptr has length {}, expected ncol + 1 = {}",
+                indptr.len(),
+                ncol + 1
+            )));
+        }
+        py.allow_threads(|| -> Result<(), String> {
+            let nz =
+                ws::validate_csc_rect(nrow, ncol, indptr, indices).map_err(|e| e.to_string())?;
+            if nz > data.len() {
+                return Err(format!(
+                    "data has length {}, expected at least indptr[ncol] = {nz}",
+                    data.len()
+                ));
+            }
+            let a = Sparse {
+                nrow,
+                n: ncol,
+                p: Cow::Borrowed(indptr),
+                i: Cow::Borrowed(&indices[..nz]),
+                x: Cow::Borrowed(&data[..nz]),
+                numeric: true,
+                stype,
+                sorted: ws::columns_are_sorted(ncol, indptr, indices),
+            };
+            self.factorize_matrix(&a, beta)
         })
         .map_err(PyValueError::new_err)
     }

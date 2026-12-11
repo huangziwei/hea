@@ -1,160 +1,185 @@
 """R's model-comparison verbs: ``anova``, ``add1`` / ``drop1`` / ``step``.
 
-Implements the per-model-family dispatch: ``_anova_lm`` /
-``_anova_lm_single`` for ordinary least squares, ``_anova_glm`` /
-``_anova_glm_table`` for generalized linear models (with auto-pick of F
-vs Chisq tests), ``_anova_gam`` / ``_anova_gam_single`` /
-``_anova_gam_table`` for mgcv-style GAM fits (uses ``edf1`` residual df),
-and ``_anova_gmm`` for the LRT comparison between nested ``gmm`` fits
-(with silent ML refit when REML inputs are passed).
+``anova`` dispatches on its first argument's class, as R's generic does:
+``_anova_lm`` / ``_anova_lmlist`` (R's ``anova.lm`` / ``anova.lmlist``),
+``_anova_glm`` / ``_anova_glmlist`` (R's ``anova.glm`` /
+``anova.glmlist``), ``_anova_gam_single`` / ``_anova_gamlist`` (mgcv's
+``anova.gam``, the second through ``anova.glmlist``) and ``_anova_merMod``
+(lme4's ``anova.merMod``). Each returns an :class:`Anova` that prints
+through ``print.anova``, except mgcv's one-fit form, an
+:class:`AnovaGam` printed as ``print.anova.gam`` prints.
 
-``step()`` minimizes the Mallows-style extractAIC formula (see
-``_extract_aic_lm`` / ``_step_aic``). ``add1`` / ``drop1`` respect
-*marginality* via ``_drop_scope`` and ``_add_scope`` so interactions
-don't get dropped while main effects remain (and vice versa).
+``add1`` / ``drop1`` / ``step`` for lm and glm fits are R's ``add.R``,
+ported in :mod:`hea.R.add`.
 """
 
 from __future__ import annotations
 
 import inspect
-import itertools
+import math
+import re
+import warnings
 
 import numpy as np
 import polars as pl
 
-from ..formula import deparse
+from .._rformat import _MISSING, NA_REAL, r_format_num
+from .._rlinalg import r_matprod
+from .._rmessage import message as _message
+from .._rpow import r_pmax
+from .._rsum import r_sum
+from ..family import Gaussian
+from ..formula import (
+    Formula,
+    _contains_dot,
+    _expand_dot,
+    _response_names,
+    deparse,
+    deparse_lines,
+    expand,
+    parse,
+)
 from ..models.gam import gam
 from ..models.glm import glm
 from ..models.gmm import gmm
 from ..models.lm import lm
 from ..utils import (
-    _dig_tst,
     format_df,
-    format_pval,
-    format_signif,
     significance_code,
 )
+from . import add as _add
 from . import distributions as _dist
+from ._anova import Anova, AnovaGam, _deparse_chr, _r_frame, _stat_anova
 from ._shared import _caller_names
+from .glm_fit import glm_fit
+from .model_generics import deviance, logLik, nobs, refitML
 
 
 def anova(
     *models,
-    test: str | None = None,
+    test=_MISSING,
     freq: bool = False,
     dispersion: float | None = None,
+    scale: float = 0.0,
+    refit=_MISSING,
+    model_names=_MISSING,
 ):
-    """Compare nested fits, or decompose a single fit by Type-I SS.
+    """Compare nested fits, or decompose one fit term by term; R's
+    ``anova`` generic, dispatched on the first fit's class.
 
-    - One ``lm`` → sequential (Type I) ANOVA table, splitting the model's
-      total SS into incremental contributions per RHS term in formula
-      order. Mirrors R's ``anova(m)`` for a single ``lm``.
-    - Multiple ``lm`` fits → F-test ANOVA table (incremental for 3+).
-    - Multiple ``glm`` fits → analysis-of-deviance table (incremental for
-      3+); ``test=`` selects the test statistic (see below).
-    - Multiple ``gmm`` fits → likelihood-ratio test (lme4-style, incremental
-      for 3+). REML fits are internally refit by ML before the LRT.
+    - An ``lm``: alone, ``anova.lm``'s sequential (Type I) table; with
+      others, ``anova.lmlist`` (a glm or gam among them counted by its
+      deviance), an F test by default.
+    - A ``glm``: alone, ``anova.glm``'s deviance as each term is added;
+      with other glm or gam fits, ``anova.glmlist`` (an lm is dropped).
+    - A ``gam``: alone, mgcv's ``anova.gam``, ``summary.gam``'s whole-term
+      tests (an :class:`~hea.R._anova.AnovaGam`); with other glm or gam
+      fits, ``anova.glmlist`` on copies with mgcv's residual df ``n -
+      sum(edf1)`` and, for an extended family, deviance ``-2 logLik``.
+    - A ``gmm``: lme4's ``anova.merMod``. Alone, the fixed effects'
+      sequential sums of squares and F values; with other mixed models or
+      lm/glm/gam fits, the likelihood-ratio tests between them ordered by
+      their number of parameters, REML fits refitted by ML.
 
     Parameters
     ----------
-    test : {"Chisq", "LRT", "F", "Rao", None}, optional
-        Only meaningful for ``glm`` comparisons. ``None`` (default) auto-
-        picks ``"Chisq"`` for scale-known families (Poisson, Binomial) and
-        ``"F"`` for unknown-scale (Gaussian, Gamma, IG), matching R's
-        ``anova.glm`` recommendation. ``"LRT"`` is an alias for ``"Chisq"``.
-        ``"Rao"`` (score test) is not implemented yet. For ``lm`` and ``gmm``
-        the test is fixed (always F / Chisq LRT respectively); passing
-        ``test=`` for those raises.
-    freq, dispersion : single-``gam`` form only
-        mgcv's ``anova.gam(object, dispersion=, freq=)`` passthrough to
-        the summary tables: ``freq=True`` uses the frequentist ``Ve``
-        for the parametric Terms table; ``dispersion=`` overrides the
-        scale (known-scale Chi.sq forms throughout).
+    test : {"Chisq", "LRT", "F", "Rao", "Cp", None, False}, optional
+        ``stat.anova``'s test, matched as R's ``match.arg`` matches (so
+        ``"Chi"`` is ``"Chisq"``). For glm fits ``None`` (the default)
+        picks Chisq when ``dispersion`` is given or the family's
+        ``dispersion`` is 1 (binomial, Poisson), F when it is NA (the
+        other stats families) and no test when the family has none
+        (mgcv's); ``False`` is no test. A single ``lm`` ignores it, as R
+        does; a single ``gam`` warns that it is ignored; several gam fits
+        accept only Chisq, LRT and F.
+    scale : float
+        ``anova.lmlist``'s ``scale``: the error variance for the tests, or
+        ``0`` to estimate it from the largest model.
+    dispersion : float, optional
+        For glm and gam fits, the dispersion the tests use in place of
+        ``summary.glm``'s (``summary.gam``'s for one gam).
+    freq : bool
+        mgcv's ``anova.gam(freq=)``: the frequentist ``Ve`` for the
+        parametric terms' tests of one gam.
+    refit : bool
+        lme4's ``refit``: refit REML mixed models by ML before comparing
+        (the default); ``False`` compares them as fitted.
+    model_names : list of str, optional
+        lme4's ``model.names``: the row names; by default the names the
+        caller bound the fits to.
 
-    For multi-model calls rows are sorted by parameter count (smaller
-    model first), matching R's ``anova``. Row labels are recovered from
-    the caller's variable names (R-style); falls back to ``model i`` for
-    unbound or aliased arguments, preserving *input* order.
+    For a gmm first, ``test``, ``dispersion``, ``freq`` and ``scale`` are
+    arguments ``anova.merMod`` does not take: with one fit they are
+    ignored with lme4's warning, with several silently.
     """
     if len(models) == 0:
         raise TypeError("anova(): need at least one model")
-    if (freq or dispersion is not None) and not (
-        len(models) == 1 and isinstance(models[0], gam)
-    ):
-        raise TypeError("anova(): freq=/dispersion= apply to the single-gam form only")
-    if len(models) == 1:
-        m = models[0]
-        if isinstance(m, gam):
-            if test is not None:
-                raise TypeError("anova(gam): test= is not accepted")
-            return _anova_gam_single(m, freq=freq, dispersion=dispersion)
-        if isinstance(m, lm) and not isinstance(m, glm):
-            if test is not None:
-                raise TypeError("anova(lm): test= is not accepted (always F)")
-            return _anova_lm_single(m)
-        if isinstance(m, gmm):
-            if test is not None:
-                raise TypeError("anova(gmm): test= is not accepted (sequential F)")
-            return _anova_gmm_single(m)
-        raise TypeError(
-            "anova(m): single-model form supports lm, gam and gmm only "
-            f"(got {type(m).__name__})"
+    first = models[0]
+    if isinstance(first, gmm):
+        given = {
+            "test": test is not _MISSING,
+            "freq": bool(freq),
+            "dispersion": dispersion is not None,
+            "scale": scale != 0.0,
+        }
+        mods = [m for m in models if isinstance(m, (gmm, lm, glm, gam))]
+        labels = _caller_names(mods, inspect.currentframe().f_back)
+        return _anova_merMod(
+            first,
+            *models[1:],
+            refit=True if refit is _MISSING else bool(refit),
+            model_names=None if model_names is _MISSING else model_names,
+            labels=labels,
+            ignored=[k for k, v in given.items() if v],
         )
-    labels = _caller_names(models, inspect.currentframe().f_back)
-    if all(isinstance(m, gmm) for m in models):
-        if test is not None and test.upper() not in ("CHISQ", "LRT"):
-            raise ValueError(
-                f"anova(gmm): only test='Chisq'/'LRT' (the default LRT) "
-                f"is supported, got {test!r}"
-            )
-        return _anova_gmm(*models, labels=labels)
-    if all(isinstance(m, gam) for m in models):
-        return _anova_gam(*models, labels=labels, test=test)
-    if all(isinstance(m, glm) for m in models):
-        return _anova_glm(*models, labels=labels, test=test)
-    if all(isinstance(m, lm) for m in models):
-        if test is not None:
-            raise TypeError("anova(lm): test= is not accepted (always F)")
-        return _anova_lm(*models, labels=labels)
-    raise TypeError("anova(): all models must be the same type (lm, glm, gam, or gmm)")
+    if refit is not _MISSING or model_names is not _MISSING:
+        raise TypeError("anova(): refit= and model_names= apply to gmm fits only")
+    if freq and not isinstance(first, gam):
+        raise TypeError("anova(): freq= applies to gam fits only")
+    if dispersion is not None and not isinstance(first, (gam, glm)):
+        raise TypeError("anova(): dispersion= applies to glm and gam fits only")
+    if scale != 0.0 and not (isinstance(first, lm) and not isinstance(first, glm)):
+        raise TypeError("anova(): scale= applies to lm fits only")
+    if isinstance(first, lm) and not isinstance(first, glm):
+        if len(models) == 1:
+            return _anova_lm(first)
+        return _anova_lmlist(*models, scale=scale, test=test)
+    if isinstance(first, glm):
+        others = [_as_listed(m) for m in models[1:] if isinstance(m, (glm, gam))]
+        t = None if test is _MISSING else test
+        if others:
+            return _anova_glmlist([first, *others], dispersion=dispersion, test=t)
+        return _anova_glm(first, dispersion=dispersion, test=t)
+    if isinstance(first, gam):
+        others = [m for m in models[1:] if isinstance(m, (glm, gam))]
+        t = None if test is _MISSING else test
+        if others:
+            return _anova_gamlist([first, *others], dispersion=dispersion, test=t)
+        if t is not None:
+            warnings.warn("test argument ignored", stacklevel=2)
+        return _anova_gam_single(first, freq=freq, dispersion=dispersion)
+    raise TypeError(
+        f"anova(): no method for a {type(first).__name__} (lm, glm, gam or gmm)"
+    )
 
 
-def drop1(model, *, test: str | None = None, k: float = 2.0):
-    """Single-term deletions, R's ``drop1.lm`` / ``drop1.glm`` / ``drop1.merMod``.
+def drop1(model, scope=_MISSING, *, scale=0.0, all_cols=True, test=None, k=2.0):
+    """Single-term deletions: R's ``drop1.lm`` / ``drop1.glm`` /
+    ``drop1.merMod``.
 
-    For each non-intercept term in ``model``, refits with that term
-    removed and prints a one-row-per-term table comparing each reduced
-    fit to the full model (the ``<none>`` row).
+    For an lm or glm fit, each term of ``scope`` (by default every term no
+    other term contains, R's ``drop.scope``; a formula, or a list of term
+    labels) is dropped by refitting on the model matrix without its
+    columns, and the table compares each to the full fit (``<none>``):
+    ``Df``, ``Sum of Sq``/``RSS`` (lm) or ``Deviance`` (glm), and the AIC of
+    ``extractAIC`` with penalty ``k`` (``Cp`` when ``scale > 0``). ``test``:
+    ``None`` for none, ``"F"``, ``"Chisq"``, and for a glm ``"LRT"``,
+    ``"Rao"``. Returns an :class:`~hea.R._anova.Anova`.
 
-    Conventions match R:
-
-    * ``lm``: AIC column uses ``extractAIC``'s Mallows-style formula
-      ``n*log(RSS/n) + k*p``, **not** ``AIC.lm`` — drop1 uses this so
-      the column is comparable across nested fits without the constant
-      offset that ``AIC.lm`` carries. ``test="F"`` adds F-statistic and
-      p-value columns.
-    * ``glm``: AIC column is the standard ``glm.AIC`` (already on the
-      same scale across nested fits). ``test="F"`` (typical for
-      unknown-scale) or ``test="Chisq"``/``"LRT"`` (any family) add the
-      test columns. The Chisq stat label flips between ``"LRT"`` (raw
-      Δdev — appropriate when ``dispersion=1``) and ``"scaled dev."``
-      (Δdev/dispersion_full — what mgcv/R uses for unknown-scale),
-      matching ``drop1.glm`` exactly.
-    * ``gmm``: refits without each droppable fixed-effect term (random-effect
-      bars / offsets preserved), comparing by the Laplace-deviance LRT.
-      Columns ``npar`` (Δnpar) / ``AIC`` (``-2logL + k·npar``) and, with a
-      test, ``LRT`` / ``Pr(Chi)`` — matching ``drop1.merMod``. ``test`` accepts
-      only ``"Chisq"``/``"LRT"`` or ``None`` (no F test for GLMMs).
-
-    Parameters
-    ----------
-    test : {None, "F", "Chisq", "LRT", "Rao"}
-        ``None`` (default) prints just the no-test columns. ``"LRT"``
-        is an alias for ``"Chisq"``. ``"Rao"`` is not implemented yet.
-    k : float
-        Penalty multiplier for the AIC parameter count. ``k=log(n)``
-        gives BIC. Only used by the lm path; glm's AIC is family-derived.
-        Matches R's ``drop1.lm(..., k=)``.
+    For a ``gmm``, refits without each droppable fixed-effect term (random-
+    effect bars and offsets kept), comparing by the Laplace-deviance LRT:
+    ``npar`` / ``AIC`` (``-2logL + k·npar``) and, with ``test`` ``"Chisq"``/
+    ``"LRT"``, ``LRT`` / ``Pr(Chi)``, as ``drop1.merMod`` prints them.
     """
     if isinstance(model, gam):
         raise NotImplementedError(
@@ -163,101 +188,20 @@ def drop1(model, *, test: str | None = None, k: float = 2.0):
         )
     if isinstance(model, gmm):
         return _drop1_gmm(model, test=test, k=k)
-    if isinstance(model, glm):
-        return _drop1_glm(model, test=test, k=k)
-    if isinstance(model, lm):
-        return _drop1_lm(model, test=test, k=k)
+    if isinstance(model, (lm, glm)):
+        return _add.drop1(model, scope, scale=scale, test=test, k=k, all_cols=all_cols)
     raise TypeError(f"drop1(): unsupported model type {type(model).__name__}")
 
 
-def _drop_scope(terms) -> list[int]:
-    """Indices of terms that respect *marginality* — R's ``drop.scope``."""
-    factor_sets = [frozenset(t.label.split(":")) for t in terms]
-    keep: list[int] = []
-    for i, fi in enumerate(factor_sets):
-        contained = any(
-            j != i and fi < fj  # strict subset → ``fi`` is "marginal"
-            for j, fj in enumerate(factor_sets)
-        )
-        if not contained:
-            keep.append(i)
-    return keep
+def add1(model, scope, *, scale=0.0, test=None, k=2.0):
+    """Single-term additions: R's ``add1.lm`` / ``add1.glm``.
 
-
-def _refit_kwargs(m, target_n: int) -> dict:
-    """Constructor kwargs for refitting ``m``'s type on a frame of
-    ``target_n`` rows.
-    """
-    if isinstance(m, glm):
-        n_orig = len(m._design_data)
-        is_default = np.array_equal(m._prior_w, np.ones(n_orig))
-        if is_default:
-            return {"family": m.family, "weights": None}
-        if target_n != n_orig:
-            raise ValueError(
-                "step/drop1/add1 refit: row count changed (likely due to "
-                "NAs in some predictors) and the original fit had explicit "
-                "weights. Pre-filter NA rows before fitting to avoid this."
-            )
-        return {"family": m.family, "weights": m._prior_w}
-    if isinstance(m, lm):
-        if m.weights is None:
-            return {"weights": None, "method": m.method}
-        if target_n != m.n:
-            raise ValueError(
-                "step/drop1/add1 refit: row count changed (likely due to "
-                "NAs in some predictors) and the original fit had explicit "
-                "weights. Pre-filter NA rows before fitting to avoid this."
-            )
-        return {"weights": m.weights, "method": m.method}
-    raise TypeError(f"_refit_kwargs: unsupported {type(m).__name__}")
-
-
-def _add_scope(current_terms, upper_terms) -> list[int]:
-    """Indices into ``upper_terms`` of terms addable to ``current_terms``,
-    respecting marginality. R's ``add.scope``.
-    """
-    cur_factor_sets = {frozenset(t.label.split(":")) for t in current_terms}
-    cur_labels = {t.label for t in current_terms}
-    addable: list[int] = []
-    for i, t in enumerate(upper_terms):
-        if t.label in cur_labels:
-            continue
-        ft = frozenset(t.label.split(":"))
-        if all(
-            frozenset(combo) in cur_factor_sets
-            for size in range(1, len(ft))
-            for combo in itertools.combinations(ft, size)
-        ):
-            addable.append(i)
-    return addable
-
-
-def add1(model, scope, *, test: str | None = None, k: float = 2.0):
-    """Single-term additions, R's ``add1.lm`` / ``add1.glm``.
-
-    For each term in ``scope`` that isn't already in ``model`` and that
-    respects marginality (``a:b`` requires ``a`` and ``b`` already
-    present), refits with that term added and prints a one-row-per-term
-    table comparing each augmented fit to the current model
-    (the ``<none>`` row).
-
-    Mirror image of :func:`drop1` — the F denominator and Chisq stat
-    use the *augmented* model's residual mean deviance and the *current*
-    model's dispersion, respectively. AIC is recalibrated the same way
-    drop1 does (holds dispersion fixed to make the column comparable).
-
-    Parameters
-    ----------
-    scope : str
-        RHS-only formula giving the upper-bound model (e.g.
-        ``"x1 + x2 + x3"`` or ``"(x1+x2)*x3"``). LHS comes from ``model``.
-    test : {None, "F", "Chisq", "LRT", "Rao"}
-        Same surface as :func:`drop1`. ``None`` (default) prints just
-        Df / Sum of Sq (or Deviance) / RSS / AIC; passing a test adds
-        stat and p-value columns.
-    k : float
-        AIC penalty multiplier. Default 2.0 (AIC); pass ``log(n)`` for BIC.
+    ``scope`` is a formula for the upper model (a string; one without ``~``
+    is its right-hand side) or a list of term labels; of its terms, those
+    not in ``model`` whose margins are (R's ``add.scope``) are each added
+    by refitting on the model matrix of the combined formula, and the
+    table compares each to the current fit (``<none>``), with the columns
+    and tests of :func:`drop1`. Returns an :class:`~hea.R._anova.Anova`.
     """
     if isinstance(model, gam):
         raise NotImplementedError(
@@ -266,272 +210,32 @@ def add1(model, scope, *, test: str | None = None, k: float = 2.0):
         )
     if isinstance(model, gmm):
         raise NotImplementedError("add1(gmm): not implemented yet.")
-
-    lhs = model.formula.split("~", 1)[0].strip()
-    upper_formula = f"{lhs} ~ {scope}"
-
-    if isinstance(model, glm):
-        upper_model = glm(
-            upper_formula,
-            model.data,
-            family=model.family,
-            weights=None,
-        )
-        return _add1_glm(
-            model,
-            upper_model._expanded.terms,
-            common_data=upper_model._design_data,
-            test=test,
-            k=k,
-        )
-    if isinstance(model, lm):
-        upper_model = lm(
-            upper_formula,
-            model.data,
-            weights=None,
-            method=model.method,
-        )
-        return _add1_lm(
-            model,
-            upper_model._expanded.terms,
-            common_data=upper_model._design_data,
-            test=test,
-            k=k,
-        )
+    if isinstance(model, (lm, glm)):
+        return _add.add1(model, scope, scale=scale, test=test, k=k)
     raise TypeError(f"add1(): unsupported model type {type(model).__name__}")
-
-
-def _add1_lm(m: lm, upper_terms, *, common_data, test: str | None, k: float):
-    """Refit-with-each-term-added implementation behind ``add1(lm)``."""
-    if test is not None and test.upper() != "F":
-        raise ValueError(f"add1(lm): test must be 'F' or None; got {test!r}")
-    use_F = test is not None
-
-    cur_terms = m._expanded.terms
-    add_indices = _add_scope(cur_terms, upper_terms)
-    if not add_indices:
-        raise ValueError("add1(): no terms in scope for adding to model")
-
-    kw = _refit_kwargs(m, len(common_data))
-    if len(common_data) != m.n:
-        m = lm(m.formula, common_data, **kw)
-
-    lhs = m.formula.split("~", 1)[0].strip()
-    intercept_str = "1" if m._expanded.intercept else "0"
-    n = m.n
-    rss_full = m.rss
-    df_full = m.df_residuals
-
-    df_col: list[int | None] = [None]
-    sos_col: list[float | None] = [None]
-    rss_col: list[float] = [round(rss_full, 4)]
-    aic_col: list[float] = [round(_extract_aic_lm(rss_full, df_full, n, k), 4)]
-    f_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-
-    cur_labels = [t.label for t in cur_terms]
-    for i in add_indices:
-        t = upper_terms[i]
-        new_labels = cur_labels + [t.label]
-        sub_rhs = " + ".join(new_labels)
-        sub_formula = f"{lhs} ~ {intercept_str} + {sub_rhs}"
-        m_aug = lm(sub_formula, common_data, **kw)
-        d_df = df_full - m_aug.df_residuals  # positive (params gained)
-        d_rss = rss_full - m_aug.rss  # positive (rss reduction)
-
-        df_col.append(d_df)
-        sos_col.append(round(d_rss, 4))
-        rss_col.append(round(m_aug.rss, 4))
-        aic_col.append(round(_extract_aic_lm(m_aug.rss, m_aug.df_residuals, n, k), 4))
-        if use_F and d_df > 0:
-            mse_aug = m_aug.rss / m_aug.df_residuals
-            fstat = (d_rss / d_df) / mse_aug
-            p = float(_dist.pf(fstat, d_df, m_aug.df_residuals, lower_tail=False))
-            f_col.append(round(fstat, 4))
-            p_col.append(float(f"{p:.4g}"))
-            sig_col.append(significance_code([p])[0])
-        else:
-            f_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-
-    cols: dict[str, list] = {
-        "": ["<none>"] + [upper_terms[i].label for i in add_indices],
-        "Df": df_col,
-        "Sum of Sq": sos_col,
-        "RSS": rss_col,
-        "AIC": aic_col,
-    }
-    if use_F:
-        cols["F value"] = f_col
-        cols["Pr(>F)"] = p_col
-        cols[" "] = sig_col
-
-    print(f"Single term additions\n\nModel:\n{m.formula}\n")
-    print(format_df(pl.DataFrame(cols)))
-    if use_F:
-        print("---")
-        print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-
-
-def _add1_glm(m: glm, upper_terms, *, common_data, test: str | None, k: float):
-    """Refit-with-each-term-added implementation behind ``add1(glm)``."""
-    fam = m.family
-    if test is None:
-        kind = None
-    else:
-        t_norm = test.upper()
-        if t_norm in ("CHISQ", "LRT"):
-            kind = "Chisq"
-        elif t_norm == "F":
-            kind = "F"
-        elif t_norm == "RAO":
-            raise NotImplementedError(
-                "add1(glm, test='Rao'): score test not implemented yet"
-            )
-        else:
-            raise ValueError(
-                f"add1(glm): test must be 'F', 'Chisq'/'LRT', 'Rao', or None; "
-                f"got {test!r}"
-            )
-
-    cur_terms = m._expanded.terms
-    add_indices = _add_scope(cur_terms, upper_terms)
-    if not add_indices:
-        raise ValueError("add1(): no terms in scope for adding to model")
-
-    kw = _refit_kwargs(m, len(common_data))
-    if len(common_data) != m.n:
-        m = glm(m.formula, common_data, **kw)
-
-    lhs = m.formula.split("~", 1)[0].strip()
-    intercept_str = "1" if m._expanded.intercept else "0"
-    dev_full = m.deviance
-    df_full = m.df_residual
-    n = m.n
-    edf_full = n - df_full
-    aic_full_table = m.AIC + (k - 2.0) * edf_full
-    disp_cur = float(m.dispersion)
-
-    df_col: list[int | None] = [None]
-    dev_col: list[float] = [round(dev_full, 4)]
-    aic_col: list[float] = [round(aic_full_table, 4)]
-    stat_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-
-    def _delta_loglik(dev_aug: float) -> float:
-        """``loglik_aug - loglik_cur`` in R's drop1/add1 sign convention."""
-        if fam.name == "gaussian":
-            return n * float(np.log(dev_full / dev_aug))
-        return (dev_full - dev_aug) / disp_cur
-
-    cur_labels = [t.label for t in cur_terms]
-    for i in add_indices:
-        t = upper_terms[i]
-        new_labels = cur_labels + [t.label]
-        sub_rhs = " + ".join(new_labels)
-        sub_formula = f"{lhs} ~ {intercept_str} + {sub_rhs}"
-        m_aug = glm(sub_formula, common_data, **kw)
-        d_df = df_full - m_aug.df_residual  # positive
-        d_dev = dev_full - m_aug.deviance  # positive
-        d_loglik = _delta_loglik(m_aug.deviance) if d_df > 0 else 0.0
-
-        df_col.append(d_df)
-        dev_col.append(round(m_aug.deviance, 4))
-        aic_col.append(round(aic_full_table - d_loglik + k * d_df, 4))
-        if kind == "F" and d_df > 0:
-            rms_aug = m_aug.deviance / m_aug.df_residual
-            fstat = (d_dev / d_df) / rms_aug
-            p = float(_dist.pf(fstat, d_df, m_aug.df_residual, lower_tail=False))
-            stat_col.append(round(fstat, 4))
-            p_col.append(float(f"{p:.4g}"))
-            sig_col.append(significance_code([p])[0])
-        elif kind == "Chisq" and d_df > 0:
-            stat = d_loglik
-            p = float(_dist.pchisq(stat, d_df, lower_tail=False))
-            stat_col.append(round(stat, 4))
-            p_col.append(float(f"{p:.4g}"))
-            sig_col.append(significance_code([p])[0])
-        else:
-            stat_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-
-    cols: dict[str, list] = {
-        "": ["<none>"] + [upper_terms[i].label for i in add_indices],
-        "Df": df_col,
-        "Deviance": dev_col,
-        "AIC": aic_col,
-    }
-    if kind == "F":
-        cols["F value"] = stat_col
-        cols["Pr(>F)"] = p_col
-        cols[" "] = sig_col
-    elif kind == "Chisq":
-        stat_lbl = "LRT" if fam.scale_known else "scaled dev."
-        cols[stat_lbl] = stat_col
-        cols["Pr(>Chi)"] = p_col
-        cols[" "] = sig_col
-
-    print(f"Single term additions\n\nModel:\n{m.formula}\n")
-    print(format_df(pl.DataFrame(cols)))
-    if kind:
-        print("---")
-        print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-
-
-def _step_aic(model, k: float) -> float:
-    """The AIC R's ``step()`` minimizes — extractAIC formula."""
-    if isinstance(model, glm):
-        edf = model.n - model.df_residual
-        return model.AIC + (k - 2.0) * edf
-    if isinstance(model, lm):
-        return _extract_aic_lm(model.rss, model.df_residuals, model.n, k)
-    raise TypeError(f"_step_aic: unsupported {type(model).__name__}")
 
 
 def step(
     model,
+    scope=_MISSING,
     *,
-    scope: str | dict | None = None,
-    direction: str = "both",
-    trace: bool = True,
-    k: float = 2.0,
-    steps: int = 1000,
+    scale=0.0,
+    direction=_MISSING,
+    trace=1,
+    keep=None,
+    steps=1000,
+    k=2.0,
 ):
-    """Stepwise model selection — R's ``step()``.
+    """Stepwise model selection — R's ``step``.
 
-    Iteratively considers single-term drops and/or adds, picks the move
-    that minimizes the Mallows-style AIC (``extractAIC`` — see
-    :func:`_step_aic`), and stops when no move improves AIC or
-    ``steps`` iterations have elapsed. Mirrors the algorithm and
-    formula choices of R's ``stats::step``.
-
-    Parameters
-    ----------
-    scope : None | str | dict, optional
-        Search bounds.
-        - ``None`` (default): lower = ``~1`` (intercept-only), upper =
-          current formula. With ``direction="both"`` this is effectively
-          backward elimination — the typical "shrink a big model" use.
-        - ``str``: RHS-only formula treated as the upper bound; lower
-          defaults to ``~1``.
-        - ``dict``: ``{"lower": "...", "upper": "..."}`` — explicit
-          bounds for either or both sides.
-    direction : {"both", "backward", "forward"}
-        Which moves to consider at each step.
-    trace : bool
-        Print each step's drop/add table and the chosen move (R-style).
-    k : float
-        AIC penalty multiplier. ``2`` for AIC, ``log(n)`` for BIC.
-    steps : int
-        Hard cap on iterations.
-
-    Returns
-    -------
-    The final fitted model.
+    From ``model`` (an lm or glm fit), repeatedly takes the single-term
+    drop or addition with the lowest ``extractAIC`` (penalty ``k``: 2 for
+    AIC, ``log(n)`` for BIC; Mallows' Cp with ``scale > 0``) until none
+    improves it, or ``steps`` moves. ``scope`` is the upper model as a
+    formula, or a dict with ``lower`` and ``upper`` formulas; without one,
+    only drops are tried unless ``direction`` (``"both"``, ``"backward"``,
+    ``"forward"``) is given. With ``trace`` each step's table prints as R
+    prints it. Returns the final fit, with ``anova``: the path as a frame.
     """
     if isinstance(model, gam):
         raise NotImplementedError("step(gam): not implemented yet")
@@ -539,357 +243,16 @@ def step(
         raise NotImplementedError("step(gmm): not implemented yet")
     if not isinstance(model, (lm, glm)):
         raise TypeError(f"step(): unsupported model type {type(model).__name__}")
-
-    direction = direction.lower()
-    if direction not in ("both", "backward", "forward"):
-        raise ValueError(
-            f"step(): direction must be 'both', 'backward', or 'forward'; "
-            f"got {direction!r}"
-        )
-
-    is_glm = isinstance(model, glm)
-    lhs = model.formula.split("~", 1)[0].strip()
-    cur_rhs = model.formula.split("~", 1)[1].strip()
-    intercept_str = "1" if model._expanded.intercept else "0"
-
-    if scope is None:
-        lower_rhs = intercept_str
-        upper_rhs = cur_rhs
-    elif isinstance(scope, str):
-        lower_rhs = intercept_str
-        upper_rhs = scope
-    elif isinstance(scope, dict):
-        lower_rhs = scope.get("lower", intercept_str)
-        upper_rhs = scope.get("upper", cur_rhs)
-    else:
-        raise TypeError(
-            "step(): scope must be None, str (upper formula RHS), "
-            "or dict {'lower': ..., 'upper': ...}"
-        )
-
-    if is_glm:
-        upper_model = glm(
-            f"{lhs} ~ {upper_rhs}",
-            model.data,
-            family=model.family,
-            weights=None,
-        )
-        lower_model = glm(
-            f"{lhs} ~ {lower_rhs}",
-            model.data,
-            family=model.family,
-            weights=None,
-        )
-    else:
-        upper_model = lm(
-            f"{lhs} ~ {upper_rhs}",
-            model.data,
-            weights=None,
-            method=model.method,
-        )
-        lower_model = lm(
-            f"{lhs} ~ {lower_rhs}",
-            model.data,
-            weights=None,
-            method=model.method,
-        )
-    upper_terms = upper_model._expanded.terms
-    lower_label_set = {t.label for t in lower_model._expanded.terms}
-
-    common_data = upper_model._design_data
-    kw = _refit_kwargs(model, len(common_data))
-
-    def _refit(formula: str):
-        if is_glm:
-            return glm(formula, common_data, **kw)
-        return lm(formula, common_data, **kw)
-
-    if len(common_data) != model.n:
-        current = _refit(model.formula)
-    else:
-        current = model
-    cur_aic = _step_aic(current, k)
-
-    if trace:
-        print(f"Start:  AIC={cur_aic:.2f}")
-        print(current.formula)
-
-    for _ in range(steps):
-        cur_terms = current._expanded.terms
-        candidates: list[tuple[str, object, float]] = []
-
-        if direction in ("backward", "both"):
-            for j in _drop_scope(cur_terms):
-                t = cur_terms[j]
-                if t.label in lower_label_set:
-                    continue
-                rest = [cur_terms[i].label for i in range(len(cur_terms)) if i != j]
-                sub_rhs_str = " + ".join(rest)
-                sub_formula = (
-                    f"{lhs} ~ {intercept_str} + {sub_rhs_str}"
-                    if sub_rhs_str
-                    else f"{lhs} ~ {intercept_str}"
-                )
-                sub = _refit(sub_formula)
-                candidates.append(("- " + t.label, sub, _step_aic(sub, k)))
-
-        if direction in ("forward", "both"):
-            for i in _add_scope(cur_terms, upper_terms):
-                t = upper_terms[i]
-                new_labels = [tt.label for tt in cur_terms] + [t.label]
-                sub_rhs_str = " + ".join(new_labels)
-                sub_formula = f"{lhs} ~ {intercept_str} + {sub_rhs_str}"
-                sub = _refit(sub_formula)
-                candidates.append(("+ " + t.label, sub, _step_aic(sub, k)))
-
-        if trace:
-            _print_step_trace(current, cur_aic, candidates, is_glm)
-
-        if not candidates:
-            break
-
-        candidates.sort(key=lambda c: c[2])
-        _, best_sub, best_aic = candidates[0]
-        if best_aic >= cur_aic:
-            break  # no improvement — stop
-
-        current = best_sub
-        cur_aic = best_aic
-        if trace:
-            print(f"\nStep:  AIC={cur_aic:.2f}")
-            print(current.formula)
-
-    return current
-
-
-def _print_step_trace(current, cur_aic: float, candidates, is_glm: bool):
-    """R-style step trace: ``<none>`` + each candidate, sorted by AIC."""
-    rows: list[tuple] = []
-    if is_glm:
-        rows.append(("<none>", None, current.deviance, cur_aic))
-        for label, sub, aic in candidates:
-            df_diff = abs(sub.df_residual - current.df_residual)
-            rows.append((label, df_diff, sub.deviance, aic))
-        rows.sort(key=lambda r: r[3])
-        df_table = pl.DataFrame(
-            {
-                "": [r[0] for r in rows],
-                "Df": [r[1] for r in rows],
-                "Deviance": [round(r[2], 4) for r in rows],
-                "AIC": [round(r[3], 2) for r in rows],
-            }
-        )
-    else:
-        rows.append(("<none>", None, None, current.rss, cur_aic))
-        for label, sub, aic in candidates:
-            df_diff = abs(sub.df_residuals - current.df_residuals)
-            d_rss = abs(sub.rss - current.rss)
-            rows.append((label, df_diff, d_rss, sub.rss, aic))
-        rows.sort(key=lambda r: r[4])
-        df_table = pl.DataFrame(
-            {
-                "": [r[0] for r in rows],
-                "Df": [r[1] for r in rows],
-                "Sum of Sq": [
-                    round(r[2], 4) if r[2] is not None else None for r in rows
-                ],
-                "RSS": [round(r[3], 4) for r in rows],
-                "AIC": [round(r[4], 2) for r in rows],
-            }
-        )
-    print()
-    print(format_df(df_table))
-
-
-def _extract_aic_lm(rss: float, df_residuals: int, n: int, k: float) -> float:
-    """R's ``extractAIC.lm`` — Mallows-style ``n*log(RSS/n) + k*p``."""
-    p = n - df_residuals
-    if rss <= 0:
-        return float("-inf")
-    return n * float(np.log(rss / n)) + k * p
-
-
-def _drop1_lm(m: lm, *, test: str | None, k: float):
-    """Refit-without-each-term implementation behind ``drop1(lm)``."""
-    if test is not None and test.upper() != "F":
-        raise ValueError(f"drop1(lm): test must be 'F' or None; got {test!r}")
-    use_F = test is not None
-
-    terms = m._expanded.terms
-    if not terms:
-        raise TypeError("drop1(): need at least one RHS term to drop")
-
-    lhs = m.formula.split("~", 1)[0].strip()
-    intercept_str = "1" if m._expanded.intercept else "0"
-    n = m.n
-    rss_full = m.rss
-    df_full = m.df_residuals
-    mse_full = rss_full / df_full
-
-    scope = _drop_scope(terms)
-    common_data = m._design_data
-    kw = _refit_kwargs(m, len(common_data))
-
-    df_col: list[int | None] = [None]
-    sos_col: list[float | None] = [None]
-    rss_col: list[float] = [round(rss_full, 4)]
-    aic_col: list[float] = [round(_extract_aic_lm(rss_full, df_full, n, k), 4)]
-    f_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-
-    for j in scope:
-        rest = [terms[i].label for i in range(len(terms)) if i != j]
-        sub_rhs = " + ".join(rest) if rest else ""
-        sub_formula = (
-            f"{lhs} ~ {intercept_str} + {sub_rhs}"
-            if sub_rhs
-            else f"{lhs} ~ {intercept_str}"
-        )
-        m_sub = lm(sub_formula, common_data, **kw)
-        d_df = m_sub.df_residuals - df_full
-        d_rss = m_sub.rss - rss_full
-
-        df_col.append(d_df)
-        sos_col.append(round(d_rss, 4))
-        rss_col.append(round(m_sub.rss, 4))
-        aic_col.append(round(_extract_aic_lm(m_sub.rss, m_sub.df_residuals, n, k), 4))
-        if use_F and d_df > 0:
-            fstat = (d_rss / d_df) / mse_full
-            p = float(_dist.pf(fstat, d_df, df_full, lower_tail=False))
-            f_col.append(round(fstat, 4))
-            p_col.append(float(f"{p:.4g}"))
-            sig_col.append(significance_code([p])[0])
-        else:
-            f_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-
-    cols: dict[str, list] = {
-        "": ["<none>"] + [terms[j].label for j in scope],
-        "Df": df_col,
-        "Sum of Sq": sos_col,
-        "RSS": rss_col,
-        "AIC": aic_col,
-    }
-    if use_F:
-        cols["F value"] = f_col
-        cols["Pr(>F)"] = p_col
-        cols[" "] = sig_col
-
-    print(f"Single term deletions\n\nModel:\n{m.formula}\n")
-    print(format_df(pl.DataFrame(cols)))
-    if use_F:
-        print("---")
-        print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-
-
-def _drop1_glm(m: glm, *, test: str | None, k: float):
-    """Refit-without-each-term implementation behind ``drop1(glm)``."""
-    fam = m.family
-    if test is None:
-        kind = None
-    else:
-        t_norm = test.upper()
-        if t_norm in ("CHISQ", "LRT"):
-            kind = "Chisq"
-        elif t_norm == "F":
-            kind = "F"
-        elif t_norm == "RAO":
-            raise NotImplementedError(
-                "drop1(glm, test='Rao'): score test not implemented yet"
-            )
-        else:
-            raise ValueError(
-                f"drop1(glm): test must be 'F', 'Chisq'/'LRT', 'Rao', or None; "
-                f"got {test!r}"
-            )
-
-    terms = m._expanded.terms
-    if not terms:
-        raise TypeError("drop1(): need at least one RHS term to drop")
-
-    lhs = m.formula.split("~", 1)[0].strip()
-    intercept_str = "1" if m._expanded.intercept else "0"
-    dev_full = m.deviance
-    df_full = m.df_residual
-    disp_full = float(m.dispersion)
-    n = m.n
-    edf_full = n - df_full
-    aic_full_table = m.AIC + (k - 2.0) * edf_full
-
-    scope = _drop_scope(terms)
-    common_data = m._design_data
-    kw = _refit_kwargs(m, len(common_data))
-
-    df_col: list[int | None] = [None]
-    dev_col: list[float] = [round(dev_full, 4)]
-    aic_col: list[float] = [round(aic_full_table, 4)]
-    stat_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-
-    def _delta_loglik(dev_drop: float) -> float:
-        """R's drop1.glm "loglik diff" between the dropped and full fit."""
-        if fam.name == "gaussian":
-            return n * float(np.log(dev_drop / dev_full))
-        return (dev_drop - dev_full) / disp_full
-
-    for j in scope:
-        rest = [terms[i].label for i in range(len(terms)) if i != j]
-        sub_rhs = " + ".join(rest) if rest else ""
-        sub_formula = (
-            f"{lhs} ~ {intercept_str} + {sub_rhs}"
-            if sub_rhs
-            else f"{lhs} ~ {intercept_str}"
-        )
-        m_sub = glm(sub_formula, common_data, **kw)
-        d_df = m_sub.df_residual - df_full
-        d_dev = m_sub.deviance - dev_full
-        d_loglik = _delta_loglik(m_sub.deviance) if d_df > 0 else 0.0
-
-        df_col.append(d_df)
-        dev_col.append(round(m_sub.deviance, 4))
-        aic_col.append(round(aic_full_table + d_loglik - k * d_df, 4))
-        if kind == "F" and d_df > 0:
-            rms_full = dev_full / df_full
-            fstat = (d_dev / d_df) / rms_full
-            p = float(_dist.pf(fstat, d_df, df_full, lower_tail=False))
-            stat_col.append(round(fstat, 4))
-            p_col.append(float(f"{p:.4g}"))
-            sig_col.append(significance_code([p])[0])
-        elif kind == "Chisq" and d_df > 0:
-            stat = d_loglik
-            p = float(_dist.pchisq(stat, d_df, lower_tail=False))
-            stat_col.append(round(stat, 4))
-            p_col.append(float(f"{p:.4g}"))
-            sig_col.append(significance_code([p])[0])
-        else:
-            stat_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-
-    cols: dict[str, list] = {
-        "": ["<none>"] + [terms[j].label for j in scope],
-        "Df": df_col,
-        "Deviance": dev_col,
-        "AIC": aic_col,
-    }
-    if kind == "F":
-        cols["F value"] = stat_col
-        cols["Pr(>F)"] = p_col
-        cols[" "] = sig_col
-    elif kind == "Chisq":
-        stat_lbl = "LRT" if fam.scale_known else "scaled dev."
-        cols[stat_lbl] = stat_col
-        cols["Pr(>Chi)"] = p_col
-        cols[" "] = sig_col
-
-    print(f"Single term deletions\n\nModel:\n{m.formula}\n")
-    print(format_df(pl.DataFrame(cols)))
-    if kind:
-        print("---")
-        print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
+    return _add.step(
+        model,
+        scope,
+        scale=scale,
+        direction=direction,
+        trace=trace,
+        keep=keep,
+        steps=steps,
+        k=k,
+    )
 
 
 def _drop1_gmm(model, *, test, k):
@@ -922,7 +285,8 @@ def _drop1_gmm(model, *, test, k):
     dev_full = _dev(m)
     npar_full = m.npar
     fam = m.family
-    scope = _drop_scope(terms)
+    droppable = _add._drop_scope(_add._model_factors(m))
+    scope = [i for i, t in enumerate(terms) if t.label in droppable]
 
     labels = ["<none>"]
     npar_col: list[int | None] = [None]
@@ -965,514 +329,714 @@ def _drop1_gmm(model, *, test, k):
         print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
 
 
-def _anova_lm(*models, labels: list[str]):
-    """F-test ANOVA table comparing nested ``lm`` fits."""
-    order = sorted(
-        range(len(models)), key=lambda i: models[i].df_residuals, reverse=True
-    )
+def _lm_formula(m: lm) -> Formula:
+    """``formula(x$terms)``: the model formula with ``.`` expanded over the
+    data's columns."""
+    f = parse(m.formula)
+    if _contains_dot(f.rhs):
+        f = Formula(
+            lhs=f.lhs,
+            rhs=_expand_dot(f.rhs, list(m.data.columns), _response_names(f.lhs)),
+        )
+    return f
 
-    dfs = [models[i].df_residuals for i in order]
-    rss = [models[i].rss for i in order]
-    mse_full = rss[-1] / dfs[-1]
 
-    df_col: list[int | None] = [None]
-    sos_col: list[float | None] = [None]
-    f_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-    for k in range(1, len(order)):
-        d_df = dfs[k - 1] - dfs[k]
-        d_rss = rss[k - 1] - rss[k]
-        if d_df <= 0:
-            df_col.append(d_df)
-            sos_col.append(round(d_rss, 3))
-            f_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-            continue
-        fstat = (d_rss / d_df) / mse_full
-        p = float(_dist.pf(fstat, d_df, dfs[-1], lower_tail=False))
-        df_col.append(d_df)
-        sos_col.append(round(d_rss, 3))
-        f_col.append(round(fstat, 3))
-        p_col.append(float(f"{p:.4g}"))
-        sig_col.append(significance_code([p])[0])
-
-    docstring = "Analysis of Variance Table\n\n"
-    for i, m in enumerate(models):
-        docstring += f"{labels[i]}: {m.formula}\n"
-
-    df_ = pl.DataFrame(
+def _anova_lm(m: lm) -> Anova:
+    """R's ``anova.lm`` for one fit: the sequential sums of squares of the
+    QR effects, split by ``assign[pivot]`` over the first ``rank``, then
+    the residual row; the intercept's row is dropped when the terms have
+    one."""
+    if getattr(m, "_is_mlm", False):
+        raise NotImplementedError("anova() of a multivariate lm is not ported")
+    w = m.weights
+    r = np.asarray(m._residuals_arr, dtype=float)
+    fv = np.asarray(m._fit["fitted"], dtype=float)
+    ssr = r_sum(r * r if w is None else w * (r * r))
+    mss = r_sum(fv * fv if w is None else w * (fv * fv))
+    if ssr < 1e-10 * mss:
+        warnings.warn(
+            "ANOVA F-tests on an essentially perfect fit are unreliable", stacklevel=3
+        )
+    dfr = int(m.df_residuals)
+    p = int(m.rank)
+    if p > 0:
+        comp = np.asarray(m.effects, dtype=float)[:p]
+        asgn = np.asarray(m.assign)[np.asarray(m._fit["pivot"]) - 1][:p]
+        nmeffects = ["(Intercept)", *m._expanded.term_labels]
+        uniq = list(dict.fromkeys(asgn.tolist()))
+        tlabels = [nmeffects[a] for a in uniq]
+        levels = sorted(set(asgn.tolist()))
+        sq = comp * comp
+        ss = [r_sum(sq[asgn == a]) for a in levels] + [ssr]
+        df = [int(np.count_nonzero(asgn == a)) for a in levels] + [dfr]
+    else:
+        ss = [ssr]
+        df = [dfr]
+        tlabels = []
+    ss_a = np.array(ss, dtype=float)
+    df_a = np.array(df, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ms = ss_a / df_a
+        f = ms / (ssr / np.float64(dfr))
+    P = np.asarray(_dist.pf(f, df_a, dfr, lower_tail=False), dtype=float)
+    f_col: list = f.tolist()
+    p_col: list = P.tolist()
+    f_col[-1] = None
+    p_col[-1] = None
+    table = pl.DataFrame(
         {
-            "": [labels[i] for i in order],
-            "Res.Df": dfs,
-            "RSS": [round(r, 3) for r in rss],
-            "Df": df_col,
-            "Sum of Sq": sos_col,
-            "F": f_col,
-            "Pr(>F)": p_col,
-            " ": sig_col,
+            "Df": pl.Series(df, dtype=pl.Int64),
+            "Sum Sq": pl.Series(ss_a.tolist(), dtype=pl.Float64, nan_to_null=False),
+            "Mean Sq": pl.Series(ms.tolist(), dtype=pl.Float64, nan_to_null=False),
+            "F value": pl.Series(f_col, dtype=pl.Float64, nan_to_null=False),
+            "Pr(>F)": pl.Series(p_col, dtype=pl.Float64, nan_to_null=False),
         }
     )
+    rows = [*tlabels, "Residuals"]
+    if m._expanded.intercept:
+        table = table.slice(1)
+        rows = rows[1:]
+    lhs = parse(m.formula).lhs
+    heading = [
+        "Analysis of Variance Table\n",
+        *(f"Response: {ln}" for ln in deparse_lines(lhs)),
+    ]
+    return Anova(table, rows, heading)
 
-    print(docstring)
-    print(format_df(df_))
-    print("---")
-    print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
+
+def _n_residuals(x) -> int:
+    """``length(x$residuals)``: a glm's are its working residuals, a gam's
+    mgcv's ``object$residuals``."""
+    fit = x._of if isinstance(x, _ListedFit) else x
+    if isinstance(fit, glm):
+        return len(fit._fit["residuals"])
+    if isinstance(fit, gam):
+        return len(fit.residuals)
+    return len(fit._residuals_arr)
 
 
-def _anova_lm_single(m: lm):
-    """Sequential (Type I) ANOVA — R's ``anova.lm(m)`` for a single fit."""
-    terms = m._expanded.terms
-    if not terms:
-        raise TypeError(
-            "anova(m): single-model form needs at least one RHS term "
-            "(got an intercept-only model)"
+def _anova_lmlist(*models, scale: float = 0.0, test=_MISSING) -> Anova:
+    """R's ``anova.lmlist``: the models in the order given (an lm first;
+    a glm among the rest counts by its own ``deviance``), each row its
+    residual df and deviance, each later row the change from the row
+    before; then ``stat.anova``'s test (``"F"`` by default, none for
+    ``test=None``) against the model with the fewest residual df, with
+    ``scale`` its deviance per residual df unless given."""
+    test = "F" if test is _MISSING else test
+    objects = list(models)
+    if any(isinstance(x, gmm) for x in objects):
+        # ``x$terms`` on lme4's S4 merMod
+        raise TypeError("$ operator not defined for this S4 class")
+    responses = [deparse(parse(x.formula).lhs) for x in objects]
+    same = [r == responses[0] for r in responses]
+    if not all(same):
+        dropped = [r for r, k in zip(responses, same) if not k]
+        objects = [x for x, k in zip(objects, same) if k]
+        warnings.warn(
+            f"models with response \u2018{_deparse_chr(dropped)}\u2019 removed "
+            "because response differs from model 1",
+            stacklevel=3,
         )
-
-    lhs = m.formula.split("~", 1)[0].strip()
-
-    e = np.asarray(m._residuals_arr, dtype=float)
-    w = (
-        np.asarray(m._w, dtype=float)
-        if getattr(m, "_w", None) is not None
-        else np.ones_like(e)
-    )
-    ssr = float(np.sum(w * e * e))
-    dfr = m.df_residuals
-    mse_full = ssr / dfr
-
-    comp = np.asarray(m.effects, dtype=float)[: m.rank]
-    asgn = np.array([m._col_assign[c] for c in m.column_names])
-
-    uniq = [a for a in sorted(set(asgn.tolist())) if a != 0]
-    labels: list[str] = []
-    df_col: list[int] = []
-    sos_col: list[float] = []
-    ms_col: list[float] = []
-    f_col: list[float | None] = []
-    p_col: list[float | None] = []
-    sig_col: list[str] = []
-    for a in uniq:
-        idx = np.where(asgn == a)[0]
-        d_df = int(idx.size)
-        d_rss = float(np.sum(comp[idx] ** 2))
-        ms = d_rss / d_df
-        fstat = ms / mse_full
-        p = float(_dist.pf(fstat, d_df, dfr, lower_tail=False))
-        labels.append(terms[a - 1].label)
-        df_col.append(d_df)
-        sos_col.append(round(d_rss, 4))
-        ms_col.append(round(ms, 4))
-        f_col.append(round(fstat, 4))
-        p_col.append(float(f"{p:.4g}"))
-        sig_col.append(significance_code([p])[0])
-    labels.append("Residuals")
-    df_col.append(dfr)
-    sos_col.append(round(ssr, 4))
-    ms_col.append(round(mse_full, 4))
-    f_col.append(None)
-    p_col.append(None)
-    sig_col.append("")
-
-    docstring = "Analysis of Variance Table\n\n"
-    docstring += f"Response: {lhs}\n"
-
-    df_ = pl.DataFrame(
+    ns = [_n_residuals(x) for x in objects]
+    if any(k != ns[0] for k in ns):
+        raise ValueError("models were not all fitted to the same size of dataset")
+    nmodels = len(objects)
+    if nmodels == 1:
+        return _anova_lm(models[0])
+    resdf = np.array([float(x.df_residuals) for x in objects])
+    resdev = np.array([deviance(x) for x in objects])
+    table = pl.DataFrame(
         {
-            "": labels,
-            "Df": df_col,
-            "Sum Sq": sos_col,
-            "Mean Sq": ms_col,
-            "F value": f_col,
-            "Pr(>F)": p_col,
-            " ": sig_col,
+            "Res.Df": resdf,
+            "RSS": resdev,
+            "Df": pl.Series([None, *(-np.diff(resdf)).tolist()], dtype=pl.Float64),
+            "Sum of Sq": pl.Series(
+                [None, *(-np.diff(resdev)).tolist()], dtype=pl.Float64
+            ),
         }
     )
-
-    print(docstring)
-    print(format_df(df_))
-    print("---")
-    print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-
-
-def _anova_gam_single(m: gam, freq: bool = False, dispersion: float | None = None):
-    """``anova.gam``-style single-model output: parametric Terms table
-    plus the smooth significance table. Mirrors mgcv's ``anova.gam`` for
-    a single fit (which omits the lm-coefficient details that
-    ``summary.gam`` prints).
-    (mgcv.r:4153).
-    """
-    digits = 4
-    est_disp = (not m.family.scale_known) and dispersion is None
-
-    out = []
-    out.append("")
-    out.append(f"Family: {m.family.name}")
-    out.append(f"Link function: {m.family.link.name}")
-    out.append("")
-    out.append(f"Formula: {m.formula}")
-    out.append("")
-
-    rows = m._pterms_rows(freq=freq, dispersion=dispersion)
-    if rows:
-        stat_col = "F" if est_disp else "Chi.sq"
-        sig = significance_code([r[3] for r in rows])
-        tbl = pl.DataFrame(
-            {
-                "": [r[0] for r in rows],
-                "df": [r[1] for r in rows],
-                stat_col: format_signif([r[2] for r in rows], digits=digits),
-                "p-value": format_pval([r[3] for r in rows], digits=_dig_tst(digits)),
-                " ": sig,
-            }
+    variables = ["\n".join(deparse_lines(_lm_formula(x))) for x in objects]
+    idx = r_format_num(np.arange(1, nmodels + 1, dtype=float))
+    topnote = "\n".join(f"Model {i}: {v}" for i, v in zip(idx, variables))
+    if test is not None:
+        bigmodel = int(np.argsort(resdf, kind="stable")[0])
+        scale = scale if scale > 0 else resdev[bigmodel] / resdf[bigmodel]
+        table = _stat_anova(
+            table,
+            test=test,
+            scale=scale,
+            df_scale=resdf[bigmodel],
+            n=ns[bigmodel],
         )
-        out.append("Parametric Terms:")
-        out.append(
-            format_df(
-                tbl,
-                align={c: "right" for c in ("df", stat_col, "p-value")},
-            )
-        )
-        out.append("---")
-        out.append("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-        out.append("")
-
-    if m._blocks:
-        sm_rows = m._smooth_significance_rows(dispersion=dispersion)
-        sig_smooth = significance_code([r[4] for r in sm_rows])
-        stat_col = "F" if est_disp else "Chi.sq"
-        sm_tbl = pl.DataFrame(
-            {
-                "": [r[0] for r in sm_rows],
-                "edf": format_signif([r[1] for r in sm_rows], digits=digits),
-                "Ref.df": format_signif([r[2] for r in sm_rows], digits=digits),
-                stat_col: format_signif([r[3] for r in sm_rows], digits=digits),
-                "p-value": format_pval(
-                    [r[4] for r in sm_rows], digits=_dig_tst(digits)
-                ),
-                " ": sig_smooth,
-            }
-        )
-        out.append("Approximate significance of smooth terms:")
-        out.append(
-            format_df(
-                sm_tbl,
-                align={c: "right" for c in ("edf", "Ref.df", stat_col, "p-value")},
-            )
-        )
-        out.append("---")
-        out.append("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-
-    print("\n".join(out))
+    rows = [str(i) for i in range(1, nmodels + 1)]
+    return Anova(table, rows, ["Analysis of Variance Table\n", topnote])
 
 
-def _anova_gam_rdf(g: gam) -> float:
-    """mgcv-style residual df for a ``gam`` in a multi-model anova table."""
-    n = g.n
-    edf1_sum = float(np.sum(g.edf1))
-    edf2 = getattr(g, "edf2", None)
-    if edf2 is not None and not np.allclose(edf2, g.edf1):
-        edf_sum = float(np.sum(g.edf))
-        edf2_sum = float(np.sum(edf2))
-        dfc = edf2_sum - edf_sum
+def _anova_gam_single(m: gam, freq: bool = False, dispersion=None) -> AnovaGam:
+    """mgcv's ``anova.gam`` of one fit: ``summary.gam(object, dispersion,
+    freq)`` reclassed, printed by ``print.anova.gam`` — the whole-term
+    tests of the parametric terms (Chi.sq, or F when the scale was
+    estimated and no ``dispersion`` is given) and of the smooths."""
+    est_disp = m.scale_estimated and dispersion is None
+    stat = "F" if est_disp else "Chi.sq"
+    p_rows = m._pterms_rows(freq=freq, dispersion=dispersion)
+    s_rows = m._smooth_significance_rows(dispersion=dispersion) if m._blocks else []
+    p_table = _r_frame(
+        {
+            "df": np.array([r[1] for r in p_rows], dtype=float),
+            stat: np.array([r[2] for r in p_rows], dtype=float),
+            "p-value": np.array([r[3] for r in p_rows], dtype=float),
+        }
+    )
+    s_table = _r_frame(
+        {
+            "edf": np.array([r[1] for r in s_rows], dtype=float),
+            "Ref.df": np.array([r[2] for r in s_rows], dtype=float),
+            stat: np.array([r[3] for r in s_rows], dtype=float),
+            "p-value": np.array([r[4] for r in s_rows], dtype=float),
+        }
+    )
+    if getattr(m.family, "is_general", False):
+        link = " ".join(lk.name for lk in m.family.links)
     else:
-        dfc = 0.0
-    return n - edf1_sum - dfc
+        link = m.family.link.name
+    forms = m.formula if isinstance(m.formula, (list, tuple)) else [m.formula]
+    return AnovaGam(
+        m._family_display_name(),
+        link,
+        [ln for f in forms for ln in deparse_lines(parse(f))],
+        p_table,
+        [r[0] for r in p_rows],
+        s_table,
+        [r[0] for r in s_rows],
+        len(m._blocks),
+    )
 
 
-def _anova_gam(*models: gam, labels: list[str], test: str | None = None):
-    """Approximate F / Chisq deviance table for nested ``gam`` fits."""
-    df_, docstring = _anova_gam_table(*models, labels=labels, test=test)
-    print(docstring)
-    print(format_df(df_))
-    print("---")
-    print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
+def _is_extended(fit) -> bool:
+    """``inherits(family, "extended.family")``: mgcv's extended families,
+    and its general families, which inherit the class."""
+    return bool(
+        getattr(fit, "_family_mgcv_extended", False)
+        or getattr(fit.family, "is_general", False)
+    )
 
 
-def _anova_gam_table(*models: gam, labels: list[str], test: str | None = None):
-    """Pure builder for the multi-model ``anova(gam, ...)`` table."""
-    fam0 = models[0].family
-    if not all(
-        type(m.family) is type(fam0) and m.family.link.name == fam0.link.name
-        for m in models
-    ):
-        raise ValueError("anova(): all gam fits must share family and link")
+def _anova_gamlist(objects: list, *, dispersion=None, test=None) -> Anova:
+    """mgcv's ``anova.gam`` of several fits: ``anova.glmlist`` on copies of
+    them whose ``df.residual`` is ``n - sum(edf1) - (sum(edf2) -
+    sum(edf))`` (``n`` the first fit's number of responses; a glm has no
+    ``edf1``), and, when the first fit's family is extended, whose
+    ``deviance`` is ``-2 logLik`` (for each extended one) times the
+    dispersion, the test then Chisq. Only Chisq, LRT and F are tests
+    here."""
+    if test is not None and test not in ("Chisq", "LRT", "F"):
+        raise ValueError("un-supported test")
+    obj = objects[0]
+    n = np.shape(obj._y_arr)[0]
 
-    if test is None:
-        test = "Chisq" if fam0.scale_known else "F"
+    def resid_df(m) -> float:
+        edf2 = getattr(m, "edf2", None)
+        dfc = 0.0 if edf2 is None else r_sum(edf2) - r_sum(m.edf)
+        edf1 = getattr(m, "edf1", None)
+        return n - (0.0 if edf1 is None else r_sum(edf1)) - dfc
+
+    df0 = resid_df(obj)
+    dev0 = float(obj.deviance)
+    ext0 = _is_extended(obj)
+    if ext0:
+        min_df = df0
+        disp = obj.sigma_squared if dispersion is None else dispersion
+        dev0 = -2.0 * float(logLik(obj))
+        if test is not None:
+            test = "Chisq"
+    rest = []
+    for m in objects[1:]:
+        dfi = resid_df(m)
+        devi = float(m.deviance)
+        if _is_extended(m):
+            if not ext0:
+                raise ValueError("object 'min.df' not found")
+            if df0 < min_df:
+                min_df = df0
+                disp = m.sigma_squared if dispersion is None else dispersion
+            devi = -2.0 * float(logLik(m))
+        rest.append([m, dfi, devi])
+    if ext0:
+        dev0 = dev0 * disp
+        for r in rest:
+            r[2] = r[2] * disp
+    listed = [_ListedFit(obj, df0, dev0)] + [_ListedFit(*r) for r in rest]
+    return _anova_glmlist(listed, dispersion=dispersion, test=test)
+
+
+class _ListedFit:
+    """A fit as ``anova.glmlist`` reads it, with the ``df.residual`` and
+    ``deviance`` given (mgcv's ``anova.gam`` resets them on its copies);
+    every other field is the fit's."""
+
+    def __init__(self, fit, df_residual: float, deviance: float):
+        self._of = fit
+        self.df_residual = df_residual
+        self.deviance = deviance
+
+    def __getattr__(self, name):
+        return getattr(self._of, name)
+
+    def _summary_dispersion(self) -> float:
+        """``summary(x)$dispersion``: ``summary.glm``'s for a glm,
+        ``summary.gam``'s (``sig2``) for a gam."""
+        if isinstance(self._of, glm):
+            return self._of._summary_dispersion()
+        return float(self._of.sigma_squared)
+
+
+def _as_listed(m):
+    """A gam in ``anova.glmlist``'s list keeps its own ``df.residual`` and
+    ``deviance``."""
+    if isinstance(m, gam):
+        return _ListedFit(m, float(m.df_residuals), float(m.deviance))
+    return m
+
+
+def _fake_term_labels(fit) -> list[str]:
+    """``attr(object$terms, "term.labels")`` of a gam: the labels of
+    mgcv's fake formula (``interpret.gam``), the parametric terms followed
+    by every smooth's variables and its ``by`` variable, over all of a
+    list formula's formulae (the responses after the first included)."""
+    forms = fit.formula if isinstance(fit.formula, (list, tuple)) else [fit.formula]
+    cols = list(fit.data.columns)
+    av: list[str] = []
+    for i, f in enumerate(forms):
+        pf = parse(f)
+        e = expand(pf, cols)
+        av += list(e.term_labels)
+        for c in e.smooths:
+            av += [deparse(a) for a in c.args]
+            by = c.kwargs.get("by")
+            if by is not None and deparse(by) != "NA":
+                av.append(deparse(by))
+        if i > 0 and pf.lhs is not None:
+            av.append(deparse(pf.lhs))
+    av = list(dict.fromkeys(av))
+    if not av:
+        return []
+    return list(expand(parse("y ~ " + " + ".join(av)), cols).term_labels)
+
+
+def _rao_inputs(m1):
+    """``m1$residuals``, ``m1$weights`` and ``attr(m1$terms,
+    "intercept")`` for ``anova.glmlist``'s score test. A gam's are mgcv's
+    working residuals, its Fisher weights (zero where the fit dropped the
+    row), and its fake formula's intercept, which a list formula always
+    has."""
+    g = getattr(m1, "_of", None)
+    if isinstance(g, gam):
+        n = np.shape(g._y_arr)[0]
+        fw = g._fisher_w
+        w = np.ones(n) if fw is None else np.asarray(fw, dtype=float)
+        icpt = isinstance(g.formula, (list, tuple)) or g._expanded.intercept
+        return g._working_resid, w, icpt
+    fit = m1 if g is None else g
+    return fit._fit["residuals"], fit._fit["weights"], fit._expanded.intercept
+
+
+def _formula_of(x) -> Formula:
+    """``formula(x)``: mgcv's ``formula.gam`` is the formula as given (the
+    first of a list); a glm's has its ``.`` expanded."""
+    fit = x._of if isinstance(x, _ListedFit) else x
+    if isinstance(fit, gam):
+        f = fit.formula
+        return parse(f[0] if isinstance(f, (list, tuple)) else f)
+    return _add._model_formula(fit)
+
+
+def _anova_glm(object: glm, *, dispersion=None, test=None) -> Anova:
+    """R's ``anova.glm`` of one fit: the deviance after each term in turn,
+    from ``glm.fit`` on the model matrix's columns of the terms so far,
+    with ``Rao`` the score statistics when ``test="Rao"``. The test is
+    ``stat.anova``'s against ``summary.glm``'s dispersion (or
+    ``dispersion``); by default Chisq when the family fixes its
+    dispersion, F when it is NA, none when the family has none
+    (``test=False`` for none)."""
+    doscore = test == "Rao"
+    is_gam = isinstance(object, _ListedFit) and isinstance(object._of, gam)
+    fam = object.family
+    if is_gam:
+        # model.matrix.gam is the lpmatrix, which has no "assign": no
+        # sequential fits, the table the null and the fitted rows.
+        n_x = np.shape(object._y_arr)[0]
+        varseq = np.zeros(0, dtype=int)
+        nvars = 0
     else:
-        t_norm = test.upper()
-        if t_norm == "LRT":
-            test = "Chisq"
-        elif t_norm == "RAO":
-            raise NotImplementedError(
-                "anova(gam, test='Rao'): score test not implemented yet"
-            )
-        elif t_norm == "CHISQ":
-            test = "Chisq"
-        elif t_norm == "F":
-            test = "F"
-        else:
-            raise ValueError(
-                f"anova(gam): test must be 'Chisq', 'LRT', 'F', 'Rao', or None; "
-                f"got {test!r}"
-            )
+        x = np.asarray(object._X, dtype=float)
+        n_x = x.shape[0]
+        varseq = np.asarray(object.assign, dtype=int)
+        nvars = max(0, int(varseq.max())) if varseq.size else 0
+        ctl = object._control
+        y = object._y_numeric
 
-    rdfs = [_anova_gam_rdf(m) for m in models]
-    devs = [float(m.deviance) for m in models]
+    def fit(cols):
+        return glm_fit(
+            x[:, cols],
+            y,
+            family=fam,
+            weights=object._prior_w,
+            offset=object._offset,
+            epsilon=ctl["epsilon"],
+            maxit=ctl["maxit"],
+        )
 
-    order = sorted(range(len(models)), key=lambda i: rdfs[i], reverse=True)
-    rdfs_sorted = [rdfs[i] for i in order]
-    devs_sorted = [devs[i] for i in order]
-    full = models[order[-1]]
-    disp_full = float(full.scale) if not fam0.scale_known else 1.0
-    rdf_full = rdfs_sorted[-1]
-
-    df_col: list[float | None] = [None]
-    dev_col: list[float | None] = [None]
-    stat_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-    for k in range(1, len(order)):
-        d_df = rdfs_sorted[k - 1] - rdfs_sorted[k]
-        d_dev = devs_sorted[k - 1] - devs_sorted[k]
-        if d_df <= 0:
-            df_col.append(round(d_df, 4))
-            dev_col.append(round(d_dev, 4))
-            stat_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-            continue
-        if test == "Chisq":
-            stat = d_dev / disp_full
-            p = float(_dist.pchisq(stat, d_df, lower_tail=False))
-        else:  # "F"
-            stat = (d_dev / d_df) / disp_full
-            p = float(_dist.pf(stat, d_df, rdf_full, lower_tail=False))
-        df_col.append(round(d_df, 4))
-        dev_col.append(round(d_dev, 4))
-        stat_col.append(round(stat, 4))
-        p_col.append(float(f"{p:.4g}"))
-        sig_col.append(significance_code([p])[0])
-
-    docstring = "Analysis of Deviance Table\n\n"
-    for i, m in enumerate(models):
-        docstring += f"{labels[i]}: {m.formula}\n"
-
-    cols: dict[str, list] = {
-        "": [labels[i] for i in order],
-        "Resid. Df": [round(r, 4) for r in rdfs_sorted],
-        "Resid. Dev": [round(d, 4) for d in devs_sorted],
-        "Df": df_col,
-        "Deviance": dev_col,
+    resdev: list[float] = []
+    resdf: list[float] = []
+    if doscore:
+        score = np.zeros(nvars)
+        f0 = fit(varseq == 0)
+        r, w = f0["residuals"], f0["weights"]
+        icpt = object._expanded.intercept
+    if nvars > 1 or doscore:
+        for i in range(1, max(nvars - 1, 0) + 1):
+            f = fit(varseq <= i)
+            if doscore:
+                zz = glm_fit(
+                    x[:, varseq <= i], r, family=Gaussian(), weights=w, intercept=icpt
+                )
+                score[i - 1] = zz["null_deviance"] - zz["deviance"]
+                r, w = f["residuals"], f["weights"]
+            resdev.append(f["deviance"])
+            resdf.append(f["df_residual"])
+        if doscore and nvars > 0:
+            zz = glm_fit(x, r, family=Gaussian(), weights=w, intercept=icpt)
+            score[nvars - 1] = zz["null_deviance"] - zz["deviance"]
+    rdf = np.array(
+        [object.df_null, *resdf, object.df_residual],
+        dtype=float if is_gam else np.int64,
+    )
+    rdev = np.array([object.null_deviance, *resdev, object.deviance], dtype=float)
+    cols = {
+        "Df": np.r_[NA_REAL, (-np.diff(rdf)).astype(float)],
+        "Deviance": np.r_[NA_REAL, r_pmax(0.0, -np.diff(rdev))],
+        "Resid. Df": rdf.astype(float),
+        "Resid. Dev": rdev,
     }
-    if test == "F":
-        cols["F"] = stat_col
-        cols["Pr(>F)"] = p_col
+    tl = _fake_term_labels(object._of) if is_gam else object._expanded.term_labels
+    if not tl:
+        cols = {k: v[:1] for k, v in cols.items()}
+    rows = ["NULL", *tl]
+    if len(rows) != len(cols["Df"]):
+        raise ValueError("invalid 'dimnames' given for data frame")
+    if doscore:
+        cols["Rao"] = np.r_[NA_REAL, score][: len(rows)]
+    table = _r_frame(cols)
+    if is_gam:
+        fname = object._of._family_display_name()
+        links = (
+            [lk.name for lk in fam.links]
+            if getattr(fam, "is_general", False)
+            else [fam.link.name]
+        )
     else:
-        cols["Pr(>Chi)"] = p_col
-    cols[" "] = sig_col
-
-    return pl.DataFrame(cols), docstring
-
-
-def _anova_glm(*models, labels: list[str], test: str | None = None):
-    """``anova.glm``-style deviance table for nested ``glm`` fits."""
-    df_, docstring = _anova_glm_table(*models, labels=labels, test=test)
-    print(docstring)
-    print(format_df(df_))
-    print("---")
-    print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-
-
-def _anova_glm_table(*models, labels: list[str], test: str | None = None):
-    """Pure builder for the ``anova(glm,...)`` table."""
-    fam0 = models[0].family
-    if not all(
-        type(m.family) is type(fam0) and m.family.link.name == fam0.link.name
-        for m in models
-    ):
-        raise ValueError("anova(): all glm fits must share family and link")
-
+        fname, links = fam.name, [fam.link.name]
+    response = deparse(_formula_of(object).lhs)
+    title = [
+        f"Analysis of Deviance Table\n\nModel: {fname}, link: {lk}\n\nResponse: "
+        f"{response}\n\nTerms added sequentially (first to last)\n\n"
+        for lk in links
+    ]
     if test is None:
-        test = "Chisq" if fam0.scale_known else "F"
-    else:
-        t_norm = test.upper()
-        if t_norm == "LRT":
+        if dispersion is not None:
             test = "Chisq"
-        elif t_norm == "RAO":
-            raise NotImplementedError(
-                "anova(glm, test='Rao'): score test not implemented yet"
+        elif fam.dispersion is not None:
+            test = "F" if math.isnan(fam.dispersion) else "Chisq"
+        else:
+            test = False
+    if test is not False:
+        if dispersion is None:
+            dispersion = object._summary_dispersion()
+        if fam.dispersion is None:
+            df_disp = math.inf if dispersion == 1 else float(object.df_residual)
+        elif math.isnan(fam.dispersion):
+            df_disp = float(object.df_residual)
+        else:
+            df_disp = math.inf
+        if test == "F" and df_disp == 0:
+            test = False
+    if test is not False:
+        _warn_f_fixed(test, df_disp, fam.name)
+        table = _stat_anova(table, test=test, scale=dispersion, df_scale=df_disp, n=n_x)
+    return Anova(table, rows, title)
+
+
+def _warn_f_fixed(test, df_disp: float, fname: str) -> None:
+    """``anova.glm``'s warning for an F test where the dispersion is fixed."""
+    if test == "F" and df_disp == math.inf:
+        if fname in ("binomial", "poisson"):
+            msg = f"using F test with a '{fname}' family is inappropriate"
+        else:
+            msg = "using F test with a fixed dispersion is inappropriate"
+        warnings.warn(msg, stacklevel=4)
+
+
+def _anova_glmlist(objects: list, *, dispersion=None, test=None) -> Anova:
+    """R's ``anova.glmlist``: the fits in the order given (those whose
+    response differs from the first's dropped, with a warning), each row
+    its residual df and deviance and the change from the row before, with
+    ``Rao`` the score statistics when ``test="Rao"``; the test as
+    :func:`_anova_glm`'s, against the fit with the fewest residual df."""
+    doscore = test == "Rao"
+    responses = [deparse(_formula_of(x).lhs) for x in objects]
+    same = [r == responses[0] for r in responses]
+    if not all(same):
+        dropped = [r for r, k in zip(responses, same) if not k]
+        objects = [x for x, k in zip(objects, same) if k]
+        warnings.warn(
+            f"models with response \u2018{_deparse_chr(dropped)}\u2019 removed "
+            "because response differs from model 1",
+            stacklevel=3,
+        )
+    ns = [_n_residuals(x) for x in objects]
+    if any(k != ns[0] for k in ns):
+        raise ValueError("models were not all fitted to the same size of dataset")
+    nmodels = len(objects)
+    if nmodels == 1:
+        return _anova_glm(objects[0], dispersion=dispersion, test=test)
+    resdf = np.array([float(x.df_residual) for x in objects])
+    resdev = np.array([float(x.deviance) for x in objects])
+    cols = {
+        "Resid. Df": resdf,
+        "Resid. Dev": resdev,
+        "Df": np.r_[NA_REAL, -np.diff(resdf)],
+        "Deviance": np.r_[NA_REAL, -np.diff(resdev)],
+    }
+    if doscore:
+        score = np.zeros(nmodels)
+        score[0] = NA_REAL
+        df = -np.diff(resdf)
+        for i in range(nmodels - 1):
+            m1, m2 = (
+                (objects[i], objects[i + 1])
+                if df[i] > 0
+                else (objects[i + 1], objects[i])
             )
-        elif t_norm == "CHISQ":
+            if isinstance(getattr(m2, "_of", None), gam):
+                # m2$method names gam's smoothness selection criterion,
+                # which eval(call(method, ...)) cannot call.
+                method = m2._of._print_score()[0]
+                raise TypeError(f'could not find function "{method}"')
+            r, w, icpt = _rao_inputs(m1)
+            zz = glm_fit(
+                np.asarray(m2._X, dtype=float),
+                r,
+                family=Gaussian(),
+                weights=w,
+                intercept=icpt,
+            )
+            score[i + 1] = zz["null_deviance"] - zz["deviance"]
+            if df[i] < 0:
+                score[i + 1] = -score[i + 1]
+        cols["Rao"] = score
+    table = _r_frame(cols)
+    variables = ["\n".join(deparse_lines(_formula_of(x))) for x in objects]
+    idx = r_format_num(np.arange(1, nmodels + 1, dtype=float))
+    topnote = "\n".join(f"Model {i}: {v}" for i, v in zip(idx, variables))
+    big = objects[int(np.argsort(resdf, kind="stable")[0])]
+    bigdisp = big.family.dispersion
+    if test is None:
+        if dispersion is not None:
             test = "Chisq"
-        elif t_norm == "F":
-            test = "F"
+        elif bigdisp is not None:
+            test = "F" if math.isnan(bigdisp) else "Chisq"
         else:
-            raise ValueError(
-                f"anova(glm): test must be 'Chisq', 'LRT', 'F', 'Rao', or None; "
-                f"got {test!r}"
-            )
-
-    order = sorted(
-        range(len(models)), key=lambda i: models[i].df_residuals, reverse=True
-    )
-    dfs = [models[i].df_residual for i in order]
-    devs = [models[i].deviance for i in order]
-    full = models[order[-1]]
-    disp_full = float(full.dispersion)
-    df_full = int(full.df_residual)
-
-    df_col: list[int | None] = [None]
-    dev_col: list[float | None] = [None]
-    stat_col: list[float | None] = [None]
-    p_col: list[float | None] = [None]
-    sig_col: list[str] = [""]
-    for k in range(1, len(order)):
-        d_df = dfs[k - 1] - dfs[k]
-        d_dev = devs[k - 1] - devs[k]
-        if d_df <= 0:
-            df_col.append(d_df)
-            dev_col.append(round(d_dev, 4))
-            stat_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-            continue
-        if test == "Chisq":
-            stat = d_dev / disp_full
-            p = float(_dist.pchisq(stat, d_df, lower_tail=False))
+            test = False
+    if test is not False:
+        if dispersion is None:
+            dispersion = big._summary_dispersion()
+        if bigdisp is not None:
+            df_disp = float(big.df_residual) if math.isnan(bigdisp) else math.inf
         else:
-            stat = (d_dev / d_df) / disp_full
-            p = float(_dist.pf(stat, d_df, df_full, lower_tail=False))
-        df_col.append(d_df)
-        dev_col.append(round(d_dev, 4))
-        stat_col.append(round(stat, 4))
-        p_col.append(float(f"{p:.4g}"))
-        sig_col.append(significance_code([p])[0])
+            df_disp = math.inf if dispersion == 1 else float(resdf.min())
+        if test == "F" and df_disp == 0:
+            test = False
+    if test is not False:
+        _warn_f_fixed(test, df_disp, big.family.name)
+        table = _stat_anova(
+            table,
+            test=test,
+            scale=dispersion,
+            df_scale=df_disp,
+            n=_n_residuals(big),
+        )
+    rows = [str(i) for i in range(1, nmodels + 1)]
+    return Anova(table, rows, ["Analysis of Deviance Table\n", topnote])
 
-    docstring = "Analysis of Deviance Table\n\n"
-    for i, m in enumerate(models):
-        docstring += f"{labels[i]}: {m.formula}\n"
 
-    stat_lbl = "F" if test == "F" else "Deviance"
-    p_lbl = "Pr(>F)" if test == "F" else "Pr(>Chi)"
-
-    df_ = pl.DataFrame(
+def _anova_merMod(object, *dots, refit=True, model_names=None, labels, ignored=()):
+    """lme4's ``anova.merMod`` (``anovaLmer``). With other fits (mixed
+    models, or lm/glm/gam fits, which are ``lm`` by class): the fits
+    ordered by their number of parameters, each one's AIC, BIC, logLik
+    and ``-2*log(L)``, and the likelihood-ratio test against the row
+    before; REML fits refitted by ML unless ``refit=False``. Alone: the
+    sequential sums of squares of the fixed effects, ``(RX beta)^2``
+    summed by term, and the F values against ``sigma^2``. ``labels`` are
+    the fits' names as the caller bound them, ``ignored`` the names of
+    arguments lme4 receives in ``...`` and does not use."""
+    mods = [object, *[d for d in dots if isinstance(d, (gmm, lm, glm, gam))]]
+    if len(mods) == 1:
+        if ignored:
+            names = ", ".join(f"\u2018{n}\u2019" for n in ignored)
+            warnings.warn(f"additional arguments ignored: {names}", stacklevel=3)
+        return _anova_merMod_single(object)
+    nobs_vec = [nobs(m) for m in mods]
+    if any(k != nobs_vec[0] for k in nobs_vec):
+        raise ValueError("models were not all fitted to the same size of dataset")
+    mnms = list(labels) if model_names is None else list(model_names)
+    if (
+        any(n[:4] == "new(" for n in mnms)
+        or len(set(mnms)) < len(mnms)
+        or max(len(n) for n in mnms) > 200
+    ):
+        warnings.warn(
+            "failed to find model names, assigning generic names", stacklevel=3
+        )
+        mnms = [f"MODEL{i}" for i in range(1, len(mnms) + 1)]
+    if len(mnms) != len(mods):
+        raise ValueError("model names vector and model list have different lengths")
+    mnms = [re.sub(r"@env$", "", n) for n in mnms]
+    reml = [isinstance(m, gmm) and m.isREML() for m in mods]
+    ghq = [isinstance(m, gmm) and m._is_glmm() and m._nAGQ > 1 for m in mods]
+    if any(ghq) and any(isinstance(m, (glm, gam)) for m in mods):
+        raise ValueError(
+            "GLMMs with nAGQ>1 have log-likelihoods incommensurate with glm() objects"
+        )
+    calls = [_call_of(m) for m in mods]
+    if refit:
+        if any(reml):
+            _message("refitting model(s) with ML (instead of REML)")
+        mods = [refitML(m) if r else m for m, r in zip(mods, reml)]
+    elif any(reml) and not all(reml):
+        warnings.warn("some models fit with REML = TRUE, some not", stacklevel=3)
+    llks = [_loglik_attrs(m) for m in mods]
+    npar = np.array([df for _, df, _ in llks], dtype=float)
+    ii = np.argsort(npar, kind="stable")
+    mods = [mods[i] for i in ii]
+    llks = [llks[i] for i in ii]
+    npar = npar[ii]
+    mnms = [mnms[i] for i in ii]
+    calls = [calls[i] for i in ii]
+    data = [c[1] for c in calls]
+    if any(d != data[0] for d in data):
+        raise ValueError("all models must be fit to the same data object")
+    header = [] if data[0] is None else [f"Data: {data[0]}"]
+    subset = [c[2] for c in calls]
+    if any(x != subset[0] for x in subset):
+        raise ValueError("all models must use the same subset")
+    if subset[0] is not None:
+        header.append(f"Subset: {subset[0]}")
+    llk = np.array([v for v, _, _ in llks], dtype=float)
+    chisq = 2.0 * r_pmax(0.0, np.r_[NA_REAL, np.diff(llk)])
+    df_chisq = np.r_[NA_REAL, np.diff(npar)]
+    with np.errstate(invalid="ignore"):
+        pv = np.asarray(_dist.pchisq(chisq, df_chisq, lower_tail=False), dtype=float)
+    pv = np.where(df_chisq == 0, NA_REAL, pv)
+    pv[0] = NA_REAL
+    table = _r_frame(
         {
-            "": [labels[i] for i in order],
-            "Resid. Df": dfs,
-            "Resid. Dev": [round(d, 4) for d in devs],
-            "Df": df_col,
-            "Deviance": dev_col,
-            stat_lbl: stat_col,
-            p_lbl: p_col,
-            " ": sig_col,
+            "npar": npar,
+            "AIC": [_aic_loglik(v, df) for v, df, _ in llks],
+            "BIC": [_bic_loglik(v, df, n) for v, df, n in llks],
+            "logLik": llk,
+            "-2*log(L)": -2.0 * llk,
+            "Chisq": chisq,
+            "Df": df_chisq,
+            "Pr(>Chisq)": pv,
         }
     )
-    return df_, docstring
+    heading = [*header, "Models:", *[f"{n}: {c[0]}" for n, c in zip(mnms, calls)]]
+    return Anova(table, mnms, heading)
 
 
-def _anova_gmm_single(model):
-    """Single-model Type-I (sequential) fixed-effect F-table — lme4's
-    ``anova.merMod``.
-    """
+def _anova_merMod_single(object) -> Anova:
+    """``anovaLmer`` of one fit: the squares of ``RX %*% beta`` summed by
+    the fixed-effect term each column belongs to, the term's number of
+    columns, mean squares, and F values ``ms / sigma^2``; no intercept
+    row."""
     from ..formula import materialize
 
-    _, assign = materialize(model._expanded, model.data, return_assign=True)
-    RX, _ = model._getme_rx_rzx()
-    effects = RX @ np.asarray(model._beta, dtype=float).ravel()
-    sigma2 = float(model.sigma_squared)
-    rows, npar, ss_col, ms_col, f_col = [], [], [], [], []
-    for i, lbl in enumerate(model._expanded.term_labels, start=1):
-        cols = [j for j, a in enumerate(assign) if a == i]
-        if not cols:
-            continue
-        ss = float(np.sum(effects[cols] ** 2))
-        df = len(cols)
-        rows.append(lbl)
-        npar.append(df)
-        ss_col.append(ss)
-        ms_col.append(ss / df)
-        f_col.append((ss / df) / sigma2)
-    return pl.DataFrame(
+    _, asgn = materialize(object._expanded, object.data, return_assign=True)
+    asgn = np.asarray(asgn, dtype=int)
+    RX, _ = object._getme_rx_rzx()
+    beta = np.asarray(object._beta, dtype=float).reshape(-1, 1)
+    ss = r_matprod(np.asarray(RX, dtype=float), beta)[:, 0] ** 2
+    tl = object._expanded.term_labels
+    nmeffects = [tl[a - 1] for a in dict.fromkeys(asgn.tolist()) if a > 0]
+    if object._expanded.intercept:
+        nmeffects = ["(Intercept)", *nmeffects]
+    levels = sorted(set(asgn.tolist()))
+    ss_t = np.array([r_sum(ss[asgn == a]) for a in levels])
+    df = np.array([np.count_nonzero(asgn == a) for a in levels], dtype=float)
+    ms = ss_t / df
+    f = ms / (float(object.sigma) * float(object.sigma))
+    if len(ss_t) != len(nmeffects):
+        raise ValueError("length(ss) == length(nmeffects) is not TRUE")
+    keep = list(range(len(nmeffects)))
+    if "(Intercept)" in nmeffects:
+        keep.remove(nmeffects.index("(Intercept)"))
+    table = _r_frame(
         {
-            "": rows,
-            "npar": npar,
-            "Sum Sq": ss_col,
-            "Mean Sq": ms_col,
-            "F value": f_col,
+            "npar": df[keep],
+            "Sum Sq": ss_t[keep],
+            "Mean Sq": ms[keep],
+            "F value": f[keep],
         }
     )
+    return Anova(table, [nmeffects[i] for i in keep], ["Analysis of Variance Table"])
 
 
-def _anova_gmm(*models, labels: list[str]):
-    """Likelihood-ratio test for nested ``gmm`` fits (lme4-style)."""
-    refit = any(m.REML for m in models)
-    models = tuple(
-        (gmm(m.formula, m.data, REML=False) if m.REML else m) for m in models
-    )
-    if refit:
-        print("refitting model(s) with ML (instead of REML)")
-    order = sorted(range(len(models)), key=lambda i: models[i].npar)
-
-    npar_col: list[int] = []
-    aic_col: list[float] = []
-    bic_col: list[float] = []
-    ll_col: list[float] = []
-    dev_col: list[float] = []
-    chi_col: list[float | None] = []
-    dfc_col: list[int | None] = []
-    p_col: list[float | None] = []
-    sig_col: list[str] = []
-    for k, idx in enumerate(order):
-        m = models[idx]
-        npar_col.append(m.npar)
-        aic_col.append(round(m.AIC, 1))
-        bic_col.append(round(m.BIC, 1))
-        ll_col.append(round(m.loglike, 1))
-        dev_val = float(getattr(m, "deviance_laplace", m.deviance))
-        dev_col.append(round(dev_val, 1))
-        if k == 0:
-            chi_col.append(None)
-            dfc_col.append(None)
-            p_col.append(None)
-            sig_col.append("")
-            continue
-        prev = models[order[k - 1]]
-        prev_dev = float(getattr(prev, "deviance_laplace", prev.deviance))
-        chisq = max(0.0, prev_dev - dev_val)
-        d_df = m.npar - prev.npar
-        p = (
-            float(_dist.pchisq(chisq, d_df, lower_tail=False))
-            if d_df > 0
-            else float("nan")
-        )
-        chi_col.append(round(chisq, 4))
-        dfc_col.append(d_df)
-        p_col.append(float(f"{p:.4g}"))
-        sig_col.append(significance_code([p])[0])
-
-    docstring = "Analysis of Variance Table (likelihood ratio test)\n\n"
-    for i, m in enumerate(models):
-        docstring += f"{labels[i]}: {m.formula}\n"
-
-    df_ = pl.DataFrame(
-        {
-            "": [labels[i] for i in order],
-            "npar": npar_col,
-            "AIC": aic_col,
-            "BIC": bic_col,
-            "logLik": ll_col,
-            "-2*log(L)": dev_col,
-            "Chisq": chi_col,
-            "Df": dfc_col,
-            "Pr(>Chisq)": p_col,
-            " ": sig_col,
-        }
+def _call_of(m) -> tuple[str, str | None, str | None]:
+    """What ``anovaLmer`` reads of ``getCall(m)``: the formula deparsed as
+    ``deparse1`` writes it, and the ``data`` and ``subset`` arguments as
+    the caller named them (``None`` when not named)."""
+    ca = getattr(m, "_call_args", {})
+    data = ca.get("data")
+    subset = ca.get("subset")
+    if isinstance(m, gmm):
+        form = " ".join(m._formula_lines(500))
+    else:
+        f = m.formula
+        if isinstance(f, (list, tuple)):
+            form = "list(" + ", ".join(deparse(parse(x)) for x in f) + ")"
+        else:
+            form = " ".join(deparse_lines(parse(f), 500))
+    return (
+        form,
+        None if data is None else data[0],
+        None if subset is None else subset[0],
     )
 
-    print(docstring)
-    print(format_df(df_))
-    print("---")
-    print("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
+
+def _loglik_attrs(m) -> tuple[float, float, float | None]:
+    """``logLik(m)`` with its ``df`` and ``nobs`` attributes: lme4's
+    ``nobs.merMod``, ``logLik.lm``'s rows of nonzero weight,
+    ``logLik.glm``'s non-NA working residuals, and none for mgcv's
+    ``logLik.gam``."""
+    if isinstance(m, gmm):
+        return float(m.logLik()), float(m.npar), float(nobs(m))
+    if isinstance(m, gam):
+        return float(m.loglike), float(m.npar), None
+    if isinstance(m, glm):
+        r = np.asarray(m._fit["residuals"], dtype=float)
+        return float(m.loglike), float(m.npar), float(np.count_nonzero(~np.isnan(r)))
+    return float(m.loglike), float(m.npar), float(nobs(m))
+
+
+def _aic_loglik(val: float, df: float) -> float:
+    """``AIC.logLik``: ``-2 * logLik + 2 * df``."""
+    return -2.0 * val + 2.0 * df
+
+
+def _bic_loglik(val: float, df: float, n: float | None) -> float:
+    """``BIC.logLik``: ``-2 * logLik + df * log(nobs)``; ``nobs.logLik``
+    refuses a logLik without the attribute."""
+    if n is None:
+        raise ValueError('no "nobs" attribute is available')
+    return -2.0 * val + df * math.log(n)

@@ -272,22 +272,26 @@ fn dqrls_impl(
     y: &[f64],
     tol: f64,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, usize, Vec<usize>, Vec<f64>) {
-    // Cdqrls's coefficients, residuals and effects vectors, as R lays them out.
+    // Cdqrls's coefficients (p x ny) and its residuals and effects (copies of
+    // the n x ny y), as R lays them out; dqrls.f solves for each column of y.
+    let ny = y.len().checked_div(n).unwrap_or(0);
     let (qraux, jpvt, rank) = dqrdc2(xcol, n, p, tol);
-    let mut coef = RVec::zeros(p);
+    let mut coef = RVec::zeros(p * ny);
     let mut qty = RVec::from_slice(y);
     let mut rsd = RVec::from_slice(y);
     if rank > 0 {
-        rsd.as_mut_slice().fill(0.0);
-        dqrsl_1110(
-            xcol,
-            n,
-            rank,
-            &qraux,
-            qty.as_mut_slice(),
-            coef.as_mut_slice(),
-            rsd.as_mut_slice(),
-        );
+        let (qs, cs, rs) = (qty.as_mut_slice(), coef.as_mut_slice(), rsd.as_mut_slice());
+        for jj in 0..ny {
+            dqrsl_1110(
+                xcol,
+                n,
+                rank,
+                &qraux,
+                &mut qs[jj * n..(jj + 1) * n],
+                &mut cs[jj * p..(jj + 1) * p],
+                &mut rs[jj * n..(jj + 1) * n],
+            );
+        }
     }
     (
         coef.as_slice().to_vec(),

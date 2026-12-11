@@ -4,7 +4,14 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._util import draw_points, r_lty, resolve_ax, to_float
+from ._util import (
+    finite_range,
+    plot_window,
+    plot_xy,
+    resolve_ax,
+    to_float,
+    xy_coords_log,
+)
 
 
 def scatter(
@@ -22,29 +29,33 @@ def scatter(
     ylim=None,
     log: str | None = None,
     col=None,
+    bg=None,
     lty=None,
+    lwd=None,
 ):
-    """Core scatter — used by formula ``num~num``, two-vector, and single-vec dispatch.
-
-    ``type``: "p" (points), "l" (line), "b" (both), "h" (vertical stems),
-    "o" (overplot points + line). ``log``: any of "", "x", "y", "xy".
-    ``pch``/``col`` accept a polars Series/Enum (factor coloring/marker by level)
-    or a scalar/array.
-    """
+    """``plot.default`` — used by formula ``num~num``, two-vector, and
+    single-vec dispatch: ``xy.coords`` (a value ``<= 0`` on a ``log`` axis,
+    any of "", "x", "y", "xy", dropped with R's warning), ``plot.window``
+    over ``xlim`` and ``ylim`` (the range of the finite values when not
+    given), then ``plot.xy`` of the points (``type`` one of R's ``"p"``,
+    ``"l"``, ``"b"``, ``"c"``, ``"o"``, ``"h"``, ``"s"``, ``"S"``, ``"n"``).
+    ``pch``/``col`` accept a polars Series/Enum (a factor by its level
+    numbers) or a scalar/array."""
     ax = resolve_ax(ax)
+    log = log or ""
 
-    xa = to_float(x)
-    ya = to_float(y)
-
-    if "p" in type or type in ("b", "o"):
-        draw_points(ax, xa, ya, pch=pch, cex=cex, col=col)
-
-    if "l" in type or type in ("b", "o"):
-        order = np.argsort(xa)
-        ax.plot(xa[order], ya[order], color="black", linestyle=r_lty(lty))
-
-    if type == "h":
-        ax.vlines(xa, 0, ya, color="black")
+    xa = np.atleast_1d(to_float(x))
+    ya = np.atleast_1d(to_float(y))
+    if len(xa) != len(ya):
+        raise ValueError("'x' and 'y' lengths differ")
+    xa, ya = xy_coords_log(xa, ya, log)
+    plot_window(
+        ax,
+        finite_range(xa) if xlim is None else xlim,
+        finite_range(ya) if ylim is None else ylim,
+        log,
+    )
+    plot_xy(ax, xa, ya, type=type, pch=pch, lty=lty, col=col, bg=bg, cex=cex, lwd=lwd)
 
     if xlab is not None:
         ax.set_xlabel(xlab)
@@ -52,14 +63,4 @@ def scatter(
         ax.set_ylabel(ylab)
     if main is not None:
         ax.set_title(main)
-    if xlim is not None:
-        ax.set_xlim(xlim)
-    if ylim is not None:
-        ax.set_ylim(ylim)
-    if log:
-        if "x" in log:
-            ax.set_xscale("log")
-        if "y" in log:
-            ax.set_yscale("log")
-
     return ax

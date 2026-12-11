@@ -19,10 +19,20 @@ AST shape is evaluated as an expression.
 
 from __future__ import annotations
 
-_AES_ALIASES = {
+# ggplot2's ``ggplot_global$base_to_ggplot``: base graphics' names
+_BASE_TO_GGPLOT = {
+    "col": "colour",
     "color": "colour",
-    "gray": "grey",
-    "outlier_color": "outlier_colour",
+    "pch": "shape",
+    "cex": "size",
+    "lty": "linetype",
+    "lwd": "linewidth",
+    "srt": "angle",
+    "adj": "hjust",
+    "bg": "fill",
+    "fg": "colour",
+    "min": "ymin",
+    "max": "ymax",
 }
 
 _POSITIONAL_AES = ("x", "y")
@@ -80,24 +90,19 @@ _ALL_AES_NAMES = frozenset(
 
 
 def _canon(name: str) -> str:
-    return _AES_ALIASES.get(name, name)
+    """ggplot2's ``standardise_aes_names``: the first ``color`` in the name
+    spelled ``colour`` (``point_color`` is ``point_colour``), then a base
+    graphics name (``pch``, ``lty``, ...) as ggplot2's."""
+    name = name.replace("color", "colour", 1)
+    return _BASE_TO_GGPLOT.get(name, name)
 
 
 def split_layer_kwargs(kwargs: dict) -> tuple[dict, dict]:
-    """Split a geom factory's ``**kwargs`` into ``(aes_params, geom_params)``.
-
-    Keys named after any aesthetic — see :data:`_ALL_AES_NAMES` —
-    become ``aes_params`` (which build-time promotion may further
-    route to the mapping when the value is a string matching a data
-    column). Everything else stays in ``geom_params``."""
-    aes_params: dict = {}
-    geom_params: dict = {}
-    for k, v in kwargs.items():
-        if k in _ALL_AES_NAMES:
-            aes_params[k] = v
-        else:
-            geom_params[k] = v
-    return aes_params, geom_params
+    """A geom factory's ``**kwargs`` as ``(aes_params, geom_params)``: all
+    of them geom parameters, in the order given, which ``Layer`` splits
+    as ggplot2's ``layer()`` does (an aesthetic's name makes an
+    aesthetic parameter) and checks in that order."""
+    return {}, dict(kwargs)
 
 
 class Aes(dict):
@@ -132,6 +137,14 @@ class AfterStat:
         return f"after_stat({self.expr!r})"
 
 
+def defaults_aes(x, y) -> Aes:
+    """ggplot2's ``defaults(x, y)`` of two mappings: ``x``'s aesthetics,
+    then those of ``y`` that ``x`` lacks."""
+    x = x if x is not None else {}
+    y = y if y is not None else {}
+    return Aes({**x, **{k: v for k, v in y.items() if k not in x}})
+
+
 def after_stat(expr) -> AfterStat:
     return AfterStat(expr)
 
@@ -151,6 +164,22 @@ class AfterScale:
 
 def after_scale(expr) -> AfterScale:
     return AfterScale(expr)
+
+
+class Unlabelled(Aes):
+    """ggplot2's ``unlabelled`` mapping (``aes_all()``'s): a layer that maps
+    with it and does not inherit the plot's mapping gives the plot no
+    labels (``setup_plot_labels``)."""
+
+
+def aes_all(names) -> Aes:
+    """ggplot2's ``aes_all(vars)``: each name mapped to the column of that
+    name, the aesthetics' names standardised (``rename_aes``), in the
+    order given (``aes()`` puts ``x`` and ``y`` first); ``unlabelled``."""
+    out = Unlabelled()
+    for name in names:
+        out[_canon(name)] = name
+    return out
 
 
 def aes(*args, **kwargs) -> Aes:
@@ -199,15 +228,28 @@ def aes(*args, **kwargs) -> Aes:
        reference / expression — no SET ambiguity.
 
     For everything else, kwargs are usually clearer.
+
+    As ggplot2's ``aes(x, y, ...)``, the mapping has ``x`` and ``y`` first
+    (positional or named), then the other aesthetics in the order given.
     """
+    if len(args) > len(_POSITIONAL_AES):
+        raise TypeError(
+            f"aes() takes at most {len(_POSITIONAL_AES)} positional args "
+            f"({_POSITIONAL_AES}); got {len(args)}"
+        )
+    formals = dict(zip(_POSITIONAL_AES, args))
+    for name in _POSITIONAL_AES:
+        if name in kwargs:
+            if name in formals:
+                raise TypeError(
+                    f'formal argument "{name}" matched by multiple actual arguments'
+                )
+            formals[name] = kwargs[name]
     out = Aes()
-    for i, v in enumerate(args):
-        if i >= len(_POSITIONAL_AES):
-            raise TypeError(
-                f"aes() takes at most {len(_POSITIONAL_AES)} positional args "
-                f"({_POSITIONAL_AES}); got {len(args)}"
-            )
-        out[_POSITIONAL_AES[i]] = v
+    for name in _POSITIONAL_AES:
+        if name in formals:
+            out[name] = formals[name]
     for k, v in kwargs.items():
-        out[_canon(k)] = v
+        if k not in _POSITIONAL_AES:
+            out[_canon(k)] = v
     return out

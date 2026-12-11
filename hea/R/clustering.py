@@ -10,8 +10,8 @@ The Fortran is ported literally — **1-based indexing preserved** (arrays are
 allocated length ``n+1`` and index ``0`` is unused) so the control flow, the
 nearest-neighbour-chain scan order, and the tie-breaking match the source
 exactly. That order is load-bearing for bit-exact ``$merge``/``$height``/
-``$order`` against ``stats::hclust``, and it is inherently sequential — the Rust
-end-goal kernel (plan step 10) must mirror it and must **not** be parallelized.
+``$order`` against ``stats::hclust``, and it is inherently sequential: a Rust
+kernel must mirror it and must **not** be parallelized.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ import warnings
 import numpy as np
 
 from .._dispatch import rs_fn
-from ._shared import _rfma
+from ._shared import _rfma, match_arg
 from .distance import Dist, _pmatch, as_dist, as_matrix_dist
 from .distributions import _r_rng
 
@@ -917,16 +917,6 @@ def print_hclust(x, _return=False):
     return None
 
 
-def _match_arg(arg, choices):
-    """R ``match.arg`` for a single string: exact, else unique prefix."""
-    if arg in choices:
-        return arg
-    hits = [c for c in choices if c.startswith(arg)]
-    if len(hits) == 1:
-        return hits[0]
-    raise ValueError(f"'arg' should be one of {choices}")
-
-
 def _unique_rows(x):
     """R ``unique(<matrix>)`` — distinct rows in first-appearance order."""
     seen = set()
@@ -1099,7 +1089,7 @@ def kmeans(x, centers, iter_max=10, nstart=1, algorithm="Hartigan-Wong", trace=F
         x = x.reshape(-1, 1)
     m, p = x.shape
     nmeth = {"Hartigan-Wong": 1, "Lloyd": 2, "Forgy": 2, "MacQueen": 3}[
-        _match_arg(algorithm, ("Hartigan-Wong", "Lloyd", "Forgy", "MacQueen"))
+        match_arg(algorithm, ("Hartigan-Wong", "Lloyd", "Forgy", "MacQueen"))
     ]
 
     cn = None
@@ -1159,7 +1149,7 @@ def kmeans(x, centers, iter_max=10, nstart=1, algorithm="Hartigan-Wong", trace=F
 def fitted_kmeans(object, method="centers"):
     """R ``fitted(<kmeans>)`` — per-point fitted centres (``"centers"``) or the
     cluster labels (``"classes"``)."""
-    method = _match_arg(method, ("centers", "classes"))
+    method = match_arg(method, ("centers", "classes"))
     if method == "centers":
         return object.centers[object.cluster - 1, :]
     return object.cluster
@@ -1629,7 +1619,7 @@ def merge_dendrogram(x, y, *others, height=None, adjust="auto"):
     height."""
     if not (isinstance(x, Dendrogram) and isinstance(y, Dendrogram)):
         raise TypeError("merge: 'x' and 'y' must be dendrograms")
-    adjust = _match_arg(adjust, ("auto", "add.max", "none"))
+    adjust = match_arg(adjust, ("auto", "add.max", "none"))
     if adjust == "auto":
         adjust = (
             "add.max" if (min(_unlist(x)) == 1 and min(_unlist(y)) == 1) else "none"

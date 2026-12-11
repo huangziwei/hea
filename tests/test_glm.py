@@ -427,7 +427,8 @@ def test_cbind_prior_weights_and_na_drop_match_r():
     true counts with coefficient wt/n = pw, so the trials vector has to
     stay distinct from the merged weights; (2) counts evaluated
     pre-NA-drop — both cbind columns ride the design frame so
-    prepare_design's NA-omit keeps trials/proportions row-aligned.
+    prepare_design's NA-omit keeps trials/proportions row-aligned, and the
+    weights, one per row of the data as in R, lose the same row.
     """
     import json
     from pathlib import Path
@@ -449,9 +450,7 @@ def test_cbind_prior_weights_and_na_drop_match_r():
         .otherwise(pl.col("x"))
         .alias("x")
     )
-    m2 = glm(
-        "cbind(s, f) ~ x", d2, family=Binomial(), weights=pw[np.arange(d.height) != 6]
-    )
+    m2 = glm("cbind(s, f) ~ x", d2, family=Binomial(), weights=pw)
     assert m2.n == 39
     np.testing.assert_allclose(
         m2._bhat_arr, [-0.3540628519, 1.7828651293], rtol=0, atol=1e-9
@@ -799,3 +798,21 @@ def test_glm_matches_r_exactly(case):
             np.testing.assert_allclose(
                 value, want[name], rtol=1e-10, atol=1e-12, err_msg=name
             )
+
+
+def test_glm_family_string_is_looked_up():
+    """glm.R:36: ``get(family, mode = "function")`` turns a string into the
+    family function, which glm then calls; a name with no function stops
+    with ``get``'s message, and the call keeps the string."""
+    rng = np.random.default_rng(5)
+    d = pl.DataFrame({"x": rng.uniform(size=40)}).with_columns(
+        yp=pl.Series(rng.poisson(np.exp(1 + rng.uniform(size=40))).astype(float))
+    )
+    a = glm("yp ~ x", d, family="poisson")
+    b = glm("yp ~ x", d, family=Poisson())
+    assert np.array_equal(a.coefficients, b.coefficients)
+    assert 'family = "poisson"' in a._print_text()
+    with pytest.raises(
+        ValueError, match="^object 'nope' of mode 'function' was not found$"
+    ):
+        glm("yp ~ x", d, family="nope")

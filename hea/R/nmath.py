@@ -23,10 +23,13 @@ from __future__ import annotations
 import ctypes
 import math
 import sys
+import warnings
 
 import numpy as np
 
 from .._dispatch import rs_fn
+from .._libm import c_log1p
+from .._rpow import _r_pow_di
 from ._shared import _rfma, _rfma_vec
 from .rng import _QN_A, _QN_B, _QN_C, _QN_D, _QN_E, _QN_F, _qn_horner
 
@@ -34,6 +37,7 @@ _rs_pnorm = rs_fn("pnorm")
 _rs_qnorm = rs_fn("qnorm")
 _rs_dnorm = rs_fn("dnorm")
 _rs_psigamma = rs_fn("psigamma")
+_rs_fround = rs_fn("fround_vec")
 
 _PY_VEC = {}
 
@@ -502,8 +506,8 @@ def _dt1(lower_tail, log_p):
 
 def _dt_val(x, lower_tail, log_p):
     if lower_tail:
-        return math.log(x) if log_p else x
-    return math.log1p(-x) if log_p else (0.5 - x + 0.5)
+        return _c_log(x) if log_p else x
+    return _c_log1p(-x) if log_p else (0.5 - x + 0.5)
 
 
 def _dt_qiv(p, lower_tail, log_p):
@@ -1239,29 +1243,148 @@ _BVALUES = (
 )
 
 
-def _r_pow_di(x, n):
-    """R's ``R_pow_di(x, n)`` — integer power by repeated squaring (NOT libm
-    ``pow``); bit-exact mirror of arithmetic.c."""
-    pow_ = 1.0
-    if math.isnan(x):
+_M_LOG10_2 = 0.301029995663981195213738894724493027
+
+
+def fround(x: float, digits: float) -> float:
+    """nmath's ``fround`` (fround.c), R's ``round(x, digits)``: ``digits``
+    rounded to an integer ``dig``; zero digits is ``nearbyint``; unless
+    ``log10(|x|) + dig`` (from ``logb``) exceeds 15, the two neighbours
+    ``floor(x*10^dig)/10^dig`` and ``ceil(x*10^dig)/10^dig`` are formed with
+    ``R_pow_di`` (in two steps past ``10^308``) and the nearer one returned,
+    the even one on a tie; NaN, infinite and zero ``x`` come back as they
+    are."""
+    if math.isnan(x) or math.isnan(digits):
+        return x + digits
+    if not math.isfinite(x):
         return x
-    if n != 0:
-        if not math.isfinite(x):
-            return x ** float(n)
-        is_neg = n < 0
-        if is_neg:
-            n = -n
-        while True:
-            if n & 1:
-                pow_ *= x
-            n >>= 1
-            if n != 0:
-                x *= x
-            else:
-                break
-        if is_neg:
-            pow_ = 1.0 / pow_
-    return pow_
+    if digits > 323 or x == 0.0:
+        return x
+    if digits < -308:
+        return 0.0
+    if digits == 0.0:
+        return float(np.rint(x))
+    dig = math.floor(digits + 0.5)
+    sgn = 1.0
+    if x < 0.0:
+        sgn = -1.0
+        x = -x
+    l10x = _M_LOG10_2 * (0.5 + (math.frexp(x)[1] - 1))
+    if l10x + dig > 15:
+        return sgn * x
+    if dig <= 308:
+        pow10 = _r_pow_di(10.0, dig)
+        x10 = x * pow10
+        i10 = float(math.floor(x10))
+        xd = i10 / pow10
+        xu = float(math.ceil(x10)) / pow10
+    else:
+        p10 = _r_pow_di(10.0, dig - 308)
+        pow10 = _r_pow_di(10.0, 308)
+        x10 = (x * pow10) * p10
+        i10 = float(math.floor(x10))
+        xd = i10 / pow10 / p10
+        xu = float(math.ceil(x10)) / pow10 / p10
+    du = xu - x
+    dd = x - xd
+    return sgn * (xu if (du < dd or (math.fmod(i10, 2.0) == 1 and du == dd)) else xd)
+
+
+_FPREC_MAX_DIGITS = 22
+_DBL_MAX_10_EXP = 308
+
+
+def fprec(x: float, digits: float) -> float:
+    """nmath's ``fprec`` (fprec.c), R's ``signif(x, digits)``: ``digits``
+    rounded (C ``round``) and clamped to 1..22 (past 22, ``x`` unchanged);
+    ``x`` scaled by ``10^(dig - 1 - floor(log10|x|))`` through
+    ``R_pow_di`` (in two steps past ``10^308``), ``nearbyint``, scaled
+    back; for ``|log10 x|`` within 2 of 308 the scaling is split over two
+    powers and rounding is ``floor(x + 0.5)``. NaN, infinite and zero
+    ``x`` come back as they are."""
+    if math.isnan(x) or math.isnan(digits):
+        return x + digits
+    if not math.isfinite(x):
+        return x
+    if not math.isfinite(digits):
+        if digits > 0.0:
+            return x
+        digits = 1.0
+    if x == 0:
+        return x
+    dig = int(math.copysign(math.floor(abs(digits) + 0.5), digits))
+    if dig > _FPREC_MAX_DIGITS:
+        return x
+    dig = max(dig, 1)
+    sgn = 1.0
+    if x < 0.0:
+        sgn = -sgn
+        x = -x
+    l10 = math.log10(x)
+    e10 = dig - 1 - math.floor(l10)
+    if abs(l10) < _DBL_MAX_10_EXP - 2:
+        p10 = 1.0
+        if e10 > _DBL_MAX_10_EXP:
+            p10 = _r_pow_di(10.0, e10 - _DBL_MAX_10_EXP)
+            e10 = _DBL_MAX_10_EXP
+        if e10 > 0:
+            pow10 = _r_pow_di(10.0, e10)
+            return sgn * (float(np.rint((x * pow10) * p10)) / pow10) / p10
+        pow10 = _r_pow_di(10.0, -e10)
+        return sgn * (float(np.rint(x / pow10)) * pow10)
+    do_round = math.log10(_DBL_MAX) - l10 >= _r_pow_di(10.0, -dig)
+    e2 = dig + (1 if e10 > 0 else -1) * _FPREC_MAX_DIGITS
+    p10 = _r_pow_di(10.0, e2)
+    P10 = _r_pow_di(10.0, e10 - e2)
+    x *= p10
+    x *= P10
+    if do_round:
+        x += 0.5
+    x = math.floor(x) / p10
+    return sgn * x / P10
+
+
+def fround_vec(x, digits: float) -> np.ndarray:
+    """:func:`fround` over an array with one ``digits``: the same steps as
+    array operations, or the extension's ``fround_vec``."""
+    x = np.asarray(x, dtype=float)
+    d = float(digits)
+    if _rs_fround is not None and x.ndim:
+        flat = np.ascontiguousarray(x).ravel()
+        return np.asarray(_rs_fround(flat, d)).reshape(x.shape)
+    if math.isnan(d):
+        return x + d
+    if d > 323:
+        return x.copy()
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        if d < -308:
+            return np.where(np.isfinite(x) & (x != 0.0), 0.0, x)
+        if d == 0.0:
+            return np.rint(x)
+        dig = math.floor(d + 0.5)
+        sgn = np.where(x < 0.0, -1.0, 1.0)
+        ax = np.abs(x)
+        _, ex = np.frexp(ax)
+        l10x = _M_LOG10_2 * (0.5 + (ex - 1).astype(float))
+        if dig <= 308:
+            pow10 = _r_pow_di(10.0, dig)
+            x10 = ax * pow10
+            i10 = np.floor(x10)
+            xd = i10 / pow10
+            xu = np.ceil(x10) / pow10
+        else:
+            p10 = _r_pow_di(10.0, dig - 308)
+            pow10 = _r_pow_di(10.0, 308)
+            x10 = (ax * pow10) * p10
+            i10 = np.floor(x10)
+            xd = i10 / pow10 / p10
+            xu = np.ceil(x10) / pow10 / p10
+        du = xu - ax
+        dd = ax - xd
+        up = (du < dd) | ((np.fmod(i10, 2.0) == 1) & (du == dd))
+        out = sgn * np.where(up, xu, xd)
+        keep = ~np.isfinite(x) | (x == 0.0) | (l10x + dig > 15)
+        return np.where(keep, np.where(np.isfinite(x) & (x != 0.0), sgn * ax, x), out)
 
 
 def _d_n_cot(x, n):
@@ -1477,8 +1600,12 @@ def gammafn(x):
         for i in range(2, int(y)):
             value *= i
     else:
-        corr = _stirlerr(y) if (2 * y == int(2 * y)) else _lgammacor(y)
-        value = math.exp(_rfma(y - 0.5, math.log(y), -y) + _M_LN_SQRT_2PI + corr)
+        # gamma.c guards this with `(2*y == (int)2*y) ? stirlerr(y) :
+        # lgammacor(y)`; the cast binds to the literal 2, so the test is
+        # 2*y == 2*y and R takes stirlerr for every finite y.
+        value = math.exp(
+            _rfma(y - 0.5, math.log(y), -y) + _M_LN_SQRT_2PI + float(_stirlerr(y))
+        )
     if x > 0:
         return value
     sinpiy = _sinpi(y)
@@ -1579,7 +1706,7 @@ def _log1pmx(x):
     """R's ``log1pmx(x) = log(1+x) - x`` (pgamma.c), accurate for small |x|."""
     minLog1Value = -0.79149064
     if x > 1 or x < minLog1Value:
-        return math.log1p(x) - x
+        return c_log1p(x) - x
     r = x / (2 + x)
     y = r * r
     if abs(x) < 1e-2:
@@ -2396,11 +2523,11 @@ def dgamma(x, shape, scale, give_log=False):
 
 
 def _R_D_log(p, log_p):
-    return p if log_p else math.log(p)
+    return p if log_p else _c_log(p)
 
 
 def _R_D_LExp(p, log_p):
-    return _R_Log1_Exp(p) if log_p else math.log1p(-p)
+    return _R_Log1_Exp(p) if log_p else _c_log1p(-p)
 
 
 def _R_DT_log(p, lower_tail, log_p):
@@ -5105,7 +5232,7 @@ def qexp(p, scale, lower_tail=True, log_p=False):
 
 
 def _R_D_Clog(p, log_p):
-    return math.log1p(-p) if log_p else (0.5 - p + 0.5)
+    return _c_log1p(-p) if log_p else (0.5 - p + 0.5)
 
 
 def _log1pexp(x):
@@ -5117,9 +5244,17 @@ def _log1pexp(x):
 
 
 def _c_log(x):
+    """C ``log``: -Inf at 0 and NaN below, where ``math.log`` raises."""
     if x > 0:
         return math.log(x)
     return _NEGINF if x == 0 else _NAN
+
+
+def _c_log1p(x):
+    """C ``log1p``: -Inf at -1 and NaN below, where ``math.log1p`` raises."""
+    if x > -1.0:
+        return math.log1p(x)
+    return _NEGINF if x == -1.0 else _NAN
 
 
 def _c_div(a, b):
@@ -5959,10 +6094,11 @@ def gammafn_vec(x):
                 els = ~intfac
                 if els.any():
                     ye = ym[els]
-                    half = (2 * ye) == np.trunc(2 * ye)
-                    corr = np.where(half, _stirlerr(ye), _lgammacor_vec(ye))
+                    # stirlerr for every finite y, as in gammafn above
                     vv[els] = np.exp(
-                        _rfma_vec(ye - 0.5, np.log(ye), -ye) + _M_LN_SQRT_2PI + corr
+                        _rfma_vec(ye - 0.5, np.log(ye), -ye)
+                        + _M_LN_SQRT_2PI
+                        + _stirlerr(ye)
                     )
                 v[main] = vv
             res[gt10] = v
@@ -6756,7 +6892,7 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
             lower_tail
             and f > 0.0
             and math.log(x)
-            < _M_LN2 + 2 / f * (_c_lgamma(f / 2.0 + 1) + _PNCH_DBL_MIN_EXP)
+            < _rfma(2 / f, _c_lgamma(f / 2.0 + 1) + _PNCH_DBL_MIN_EXP, _M_LN2)
         ):
             lam = 0.5 * theta
             pr = -lam
@@ -6779,7 +6915,7 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
         i = 0
         while i < 110:
             sum2 += pr
-            sum_ += pr * _pchisq(x, f + 2 * i, lower_tail, False)
+            sum_ = _rfma(pr, _pchisq(x, f + 2 * i, lower_tail, False), sum_)
             if sum2 >= 1 - 1e-15:
                 break
             i += 1
@@ -6804,14 +6940,14 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
 
     t = _LD(x2 - f2)
     if f2 * _DBL_EPSILON > 0.125 and np.abs(t) < math.sqrt(_DBL_EPSILON) * f2:
-        lt = (1 - t) * (2 - t / (f2 + 1)) - _M_LN_SQRT_2PI - 0.5 * math.log(f2 + 1)
+        lt = _rfma(1 - t, 2 - t / (f2 + 1), -_M_LN_SQRT_2PI) - 0.5 * math.log(f2 + 1)
     else:
-        lt = _LD(f2 * math.log(x2) - x2 - _lgammafn(f2 + 1))
+        lt = _LD(_rfma(f2, math.log(x2), -x2) - _lgammafn(f2 + 1))
 
     l_x = -1.0
     tSml = lt < _PNCH_DBL_MIN_EXP
     if tSml:
-        if x > f + theta + 5 * math.sqrt(2 * (f + 2 * theta)):
+        if x > _rfma(5, math.sqrt(2 * (f + 2 * theta)), f + theta):
             return _dt1(lower_tail, log_p)
         l_x = math.log(x)
         ans = _LD(0.0)
@@ -6899,7 +7035,7 @@ def dnchisq(x, df, ncp, give_log=False):
         return _NEGINF if give_log else 0.0
 
     ncp2 = 0.5 * ncp
-    imax = math.ceil((-(2 + df) + math.sqrt((2 - df) * (2 - df) + 4 * ncp * x)) / 4)
+    imax = math.ceil((-(2 + df) + math.sqrt(_rfma(2 - df, 2 - df, 4 * ncp * x))) / 4)
     if imax < 0:
         imax = 0.0
     imax = float(imax)
@@ -6974,10 +7110,10 @@ def qnchisq(p, df, ncp, lower_tail=True, log_p=False):
     if pp > 1 - _DBL_EPSILON:
         return _INF if lower_tail else 0.0
 
-    b = (ncp * ncp) / (df + 3 * ncp)
-    c = (df + 3 * ncp) / (df + 2 * ncp)
+    b = (ncp * ncp) / _rfma(3, ncp, df)
+    c = _rfma(3, ncp, df) / (df + 2 * ncp)
     ff = (df + 2 * ncp) / (c * c)
-    ux = b + c * _qchisq(p, ff, lower_tail, log_p)
+    ux = _rfma(c, _qchisq(p, ff, lower_tail, log_p), b)
     if ux <= 0.0:
         ux = 1.0
     ux0 = ux
@@ -7067,7 +7203,7 @@ def pnt(t, df, ncp, lower_tail=True, log_p=False):
         return pnorm5(
             tt * (1.0 - s),
             del_,
-            math.sqrt(1.0 + tt * tt * 2.0 * s),
+            math.sqrt(_rfma(tt * tt * 2.0, s, 1.0)),
             lower_tail != negdel,
             log_p,
         )
@@ -7093,7 +7229,7 @@ def pnt(t, df, ncp, lower_tail=True, log_p=False):
         tnc = _LD(b * x)
         xeven = tnc if tnc < _DBL_EPSILON else _LD(1.0 - rxb)
         geven = tnc * rxb
-        tnc = p * xodd + q * xeven
+        tnc = _rfma(p, xodd, q * xeven)
         it = 1
         while it <= itrmax:
             a += 1.0
@@ -7103,7 +7239,7 @@ def pnt(t, df, ncp, lower_tail=True, log_p=False):
             geven *= x * (a + b - 0.5) / (a + 0.5)
             p *= lambda_ / (2 * it)
             q *= lambda_ / (2 * it + 1)
-            tnc += p * xodd + q * xeven
+            tnc += _rfma(p, xodd, q * xeven)
             s -= p
             if s < -1e-10:
                 break  # non-convergence -> finis
@@ -7142,7 +7278,7 @@ def dnt(x, df, ncp, give_log=False):
         u = (
             _lgammafn((df + 1) / 2)
             - _lgammafn(df / 2)
-            - (_M_LN_SQRT_PI + 0.5 * (math.log(df) + ncp * ncp))
+            - (_M_LN_SQRT_PI + 0.5 * _rfma(ncp, ncp, math.log(df)))
         )
     return u if give_log else math.exp(u)
 
@@ -7206,20 +7342,19 @@ def _pnbeta_raw(x, o_x, a, b, ncp):
     if x > 1.0 or o_x < 0.0 or (x == 1.0 and o_x == 0.0):
         return _LD(1.0)
     c = ncp / 2.0
-    x0 = math.floor(max(c - 7.0 * math.sqrt(c), 0.0))
+    x0 = math.floor(max(_rfma(-7.0, math.sqrt(c), c), 0.0))
     a0 = a + x0
     lBeta = lbeta(a0, b)
     temp, _tmp_c, _ierr = _bratio(a0, b, x, o_x, False)
     gx = _LD(
         math.exp(
-            a0 * math.log(x)
-            + b * (math.log1p(-x) if x < 0.5 else math.log(o_x))
+            _rfma(a0, math.log(x), b * (math.log1p(-x) if x < 0.5 else math.log(o_x)))
             - lBeta
             - math.log(a0)
         )
     )
     if a0 > a:
-        q = _LD(math.exp(-c + x0 * math.log(c) - _lgammafn(x0 + 1.0)))
+        q = _LD(math.exp(_rfma(x0, math.log(c), -c) - _lgammafn(x0 + 1.0)))
     else:
         q = _LD(math.exp(-c))
     sumq = 1.0 - q
@@ -7275,7 +7410,7 @@ def dnbeta(x, a, b, ncp, give_log=False):
     ncp2 = math.ldexp(ncp, -1)
     dx2 = ncp2 * x
     d = math.ldexp(dx2 - a - 1, -1)
-    D = d * d + dx2 * (a + b) - a
+    D = _rfma(d, d, dx2 * (a + b)) - a
     if D <= 0:
         kMax = 0
     else:
@@ -7563,18 +7698,91 @@ def qhyper(p, NR, NB, n, lower_tail=True, log_p=False):
     return xr
 
 
-def _zeroin2(ax, bx, fa, fb, f, tol, maxit):
-    """Port of R's ``R_zeroin2`` (src/zeroin.c) — Brent's method. Returns the
-    root; ``fa``/``fb`` are the pre-computed endpoint values."""
+def _brent_fmin(f, ax: float, bx: float, tol: float) -> tuple[float, float]:
+    """R's ``Brent_fmin`` (stats' optimize.c): the golden-section and
+    successive parabolic interpolation search behind ``optimize``. The
+    start ``a + c*(b - a)``, ``tol1 = eps*|x| + tol3`` and the parabola
+    numerator ``(x - v)*q - (x - w)*r`` fuse as R's build contracts them.
+    Returns ``(x_min, f(x_min))``.
+    """
+    c = (3.0 - math.sqrt(5.0)) * 0.5
+    eps = math.sqrt(_DBL_EPSILON)
+    a, b = ax, bx
+    v = _rfma(c, b - a, a)
+    w = x = v
+    d = e = 0.0
+    fx = f(x)
+    fv = fw = fx
+    tol3 = tol / 3.0
+    while True:
+        xm = (a + b) * 0.5
+        tol1 = _rfma(eps, abs(x), tol3)
+        t2 = tol1 * 2.0
+        if abs(x - xm) <= t2 - (b - a) * 0.5:
+            break
+        p = q = r = 0.0
+        if abs(e) > tol1:  # fit parabola
+            r = (x - w) * (fx - fv)
+            q = (x - v) * (fx - fw)
+            p = _rfma(x - v, q, -((x - w) * r))
+            q = (q - r) * 2.0
+            if q > 0.0:
+                p = -p
+            else:
+                q = -q
+            r = e
+            e = d
+        if abs(p) >= abs(q * 0.5 * r) or p <= q * (a - x) or p >= q * (b - x):
+            e = (b - x) if x < xm else (a - x)
+            d = c * e
+        else:
+            d = p / q
+            u = x + d
+            if u - a < t2 or b - u < t2:
+                d = tol1 if x < xm else -tol1
+        if abs(d) >= tol1:
+            u = x + d
+        else:
+            u = x + (tol1 if d > 0.0 else -tol1)
+        fu = f(u)
+        if fu <= fx:
+            if u < x:
+                b = x
+            else:
+                a = x
+            v, fv = w, fw
+            w, fw = x, fx
+            x, fx = u, fu
+        else:
+            if u < x:
+                a = u
+            else:
+                b = u
+            if fu <= fw or w == x:
+                v, fv = w, fw
+                w, fw = u, fu
+            elif fu <= fv or v == x or v == w:
+                v, fv = u, fu
+    return x, fx
+
+
+def _r_zeroin2(ax, bx, fa, fb, f, tol, maxit):
+    """R's ``R_zeroin2`` (stats' zeroin.c): Brent's root of ``f`` between
+    ``ax`` and ``bx`` from the values ``fa``, ``fb`` there. Returns ``(root,
+    iterations, |c - b|)`` as the C code leaves ``*Maxit`` and ``*Tol``:
+    ``(endpoint, 0, 0)`` for a zero at an end, iterations -1 when ``maxit``
+    runs out. The inverse quadratic step's ``cb*q*(q-t1) - (b-a)*(t1-1)``
+    and the bound ``0.75*cb*q - |tol_act*q|/2`` fuse their left product,
+    as R's build contracts them."""
     a = ax
     b = bx
     c = a
     fc = fa
     maxit_ = maxit + 1
     if fa == 0.0:
-        return a
+        return a, 0, 0.0
     if fb == 0.0:
-        return b
+        return b, 0, 0.0
     eps = _DBL_EPSILON
     while maxit_:
         maxit_ -= 1
@@ -7586,10 +7794,10 @@ def _zeroin2(ax, bx, fa, fb, f, tol, maxit):
             fa = fb
             fb = fc
             fc = fa
-        tol_act = 2 * eps * abs(b) + tol / 2
+        tol_act = _rfma(2 * eps, abs(b), tol / 2)
         new_step = (c - b) / 2
         if abs(new_step) <= tol_act or fb == 0.0:
-            return b
+            return b, maxit - maxit_, abs(c - b)
         if abs(prev_step) >= tol_act and abs(fa) > abs(fb):
             cb = c - b
             if a == c:
@@ -7600,13 +7808,13 @@ def _zeroin2(ax, bx, fa, fb, f, tol, maxit):
                 q = fa / fc
                 t1 = fb / fc
                 t2 = fb / fa
-                p = t2 * (cb * q * (q - t1) - (b - a) * (t1 - 1.0))
+                p = t2 * _rfma(cb * q, q - t1, -((b - a) * (t1 - 1.0)))
                 q = (q - 1.0) * (t1 - 1.0) * (t2 - 1.0)
             if p > 0.0:
                 q = -q
             else:
                 p = -p
-            if p < (0.75 * cb * q - abs(tol_act * q) / 2) and p < abs(
+            if p < _rfma(0.75 * cb, q, -(abs(tol_act * q) / 2)) and p < abs(
                 prev_step * q / 2
             ):
                 new_step = p / q
@@ -7619,15 +7827,128 @@ def _zeroin2(ax, bx, fa, fb, f, tol, maxit):
         if (fb > 0 and fc > 0) or (fb < 0 and fc < 0):
             c = a
             fc = fa
-    return b
+    return b, -1, abs(c - b)
 
 
-def uniroot(f, lower, upper, tol=None, maxiter=1000):
-    """R's ``uniroot`` (default ``extendInt="no"``) — Brent root of ``f`` on
-    ``[lower, upper]`` (requires a sign change). ``tol`` defaults to R's
-    ``.Machine$double.eps^0.25``."""
+def _zeroin2(ax, bx, fa, fb, f, tol, maxit):
+    """The root :func:`_r_zeroin2` finds."""
+    return _r_zeroin2(ax, bx, fa, fb, f, tol, maxit)[0]
+
+
+def _fcn2(f):
+    """optimize.c's ``fcn2``: ``f`` as ``zeroin`` sees it, its value as a
+    double, ``-Inf`` replaced by ``-DBL_MAX`` and NaN or ``+Inf`` by
+    ``DBL_MAX``, each with R's warning."""
+
+    def g(x):
+        v = float(f(x))
+        if not math.isfinite(v):
+            if v == -math.inf:
+                warnings.warn("-Inf replaced by maximally negative value", stacklevel=3)
+                return -_DBL_MAX
+            what = "NA/NaN" if math.isnan(v) else "Inf"
+            warnings.warn(f"{what} replaced by maximum positive value", stacklevel=3)
+            return _DBL_MAX
+        return v
+
+    return g
+
+
+def _sign(v: float) -> float:
+    return math.nan if math.isnan(v) else float((v > 0) - (v < 0))
+
+
+def uniroot(f, lower, upper, tol=None, maxiter=1000, extend_int="no"):
+    """R's ``uniroot`` (nlm.R): the root ``zeroin2`` finds between ``lower``
+    and ``upper`` from ``f``'s values there, each clamped to
+    ``±.Machine$double.xmax``; ``tol`` defaults to
+    ``.Machine$double.eps^0.25``. ``extend_int`` (``"no"``, ``"yes"``,
+    ``"downX"``, ``"upX"``) first widens the interval as R does until the
+    sign changes. Errors as R does on a NaN end value or no sign change,
+    and warns when ``maxiter`` runs out."""
     if tol is None:
         tol = _DBL_EPSILON**0.25
-    fl = f(lower)
-    fu = f(upper)
-    return _zeroin2(lower, upper, fl, fu, f, tol, maxiter)
+    if not lower < upper:
+        raise ValueError("lower < upper  is not fulfilled")
+    f_lower = float(f(lower))
+    f_upper = float(f(upper))
+    if math.isnan(f_lower):
+        raise ValueError("f.lower = f(lower) is NA")
+    if math.isnan(f_upper):
+        raise ValueError("f.upper = f(upper) is NA")
+    try:
+        sig = {"yes": None, "downX": -1, "no": 0, "upX": 1}[extend_int]
+    except KeyError:
+        raise ValueError(
+            '\'arg\' should be one of "no", "yes", "downX", "upX"'
+        ) from None
+
+    def truncate(v):
+        return max(min(v, _DBL_MAX), -_DBL_MAX)
+
+    f_low = truncate(f_lower)
+    f_upp = truncate(f_upper)
+    do_x = (sig is None and f_low * f_upp > 0) or (
+        sig is not None and (sig * f_low > 0 or sig * f_upp < 0)
+    )
+    it = 0
+    if do_x:
+
+        def delta_of(u):
+            return 0.01 * max(1e-4, abs(u))
+
+        if sig is None:
+            dl, du = delta_of(lower), delta_of(upper)
+            while f_lower * f_upper > 0 and (
+                math.isfinite(lower) or math.isfinite(upper)
+            ):
+                it += 1
+                if it > maxiter:
+                    raise ValueError(f"no sign change found in {it - 1} iterations")
+                if math.isfinite(lower):
+                    ol, of = lower, f_lower
+                    lower = lower - dl
+                    f_lower = float(f(lower))
+                    if math.isnan(f_lower):
+                        lower, f_lower, dl = ol, of, dl / 4
+                if math.isfinite(upper):
+                    ou, ofu = upper, f_upper
+                    upper = upper + du
+                    f_upper = float(f(upper))
+                    if math.isnan(f_upper):
+                        upper, f_upper, du = ou, ofu, du / 4
+                dl, du = 2 * dl, 2 * du
+        else:
+            d = delta_of(lower)
+            while sig * f_lower > 0:
+                it += 1
+                if it > maxiter:
+                    raise ValueError(f"no sign change found in {it - 1} iterations")
+                lower = lower - d
+                f_lower = float(f(lower))
+                d *= 2
+            d = delta_of(upper)
+            while sig * f_upper < 0:
+                it += 1
+                if it > maxiter:
+                    raise ValueError(f"no sign change found in {it - 1} iterations")
+                upper = upper + d
+                f_upper = float(f(upper))
+                d *= 2
+    if not _sign(f_lower) * _sign(f_upper) <= 0:
+        raise ValueError(
+            "did not succeed extending the interval endpoints for "
+            "f(lower) * f(upper) <= 0"
+            if do_x
+            else "f() values at end points not of opposite sign"
+        )
+    if do_x and it:
+        f_low = truncate(f_lower)
+        f_upp = truncate(f_upper)
+    root, iters, _ = _r_zeroin2(lower, upper, f_low, f_upp, _fcn2(f), tol, int(maxiter))
+    if iters < 0:
+        warnings.warn(
+            f"_NOT_ converged in {maxiter} iteration" + ("" if maxiter == 1 else "s"),
+            stacklevel=2,
+        )
+    return root

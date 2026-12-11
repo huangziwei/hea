@@ -274,7 +274,7 @@ class Factor:
                 f"{self._F.minor + 1} is not"
             )
 
-    def factorize(self, A, beta=0.0) -> None:
+    def factorize(self, A, beta=0.0, *, sym_kind=None) -> None:
         """Refactorize ``A`` against the same symbolic analysis.
 
         ``A`` must have the same shape and its pattern must be contained in the
@@ -288,7 +288,28 @@ class Factor:
         one call to the next. Those are filled back in as explicit zeros, which
         changes no arithmetic. A pattern that has *grown* raises instead of
         silently dropping the new entries.
+
+        ``sym_kind`` factorizes ``A`` as :func:`cho_factor`'s ``sym_kind``
+        says rather than as the analyzed matrix was: a factor analyzed on a
+        formed product ``B @ B.T`` can be refactorized from ``B`` itself with
+        ``sym_kind="row"``, ``A @ A.T + beta*I`` computed inside the
+        factorization and the ordering left as the formed product's. That is
+        ``cholmod_factorize_p`` handed a matrix of another ``stype`` than the
+        one analyzed, which CHOLMOD allows because it takes the ordering and
+        the supernodes from the factor alone; lme4 factorizes this way. The
+        pattern of what is factorized must then be the analyzed one, and this
+        path does not check it.
         """
+        if sym_kind is not None:
+            kind = _parse_sym_kind(sym_kind)
+            if kind != self._sym_kind:
+                nrow, ncol, indptr, indices, data = _as_csc(A, kind)
+                stype = 0 if kind != "sym" else (-1 if self._lower else 1)
+                self._F.refactorize_from(
+                    nrow, ncol, indptr, indices, data, stype, float(beta)
+                )
+                self._check()
+                return
         nrow, _ncol, indptr, indices, data = _as_csc(A, self._sym_kind)
         if nrow != self._n:
             raise ValueError(

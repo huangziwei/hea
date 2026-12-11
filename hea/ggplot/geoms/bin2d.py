@@ -13,183 +13,194 @@ constant ``geom_bin2d(fill="red")`` still wins, applied after the scale.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import numpy as np
+import polars as pl
 from matplotlib.collections import PolyCollection
 
-from ..aes import split_layer_kwargs
-from .geom import Geom
-
-_PT_PER_MM = 72.27 / 25.4
+from ...plot._util import CAPSTYLE, JOINSTYLE
+from .._util import (
+    border_gp,
+    column_list,
+    deprecate_warn,
+    fill_rgba,
+    is_mapped_discrete,
+    resolution,
+)
+from .geom import Geom, mix
 
 
 @dataclass
 class GeomHex(Geom):
+    rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
             "colour": None,
-            "fill": "grey20",
-            "size": 0.5,
-            "linetype": "solid",
-            "alpha": 1.0,
+            "fill": mix(0.5),
+            "linewidth": 0.5,
+            "linetype": 1,
+            "alpha": None,
         }
     )
     required_aes: tuple = ("x", "y")
     key_glyph: str = "polygon"
 
-    def draw_panel(self, data, ax) -> None:
+    def draw_layer(self, data, ax, params) -> None:
+        """``Geom$draw_layer``: :meth:`draw_panel` with the layer's
+        ``lineend``, ``linejoin`` and ``linemitre``."""
+        self.draw_panel(
+            data,
+            ax,
+            lineend=params.get("lineend", "butt"),
+            linejoin=params.get("linejoin", "mitre"),
+            linemitre=params.get("linemitre", 10),
+            scales=params.get("scales"),
+        )
+
+    def draw_panel(self, data, ax, **params) -> None:
+        """``Geom$draw_panel``: :meth:`draw_group` for each group, in order
+        of the groups."""
         if len(data) == 0:
             return
+        if "group" not in data.columns:
+            self.draw_group(data, ax, **params)
+            return
+        for g in data["group"].unique().sort(nulls_last=True):
+            self.draw_group(data.filter(pl.col("group") == g), ax, **params)
 
-        x = data["x"].to_numpy().astype(float)
-        y = data["y"].to_numpy().astype(float)
-        n = len(x)
-        w = (
-            data["width"].to_numpy().astype(float)
-            if "width" in data.columns
-            else np.ones(n)
+    def draw_group(
+        self, data, ax, lineend="butt", linejoin="mitre", linemitre=10, scales=None
+    ) -> None:
+        """``GeomHex$draw_group`` (geom-hex.R): a hexagon around each row
+        (``hexbin::hexcoords``), half the first row's ``width`` across and
+        ``height / sqrt(3) / 2`` from its centre to a side's corner (from
+        the data's resolution when absent), drawn as grid's
+        ``polygonGrob`` in each row's ``fill_alpha(fill, alpha)``,
+        ``colour``, ``linewidth`` and ``linetype``."""
+        from .._hexbin import hexcoords
+
+        if "linewidth" not in data.columns and "size" in data.columns:
+            deprecate_warn(
+                f"Using the `size` aesthetic with {self.snake_class()} was "
+                "deprecated in ggplot2 3.4.0.\nℹ Please use the `linewidth` "
+                "aesthetic instead.",
+                stacklevel=4,
+            )
+            data = data.with_columns(linewidth=pl.col("size"))
+        if len(data) == 0:
+            return
+        params = {"scales": scales}
+        if "width" in data.columns:
+            dx = float(data["width"][0]) / 2
+        else:
+            mapped = is_mapped_discrete(data, params, "x")
+            dx = resolution(data["x"], False, True, mapped=mapped)
+        if "height" in data.columns:
+            dy = float(data["height"][0]) / math.sqrt(3) / 2
+        else:
+            mapped = is_mapped_discrete(data, params, "y")
+            dy = (
+                resolution(data["y"], False, True, mapped=mapped)
+                / math.sqrt(3)
+                / 2
+                * 1.15
+            )
+        hx, hy = hexcoords(dx, dy)
+        x = data["x"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+        y = data["y"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+        verts = np.stack([hx[None, :] + x[:, None], hy[None, :] + y[:, None]], axis=-1)
+        edge, widths, styles = border_gp(
+            column_list(data, "colour", None),
+            column_list(data, "linewidth", 0.5),
+            column_list(data, "linetype", 1),
+            lineend,
         )
-        h = (
-            data["height"].to_numpy().astype(float)
-            if "height" in data.columns
-            else np.ones(n)
-        )
-
-        rel = np.array(
-            [
-                [0.0, 0.5],
-                [0.5, 0.25],
-                [0.5, -0.25],
-                [0.0, -0.5],
-                [-0.5, -0.25],
-                [-0.5, 0.25],
-            ]
-        )
-        polygons = np.zeros((n, 6, 2))
-        polygons[:, :, 0] = x[:, None] + rel[None, :, 0] * w[:, None]
-        polygons[:, :, 1] = y[:, None] + rel[None, :, 1] * h[:, None]
-
-        fills = _per_row_color(data, "fill", "grey20")
-        edges = _per_row_color(data, "colour", "none", missing_value="none")
-        alpha = float(_scalar(data, "alpha", 1.0))
-        linewidth = float(_scalar(data, "size", 0.5)) * _PT_PER_MM
-
         coll = PolyCollection(
-            polygons,
-            facecolors=fills,
-            edgecolors=edges,
-            linewidths=linewidth,
-            alpha=alpha,
+            verts,
+            closed=True,
+            facecolors=fill_rgba(
+                column_list(data, "fill", None), column_list(data, "alpha", None)
+            ),
+            edgecolors=edge,
+            linewidths=widths,
+            linestyles=styles,
+            capstyle=CAPSTYLE[lineend],
+            joinstyle=JOINSTYLE[linejoin],
         )
         ax.add_collection(coll)
-        ax.update_datalim(
-            [
-                (float(polygons[:, :, 0].min()), float(polygons[:, :, 1].min())),
-                (float(polygons[:, :, 0].max()), float(polygons[:, :, 1].max())),
-            ]
-        )
-        ax.autoscale_view()
-
-
-def _scalar(df, col, default):
-    if col not in df.columns or len(df) == 0:
-        return default
-    val = df[col][0]
-    return default if val is None else val
-
-
-def _per_row_color(df, col, default, *, missing_value=None):
-    """Per-row colour list (or scalar when uniform). ``missing_value`` lets
-    callers pass through e.g. ``"none"`` for a missing edge colour."""
-    from .._util import r_color
-
-    if col not in df.columns or len(df) == 0:
-        return r_color(default)
-    vals = df[col].to_list()
-    if missing_value is not None:
-        vals = [missing_value if v is None else v for v in vals]
-    else:
-        vals = [default if v is None else v for v in vals]
-    distinct = set(vals)
-    if len(distinct) <= 1:
-        only = next(iter(distinct))
-        return only if only == "none" else r_color(only)
-    return [v if v == "none" else r_color(v) for v in vals]
+        finite = verts[np.isfinite(verts).all(axis=-1)]
+        if finite.size:
+            ax.update_datalim(finite)
+            ax.autoscale_view()
 
 
 def geom_hex(
-    mapping=None, data=None, *, stat="binhex", position="identity", bins=30, **kwargs
-):
-    """Hexagonal 2D bin counts. Each non-empty hex is rendered as a
-    polygon; ``fill`` defaults to ``count`` (mapped through the fill
-    scale). Pass ``aes(fill=after_stat("density"))`` to switch to
-    density. ``bins`` controls the x-direction grid resolution.
-    """
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-    from ..stats.bin2d import StatBinhex
-
-    if stat == "binhex":
-        stat_obj = StatBinhex(bins=bins)
-    elif isinstance(stat, str):
-        stat_obj = resolve_stat(stat)
-    else:
-        stat_obj = stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-
-    return Layer(
-        geom=GeomHex(),
-        stat=stat_obj,
-        position=resolve_position(position),
-        mapping=mapping,
-        data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
-    )
-
-
-def geom_bin2d(
     mapping=None,
     data=None,
     *,
-    stat="bin_2d",
+    stat="binhex",
     position="identity",
-    bins=30,
-    binwidth=None,
+    lineend="butt",
+    linejoin="mitre",
+    linemitre=10,
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    """Rectangular 2D bin counts. Each non-empty bin is rendered as a
-    tile (via :class:`GeomTile`); ``fill`` defaults to ``count`` (mapped
-    through the fill scale).
+    """ggplot2's ``geom_hex``: hexagons filled by the count in each
+    hexagonal bin (``stat_bin_hex``)."""
+    from ..layer import layer
 
-    ``bins`` (default 30) — number of x and y bins. Pass a ``(nx, ny)``
-    tuple for distinct counts per axis. ``binwidth`` overrides ``bins``
-    with literal cell sizes (scalar = same on both axes).
-    """
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-    from ..stats.bin2d import StatBin2d
-    from .rect import GeomTile
-
-    if stat == "bin_2d":
-        stat_obj = StatBin2d(bins=bins, binwidth=binwidth)
-    elif isinstance(stat, str):
-        stat_obj = resolve_stat(stat)
-    else:
-        stat_obj = stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-
-    return Layer(
-        geom=GeomTile(),
-        stat=stat_obj,
-        position=resolve_position(position),
+    return layer(
         mapping=mapping,
         data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
+        geom=GeomHex(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "lineend": lineend,
+            "linejoin": linejoin,
+            "linemitre": linemitre,
+            **kwargs,
+        },
     )
+
+
+def geom_bin_2d(
+    mapping=None,
+    data=None,
+    *,
+    stat="bin2d",
+    position="identity",
+    lineend="butt",
+    linejoin="mitre",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
+):
+    """ggplot2's ``geom_bin_2d``: tiles filled by the count in each
+    rectangular bin (``stat_bin_2d``)."""
+    from ..layer import layer
+    from .rect import GeomBin2d
+
+    return layer(
+        mapping=mapping,
+        data=data,
+        geom=GeomBin2d(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={"na_rm": na_rm, "lineend": lineend, "linejoin": linejoin, **kwargs},
+    )
+
+
+geom_bin2d = geom_bin_2d

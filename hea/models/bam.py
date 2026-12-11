@@ -54,7 +54,8 @@ import polars as pl
 from scipy.linalg import cho_factor, cho_solve, solve_triangular
 
 from .._dispatch import rs_fn
-from .._rfma import _rfma, _rfma_vec
+from .._rcall import call_arg_names
+from .._rfma import _rfma, _rfma_acc, _rfma_vec
 from .._rlinalg import (
     r_backsolve,
     r_chol,
@@ -70,13 +71,19 @@ from .._rlinalg import (
     r_qr_R,
     r_tcrossprod,
 )
+from .._rpow import _rpow
 from .._rsum import r_all_equal, r_colsums, r_mean, r_rowsums, r_sum, r_var
+from .._uniquecombs import (
+    _is_factor_arr,
+    _uniquecombs,
+)
 from ..family import (
     DiscreteX,
     Family,
     Gaussian,
     GeneralFamily,
     _coerce_response,
+    _r_eval_family,
     betar,
     ocat,
     ziP,
@@ -91,61 +98,73 @@ from ..family import (
     tw as _tw_family,
 )
 from ..formula import (
+    _BASIS_STATE_CV,
     BasisSpec,
+    Call,
     Name,
     SmoothBlock,
     Term,
     _AbsorbTransform,
     _apply_smooth_arg_exprs,
-    _collect_name_idents,
     _encode_term_marginals,
     _eval_atom,
     _factor_levels,
+    _FactorBlock,
     _FSRawBasis,
     _is_factor_like,
+    _KronContrastTransform,
     _LinearTransformRawBasis,
+    _NumBlock,
     _RawBasis,
     _smooth_arg_expr_map,
-    _smooth_by_expr,
     _smooth_id_value,
     _smooth_sp_value,
-    _smooth_term_vars,
     _SZRawBasis,
     _TensorRawBasis,
+    _TermCoding,
+    interpret_gam_literals,
     is_matrix_col,
     materialize,
     materialize_smooths,
     matrix_to_2d,
+    model_frame_ordered,
+    model_frame_vars,
     normalize_data,
     prepare_design,
 )
+from ..formula import deparse as _deparse
+from ..formula import parse as _parse_formula
 from ..R import distributions as _dist
+from ..R.linalg import r_vector_like
 from ..R.rng import RMersenneTwister
 from . import _xwxd as _xwxd_py
 from ._magic import magic, magic_post_proc
 from .gam import (
     _add_null_space_penalties,
     _apply_gam_side,
+    _block_rank,
     _block_s_scale,
     _cbind_family_stash,
     _cbind_response_intake,
     _FitState,
     _gam_fit3_score,
+    _gam_setup_P,
     _initial_sp,
     _ldet_s,
     _lm_on_L,
+    _lsp_on_L,
     _mgcv_mmult,
     _mgcv_pcrossprod,
     _MultiDesign,
     _na_pass_expand,
     _parametric_penalty,
     _ParaPenBlock,
-    _penalty_rank,
     _penalty_root_of,
     _PenaltySlot,
     _pls_qr,
     _preml_hessian,
     _r_eigen_sym,
+    _r_pred_se,
     _R_rank,
     _row_frame,
     _Sl,
@@ -155,16 +174,17 @@ from .gam import (
     _sl_setup,
     _sl_term_mult,
     _SlBlock,
+    _slot_rank,
     _suffix_smooth_label,
+    _summary_vars,
     _sym_rank,
     _total_penalty_space,
+    _variable_summary,
     gam,
     gam_control,
 )
 
 __all__ = ["bam"]
-
-_rs_xwx_smooth_block = rs_fn("xwx_smooth_block")
 
 # Rust accelerator for the weighted bin accumulation (mgcv discrete.c:1786/327).
 # ``None`` when unavailable — :func:`_bin_accum` then falls back to np.bincount.
@@ -173,37 +193,6 @@ _rs_bin_accum = rs_fn("bin_accum")
 # Rust accelerator for ``rwMatrix`` (mgcv misc.c:710-748) — the AR1 row-recombine.
 # ``None`` when unavailable — :func:`_rw_matrix` then runs the numpy fallback.
 _rs_rw_matrix = rs_fn("rw_matrix")
-
-_rs_reml_pmmult = rs_fn("reml_pmmult")
-
-
-def _pmmult(
-    a: np.ndarray, b: np.ndarray, at: bool = False, bt: bool = False
-) -> np.ndarray:
-    """``op(a) @ op(b)`` (``op`` = transpose if the flag is set) with a FIXED
-    reduction order — mgcv ``mgcv_mmult`` (mat.c:431) semantics, but pinned so
-    the REML Hessian is deterministic. Routes to the Rust kernel
-    (:data:`_rs_reml_pmmult`); the fallback is ``einsum(optimize=False)`` —
-    numpy's own in-order loop, NOT the threaded-BLAS ``@`` — so the Python path
-    is deterministic too."""
-    if _rs_reml_pmmult is not None:
-        return np.asarray(
-            _rs_reml_pmmult(
-                np.ascontiguousarray(a, dtype=float),
-                np.ascontiguousarray(b, dtype=float),
-                at,
-                bt,
-            )
-        )
-    aa = np.ascontiguousarray(a.T if at else a, dtype=float)
-    bb = np.ascontiguousarray(b.T if bt else b, dtype=float)
-    m, k = aa.shape
-    n = bb.shape[1]
-    out = np.zeros((m, n), dtype=float)
-    for kk in range(k):
-        out += aa[:, kk, None] * bb[None, kk, :]
-    return out
-
 
 # ---------------------------------------------------------------------------
 # Utility ports — mgcv bam.r:1-200
@@ -803,7 +792,7 @@ def _mgcv_pbsi(R: np.ndarray) -> np.ndarray:
     from the right); LAPACK ``dtrti2`` inverts the diagonal block a column
     at a time (reciprocal of the diagonal, BLAS ``dtrmv``, then the scale
     by minus that reciprocal)."""
-    from scipy.linalg.blas import dtrmm, dtrmv, dtrsm
+    from .._rblas import dtrmm, dtrmv, dtrsm
 
     A = np.array(R, dtype=float, order="F")
     n = A.shape[0]
@@ -1120,7 +1109,7 @@ def _mgcv_pchol(A: np.ndarray, nb: int = 40) -> tuple[np.ndarray, np.ndarray, in
     the first pivot below ``n * max diag * eps``. Returns the factor (zeroed
     below the diagonal and past the rank), the 0-based pivots and the
     rank."""
-    from scipy.linalg.blas import dgemv, dsyrk
+    from .._rblas import dgemv, dsyrk
 
     A = np.array(A, dtype=float, order="F")
     n = A.shape[0]
@@ -1266,33 +1255,34 @@ def _qr_update(
 # ---------------------------------------------------------------------------
 
 
-def _mini_mf(data: pl.DataFrame, chunk_size: int, *, seed: int = 66) -> pl.DataFrame:
-    """Representative subsample of ``data`` for basis setup.
-    Port of mgcv ``mini.mf`` (bam.r:384-427). Returns up to ``chunk_size``
-    through :func:`_qr_update`. Matches mgcv's ``bam.r:2387`` flow.
+def _mini_mf(mf: pl.DataFrame, chunk_size: int, *, seed: int = 66) -> np.ndarray:
+    """mgcv ``mini.mf`` (bam.r:384-427): the rows of the model frame ``mf``
+    that make up the representative subset ``mf0`` used for basis setup,
+    in ``mf0``'s order. A random ``chunk.size`` rows (under seed 66), whose
+    first rows are then replaced by the rows holding each numeric
+    column's first minimum and maximum (a matrix column's over all its
+    entries) and one random row per factor level, column by column.
     """
-    n = data.height
-    cols = data.columns
-    # Count minimum representative rows: |levels| per factor, 2 otherwise
-    # (numeric scalar OR matrix column) — bam.r:389 ``if is.factor()
-    # nlevels else 2``.
+    n = mf.height
+    cols = mf.columns
+    # bam.r:388-390: the number of rows representativeness needs, a
+    # factor's level count and 2 for any other column.
     mn = 0
     for c in cols:
-        s = data[c]
+        s = mf[c]
         if _is_factor_col(s):
             mn += int(s.unique().len())
         else:
             mn += 2
     chunk_size = max(chunk_size, mn)
     if n <= chunk_size:
-        return data
+        return np.arange(n)
     rng = RMersenneTwister(seed)
     ind = rng.sample_int(n, chunk_size)
-    mf0 = data[ind.tolist()]
     ind_full = rng.sample_int(n, n)
     rows: list[int] = []
     for c in cols:
-        s = data[c]
+        s = mf[c]
         if _is_factor_col(s):
             arr_perm = s.to_numpy()[ind_full]
             for lvl in _factor_levels(s):
@@ -1300,9 +1290,6 @@ def _mini_mf(data: pl.DataFrame, chunk_size: int, *, seed: int = 66) -> pl.DataF
                 if where.size:
                     rows.append(int(ind_full[where[0]]))
         elif is_matrix_col(s):
-            # Matrix column (bam.r:407-409): global min/max over ALL
-            # entries, first ROW containing it (the ``rowSums(==min)``
-            # trick). A censored/gfam matrix response reaches this path.
             arr2 = matrix_to_2d(s)
             gmin = arr2.min()
             gmax = arr2.max()
@@ -1310,17 +1297,12 @@ def _mini_mf(data: pl.DataFrame, chunk_size: int, *, seed: int = 66) -> pl.DataF
             rows.append(int(np.flatnonzero((arr2 == gmax).any(axis=1))[0]))
         elif s.dtype.is_numeric():
             arr = s.to_numpy()
-            j_min = int(np.argmin(arr))
-            j_max = int(np.argmax(arr))
-            rows.append(j_min)
-            rows.append(j_max)
-    if rows:
-        head = data[rows]
-        n_head = min(head.height, mf0.height)
-        head = head.head(n_head)
-        tail = mf0.tail(mf0.height - n_head)
-        mf0 = pl.concat([head, tail])
-    return mf0
+            rows.append(int(np.argmin(arr)))
+            rows.append(int(np.argmax(arr)))
+    idx = np.asarray(ind, dtype=np.int64).copy()
+    k = min(len(rows), idx.size)
+    idx[:k] = rows[:k]
+    return idx
 
 
 def _is_factor_col(s: pl.Series) -> bool:
@@ -1330,47 +1312,114 @@ def _is_factor_col(s: pl.Series) -> bool:
     )
 
 
-def _mini_mf_vars(expanded) -> list[str]:
-    """Covariate column names the formula references, for building the
-    frame fed to :func:`_mini_mf`.
-    (mgcv.r:392-419): parametric-term variables, then each smooth's
-    """
-    out: list[str] = []
-    seen: set[str] = set()
+def _mf_column(node, data: pl.DataFrame, name: str, templates: dict) -> pl.Series:
+    """One model-frame variable evaluated as R's ``model.frame`` stores it:
+    a data column as it is, ``cbind(...)`` a matrix, a factor-valued call
+    a factor, any other call its numeric value (a matrix when it has
+    several columns). An evaluated call's block, without its rows, goes
+    into ``templates`` under ``name``."""
+    if isinstance(node, Name) and node.ident in data.columns:
+        return data[node.ident].alias(name)
+    if name in data.columns:
+        return data[name].alias(name)
+    if isinstance(node, Call) and node.fn == "cbind":
+        parts = np.column_stack(
+            [
+                _mf_column(a, data, "_", {}).cast(pl.Float64).to_numpy()
+                for a in node.args
+            ]
+        )
+        return pl.Series(name, parts, dtype=pl.Array(pl.Float64, parts.shape[1]))
+    blk = _eval_atom(node, data)
+    if isinstance(blk, _FactorBlock):
+        levels = [str(v) for v in blk.levels]
+        templates[name] = _FactorBlock(
+            codes=np.empty(0, dtype=np.int64),
+            levels=list(blk.levels),
+            ordered=blk.ordered,
+            label=blk.label,
+            forced_contrast=blk.forced_contrast,
+            how_many=blk.how_many,
+        )
+        vals = np.asarray(levels, dtype=object)[np.asarray(blk.codes)]
+        return pl.Series(name, vals.tolist()).cast(pl.Enum(levels))
+    v = np.asarray(blk.values, dtype=float)
+    templates[name] = _NumBlock(
+        values=np.empty((0, v.shape[1])), suffixes=list(blk.suffixes), label=blk.label
+    )
+    if v.shape[1] == 1:
+        return pl.Series(name, v[:, 0])
+    return pl.Series(name, v, dtype=pl.Array(pl.Float64, v.shape[1]))
 
-    def add(name: str) -> None:
-        if name and name not in seen:
-            seen.add(name)
-            out.append(name)
 
-    for t in expanded.terms:
-        names: set[str] = set()
-        for a in t.atoms:
-            _collect_name_idents(a, names)
-        for nm in sorted(names):
-            add(nm)
-    for call in expanded.smooths:
-        for v in _smooth_term_vars(call):
-            add(v)
-        by = _smooth_by_expr(call)
-        if by is not None:
-            add(by)
-            by_names: set[str] = set()
-            _collect_name_idents(call.kwargs.get("by"), by_names)
-            for nm in sorted(by_names):
-                add(nm)
-    for off in expanded.offsets:
-        names = set()
-        _collect_name_idents(off, names)
-        for nm in sorted(names):
-            add(nm)
-    return out
+def _model_frame(
+    lhs,
+    expanded,
+    data: pl.DataFrame,
+    *,
+    basis_state: dict | None = None,
+    weights=None,
+    offset=None,
+    ar_start=None,
+) -> tuple[pl.DataFrame, dict]:
+    """bam's model frame ``mf`` (bam.r:2284-2318): ``model.frame(
+    gp$fake.formula, weights =, offset =, AR.start =)``, and the templates
+    of its evaluated expressions (see :func:`hea.formula.model_frame_vars`).
+    ``fake.formula`` (interpret.gam0, mgcv.r:387-410) is the response ~ the
+    parametric terms in term order, the first formula offset, then each
+    smooth's variables and its ``by``; the frame holds each distinct
+    variable once, evaluated, in order of appearance, then ``(weights)``,
+    ``(offset)`` and ``(AR.start)`` when the call gives them. Without
+    ``lhs`` it is predict.gam's ``model.frame(pred.formula, newdata)``,
+    whose expressions replay the fit's ``basis_state`` (R's ``predvars``);
+    the fit's own frame evaluates them afresh."""
+    cols: dict[str, pl.Series] = {}
+    templates: dict = {}
+
+    def add(key: str, node) -> None:
+        if key not in cols:
+            cols[key] = _mf_column(node, data, key, templates)
+
+    token = _BASIS_STATE_CV.set(basis_state)
+    try:
+        if lhs is not None:
+            add(_deparse(lhs), lhs)
+        for t in expanded.terms:
+            for a in t.atoms:
+                add(_deparse(a), a)
+        if expanded.offsets:
+            add(f"offset({_deparse(expanded.offsets[0])})", expanded.offsets[0])
+        for call in expanded.smooths:
+            for a in call.args:
+                add(_deparse(a), a)
+            by = call.kwargs.get("by")
+            if by is not None and not (isinstance(by, Name) and by.ident == "NA"):
+                add(_deparse(by), by)
+    finally:
+        _BASIS_STATE_CV.reset(token)
+    if weights is not None:
+        cols["(weights)"] = pl.Series(
+            "(weights)", np.asarray(weights, dtype=float).reshape(-1)
+        )
+    if offset is not None:
+        cols["(offset)"] = pl.Series(
+            "(offset)", np.asarray(offset, dtype=float).reshape(-1)
+        )
+    if ar_start is not None:
+        cols["(AR.start)"] = pl.Series(
+            "(AR.start)", np.asarray(ar_start, dtype=bool).reshape(-1)
+        )
+    return pl.DataFrame(list(cols.values())), templates
 
 
-def _smooth_specs_from_expanded(expanded, data: pl.DataFrame) -> list[dict]:
+def _smooth_specs_from_expanded(
+    expanded, data: pl.DataFrame, mf: pl.DataFrame
+) -> list[dict]:
     """Build the ``discrete_mf`` ``smooth_specs`` list from an expanded
     formula, mirroring how mgcv ``bam.r:2206-2215`` derives ``dk`` directly
-    from the formula (not from already-built smooth blocks).
+    from the formula (not from already-built smooth blocks). A ``by`` is
+    the model frame ``mf``'s column of its text, the evaluated expression
+    (bam.r:266), so ``by = I(z + 0.5)`` is discretized like a variable.
     """
     from ..formula import (
         _apply_tero,
@@ -1385,7 +1434,7 @@ def _smooth_specs_from_expanded(expanded, data: pl.DataFrame) -> list[dict]:
     for call in expanded.smooths:
         term_vars = _smooth_term_vars(call)
         by_expr = _smooth_by_expr(call)
-        if by_expr is not None and by_expr not in data.columns:
+        if by_expr is not None and by_expr not in mf.columns:
             by_expr = None
         fs_fac = None
         if call.fn == "s" and _smooth_bs(call) == "fs" and len(term_vars) > 1:
@@ -1432,7 +1481,7 @@ def _ar_resid(
     n = rsd.shape[0]
     if n == 0:
         return np.empty(0, dtype=float)
-    ld = 1.0 / np.sqrt(1.0 - rho**2)
+    ld = 1.0 / np.sqrt(1.0 - rho * rho)
     out = ld * rsd
     out[1:] -= rho * ld * rsd[:-1]
     out[0] = rsd[0]
@@ -1534,44 +1583,6 @@ def _ar1_rwmatrix_indices(
     return stop, row, weight
 
 
-def _ar1_tri_weight(
-    w: np.ndarray,
-    ar_weights: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build the symmetric tridiagonal effective weight ``W_eff = D·Tᵀ·T·D``.
-    Direct port of mgcv ``XWXd0`` (src/discrete.c:2143-2156). ``D =
-    """
-    w = np.asarray(w, dtype=float)
-    aw = np.asarray(ar_weights, dtype=float)
-    n = w.shape[0]
-    d = np.sqrt(w)  # mgcv discrete.c:2148  w[i] = sqrt(w[i])
-    even = aw[0::2]  # leading diagonals t_ii   (len n)
-    odd = aw[1::2]  # sub diagonals t_{i+1,i}  (len n-1)
-    if n == 1:
-        # single observation: only discrete.c:2152 runs (i=0), with its
-        # ``w[0] *= w[0]·even·even`` association ``d·((d·even)·even)`` — NOT
-        # ``(even·d)²`` (which reassociates the rounding, ≤1 ULP off).
-        e0 = float(even[0])
-        d0 = float(d[0])
-        return np.array([d0 * ((d0 * e0) * e0)]), np.zeros(0, dtype=float)
-    # off-diagonal: ws[i] = ((odd[i]·even[i+1])·d[i+1])·d[i]   (discrete.c:2150)
-    w_off = odd * even[1:] * d[1:] * d[:-1]
-    # diagonal i<n-1: ``w[i] *= (odd²+even²)·w[i]`` ⇒ d·((odd²+even²)·d)
-    # (discrete.c:2151); the odd²+even² sum-of-squares fuses fma(odd,odd,even²)
-    # on arm64 (verified vs clang -O2 codegen: ``fmul even,even`` then
-    # ``fmadd odd,odd,even²``).
-    sumsq = even * even  # even[i]²  (== last-row diagonal base)
-    sumsq[:-1] = _rfma_vec(odd, odd, sumsq[:-1])  # arm64: fma(odd,odd,even²)
-    w_diag = d * (sumsq * d)
-    # last row i=n-1: discrete.c:2152 ``w[i] *= w[i]·even·even`` associates as
-    # d·((d·even)·even) — a DIFFERENT rounding from the general d·(even²·d)
-    # (differs ≤1 ULP in ~31% of inputs). Match C's association exactly.
-    dl = float(d[-1])
-    el = float(even[-1])
-    w_diag[-1] = dl * ((dl * el) * el)
-    return w_diag, w_off
-
-
 # a bam keeps its model-matrix chunks once built when they fit in this many
 # bytes, rather than re-evaluating the bases on every chunked pass
 _X_CACHE_BYTES = 1 << 28
@@ -1647,7 +1658,7 @@ def _build_qr_chunked_gaussian(
         if ar_start.shape != (n,):
             raise ValueError(f"ar_start must have length {n}, got {ar_start.shape}")
     if ar1:
-        ld = 1.0 / np.sqrt(1.0 - rho**2)
+        ld = 1.0 / np.sqrt(1.0 - rho * rho)
         sd = -rho * ld
     chunks = _chunk_indices(n, chunk_size, ar1=ar1)
     # A frame that fits in one chunk is fitted from G$X, the design the
@@ -1956,7 +1967,7 @@ def _build_qr_discrete_pirls(
     ar1 = rho != 0.0
     ar_stop = ar_row = ar_weight = None
     if ar1:
-        ld = 1.0 / np.sqrt(1.0 - rho**2)
+        ld = 1.0 / np.sqrt(1.0 - rho * rho)
         sd = -rho * ld
         asb = None if ar_start is None else np.asarray(ar_start, dtype=bool)
         ar_stop, ar_row, ar_weight = _ar1_rwmatrix_indices(n, ld, sd, asb)
@@ -2101,20 +2112,37 @@ def _fast_reml_fit(
     n: int,
     scale_fixed_value: float,
 ) -> dict:
-    """mgcv ``fast.REML.fit`` (fast-REML.r:1740-1875) — Newton optimiser
-    for the working log-sp (and log φ when the scale is free) on the
-    reduced ``(R, f)`` data, run to FULL convergence.
-    (bam.r:1240/1690) call once per PIRLS iter. The per-evaluation oracle
-    bam.r:1228/1686) is applied here, and ``Mp`` is the POST-drop
-    ``ncol(X) − rank`` (``um$Mp``, bam.r:1242). ``f`` is the projected
-    response ``qrx$f``; ``rss_extra = ‖z̃‖² − ‖f‖²`` (bam.r:1146/1675).
-    ``Sl.postproc``'s ``beta[undrop] <-``, fast-REML.r:1982-1983).
+    """mgcv ``fast.REML.fit`` (fast-REML.r:1740-1875): Newton's method for
+    the working log smoothing parameters (and log φ when the scale is
+    free) on the reduced ``(R, f)`` data, run to full convergence, as
+    mgcv's non-discrete ``bgam.fit`` calls it once per PIRLS iteration
+    (bam.r:1240/1690). Each evaluation is ``Sl.fit``'s Gaussian
+    working-model REML of ``X`` after ``Sl.Xprep`` (fast-REML.r:1957-1973,
+    applied at bam.r:1228/1686): the initial reparameterization and the
+    identifiability drop, with ``Mp`` the post-drop ``ncol(X) − rank``
+    (``um$Mp``, bam.r:1242). ``f`` is the projected response ``qrx$f``;
+    ``rss_extra = ‖z̃‖² − ‖f‖²`` (bam.r:1146/1675).
+
+    The loop is fast.REML.fit's:
+
+    * a Newton step on the active set, the Hessian's eigenvalues made
+      positive and the step capped at ``maxNstep``: :func:`_reg_newton_step`
       with ``max_step=5`` (fast-REML.r:1805-1818);
-      ``not.moved`` early-stall detector (fast-REML.r:1827-1839);
+    * step halving on the REML value, with the ``not.moved`` early-stall
+      detector (fast-REML.r:1827-1839);
+    * convergence at ``max|grad| ≤ reml.scale·√eps`` and
       ``|Δreml| ≤ reml.scale·√eps`` (fast-REML.r:1855-1857), where
       ``reml.scale = |reml| + rss/nobs`` (fast-REML.r:1776).
+
+    ``theta`` is the working log smoothing parameters, then log φ when
+    ``include_log_phi``. The working-to-full map ``blockdiag(L, I_φ)`` is
     exactly mgcv's augmented ``L`` (fast-REML.r:1782) and its ``t(L)``
-    grad/Hess contraction (fast-REML.r:1784-1785, 1848-1849). Returns a dict
+    grad/Hess contraction (fast-REML.r:1784-1785, 1848-1849). Returns a
+    dict: ``theta``; ``reml_beta`` and ``reml_A_inv``, ``Sl.fit``'s
+    coefficients and their covariance unwound to the original basis as
+    ``Sl.postproc`` unwinds them (``beta[undrop] <-``,
+    fast-REML.r:1982-1994); ``outer_info``; ``fit``, the ``Sl.fit`` result
+    at ``theta``; ``undrop``; and ``um_sl``, the post-drop ``Sl``.
     """
     n_work = work_dim
     n_extra = 1 if include_log_phi else 0
@@ -2145,6 +2173,18 @@ def _fast_reml_fit(
     undrop = um["undrop"]
     Mp = um["Mp"]
     f_arr = np.asarray(f, dtype=float)
+    np_ = X_pre.shape[1]
+    if X_pre.shape[0] > np_:
+        # a drop left more rows than coefficients: fast.REML.fit's initial
+        # QR step, the residual rows moved into rss.extra
+        # (fast-REML.r:1752-1760)
+        qrx0 = r_qr_lapack(X_pre)
+        rp0 = np.empty(np_, dtype=int)
+        rp0[np.asarray(qrx0["pivot"], dtype=int) - 1] = np.arange(np_)
+        X_pre = r_qr_R(qrx0)[:, rp0]
+        yq = r_qr_qy_lapack(qrx0, f_arr, transpose=True)[:, 0]
+        rss_extra = rss_extra + r_sum(yq[np_:] * yq[np_:])
+        f_arr = yq[:np_]
 
     def _eval(t):
         # One Sl.fit evaluation at working θ → dict with the Gaussian
@@ -2188,7 +2228,7 @@ def _fast_reml_fit(
             "out": out,
         }
 
-    # F5/F9 reuse slots: the converged β̂ / A⁻¹ from Sl.fit, un-repara'd
+    # the converged β̂ / A⁻¹ from Sl.fit, un-repara'd
     # to the original basis (Sl.postproc, fast-REML.r:1983/1993). ``None``
     # until the fit succeeds, so a failed initial eval falls back to
     # ``_fit_given_rho``.
@@ -2297,15 +2337,14 @@ def _fast_reml_fit(
         "score": float(best["reml"]),
         "score_scale": float(reml_scale),
     }
-    # F5/F9: reuse Sl.fit's converged β̂ / A⁻¹ (mgcv bgam.fit:1243/1310's
+    # reuse Sl.fit's converged β̂ / A⁻¹ (mgcv bgam.fit:1243/1310's
     # Sl.postproc does NOT re-solve). ``best["out"]`` is the _sl_fit result
     # at the accepted θ. The unwind is Sl.postproc's (fast-REML.r:1982-1994):
     # the ldetS multi-S reparameterization (``Sl.repara(fit$rp, .,
     # inverse=TRUE)``, dropped-space), zero-padded scatter into the
     # ``undrop`` positions, then the Sl.setup initial repara with the
     # ORIGINAL (pre-drop) Sl (β: both.sides irrelevant for vectors; PP:
-    # both_sides=True, cov=True). Full-rank: identical to
-    # _fit_given_rho's solve (~1e-12).
+    # both_sides=True, cov=True).
     best_out = best.get("out")
     if best_out is not None:
         beta_full = np.zeros(p)
@@ -2463,14 +2502,19 @@ class bam(gam):
 
     Parameters mirror :class:`hea.gam` plus ``chunk_size`` (default 10000).
     Method defaults to ``"fREML"`` — mgcv's recommended bam method, fastest
-    on the chunked path.
+    on the chunked path. Under ``na_action="exclude"`` a non-discrete fit's
+    predictions without new data stay at the fitted rows, as mgcv's
+    predict.bam (which hands ``object$model`` to predict.gam as new data)
+    gives them; a discrete fit's are padded, as predict.bamd's are.
 
-    Mirrors ``mgcv::bam`` (bam.r:2177-2806). This iteration covers the
-    Gaussian-identity (``am=TRUE``) path; non-Gaussian (``bgam.fit``) and
-    discrete (``bgam.fitd``) follow.
+    Mirrors ``mgcv::bam`` (bam.r:2177-2806): the Gaussian-identity path
+    (``bam.fit``), the generalized one (``bgam.fit``) and the discrete one
+    (``bgam.fitd``).
     """
 
     _cmX_cache: np.ndarray | None = None
+    _G_P: np.ndarray | None = None
+    _gam_g_route: bool = False
 
     def __init__(
         self,
@@ -2482,6 +2526,8 @@ class bam(gam):
         family: Family | None = None,
         offset: np.ndarray | list | None = None,
         weights: np.ndarray | list | None = None,
+        subset=None,
+        na_action: str = "omit",
         scale: float = 0.0,
         gamma: float = 1.0,
         select: bool = False,
@@ -2492,6 +2538,7 @@ class bam(gam):
         discrete: bool = False,
         discrete_m: int | None = None,
         knots: dict | None = None,
+        xt: dict | None = None,
         optimizer: tuple | str | None = None,
         start: np.ndarray | list | None = None,
         in_out: dict | None = None,
@@ -2500,6 +2547,9 @@ class bam(gam):
         min_sp: np.ndarray | list | None = None,
         paraPen: dict | None = None,
     ):
+        self._call = {k: v for k, v in locals().items() if k not in ("self", "formula")}
+        self._call_args = call_arg_names(data=data, weights=weights, offset=offset)
+        formula = interpret_gam_literals(formula)
         # ``data`` may be a polars DataFrame OR a mapping of name → 1-D /
         # 2-D ndarray. 2-D entries become matrix columns for mgcv's
         # summation convention (Wood §7.4.1 distributed-lag models).
@@ -2544,6 +2594,16 @@ class bam(gam):
         self._paraPen = paraPen
         if paraPen is not None and isinstance(formula, (list, tuple)):
             raise ValueError("paraPen not supported for multi-formula models")
+        data, _mf, data_given = self._model_frame(
+            formula,
+            data,
+            subset,
+            na_action,
+            weights=weights,
+            offset=offset,
+            ar_start=ar_start,
+        )
+        weights, offset, ar_start = _mf["weights"], _mf["offset"], _mf["ar_start"]
         if isinstance(formula, (list, tuple)):
             self._init_general_discrete(
                 [str(f) for f in formula],
@@ -2559,9 +2619,11 @@ class bam(gam):
                 discrete=discrete,
                 discrete_m=discrete_m,
                 knots=knots,
+                xt=xt,
                 optimizer=optimizer,
                 start=start,
                 in_out=in_out,
+                summary_data=data_given,
             )
             return
         if optimizer is not None:
@@ -2604,14 +2666,10 @@ class bam(gam):
                 f"method must be one of 'fREML', 'REML', 'ML', 'GCV.Cp', "
                 f"'GACV.Cp', 'P-REML', 'P-ML', got {method_in!r}"
             )
-        # mgcv bam.r:2226-2228: discretization is only wired for the fREML
-        # criterion (hea has no NCV) — any other method warns and falls
-        # back to the non-discrete path. hea aliases method="REML" to
-        # fREML (same criterion on the reduced data), so explicit REML
-        # keeps the discrete rail; the genuinely different criteria
-        # (ML, GCV.Cp, GACV.Cp, P-REML, P-ML) fall back like mgcv.
-        if discrete and method != "REML":
-            warnings.warn("discretization only available with fREML")
+        # discretization is for fREML and NCV only: any other method, REML
+        # included, warns and fits without it (bam.r:2226-2228)
+        if discrete and method_in != "fREML":
+            warnings.warn("discretization only available with fREML or NCV")
             discrete = False
         if not (np.isfinite(gamma) and gamma > 0):
             raise ValueError(f"gamma must be a positive finite number, got {gamma!r}")
@@ -2621,8 +2679,20 @@ class bam(gam):
                 "(mgcv's knots=list(...)), or None"
             )
         self.knots = knots
+        self.xt = xt
 
-        family = Gaussian() if family is None else family
+        # bam.r:2198-2203: a string is evaluated as R code, a function is
+        # called, and anything without a $family stops.
+        if isinstance(family, str):
+            family = _r_eval_family(family)
+        if callable(family) and not isinstance(family, Family):
+            family = family()
+        if family is not None and not isinstance(family, Family):
+            raise ValueError("family not recognized")
+        # the fitted model owns its family, as R's copy of the argument does:
+        # the fit sets theta and the chunk index on it, and a family object
+        # passed to several fits must not carry them over
+        family = Gaussian() if family is None else _copy.deepcopy(family)
 
         # ---- AR1 plumbing (mgcv bam.r:478-498) -----------------------------
         # ``rho`` is the AR1 lag-1 correlation; setting it ≠ 0 wraps the
@@ -2761,8 +2831,14 @@ class bam(gam):
             self._gfam_fi_expr = _gfam_expr
         self._basis_state: dict = {}
         d = prepare_design(formula, data, basis_state=self._basis_state)
+        if self._discrete and not d.expanded.smooths:
+            # bam.r:2244-2251
+            warnings.warn("no smooths, ignoring `discrete=TRUE'", stacklevel=2)
+            self._discrete = discrete = False
         self._expanded = d.expanded
         self._param_assign = list(d.param_assign or [])
+        _vs_names, _vs_para = _summary_vars([self._expanded])
+        self.var_summary = _variable_summary(data_given, _vs_names, _vs_para)
         _expr_map = _smooth_arg_expr_map(self._expanded)
         self.data = _apply_smooth_arg_exprs(d.data, _expr_map) if _expr_map else d.data
         X_param_df = d.X
@@ -2786,132 +2862,71 @@ class bam(gam):
             blk = _eval_atom(off_node, d.data)
             off = off + blk.values.flatten().astype(float)
         self._offset = off
+        self._has_offset_arg = offset is not None
 
-        # ---- mini.mf for basis setup (bam.r:2387) --------------------------
-        # Bases (knots, eigendecompositions, absorb constraints) are fitted
-        # on a small representative subsample so basis construction does not
-        # scale with n. The full data is never materialised as one X — we
-        # walk it chunk-by-chunk via spec.predict_mat for the QR build.
-        if self._chunk_size < p_param + 1:
-            # Match mgcv's reset (bam.r:2405-2410): chunk_size < ncol(X) is
-            # nonsensical for accumulation; bump it.
-            self._chunk_size = max(4 * (p_param + 1), 1)
+        # ---- the setup frame mf0 (bam.r:2284-2318, 2377-2387) ---------------
+        # Bases (knots, eigendecompositions, absorb constraints) are fitted on
+        # mf0: mini.mf's representative rows of the model frame, or the
+        # variables discrete.mf compresses. The full data is never one X: the
+        # fit walks it chunk by chunk.
         chunk_size = self._chunk_size
-        if d.expanded.smooths:
+        lhs = (
+            _parse_formula(self.formula).lhs if isinstance(self.formula, str) else None
+        )
+        mf_extras = {
+            "weights": None if weights is None or np.size(weights) != n else weights,
+            "offset": None if offset is None or np.size(offset) != n else offset,
+            "ar_start": self._ar_start
+            if self._ar_start is not None and self._ar_start.size == n
+            else None,
+        }
+        mf_full, self._mf_templates = _model_frame(
+            lhs, d.expanded, self.data, **mf_extras
+        )
+        if self._discrete:
+            # bam.r:2377-2382: the bases are set up on discrete.mf's padded
+            # frame ``dk$mf``, sparse.cons = 0. mgcv keeps pmf.names on the
+            # fitted object (bam.r:2568) and replays it at predict (bam.r:1847)
+            smooth_specs_pre = _smooth_specs_from_expanded(
+                d.expanded, self.data, mf_full
+            )
+            names_pmf = _pmf_names(lhs, d.expanded, **mf_extras)
+            self._pmf_names = list(names_pmf)
+            self._discrete_frame = discrete_mf(
+                smooth_specs_pre,
+                mf_full,
+                names_pmf=names_pmf,
+                m=self._discrete_m,
+            )
+            mf0 = _discrete_frame_df(
+                _discrete_frame_columns(self._discrete_frame, names_pmf),
+                mf_full,
+            )
+        else:
+            mf0_idx = _mini_mf(mf_full, chunk_size)
+            mf0 = self.data if mf0_idx.size == n else self.data[mf0_idx]
+            X_param_mf0 = X_param_full if mf0_idx.size == n else X_param_full[mf0_idx]
+
+        def _setup_smooths(frame):
+            """gam.setup's smooths on ``frame`` (bam.r:2399-2403): the blocks,
+            each with its smooth call's ``id`` and ``sp=``. ``idLinksBases``
+            is ``!discretize``."""
+            if not d.expanded.smooths:
+                return [], [], []
+            with model_frame_ordered(self._mf_templates if self._discrete else {}):
+                sb_lists = materialize_smooths(
+                    d.expanded,
+                    frame,
+                    sparse_cons=0 if self._discrete else -1,
+                    tero=self._discrete,
+                    knots=self.knots,
+                    xt=self.xt,
+                    mod_con=2,
+                    id_links_bases=not self._discrete,
+                )
+            blks: list[SmoothBlock] = [b for group in sb_lists for b in group]
             if self._discrete:
-                # mgcv-T flow (bam.r:2206-2232): basis setup runs on the
-                # discretised scalar ``mf0 = dk$mf`` (padded to ``maxr``),
-                # not on the matrix-arg long form. Build smooth_specs from
-                # the formula directly, run ``discrete_mf`` to get the
-                # padded scalar columns, then ``materialize_smooths`` on
-                # that scalar frame. ``sparse.cons=0`` ⇒ Householder QR
-                # absorb on the padded ``colMeans``.
-                smooth_specs_pre = _smooth_specs_from_expanded(
-                    d.expanded,
-                    self.data,
-                )
-                # mgcv keeps pmf.names on the fitted object (bam.r:2568) and
-                # replays it at predict, where `discrete.mf` drops the names
-                # newdata lacks (bam.r:244) — usually just the response.
-                names_pmf = _pmf_names(d.expanded, d.response, self.data.columns)
-                self._pmf_names = list(names_pmf)
-                data_for_discrete = self.data
-                if d.response and d.response not in self.data.columns:
-                    data_for_discrete = self.data.with_columns(
-                        pl.Series(name=d.response, values=y_full)
-                    )
-                if _cbind_kind in ("censor", "gfam"):
-                    # Matrix response: mgcv's pmf compress loop sees the
-                    # cbind(y, yat|index) response as ONE two-column
-                    # entry — compress.df on the bare matrix, i.e. unique
-                    # PAIRS (bam.r:329-333 workaround; d=2 → m=100
-                    # default). Rebuild that shape under the response
-                    # label so the compress/pad RNG stream matches mgcv's
-                    # exactly; the scalar stash column stays for the rest
-                    # of the pipeline.
-                    second = (
-                        "_hea_cnorm_yat" if _cbind_kind == "censor" else "_hea_gfam_fi"
-                    )
-                    pair = np.column_stack(
-                        [
-                            y_full,
-                            d.data[second].to_numpy().astype(float),
-                        ]
-                    )
-                    data_for_discrete = data_for_discrete.with_columns(
-                        pl.Series(d.response, pair, dtype=pl.Array(pl.Float64, 2))
-                    )
-                self._discrete_frame = discrete_mf(
-                    smooth_specs_pre,
-                    data_for_discrete,
-                    names_pmf=names_pmf,
-                    m=self._discrete_m,
-                )
-                mf_dict = {
-                    nm: arr
-                    for nm, arr in self._discrete_frame.mf.items()
-                    if nm != "(Intercept)" and np.asarray(arr).ndim == 1
-                }
-                mf0 = _discrete_frame_df(mf_dict, data_for_discrete)
-                sb_lists = materialize_smooths(
-                    d.expanded,
-                    mf0,
-                    sparse_cons=0,
-                    tero=True,
-                    knots=self.knots,
-                    mod_con=2,
-                )
-            else:
-                # discrete=FALSE: basis setup on a representative subsample
-                # of the MODEL FRAME (mgcv's mini.mf(mf, chunk.size),
-                # bam.r:2387); sparse.cons=-1 (sweep-drop absorb on
-                # row-summed colMeans). mgcv's ``mf`` is
-                # model.frame(gp$fake.formula): the response FIRST, then
-                # ONLY the covariates the formula references — not raw
-                # ``self.data``, which may carry unused columns and, for
-                # matrix-y families, the scalar response stash. A wrong
-                # column set changes ``mn`` and the number of
-                # representative (min/max/level) rows spliced into the
-                # subsample head — hence the retained tail and the fitted
-                # basis when n > chunk_size. Build mgcv's model frame: the
-                # response as ONE column (a 2-col matrix for censored/gfam,
-                # so it counts as a single numeric entry, not
-                # scalar-plus-stash), then the referenced covariates.
-                mf_cols: dict[str, pl.Series] = {}
-                resp_name = d.response or "_hea_y"
-                if _cbind_kind in ("censor", "gfam"):
-                    second = (
-                        "_hea_cnorm_yat" if _cbind_kind == "censor" else "_hea_gfam_fi"
-                    )
-                    pair = np.column_stack(
-                        [
-                            np.asarray(y_full, dtype=float),
-                            d.data[second].to_numpy().astype(float),
-                        ]
-                    )
-                    mf_cols[resp_name] = pl.Series(
-                        resp_name, pair, dtype=pl.Array(pl.Float64, 2)
-                    )
-                else:
-                    mf_cols[resp_name] = pl.Series(
-                        resp_name, np.asarray(y_full, dtype=float)
-                    )
-                for nm in _mini_mf_vars(d.expanded):
-                    if nm in mf_cols or nm not in self.data.columns:
-                        continue
-                    mf_cols[nm] = self.data[nm]
-                mf0 = _mini_mf(pl.DataFrame(mf_cols), chunk_size)
-                basis_cols = [c for c in mf0.columns if c != resp_name]
-                sb_lists = materialize_smooths(
-                    d.expanded,
-                    mf0.select(basis_cols),
-                    sparse_cons=-1,
-                    knots=self.knots,
-                    mod_con=2,
-                )
-            blocks: list[SmoothBlock] = [b for group in sb_lists for b in group]
-            if discrete:
-                for blk in blocks:
+                for blk in blks:
                     if blk.spec is None or blk.spec.summation_dim is not None:
                         continue
                     mvars = tuple(
@@ -2921,29 +2936,88 @@ class bam(gam):
                     )
                     if mvars:
                         blk.spec.matrix_vars = mvars
+                        blk.spec.summation_term = tuple(blk.term)
                         blk.spec.summation_dim = matrix_to_2d(
                             self.data[mvars[0]]
                         ).shape[1]
-            # Per-block ``id`` (mgcv's sp-linkage key) and ``sp=`` from the
-            # smooth spec, parallel to ``blocks`` — every block born from a
-            # smooth call inherits that call's id/sp (a by=factor smooth's
-            # level blocks all share it: the ``s(x, by=fac, id=1)`` single-λ
-            # idiom). Both block-list transforms below are length/order-
-            # preserving, so this stays aligned. Mirrors gam.__init__
-            # (gam.py:1184-1191); the L-matrix is built from these after the
-            # slots, exactly like gam.
-            block_ids: list[str | None] = []
-            block_sps: list[tuple[float, ...] | None] = []
+            # Per-block ``id`` (mgcv's sp-linkage key) and ``sp=``, parallel
+            # to the blocks: every block born from a smooth call inherits that
+            # call's (a by=factor smooth's level blocks all share it, the
+            # ``s(x, by=fac, id=1)`` single-λ idiom), as in gam.__init__; the
+            # block-list transforms below keep the length and order.
+            ids: list[str | None] = []
+            sps: list[tuple[float, ...] | None] = []
             for call_node, group_blocks in zip(d.expanded.smooths, sb_lists):
-                block_ids.extend([_smooth_id_value(call_node)] * len(group_blocks))
-                block_sps.extend([_smooth_sp_value(call_node)] * len(group_blocks))
-        else:
-            blocks = []
-            block_ids = []
-            block_sps = []
+                ids.extend([_smooth_id_value(call_node)] * len(group_blocks))
+                sps.extend([_smooth_sp_value(call_node)] * len(group_blocks))
+            return blks, ids, sps
+
+        blocks, block_ids, block_sps = _setup_smooths(mf0)
         if self._select:
             blocks = _add_null_space_penalties(blocks)
-        blocks = _apply_gam_side(blocks, X_param_full)
+        if self._discrete:
+            with model_frame_vars(self._mf_templates):
+                X_param_mf0 = materialize(
+                    d.expanded, mf0, basis_state=self._basis_state
+                )
+            X_param_mf0 = (
+                X_param_mf0.to_numpy().astype(float)
+                if X_param_mf0.width
+                else np.zeros((mf0.height, 0))
+            )
+        blocks = _apply_gam_side(blocks, X_param_mf0)
+        # bam.r:2398-2411: a chunk.size at or below the number of coefficients
+        # becomes 4 * ncol(G$X), and gam.setup runs again on the whole frame
+        # once that covers every row
+        while (
+            not self._discrete
+            and (
+                p_setup := X_param_mf0.shape[1] + sum(np.shape(b.X)[1] for b in blocks)
+            )
+            >= chunk_size
+        ):
+            chunk_size = 4 * p_setup
+            warnings.warn(
+                f"chunk.size < number of coefficients. Reset to {chunk_size}",
+                stacklevel=2,
+            )
+            if chunk_size < n:
+                break
+            mf0, X_param_mf0 = self.data, X_param_full
+            blocks, block_ids, block_sps = _setup_smooths(mf0)
+            if self._select:
+                blocks = _add_null_space_penalties(blocks)
+            blocks = _apply_gam_side(blocks, X_param_mf0)
+        self._chunk_size = chunk_size
+        # gam.setup's ``cmX`` and ``G$P`` on mf0 (mgcv.r:1336-1374, bam.r:2713):
+        # the model matrix, and beside it the one with each smooth's
+        # prediction-basis ``Xp`` (smoothCon's, by applied, smooth.r:4064) in
+        # its place; cmX is the column means of the second when any smooth has
+        # one, and ``G$P`` maps the fit coefficients to that basis.
+        # Discretized, gam.setup runs with apply.by = FALSE and after gam.side
+        # puts back each by smooth's by-free matrix, smoothCon's PredictMat
+        # with the by unset (mgcv.r:1266-1272, smooth.r:4266-4274); a
+        # discrete fit is fREML, which never applies ``G$P``.
+        cm_cols = [X_param_mf0]
+        xp_cols = [X_param_mf0]
+        for b in blocks:
+            if self._discrete and b.spec is not None and b.spec.by is not None:
+                Xb = b.spec.predict_mat(mf0, apply_by=False)
+            else:
+                Xb = np.asarray(b.X, dtype=float)
+            cm_cols.append(Xb)
+            xp_cols.append(
+                b.spec.Xp if b.spec is not None and b.spec.Xp is not None else Xb
+            )
+        has_xp = any(b.spec is not None and b.spec.Xp is not None for b in blocks)
+        self._cmX_cache = r_colsums(
+            np.column_stack(xp_cols if has_xp else cm_cols), mean=True
+        )
+        self._G_P = (
+            _gam_setup_P(np.column_stack(cm_cols), np.column_stack(xp_cols))
+            if has_xp and not self._discrete
+            else None
+        )
 
         slots: list[_PenaltySlot] = []
         block_col_ranges: list[tuple[int, int]] = []
@@ -2960,6 +3034,7 @@ class bam(gam):
                         col_end=bcol,
                         S=np.asarray(S_j, dtype=float),
                         S_scale=_block_s_scale(b, j),
+                        rank=_block_rank(b, j),
                     )
                 )
             col_cursor = bcol
@@ -2981,7 +3056,9 @@ class bam(gam):
             )
             if pp is not None:
                 self._pp = pp
-                for Si, offi, nm in zip(pp["S"], pp["off"], pp["full_sp_names"]):
+                for Si, offi, nm, rk in zip(
+                    pp["S"], pp["off"], pp["full_sp_names"], pp["rank"]
+                ):
                     ncol = Si.shape[0]
                     pp_slots.append(
                         _PenaltySlot(
@@ -2990,6 +3067,7 @@ class bam(gam):
                             col_end=offi + ncol,
                             S=Si,
                             S_scale=1.0,
+                            rank=rk,
                         )
                     )
 
@@ -3123,9 +3201,12 @@ class bam(gam):
         if self._method_in == "fREML" and n_work == 0:
             self._method_in = "REML"
 
-        if self._chunk_size < p:
-            self._chunk_size = 4 * p
-            chunk_size = self._chunk_size
+        if p > chunk_size and not self._discrete:  # bam.r:2609-2612
+            chunk_size = self._chunk_size = 4 * p
+            warnings.warn(
+                f"chunk.size < number of coefficients. Reset to {chunk_size}",
+                stacklevel=2,
+            )
 
         column_names = list(X_param_df.columns)
         for b, (a, bcol) in zip(blocks, block_col_ranges):
@@ -3136,7 +3217,6 @@ class bam(gam):
         has_intercept = "(Intercept)" in X_param_df.columns
         self.X = X_param_df
         self.y = d.y
-        self._y_arr = y_full
         self.n = n
         if weights is None:
             self._wt = np.ones(n)
@@ -3159,6 +3239,10 @@ class bam(gam):
             self._wt = self._wt * self._binom_n
             self._has_prior_weights = True
         self.prior_weights = self._wt
+        # G$y <- y after bgam.fit's initialize (bam.r:975-978): the response
+        # as the family's initialize leaves it.
+        y_full = self.family.initialize_y(y_full, self._wt, _binom_trials)
+        self._y_arr = y_full
         self.p = p
         self.p_param = p_param
         self._blocks = blocks
@@ -3183,6 +3267,9 @@ class bam(gam):
                 X_param_full,
                 self._discrete_frame,
                 {nm: j for j, nm in enumerate(self._discrete_frame.names)},
+                templates=self._mf_templates,
+                names_pmf=self._pmf_names,
+                source=self.data,
             )
             self._discrete_design = build_discrete_design(
                 blocks,
@@ -3357,17 +3444,25 @@ class bam(gam):
                 # (MLpenalty1), which the ``self.method`` predicates
                 # supply through the REML scoreType closures; it keeps
                 # log φ in θ when the scale is estimated. None of these
-                # produce Sl.fitChol β/PP — null the F9 slots so the fit
-                # re-solves.
+                # produce Sl.fitChol β/PP — null the reused β̂ / A⁻¹ so
+                # the fit re-solves.
                 self._reml_beta = self._reml_A_inv = None
+                self._gam_g_route = True
                 crit = (
                     "REML" if method in ("ML", "REML") else self._bam_outer_criterion()
                 )
                 self._g3 = self._fit3_args_compressed(method)
                 if self._g3 is not None:
                     crit = "REML3"
+                # gam(G = G) takes no in.out (bam.r:1730): estimate.gam
+                # seeds from log(initial.spg(...)) on (R, f), whose tail is
+                # coef(lm(lsp ~ L - 1 + offset(lsp0))) (mgcv.r:1998,
+                # 4615-4620)
+                theta0 = self._initial_sp_rho()
+                if self._L is not None:
+                    theta0 = _lsp_on_L(theta0, self._L, self._lsp0)
                 if include_log_phi:
-                    theta0 = np.concatenate([theta0[:-1], [self._gam_g_log_scale0()]])
+                    theta0 = np.concatenate([theta0, [self._gam_g_log_scale0()]])
                 theta_hat = self._outer_newton(
                     theta0,
                     criterion=crit,
@@ -3496,9 +3591,11 @@ class bam(gam):
         discrete,
         discrete_m,
         knots,
+        xt=None,
         optimizer=None,
         start=None,
         in_out=None,
+        summary_data=None,
     ):
         """bam for GENERAL (multi-LP) families on the discrete rail — the
         driver mgcv never wired: ``bam.r:2653`` stops with "general
@@ -3605,7 +3702,10 @@ class bam(gam):
         self._general_discrete = True
         self._pls_lwork = {"g": None, "o": None}
 
-        md = self._build_discrete_general_md(formulas, data, knots, select, discrete_m)
+        self.xt = xt
+        md = self._build_discrete_general_md(
+            formulas, data, knots, select, discrete_m, weights=weights, xt=xt
+        )
         self._init_general_from_md(
             md,
             self.data,
@@ -3616,16 +3716,20 @@ class bam(gam):
             start=start,
             optimizer=optimizer,
             in_out=in_out,
+            summary_data=summary_data,
         )
 
     def _build_discrete_general_md(
-        self, formulas, data, knots, select, discrete_m
+        self, formulas, data, knots, select, discrete_m, *, weights=None, xt=None
     ) -> _MultiDesign:
         """Discretized multi-LP design bundle: the discrete analog of
         ``_prepare_multi_design`` (gam.setup.list). One shared
         ``discrete.mf`` pass over ALL formulas' smooth terms + parametric
-        covariates (mgcv accumulates ``pmf.names`` across formulas,
-        bam.r:2296-2307, and dk covers every term); per LP the smooths
+        covariates, on bam's model frame of a formula list (bam.r:2292-2307:
+        ``model.frame(fake.formula)`` over every formula's variables, the
+        first formula's response leading, interpret.gam mgcv.r:430-480) with
+        ``pmf.names`` the union of each formula's parametric model-frame
+        names, each formula's ``pf`` taking that response; per LP the smooths
         are materialized on the padded scalar ``mf0`` (bam.r:2206-2232
         flow, ``sparse_cons=0``/tero like the single-formula rail),
         labels of later formulas suffixed ``.j`` (mgcv's textra); terms
@@ -3655,7 +3759,11 @@ class bam(gam):
                 )
             full_formulas.append(f"{resp} ~ {f.split('~', 1)[1].strip()}")
 
-        ds = [prepare_design(f, data) for f in full_formulas]
+        basis_states: list[dict] = [{} for _ in full_formulas]
+        ds = [
+            prepare_design(f, data, basis_state=bs)
+            for f, bs in zip(full_formulas, basis_states)
+        ]
         y = ds[0].y.to_numpy().astype(float)
         n = int(y.shape[0])
 
@@ -3666,31 +3774,32 @@ class bam(gam):
             _apply_smooth_arg_exprs(ds[0].data, _expr_map) if _expr_map else ds[0].data
         )
 
-        specs: list[dict] = []
-        for d in ds:
-            specs.extend(_smooth_specs_from_expanded(d.expanded, data_m))
-        # mgcv unions each formula's pmf.names, response first (bam.r:2296-2307).
+        lhs = _parse_formula(full_formulas[0]).lhs
+        w_mf = None if weights is None or np.size(weights) != n else weights
+        mf_cols: dict[str, pl.Series] = {}
+        templates: dict = {}
         names_pmf: list[str] = []
-        for j_d, d in enumerate(ds):
-            for nm in _pmf_names(
-                d.expanded, ds[0].response if j_d == 0 else None, data_m.columns
-            ):
+        for d in ds:
+            mf_j, tpl_j = _model_frame(lhs, d.expanded, data_m)
+            for c in mf_j.columns:
+                if c not in mf_cols:
+                    mf_cols[c] = mf_j[c]
+            templates.update(tpl_j)
+            for nm in _pmf_names(lhs, d.expanded, weights=w_mf):
                 if nm not in names_pmf:
                     names_pmf.append(nm)
-        data_for_discrete = data_m
-        if ds[0].response and ds[0].response not in data_m.columns:
-            data_for_discrete = data_m.with_columns(
-                pl.Series(name=ds[0].response, values=y)
+        if w_mf is not None:
+            mf_cols["(weights)"] = pl.Series(
+                "(weights)", np.asarray(w_mf, dtype=float).reshape(-1)
             )
-        dframe = discrete_mf(
-            specs, data_for_discrete, names_pmf=names_pmf, m=discrete_m
-        )
-        mf_dict = {
-            nm: arr
-            for nm, arr in dframe.mf.items()
-            if nm != "(Intercept)" and np.asarray(arr).ndim == 1
-        }
-        mf0 = _discrete_frame_df(mf_dict, data_for_discrete)
+        mf_full = pl.DataFrame(list(mf_cols.values()))
+        specs: list[dict] = []
+        for d in ds:
+            specs.extend(_smooth_specs_from_expanded(d.expanded, data_m, mf_full))
+        self._pmf_names = list(names_pmf)
+        self._mf_templates = templates
+        dframe = discrete_mf(specs, mf_full, names_pmf=names_pmf, m=discrete_m)
+        mf0 = _discrete_frame_df(_discrete_frame_columns(dframe, names_pmf), mf_full)
 
         lp_parts: list[tuple[np.ndarray, list[SmoothBlock]]] = []
         lpi: list[np.ndarray] = []
@@ -3704,13 +3813,21 @@ class bam(gam):
         L_parts: list[tuple[int, int, np.ndarray | None]] = []
         pof = 0
         for j, d in enumerate(ds):
-            sb_lists = (
-                materialize_smooths(
-                    d.expanded, mf0, sparse_cons=0, tero=True, knots=knots, mod_con=2
+            with model_frame_ordered(templates):
+                sb_lists = (
+                    materialize_smooths(
+                        d.expanded,
+                        mf0,
+                        sparse_cons=0,
+                        tero=True,
+                        knots=knots,
+                        xt=xt,
+                        mod_con=2,
+                        id_links_bases=False,
+                    )
+                    if d.expanded.smooths
+                    else []
                 )
-                if d.expanded.smooths
-                else []
-            )
             blocks = [b for grp in sb_lists for b in grp]
             block_ids: list[str | None] = []
             for call_node, grp in zip(d.expanded.smooths, sb_lists):
@@ -3761,6 +3878,7 @@ class bam(gam):
                             col_end=bcol,
                             S=np.asarray(S_j, dtype=float),
                             S_scale=_block_s_scale(b, jS),
+                            rank=_block_rank(b, jS),
                         )
                     )
                 col_cursor = bcol
@@ -3810,7 +3928,14 @@ class bam(gam):
         var_index_lp = {nm: jv for jv, nm in enumerate(dframe.names)}
         self._param_tensor = [
             param_tensor_blocks(
-                d.expanded, d.param_assign or [], Xp, dframe, var_index_lp
+                d.expanded,
+                d.param_assign or [],
+                Xp,
+                dframe,
+                var_index_lp,
+                templates=templates,
+                names_pmf=names_pmf,
+                source=data_m,
             )
             for d, (Xp, _blocks) in zip(ds, lp_parts)
         ]
@@ -3828,8 +3953,9 @@ class bam(gam):
                 data=d.data,
                 blocks=parts[1],
                 param_assign=d.param_assign,
+                basis_state=bs,
             )
-            for d, parts in zip(ds, lp_parts)
+            for d, parts, bs in zip(ds, lp_parts, basis_states)
         ]
         return _MultiDesign(
             lps=lps,
@@ -3883,14 +4009,12 @@ class bam(gam):
         (length n) when ``newdata=None``.
 
         ``predict.bam`` routes a DISCRETE fit to ``predict.bamd``
-        (bam.r:1421); hea mirrors that for the value / SE / lpmatrix surface
-        via :meth:`_predict_bamd` (bin the covariates, gather via the
-        discrete kernels). ``terms``/``iterms`` and term selection on a
-        discrete fit fall through to the exact-eval parent path below
-        (the per-term discrete decomposition is not ported).
+        (bam.r:1421); hea does the same via :meth:`_predict_bamd` (bin the
+        covariates, gather via the discrete kernels), ``terms``, ``iterms``
+        (reset to ``terms``) and ``terms=``/``exclude=`` selection included.
 
-        Behaviour for each (newdata, type, se_fit) combination (non-discrete
-        fit, or the discrete decomposition surface):
+        Behaviour for each (newdata, type, se_fit) combination of a
+        non-discrete fit:
 
         A general-family discrete fit (formula list) routes whole-model
         link/response/lpmatrix to :meth:`_predict_bamd_general` (the
@@ -3901,18 +4025,16 @@ class bam(gam):
         * ``newdata`` not None → delegate to ``super().predict(...)`` —
           parent rebuilds the design via per-block ``spec.predict_mat``
           the same way it does for gam fits.
-        * ``newdata=None``, ``type='link' | 'response'``, no
-          ``se_fit``, no extra ``offset`` → cached
-          :attr:`linear_predictors` / :attr:`fitted_values`.
-        * ``newdata=None`` with ``type='lpmatrix'`` → route through
-          ``super().predict(newdata=self.data, type='lpmatrix')``,
-          which re-evaluates each smooth's basis on training rows
-          (bit-equal to the fit-time design for non-discrete bam).
-        * ``newdata=None`` with ``se_fit=True`` → cached eta (+ extra
-          offset, if any) for the link-scale prediction; chunked
-          ``diag(X·Vp·X')`` (via :meth:`_chunked_var_eta_diag`) for
-          per-row link-scale variance; delta-method
-          ``|μ_η|`` multiplier for response-scale SE.
+        * ``newdata=None``, ``type='link' | 'response'`` → predict.gam on
+          the model frame in ``block_size``-row blocks
+          (:meth:`_predict_model_frame`), the blocks cut from the design
+          the fit cached, kept for later calls; the response scale is
+          ``linkinv(fit)`` with ``se * |mu.eta(fit)|``.
+        * ``newdata=None`` with ``type='lpmatrix'``, ``terms``/``iterms``,
+          ``terms=``/``exclude=``, ``unconditional``, an offset argument at
+          fit time, or ``type='response'`` for a family with its own
+          ``predict`` → ``super().predict(newdata=self.data, ...)``, which
+          builds the design on the model frame.
         """
         if type not in ("link", "response", "terms", "iterms", "lpmatrix"):
             raise ValueError(
@@ -3921,6 +4043,14 @@ class bam(gam):
             )
         if type == "lpmatrix" and se_fit:
             raise ValueError("se_fit=True is not allowed with type='lpmatrix'")
+        if type == "iterms" and (
+            self._discrete_design is not None
+            or getattr(self, "_general_discrete", False)
+        ):
+            # predict.bam hands a discrete fit to predict.bamd, which has
+            # no iterms (bam.r:1421, 1789-1792)
+            warnings.warn("iterms reset to terms", stacklevel=2)
+            type = "terms"
         # predict.bam's newdata stage: run predict.gam's shared
         # processing ONCE here (mgcv's predict.bamd does the same via
         # predict.gam(type="newdata"), bam.r:1806), then hand the
@@ -3934,6 +4064,15 @@ class bam(gam):
                 newdata, newdata_guaranteed, na_action
             )
             newdata_guaranteed = True
+        elif (
+            self._discrete_design is not None
+            or getattr(self, "_general_discrete", False)
+        ) and self.na_action == "exclude":
+            # predict.bamd predicts on object$model, whose own na.action
+            # napredict pads by (bam.r:1784, 1830); predict.bam's
+            # predict.gam on object$model treats it as a model frame and
+            # leaves the rows as they are
+            na_mask = ~self._na_mask
         if block_size is None:
             block_size = 50000
         # Discrete GENERAL fit (formula list): whole-model link/response/
@@ -3986,11 +4125,7 @@ class bam(gam):
         # predict.bam routes a DISCRETE fit (``object$dinfo`` set) to
         # predict.bamd (bam.r:1421) — bin newdata's covariates to the
         # compress.df grid and gather via the discrete kernels, NOT exact
-        # basis evaluation. hea mirrors this for the value / SE / lpmatrix
-        # surface; ``terms``/``iterms`` and term selection stay on the
-        # exact-eval parent (the per-term discrete decomposition with
-        # mgcv's parametric-term grouping is not ported — see
-        # :meth:`_predict_bamd`).
+        # basis evaluation, for every type and term selection.
         # gfam stays OFF the discrete surface: mgcv's predict.bamd routes
         # hooked families to ``family$predict`` with the DISCRETE-kernel
         # X list and never calls ``setInd`` (bam.r:1995-2004, contrast
@@ -3999,12 +4134,8 @@ class bam(gam):
         # for type="link" too). hea routes it through the exact-eval
         # parent instead, where the family predict hook re-derives the
         # index from newdata.
-        if (
-            self._discrete_design is not None
-            and type in ("link", "response", "lpmatrix")
-            and terms is None
-            and exclude is None
-            and not isinstance(self.family, _gfam_family)
+        if self._discrete_design is not None and not isinstance(
+            self.family, _gfam_family
         ):
             return _na_pass_expand(
                 self._predict_bamd(
@@ -4013,6 +4144,8 @@ class bam(gam):
                     se_fit=se_fit,
                     offset=offset,
                     unconditional=unconditional,
+                    terms=terms,
+                    exclude=exclude,
                 ),
                 na_mask,
             )
@@ -4035,22 +4168,31 @@ class bam(gam):
                 na_mask,
             )
 
+        # the fit's linear predictors hold the offset argument, which
+        # predict.gam on the model frame leaves out (mgcv.r:3200); a family
+        # with its own predict gives the response-scale fit and se from the
+        # design (mgcv.r:3216-3240)
         if (
             type in ("terms", "iterms")
             or terms is not None
             or exclude is not None
             or unconditional
+            or getattr(self, "_has_offset_arg", False)
+            or (type == "response" and getattr(self.family, "predict", None))
         ):
-            return super().predict(
-                newdata=self.data,
-                type=type,
-                se_fit=se_fit,
-                offset=offset,
-                unconditional=unconditional,
-                terms=terms,
-                exclude=exclude,
-                iterms_type=iterms_type,
-                block_size=block_size,
+            return _na_pass_expand(
+                super().predict(
+                    newdata=self.data,
+                    type=type,
+                    se_fit=se_fit,
+                    offset=offset,
+                    unconditional=unconditional,
+                    terms=terms,
+                    exclude=exclude,
+                    iterms_type=iterms_type,
+                    block_size=block_size,
+                ),
+                na_mask,
             )
 
         extra: np.ndarray | None = None
@@ -4059,42 +4201,35 @@ class bam(gam):
             if extra.shape != (self.n,):
                 raise ValueError(f"offset must have length {self.n}, got {extra.shape}")
 
-        if type in ("link", "response") and not se_fit and extra is None:
-            if type == "link":
-                return pl.DataFrame({"fit": self.linear_predictors.copy()})
-            return pl.DataFrame({"fit": self.fitted_values.copy()})
-
         if type == "lpmatrix":
-            return super().predict(
-                newdata=self.data,
-                type="lpmatrix",
-                se_fit=False,
-                offset=None,
+            return _na_pass_expand(
+                super().predict(
+                    newdata=self.data,
+                    type="lpmatrix",
+                    se_fit=False,
+                    offset=None,
+                ),
+                na_mask,
             )
 
-        eta = self.linear_predictors.copy()
-        if extra is not None:
-            eta = eta + extra
-
-        if not se_fit:
-            if type == "link":
-                return pl.DataFrame({"fit": eta})
-            return pl.DataFrame({"fit": self.family.link.linkinv(eta)})
-
-        var_eta = self._chunked_var_eta_diag(self.Vp)
-        se_link = np.sqrt(np.maximum(var_eta, 0.0))
+        eta, se_link = self._predict_model_frame(block_size, se_fit)
+        eta = eta.copy() if extra is None else eta + extra
         if type == "link":
-            return pl.DataFrame({"fit": eta, "se.fit": se_link})
-        mu = self.family.link.linkinv(eta)
-        mu_eta = self.family.link.mu_eta(eta)
-        return pl.DataFrame({"fit": mu, "se.fit": se_link * np.abs(mu_eta)})
+            out = {"fit": eta} if not se_fit else {"fit": eta, "se.fit": se_link.copy()}
+            return _na_pass_expand(pl.DataFrame(out), na_mask)
+        # predict.gam's response scale: se * abs(mu.eta(fit)), then
+        # linkinv(fit) (mgcv.r:3215-3224)
+        out = {"fit": self.family.link.linkinv(eta)}
+        if se_fit:
+            out["se.fit"] = se_link * np.abs(self.family.link.mu_eta(eta))
+        return _na_pass_expand(pl.DataFrame(out), na_mask)
 
     def _build_predict_discrete_design(self, newdata):
         """Re-discretise ``newdata`` and assemble its binned
         :class:`DiscreteDesign`, mirroring mgcv ``predict.bamd``'s discrete
-        setup (bam.r:1843-1921).
-        Like ``predict.bamd`` (bam.r:1847 calls ``discrete.mf`` with no
-        (bam.r:1889), exactly as the fitter does.
+        setup (bam.r:1843-1921): ``discrete.mf`` at its default resolution
+        on predict.gam's model frame of ``newdata``, then ``terms2tensor`` on
+        the discretized frame.
         """
         newdata = normalize_data(newdata)
         expr_map = _smooth_arg_expr_map(self._expanded)
@@ -4107,12 +4242,18 @@ class bam(gam):
             .to_numpy()
             .astype(float)
         )
-        # Discretise the smooth covariates at the default resolution, plus the
-        # fit's parametric variables (mgcv replays ``dinfo$pmf.names``,
-        # bam.r:1847, dropping the ones newdata lacks).
-        specs = _smooth_specs_from_expanded(self._expanded, newdata)
-        names_pmf = [c for c in self._pmf_names if c in newdata.columns]
-        frame = discrete_mf(specs, newdata, names_pmf=names_pmf, m=None)
+        # predict.gam(type = "newdata") with pred.formula the fake.names
+        # (bam.r:1803-1806): the evaluated variables without the response;
+        # ``dinfo$pmf.names`` is replayed on it (bam.r:1847, 244).
+        mf_new, _ = _model_frame(
+            None,
+            self._expanded,
+            newdata,
+            basis_state=getattr(self, "_basis_state", None),
+        )
+        specs = _smooth_specs_from_expanded(self._expanded, newdata, mf_new)
+        names_pmf = [c for c in self._pmf_names if c in mf_new.columns]
+        frame = discrete_mf(specs, mf_new, names_pmf=names_pmf, m=None)
         # mgcv re-runs terms2tensor on the prediction frame (bam.r:1854).
         param_tensor = param_tensor_blocks(
             self._expanded,
@@ -4120,6 +4261,9 @@ class bam(gam):
             X_param,
             frame,
             {nm: j for j, nm in enumerate(frame.names)},
+            templates=getattr(self, "_mf_templates", None),
+            names_pmf=names_pmf,
+            source=self.data,
         )
         design = build_discrete_design(
             self._blocks, X_param, frame, data=newdata, param_tensor=param_tensor
@@ -4130,27 +4274,54 @@ class bam(gam):
             off_new = off_new + blk.values.flatten().astype(float)
         return design, newdata.height, off_new
 
-    def _predict_bamd(self, newdata, *, type, se_fit, offset, unconditional):
+    def _predict_bamd(
+        self,
+        newdata,
+        *,
+        type,
+        se_fit,
+        offset,
+        unconditional,
+        terms=None,
+        exclude=None,
+    ):
         """Predict from a discrete bam fit via the discrete kernels — port
-        of mgcv ``predict.bamd`` (bam.r:1773-2033), value/SE/lpmatrix
-        surface.
-        (bam.r:1989-1990).
+        of mgcv ``predict.bamd`` (bam.r:1773-2033). Without ``newdata`` it
+        predicts on the model frame (``newdata <- object$model``,
+        bam.r:1784), re-discretised as any newdata is: the fit's own discrete
+        design holds the construction basis, which differs from
+        ``PredictMat``'s in the last bits.
+
+        ``terms``/``exclude`` select discrete terms by label (``names(ts)``),
+        the ``lt`` that ``Xbd`` and ``diagXVXd`` take (bam.r:1952-1977);
+        ``type="terms"`` gives one column per distinct label but the
+        intercept, each with its ``lt`` (bam.r:1927-1949). ``unconditional``
+        takes ``Vc`` for ``Vp``.
         """
         beta = np.asarray(self.coefficients).reshape(-1)
         extra = None
         if offset is not None:
             extra = np.asarray(offset, dtype=float).flatten()
+        if isinstance(terms, str):
+            terms = [terms]
+        if isinstance(exclude, str):
+            exclude = [exclude]
 
-        reuse = newdata is None and self._discrete_m is None
-        if reuse:
-            design = self._discrete_design
-            n_pred = self.n
-        else:
-            src = self.data if newdata is None else newdata
-            design, n_pred, off_new = self._build_predict_discrete_design(src)
+        src = self.data if newdata is None else newdata
+        design, n_pred, off_new = self._build_predict_discrete_design(src)
 
         if extra is not None and extra.shape != (n_pred,):
             raise ValueError(f"offset must have length {n_pred}, got {extra.shape}")
+
+        labels = [t.label for t in design.terms]
+        lt = [
+            i
+            for i, lab in enumerate(labels)
+            if (terms is None or lab in terms)
+            and (exclude is None or lab not in exclude)
+        ]
+        if terms is None and exclude is None:
+            lt = None
 
         if type == "lpmatrix":
             p = design.p
@@ -4158,37 +4329,50 @@ class bam(gam):
             ek = np.zeros(p, dtype=float)
             for kk in range(p):
                 ek[kk] = 1.0
-                Xf[:, kk] = Xbd(design, ek)[:n_pred]
+                Xf[:, kk] = Xbd(design, ek, lt=lt)[:n_pred]
                 ek[kk] = 0.0
             return Xf
-
-        if reuse:
-            eta = self.linear_predictors.copy()
-        else:
-            eta = Xbd(design, beta)[:n_pred] + off_new
-        if extra is not None:
-            eta = eta + extra
-
-        if not se_fit:
-            if type == "link":
-                return pl.DataFrame({"fit": eta})
-            if reuse and extra is None:
-                return pl.DataFrame({"fit": self.fitted_values.copy()})
-            return pl.DataFrame({"fit": self.family.link.linkinv(eta)})
 
         V = self.Vp
         if unconditional:
             Vc = getattr(self, "Vc", None)
             if Vc is not None:
                 V = Vc
-        var_eta = diagXVXd(design, V)[:n_pred]  # mgcv diagXVXd, no materialise
-        se_link = np.sqrt(np.maximum(var_eta, 0.0))
+
+        if type == "terms":
+            keep = [
+                lab != "(Intercept)"
+                and (terms is None or lab in terms)
+                and (exclude is None or lab not in exclude)
+                for lab in labels
+            ]
+            uterms = list(dict.fromkeys(lab for lab, k in zip(labels, keep) if k))
+            cols_fit: dict[str, np.ndarray] = {}
+            cols_se: dict[str, np.ndarray] = {}
+            for lab in uterms:
+                lt_k = [i for i, other in enumerate(labels) if other == lab]
+                cols_fit[lab] = Xbd(design, beta, lt=lt_k)[:n_pred]
+                if se_fit:
+                    cols_se["se." + lab] = _rpow(
+                        _diag_xvx_lt(design, V, lt_k)[:n_pred], 0.5
+                    )
+            return pl.DataFrame({**cols_fit, **cols_se})
+
+        eta = Xbd(design, beta, lt=lt)[:n_pred] + off_new
+        if extra is not None:
+            eta = eta + extra
+
+        if not se_fit:
+            if type == "link":
+                return pl.DataFrame({"fit": eta})
+            return pl.DataFrame({"fit": self.family.link.linkinv(eta)})
+
+        # predict.bamd: diagXVXd(...)^.5, R_pow (libm pow, NaN below zero)
+        var = diagXVXd(design, V) if lt is None else _diag_xvx_lt(design, V, lt)
+        se_link = _rpow(var[:n_pred], 0.5)
         if type == "link":
             return pl.DataFrame({"fit": eta, "se.fit": se_link})
-        if reuse and extra is None:
-            mu = self.fitted_values.copy()
-        else:
-            mu = self.family.link.linkinv(eta)
+        mu = self.family.link.linkinv(eta)
         mu_eta = self.family.link.mu_eta(eta)
         return pl.DataFrame({"fit": mu, "se.fit": se_link * np.abs(mu_eta)})
 
@@ -4212,21 +4396,26 @@ class bam(gam):
         if expr_map:
             newdata = _apply_smooth_arg_exprs(newdata, expr_map)
         specs: list[dict] = []
-        names_pmf: list[str] = []
         lp_parts: list[tuple[np.ndarray, list]] = []
+        mf_cols: dict[str, pl.Series] = {}
         for lp in md.lps:
-            Xp_df = materialize(
-                lp.expanded, newdata, basis_state=getattr(lp, "basis_state", None)
-            )
+            Xp_df = materialize(lp.expanded, newdata, basis_state=lp.basis_state)
             X_param = Xp_df.to_numpy().astype(float)
             if X_param.shape[1] == 0:
                 X_param = np.zeros((newdata.height, 0))
             lp_parts.append((X_param, lp.blocks))
-            specs.extend(_smooth_specs_from_expanded(lp.expanded, newdata))
-            for nm in _pmf_names(lp.expanded, None, newdata.columns):
-                if nm not in names_pmf:
-                    names_pmf.append(nm)
-        dframe = discrete_mf(specs, newdata, names_pmf=names_pmf, m=None)
+            # the response-free model frame of each formula, its expressions
+            # replaying the fit's (as the single-formula predict)
+            mf_j, _ = _model_frame(
+                None, lp.expanded, newdata, basis_state=lp.basis_state
+            )
+            specs.extend(_smooth_specs_from_expanded(lp.expanded, newdata, mf_j))
+            for c in mf_j.columns:
+                if c not in mf_cols:
+                    mf_cols[c] = mf_j[c]
+        mf_new = pl.DataFrame(list(mf_cols.values()))
+        names_pmf = [c for c in self._pmf_names if c in mf_new.columns]
+        dframe = discrete_mf(specs, mf_new, names_pmf=names_pmf, m=None)
         var_index_new = {nm: j for j, nm in enumerate(dframe.names)}
         param_tensors = [
             param_tensor_blocks(
@@ -4235,6 +4424,9 @@ class bam(gam):
                 Xp,
                 dframe,
                 var_index_new,
+                templates=self._mf_templates,
+                names_pmf=names_pmf,
+                source=self.data,
             )
             for lp, (Xp, _blk) in zip(md.lps, lp_parts)
         ]
@@ -4268,21 +4460,16 @@ class bam(gam):
         predict.gam's multi-LP output semantics (one ``fit``/``fit.{j}``
         column per LP, per-LP linkinv + delta-method response SE —
         :meth:`hea.gam._predict_general`, the same-design dense referee).
-        discrete predict is broken, bam.r:1995-2004 live receipt).
+        Without ``newdata`` it predicts on the model frame, re-discretised,
+        as :meth:`_predict_bamd` does.
         """
         md = self._md
         lpid = md.X.lpid
         beta = np.asarray(self.coefficients, dtype=float).reshape(-1)
 
-        reuse = newdata is None and self._discrete_m is None
-        if reuse:
-            design = self._discrete_design
-            n_pred = int(md.n)
-            offs = list(md.offsets)
-        else:
-            design, n_pred, offs = self._build_predict_discrete_design_general(
-                self.data if newdata is None else newdata
-            )
+        design, n_pred, offs = self._build_predict_discrete_design_general(
+            self.data if newdata is None else newdata
+        )
 
         if type == "lpmatrix":
             p = design.p
@@ -4304,16 +4491,13 @@ class bam(gam):
         fits: list[np.ndarray] = []
         ses: list[np.ndarray] = []
         for j in range(len(md.lpi)):
-            if reuse:
-                eta_j = np.asarray(self.linear_predictors, dtype=float)[:, j].copy()
-            else:
-                eta_j = Xbd(design, beta, lt=lpid[j])[:n_pred]
-                if offs[j] is not None:
-                    eta_j = eta_j + offs[j]
+            eta_j = Xbd(design, beta, lt=lpid[j])[:n_pred]
+            if offs[j] is not None:
+                eta_j = eta_j + offs[j]
             if se_fit:
                 cols = np.asarray(md.lpi[j], dtype=int)
                 var_j = diagXVXd(design, V[np.ix_(cols, cols)], lt=lpid[j])[:n_pred]
-                se_j = np.sqrt(np.maximum(var_j, 0.0))
+                se_j = _rpow(var_j, 0.5)
             if type == "response":
                 link_j = self.family.links[j]
                 fits.append(link_j.linkinv(eta_j))
@@ -4617,9 +4801,9 @@ class bam(gam):
         The outer Hessian: the discrete POI's last accepted
         ``Sl.fitChol`` proposal (mgcv ``prop$hess``, bam.r:869) or
         ``fast.REML.fit``'s final Newton Hessian (mgcv
-        ``fit$outer.info$hess``, fast-REML.r:2010) — both stashed by the
-        fit loops; the ``_reml_hessian``-based ``H_aug`` argument is the
-        fallback. d1b: ``_db_drho`` at the converged fit ≡ mgcv's
+        ``fit$outer.info$hess``, fast-REML.r:1871) — both stashed by the
+        fit loops, and the same ``H_aug`` the post-fit passes. d1b:
+        ``_db_drho`` at the converged fit ≡ mgcv's
         unwound ``fit$d1b``/``prop$db`` (same ∂β̂/∂ρ in original
         coordinates).
         """
@@ -4664,7 +4848,7 @@ class bam(gam):
         rV = (d[:, None] * np.ascontiguousarray(vecs.T))[:, :M]
         Vc_corr = r_crossprod(r_matprod(rV, np.ascontiguousarray(db.T)))
         edf2 = edf + np.einsum("ij,ij->i", Vc_corr, self._XtX) / sigma_squared
-        if edf2.sum() > edf1.sum():  # bam.r:2789 (sum cap, not element-wise)
+        if r_sum(edf2) > r_sum(edf1):  # bam.r:2789 (sum cap, not element-wise)
             edf2 = edf1.copy()
         return edf2, edf1, Vc_corr
 
@@ -4750,7 +4934,7 @@ class bam(gam):
             self._slots,
             L=self._L,
             lsp0=np.zeros(n_p) if self._lsp0 is None else self._lsp0,
-            rank=[_penalty_rank(sl.S) for sl in self._slots],
+            rank=[_slot_rank(sl) for sl in self._slots],
             H=self._h_fixed_fit(),
             C=np.zeros((0, R.shape[1])),
             gamma=self._gamma,
@@ -4797,7 +4981,9 @@ class bam(gam):
 
     @property
     def _cmX(self) -> np.ndarray:
-        """mgcv ``object$cmX`` — true design column means, computed lazily."""
+        """mgcv ``object$cmX``: gam.setup's column means on ``mf0``, set at
+        setup. A general-family discretized fit, which mgcv does not make,
+        takes the full design's column means."""
         if self._cmX_cache is None:
             self._cmX_cache = self._chunked_colmeans()
         return self._cmX_cache
@@ -4830,27 +5016,62 @@ class bam(gam):
             acc += X_chunk.sum(axis=0)
         return acc / n
 
-    def _chunked_leverage_diag(self, A_inv: np.ndarray) -> np.ndarray:
-        """Diagonal of the unweighted hat matrix ``H = X·A⁻¹·X'``."""
-        n = self.n
-        out = np.empty(n, dtype=float)
-        for start, end in _chunk_indices(n, self._chunk_size):
-            X_chunk = self._x_rows(start, end)
-            HX = X_chunk @ A_inv
-            out[start:end] = (HX * X_chunk).sum(axis=1)
-        return out
+    def _design_rows(self, a: int, b: int) -> np.ndarray:
+        """Rows ``a:b`` of the design, column-major where R allocates a
+        vector of that length (:func:`hea.R.linalg.r_vector_like`), as
+        predict.gam's ``X`` for a block. A design row is the same whichever
+        rows it is built with, so the rows are cut from the fit's cached
+        chunks when it keeps them, and built for the block when not."""
+        X = r_vector_like((b - a, self.p))
+        if getattr(self, "_x_cache", None) is None:
+            X[:] = _materialize_chunk(
+                self._blocks, self.data[a:b], self._X_param_full[a:b]
+            )
+            return X
+        for s, e in _chunk_indices(self.n, self._chunk_size):
+            lo, hi = max(s, a), min(e, b)
+            if lo < hi:
+                X[lo - a : hi - a] = self._x_rows(s, e)[lo - s : hi - s]
+        return X
 
-    def _chunked_var_eta_diag(self, Vp: np.ndarray) -> np.ndarray:
-        """``diag(X·Vp·X')`` over the full data, chunk by chunk."""
+    def _predict_model_frame(
+        self, block_size: int, se_fit: bool
+    ) -> tuple[np.ndarray, np.ndarray | None]:
+        """predict.bam without new data: predict.gam on the model frame in
+        ``block_size``-row blocks (bam.r:1435-1438), each block's ``fit``
+        ``X %*% coefficients + offs`` and ``se`` ``sqrt(pmax(0, rowSums((X
+        %*% Vp) * X)))`` (mgcv.r:3200-3202). The vendor ``dgemv`` rounds a
+        row by the block it is in, so the fit is the fit's linear predictors
+        (predict.bam in blocks of ``chunk.size``, bam.r:2759) only when the
+        two blockings agree. Both vectors are kept for later calls."""
         n = self.n
-        out = np.empty(n, dtype=float)
-        if self._discrete_design is not None:
-            return diagXVXd(self._discrete_design, Vp)
-        for start, end in _chunk_indices(n, self._chunk_size):
-            X_chunk = self._x_rows(start, end)
-            HX = X_chunk @ Vp
-            out[start:end] = (HX * X_chunk).sum(axis=1)
-        return out
+        bs = n if block_size < 1 else int(block_size)
+        cache = self.__dict__.setdefault("_mf_predict", {})
+        spans = _chunk_indices(n, bs)
+        eta = cache.get(("fit", bs))
+        if eta is None and spans == _chunk_indices(n, self._chunk_size):
+            eta = self.linear_predictors
+        se = cache.get(("se", bs)) if se_fit else None
+        new_eta = np.empty(n) if eta is None else None
+        new_se = np.empty(n) if se_fit and se is None else None
+        if new_eta is not None or new_se is not None:
+            beta = np.asarray(self._beta, dtype=float).reshape(-1, 1)
+            for a, b in spans:
+                X = self._design_rows(a, b)
+                finite = r_matprod_safe(X)
+                if new_eta is not None:
+                    new_eta[a:b] = (
+                        r_matprod(X, beta, x_finite=finite)[:, 0] + self._offset[a:b]
+                    )
+                if new_se is not None:
+                    new_se[a:b] = _r_pred_se(X, self.Vp, x_finite=finite)
+            for key, v in (("fit", new_eta), ("se", new_se)):
+                if v is not None:
+                    v.flags.writeable = False
+                    cache[(key, bs)] = v
+            eta = eta if new_eta is None else new_eta
+            se = se if new_se is None else new_se
+        return eta, se
 
     def _fit3_args_compressed(self, method) -> dict | None:
         """gam.outer's fixed arguments to newton's gam.fit3 calls in mgcv's
@@ -4861,8 +5082,7 @@ class bam(gam):
         the null coefficients are get.null.coef's on that problem. ``None``
         leaves the route to bam's own outer Newton."""
         if (
-            not self._slots
-            or getattr(self, "_UrS", None) is None
+            (getattr(self, "_UrS", None) is None and self._slots)
             or self._keep_cols is not None
             or getattr(self, "_bam_qr", None) is None
         ):
@@ -4887,7 +5107,7 @@ class bam(gam):
             "family": self._crit_family,
             "y": f,
             "Eb": Eb,
-            "UrS": self._UrS,
+            "UrS": self._UrS if self._slots else [],
             "U1": np.hstack([Y, Z]),
             "Mp": Z.shape[1],
             "weights": np.ones(nq),
@@ -4913,6 +5133,21 @@ class bam(gam):
             "nth": 0,
             "use_wz": False,
         }
+
+    def _estimate_gam_P(self, beta=None, *V):
+        """estimate.gam's last step on bam's ``gam(G = G)`` routes
+        (mgcv.r:2102-2105; bam.r:1273, 1732): gam.setup's ``G$P`` takes the
+        coefficients ``beta`` and each covariance matrix in ``V`` to the
+        prediction parameterization. Anything else passes through."""
+        P = self._G_P if self._gam_g_route else None
+        if P is None:
+            return (beta, *V)
+        if self._keep_cols is not None:
+            P = P[np.ix_(self._keep_cols, self._keep_cols)]
+        Pt = np.ascontiguousarray(P.T)
+        if beta is not None:
+            beta = r_matprod(P, np.asarray(beta, dtype=float).reshape(-1, 1))[:, 0]
+        return (beta, *(r_matprod(r_matprod(P, v), Pt) for v in V))
 
     def _post_fit_gaussian(
         self, fit, rho_hat: np.ndarray, X_param_df: pl.DataFrame
@@ -4962,6 +5197,7 @@ class bam(gam):
         # gam.fit3.post.proc (mgcv.r:1735)
         fit3 = getattr(self, "_fit3_final", None)
         post3 = self._fit3_post_proc(fit3, method) if fit3 is not None else None
+        self._reml_scale = self._mgcv_reml_scale(fit3, method)
         if post3 is not None:
             edf = post3["edf"]
             edf_total = r_sum(edf)
@@ -4973,7 +5209,7 @@ class bam(gam):
             edf_total = r_sum(edf)
         else:
             edf = np.diag(A_inv_XtWX).copy()
-            edf_total = float(edf.sum())
+            edf_total = r_sum(edf)
 
         wt = self._wt
         df_resid = float(n - edf_total)
@@ -5014,6 +5250,11 @@ class bam(gam):
         else:
             Vp = sigma_squared * A_inv
             Ve = sigma_squared * A_inv_XtWX @ A_inv
+        # the gam(G=G) route reports estimate.gam's coefficients, Vp and Ve,
+        # through G$P; Vc is formed from the fit parameterization's Vp and
+        # follows them below
+        Vp_fit = Vp
+        beta, Vp, Ve = self._estimate_gam_P(beta, Vp, Ve)
 
         from ..R import NamedVector
 
@@ -5023,22 +5264,14 @@ class bam(gam):
         self._beta = beta
         se = np.sqrt(np.diag(Vp))
         self.se_bhat = _row_frame(se, self.column_names)
-        self._se = se
-        # User-facing coefficient reporting (mirrors gam.py:1840-1854). The
-        # inherited summary()/_se_report_for read _beta_report/_se_report; bam
-        # never set them, so summary() raised AttributeError. bam doesn't drop
-        # columns today (_keep_cols is None) but keep gam's full branch for
-        # forward-compat with drop.intercept (P7).
+        # the coefficients summary() reports (_beta_report), as gam's: with
+        # dropped columns (``_keep_cols``) the dropped places hold zeros
         if self._keep_cols is not None:
             beta_rep = np.zeros(self._keep_cols.size)
             beta_rep[self._keep_cols] = np.asarray(beta).reshape(-1)
-            se_rep = np.zeros(self._keep_cols.size)
-            se_rep[self._keep_cols] = se
         else:
             beta_rep = np.asarray(beta).reshape(-1)
-            se_rep = se
         self._beta_report = beta_rep
-        self._se_report = se_rep
         t_stats = np.divide(beta, se, out=np.full_like(beta, np.nan), where=se > 0)
         self.t_values = _row_frame(t_stats, self.column_names)
         if df_resid > 0 and np.isfinite(df_resid):
@@ -5054,9 +5287,10 @@ class bam(gam):
         self.fitted_values = mu
         self.fitted = mu
         y = self._y_arr
-        # Gaussian deviance residuals = sign(y-μ)·√(w(y-μ)²) = √w·(y-μ)
-        # (mirrors gam.py:1881; reduces to y-μ when weights=1).
+        # bam.r:2770: object$residuals, the deviance residuals
+        # sqrt(dev.resids) * sign(y - mu).
         self.residuals = self._deviance_residuals(y, mu, self._wt)
+        self._working_resid = self.residuals
         self.sigma = sigma
         self.sigma_squared = sigma_squared
         self.scale = sigma_squared
@@ -5156,11 +5390,14 @@ class bam(gam):
                 # gam's post-fit gate.
                 H_aug = self._preml_hessian(rho_hat, fit=fit)
                 T_aug = self._T_working(0)
-            elif self._method_in in ("REML", "ML") and np.size(
+            elif self._method_in in ("REML", "ML", "fREML") and np.size(
                 (self._outer_info or {}).get("hess", [])
             ):
-                # gam(G=G)'s outer Newton Hessian at its optimum, in working
-                # coordinates: what gam.fit3.post.proc reads (mgcv.r:1735)
+                # the outer Hessian in working coordinates that sp.vcov,
+                # gam.vcomp and the post-processing read: gam(G=G)'s Newton
+                # Hessian at its optimum (mgcv.r:1735), fast.REML.fit's
+                # final one (fast-REML.r:1871) or bgam.fitd's last accepted
+                # Sl.fitChol proposal's (bam.r:884)
                 H_aug = np.asarray(self._outer_info["hess"], dtype=float)
                 T_aug = None
             else:
@@ -5216,8 +5453,8 @@ class bam(gam):
             )
             self.edf1 = edf1_per_coef
             self.edf2 = edf2_per_coef
-            self.edf1_total = float(edf1_per_coef.sum())
-            self.edf2_total = float(edf2_per_coef.sum())
+            self.edf1_total = r_sum(edf1_per_coef)
+            self.edf2_total = r_sum(edf2_per_coef)
         else:
             self.edf1 = edf.copy()
             self.edf2 = edf.copy()
@@ -5237,7 +5474,9 @@ class bam(gam):
         elif post3 is not None and post3["Vc"] is not None:
             self.Vc = post3["Vc"]
         else:
-            self.Vc = Vp + Vc_corr
+            self.Vc = Vp_fit + Vc_corr
+        # Vc joins Vp in the prediction parameterization
+        self.Vc = self._estimate_gam_P(None, self.Vc)[1]
 
         sc_p = 0.0 if self._scale_known_fit else 1.0
         # bam.r:2778-2783: the AR1 model's AIC takes its scale from the
@@ -5338,7 +5577,7 @@ class bam(gam):
             # AR1 correction — mgcv applies it to the compressed-refit
             # gcv.ubre too (bam.r:1734-1738); doubled for the 2V units.
             if self._rho != 0.0 and np.isfinite(score):
-                ld = 1.0 / np.sqrt(1.0 - self._rho**2)
+                ld = 1.0 / np.sqrt(1.0 - self._rho * self._rho)
                 df_ar = int(self._ar_start.sum()) if self._ar_start is not None else 1
                 score = score - 2.0 * (n - df_ar) * float(np.log(ld))
             if method == "P-REML":
@@ -5349,7 +5588,7 @@ class bam(gam):
             if post3 is not None:
                 score = float(self._outer_info["score"])
                 if self._rho != 0.0 and np.isfinite(score):
-                    ld = 1.0 / np.sqrt(1.0 - self._rho**2)
+                    ld = 1.0 / np.sqrt(1.0 - self._rho * self._rho)
                     df_ar = (
                         int(self._ar_start.sum()) if self._ar_start is not None else 1
                     )
@@ -5369,7 +5608,7 @@ class bam(gam):
                 # (bam.r:1734-1738; V units, single). mgcv's GCV.Cp rides
                 # magic, which is NOT corrected (bam.r:1740-1760).
                 if self._rho != 0.0 and np.isfinite(score):
-                    ld = 1.0 / np.sqrt(1.0 - self._rho**2)
+                    ld = 1.0 / np.sqrt(1.0 - self._rho * self._rho)
                     df_ar = (
                         int(self._ar_start.sum()) if self._ar_start is not None else 1
                     )
@@ -5445,7 +5684,7 @@ class bam(gam):
         max_iter: int = 200,
     ) -> np.ndarray:
         """Shim → free `_fast_reml_fit` (mgcv fast.REML.fit). Builds/caches the
-        Sl setup, then persists the F5/F9 β̂/A⁻¹ reuse slots + outer_info.
+        Sl setup, then keeps Sl.fit's converged β̂ and A⁻¹ and outer_info.
         Feeds the reduced ``(R, f)`` from the current chunked QR build plus
         ``rss.extra = ‖z̃‖² − ‖f‖²`` (bam.r:1146/1675)."""
         if not hasattr(self, "_sl"):
@@ -6304,13 +6543,15 @@ class bam(gam):
                 # the CURRENT working (R, f) every PIRLS iteration —
                 # gam(G=G) derives its own seed per call (bam.r:1273);
                 # nothing is warm-started across iterations.
+                self._gam_g_route = True
+                # estimate.gam's seed, log(initial.spg(...)), whose tail is
+                # coef(lm(lsp ~ L - 1 + offset(lsp0))) (mgcv.r:1998,
+                # 4615-4620)
                 rho0_full = self._initial_sp_rho()
-                if self._lsp0 is not None:
-                    rho0_full = rho0_full - self._lsp0
                 if self._L is None:
                     rho0 = rho0_full
                 else:
-                    rho0, *_ = np.linalg.lstsq(self._L, rho0_full, rcond=None)
+                    rho0 = _lsp_on_L(rho0_full, self._L, self._lsp0)
                 if include_log_phi:  # REML/ML with estimated scale
                     theta0 = np.concatenate([rho0, [self._gam_g_log_scale0()]])
                 else:
@@ -6342,6 +6583,9 @@ class bam(gam):
                     self._fit3_final = fit3
                     fit.beta = np.asarray(fit3["coefficients"], dtype=float)
                     fit.A_inv = r_tcrossprod(np.asarray(fit3["rV"], dtype=float))
+                # gam(G=G) hands back its coefficients in the prediction
+                # parameterization, and they start the next iteration
+                fit.beta = self._estimate_gam_P(fit.beta)[0]
 
             self._log_phi_hat = log_phi_hat
             fit_build = (
@@ -6507,6 +6751,7 @@ class bam(gam):
         # its gam.fit3.post.proc is what bgam.fit returns (bam.r:1261-1272)
         fit3 = getattr(self, "_fit3_final", None)
         post3 = self._fit3_post_proc(fit3, method) if fit3 is not None else None
+        self._reml_scale = self._mgcv_reml_scale(fit3, method)
         if post3 is not None:
             edf = post3["edf"]
             edf_total = r_sum(edf)
@@ -6518,7 +6763,7 @@ class bam(gam):
             edf_total = r_sum(edf)
         else:
             edf = np.diag(A_inv_XtWX).copy()
-            edf_total = float(edf.sum())
+            edf_total = r_sum(edf)
 
         wt = self._wt
         df_resid = float(n - edf_total)
@@ -6588,6 +6833,11 @@ class bam(gam):
         else:
             Vp = sigma_squared * A_inv
             Ve = sigma_squared * A_inv_XtWX @ A_inv
+        # the gam(G=G) route reports estimate.gam's Vp and Ve through G$P (the
+        # loop already took its coefficients there); Vc is formed from the fit
+        # parameterization's Vp and follows them below
+        Vp_fit = Vp
+        _, Vp, Ve = self._estimate_gam_P(None, Vp, Ve)
 
         from ..R import NamedVector
 
@@ -6597,22 +6847,14 @@ class bam(gam):
         self._beta = beta
         se = np.sqrt(np.diag(Vp))
         self.se_bhat = _row_frame(se, self.column_names)
-        self._se = se
-        # User-facing coefficient reporting (mirrors gam.py:1840-1854). The
-        # inherited summary()/_se_report_for read _beta_report/_se_report; bam
-        # never set them, so summary() raised AttributeError. bam doesn't drop
-        # columns today (_keep_cols is None) but keep gam's full branch for
-        # forward-compat with drop.intercept (P7).
+        # the coefficients summary() reports (_beta_report), as gam's: with
+        # dropped columns (``_keep_cols``) the dropped places hold zeros
         if self._keep_cols is not None:
             beta_rep = np.zeros(self._keep_cols.size)
             beta_rep[self._keep_cols] = np.asarray(beta).reshape(-1)
-            se_rep = np.zeros(self._keep_cols.size)
-            se_rep[self._keep_cols] = se
         else:
             beta_rep = np.asarray(beta).reshape(-1)
-            se_rep = se
         self._beta_report = beta_rep
-        self._se_report = se_rep
         t_stats = np.divide(beta, se, out=np.full_like(beta, np.nan), where=se > 0)
         self.t_values = _row_frame(t_stats, self.column_names)
         if df_resid > 0 and np.isfinite(df_resid):
@@ -6639,6 +6881,7 @@ class bam(gam):
         else:
             with np.errstate(invalid="ignore"):
                 self.residuals = np.sqrt(di) * np.sign(y - mu)
+        self._working_resid = self.residuals
         self.sigma = sigma
         self.sigma_squared = sigma_squared
         self.scale = sigma_squared
@@ -6752,11 +6995,14 @@ class bam(gam):
                 # _post_fit_gaussian.
                 H_aug = self._preml_hessian(rho_hat, fit=fit)
                 T_aug = self._T_working(0)
-            elif self._method_in in ("REML", "ML") and np.size(
+            elif self._method_in in ("REML", "ML", "fREML") and np.size(
                 (self._outer_info or {}).get("hess", [])
             ):
-                # gam(G=G)'s outer Newton Hessian at its optimum, in working
-                # coordinates: what gam.fit3.post.proc reads (mgcv.r:1735)
+                # the outer Hessian in working coordinates that sp.vcov,
+                # gam.vcomp and the post-processing read: gam(G=G)'s Newton
+                # Hessian at its optimum (mgcv.r:1735), fast.REML.fit's
+                # final one (fast-REML.r:1871) or bgam.fitd's last accepted
+                # Sl.fitChol proposal's (bam.r:884)
                 H_aug = np.asarray(self._outer_info["hess"], dtype=float)
                 T_aug = None
             else:
@@ -6807,8 +7053,8 @@ class bam(gam):
             )
             self.edf1 = edf1_per_coef
             self.edf2 = edf2_per_coef
-            self.edf1_total = float(edf1_per_coef.sum())
-            self.edf2_total = float(edf2_per_coef.sum())
+            self.edf1_total = r_sum(edf1_per_coef)
+            self.edf2_total = r_sum(edf2_per_coef)
         else:
             self.edf1 = edf.copy()
             self.edf2 = edf.copy()
@@ -6828,7 +7074,9 @@ class bam(gam):
         elif post3 is not None and post3["Vc"] is not None:
             self.Vc = post3["Vc"]
         else:
-            self.Vc = Vp + Vc_corr
+            self.Vc = Vp_fit + Vc_corr
+        # Vc joins Vp in the prediction parameterization
+        self.Vc = self._estimate_gam_P(None, self.Vc)[1]
 
         sc_p = 0.0 if self._scale_known_fit else 1.0
         dev1 = family._aic_dev1(self.deviance, sigma_squared, wt)
@@ -6890,7 +7138,7 @@ class bam(gam):
                 ) / 2.0
                 if self._rho != 0.0:
                     # AR1 correction (bam.r:795-798).
-                    ld = 1.0 / np.sqrt(1.0 - self._rho**2)
+                    ld = 1.0 / np.sqrt(1.0 - self._rho * self._rho)
                     df_ar = (
                         int(self._ar_start.sum()) if self._ar_start is not None else 1
                     )
@@ -6996,6 +7244,17 @@ class _CompressResult:
     k: np.ndarray
 
 
+def _discrete_frame_columns(dframe: DiscretizedFrame, names_pmf) -> dict:
+    """The columns of ``dk$mf`` a model matrix can read: every vector, and
+    the matrices among the parametric variables (``poly(x, 2)``)."""
+    pmf = set(names_pmf)
+    return {
+        nm: arr
+        for nm, arr in dframe.mf.items()
+        if nm != "(Intercept)" and (np.asarray(arr).ndim == 1 or nm in pmf)
+    }
+
+
 def _discrete_frame_df(mf_dict: dict, source: pl.DataFrame) -> pl.DataFrame:
     """The discretized frame ``mf0`` as a DataFrame. A factor keeps its
     levels and their order (compress.df returns the factor itself, so the
@@ -7003,7 +7262,14 @@ def _discrete_frame_df(mf_dict: dict, source: pl.DataFrame) -> pl.DataFrame:
     cast to an Enum of the source column's levels."""
     if not mf_dict:
         return pl.DataFrame()
-    out = pl.DataFrame(mf_dict)
+    out = pl.DataFrame(
+        [
+            pl.Series(nm, a, dtype=pl.Array(pl.Float64, a.shape[1]))
+            if (a := np.asarray(arr)).ndim == 2
+            else pl.Series(nm, a)
+            for nm, arr in mf_dict.items()
+        ]
+    )
     casts = []
     for nm in out.columns:
         if nm in source.columns and _is_factor_like(source[nm]):
@@ -7017,6 +7283,7 @@ def compress_df(
     m: int | None = None,
     *,
     rng: RMersenneTwister | None = None,
+    levels: dict | None = None,
 ) -> _CompressResult:
     """Discretise a small dataframe by rounding (numeric) / dedup (factor).
 
@@ -7031,7 +7298,9 @@ def compress_df(
         levels.
       * 2-D numeric ``np.ndarray`` of shape ``(n, m_cols)`` — under
         mgcv's summation convention, the entries are pooled into one
-        unique table; the returned ``k`` is shaped ``(n, m_cols)`` so
+        unique table in R's column-major ``as.vector`` order (a 1-D column
+        beside it recycled over the matrix columns); the returned ``k`` is
+        ``matrix(k, nrow = n)``, shaped ``(n, m_cols)`` so
         ``xu[name][k[i, q]]`` reproduces matrix entry ``[i, q]``.
 
     The default ``m`` follows mgcv: 1000 if a single variable, 100 in
@@ -7075,7 +7344,7 @@ def compress_df(
             arr = dat[nm]
             if arr.ndim == 1:
                 arr = np.broadcast_to(arr[:, None], (n, ncols_mat))
-            flat[nm] = arr.reshape(-1)
+            flat[nm] = arr.reshape(-1, order="F")
         work = flat
         n_eff = n * ncols_mat
     else:
@@ -7083,12 +7352,13 @@ def compress_df(
         n_eff = n
 
     threshold = mm_total * mf_total
-    xu_table, k_idx = _uniquecombs(work, names, max_unique=threshold)
+    xu_table, k_idx = _uniquecombs(work, names, max_unique=threshold, levels=levels)
 
     if xu_table is None or xu_table[names[0]].size > threshold:
         # Too many unique combinations — round metric variables to an
         # m-point grid before re-deduplicating (mgcv bam.r:155-163).
         rounded = {}
+        codes = None
         for nm in names:
             if is_factor[nm]:
                 rounded[nm] = work[nm]
@@ -7101,17 +7371,32 @@ def compress_df(
                 else:
                     grid = np.linspace(xl_lo, xl_hi, m)
                     dx = grid[1] - grid[0]
-                    kx = np.round((col - xl_lo) / dx).astype(int)
+                    kx = np.round((col - xl_lo) / dx).astype(np.intp)
                     rounded[nm] = grid[kx]
+                    codes = (grid, kx)
         work = rounded
-        xu_table, k_idx = _uniquecombs(work, names)
+        xu_table = None
+        if d == 1 and codes is not None:
+            # one rounded column is grid[kx], increasing in kx: uniquecombs'
+            # sorted distinct values are the grid at the codes present and a
+            # row's index is its code's rank among them, unless two grid
+            # points round to the same double
+            grid, kx = codes
+            present = np.flatnonzero(np.bincount(kx, minlength=m))
+            u = grid[present]
+            if np.all(u[1:] > u[:-1]):
+                rank = np.empty(m, dtype=np.int64)
+                rank[present] = np.arange(present.size, dtype=np.int64)
+                xu_table, k_idx = {names[0]: u}, rank[kx]
+        if xu_table is None:
+            xu_table, k_idx = _uniquecombs(work, names, levels=levels)
 
     nu = xu_table[names[0]].size
 
     if nu == n_eff:
         k_out = np.arange(n_eff, dtype=np.int64)
         if matrix_input:
-            k_out = k_out.reshape(n, ncols_mat)
+            k_out = k_out.reshape(n, ncols_mat, order="F")
         return _CompressResult(xu={nm: work[nm].copy() for nm in names}, k=k_out)
 
     # Shuffle xu rows to break induced dependencies (bam.r:171).
@@ -7120,96 +7405,15 @@ def compress_df(
     k_idx = perm[k_idx]
 
     if matrix_input:
-        k_idx = k_idx.reshape(n, ncols_mat)
+        k_idx = k_idx.reshape(n, ncols_mat, order="F")
 
     return _CompressResult(xu=xu_table, k=k_idx.astype(np.int64))
 
 
-def _is_factor_arr(a: np.ndarray) -> bool:
-    """Treat string / unicode / object arrays as factors."""
-    return a.dtype.kind in ("U", "O", "S")
-
-
-_UNIQUE_FAST_SPAN_CAP = 1 << 20
-
-
-def _distinct_exceeds_1d(a: np.ndarray, threshold: int) -> bool:
-    """Exact predicate: does ``a`` have **more than** ``threshold`` distinct
-    values? Early-exits as soon as ``threshold + 1`` distinct are seen.
-    uses to decide whether to round (bam.r:152), so the round/keep decision is
-    identical to mgcv's; only the way the boolean is computed differs.
-    """
-    n = a.size
-    if n <= threshold:
-        return False
-    step = max(int(threshold) + 1, 1 << 16)
-    seen: np.ndarray | None = None
-    for s in range(0, n, step):
-        u = np.unique(a[s : s + step])
-        seen = u if seen is None else np.union1d(seen, u)
-        if seen.size > threshold:
-            return True
-    return False
-
-
-def _unique_inverse(col: np.ndarray, max_unique: int | None = None):
-    """``np.unique(col, return_inverse=True)`` with an O(n) fast path for
-    low-cardinality integer-valued columns — **byte-identical** output.
-    """
-    a = np.asarray(col)
-    if a.size and a.dtype.kind in "fiu":
-        mn = a.min()
-        mx = a.max()
-        if np.isfinite(mn) and np.isfinite(mx):
-            span = round(float(mx - mn)) + 1
-            if 1 <= span <= _UNIQUE_FAST_SPAN_CAP:
-                codes = np.rint(a - mn).astype(np.intp)
-                seen = np.zeros(span, dtype=bool)
-                seen[codes] = True
-                present = np.nonzero(seen)[0]  # sorted distinct
-                u = (present + mn).astype(a.dtype)  # sorted unique
-                remap = np.empty(span, dtype=np.int64)
-                remap[present] = np.arange(present.size, dtype=np.int64)
-                inv = remap[codes]
-                if np.array_equal(u[inv], a):
-                    return u, inv
-    if max_unique is not None and _distinct_exceeds_1d(a, max_unique):
-        return None, None
-    u, inv = np.unique(a, return_inverse=True)
-    return u, np.asarray(inv).reshape(-1).astype(np.int64)
-
-
-def _uniquecombs(
-    work: dict[str, np.ndarray], names: list[str], max_unique: int | None = None
-):
-    """Numpy port of R's ``uniquecombs`` (single-thread)."""
-    n = next(iter(work.values())).size
-    if len(names) == 1:
-        col = work[names[0]]
-        u, inv = _unique_inverse(col, max_unique=max_unique)
-        if u is None:
-            return None, None  # EXCEEDED — caller rounds, see compress_df
-        return {names[0]: u}, inv
-    keys: list[np.ndarray] = []
-    for nm in names:
-        col = work[nm]
-        if _is_factor_arr(col):
-            _, codes = np.unique(col, return_inverse=True)
-            keys.append(codes)
-        else:
-            keys.append(col)
-    dtype = np.dtype([(nm, k.dtype) for nm, k in zip(names, keys)])
-    arr = np.empty(n, dtype=dtype)
-    for nm, k in zip(names, keys):
-        arr[nm] = k
-    u, inv = np.unique(arr, return_inverse=True)
-    xu = {nm: u[nm] for nm in names}
-    for nm in names:
-        col = work[nm]
-        if _is_factor_arr(col):
-            levels, _ = np.unique(col, return_inverse=True)
-            xu[nm] = levels[xu[nm]]
-    return xu, inv.astype(np.int64)
+def _frame_levels(s: pl.Series) -> list | None:
+    """``levels()`` of a factor column of the model frame, the levels
+    present in their order; ``None`` for any other column."""
+    return _factor_levels(s) if _is_factor_like(s) else None
 
 
 # ---------------------------------------------------------------------------
@@ -7284,20 +7488,32 @@ def check_term(term: Sequence[str], rec: dict) -> int:
     return 0
 
 
-def _pmf_names(expanded, response: str | None, data_columns) -> list[str]:
-    """mgcv's ``pmf.names``: ``names(model.frame(parametric_formula, data))``
-    (bam.r:2314-2318), the list :func:`discrete_mf` compresses one variable at
-    a time.
-    discretises it, since there ``names.pmf %in% names(mf)`` holds (bam.r:244).
-    """
-    cols = set(data_columns)
+def _pmf_names(lhs, expanded, *, weights=None, offset=None, ar_start=None) -> list[str]:
+    """mgcv's ``pmf.names``: ``names(pmf)`` for ``pmf``, the model frame of
+    ``gp$pf`` with the call's ``weights``, ``offset`` and ``AR.start``
+    (bam.r:2314-2318). ``gp$pf`` (interpret.gam0, mgcv.r:387-399) is the
+    response ~ the parametric terms in term order and the first formula
+    offset; :func:`discrete_mf` compresses each of these variables that
+    the model frame holds (bam.r:244)."""
     names: list[str] = []
-    if response:
-        names.append(response)
+
+    def add(key: str) -> None:
+        if key not in names:
+            names.append(key)
+
+    if lhs is not None:
+        add(_deparse(lhs))
     for t in expanded.terms:
         for a in t.atoms:
-            if isinstance(a, Name) and a.ident in cols and a.ident not in names:
-                names.append(a.ident)
+            add(_deparse(a))
+    if expanded.offsets:
+        add(f"offset({_deparse(expanded.offsets[0])})")
+    if weights is not None:
+        add("(weights)")
+    if offset is not None:
+        add("(offset)")
+    if ar_start is not None:
+        add("(AR.start)")
     return names
 
 
@@ -7330,18 +7546,14 @@ def discrete_mf(
     mgcv uses ``temp.seed(8547)`` (bam.r:233) — the default
     ``RMersenneTwister(8547)`` matches that exactly.
 
-    Parity note — the ``by=`` is discretised here like any other marginal,
-    and the fit weights the smooth by the **binned** by, NOT the raw by. This
-    matches mgcv ``bam(discrete=TRUE)`` (bamT), which bins the by-variable at
-    bam.r:2469-2483: ``by.var <- dk$mf[[termk]][1:dk$nr[termk]]`` (the
-    discretised uniques) and applies ``by.var[dk$k[, ks_by]]`` — the bin
-    representative the raw ``by[i,q]`` was rounded to (a *lossy* step for a
-    continuous by). :func:`build_discrete_design` reconstructs that exact
-    weight as ``by_unique[k_by]`` from this frame's ``mf``/``k``. The *exact*
-    (un-binned) by lives at ``bam(discrete=FALSE)`` (bamF); a continuous by
-    makes bamF ≠ bamT by ~1e-3. Do **not** substitute the raw by here or in
-    ``build_discrete_design`` to "improve accuracy" — that reproduces bamF
-    under the ``discrete=TRUE`` flag, a parity bug (RF1a).
+    A ``by`` variable is discretised like any other marginal, and the fit
+    weights its smooth by the binned ``by``, as mgcv's discrete bam does
+    (bam.r:2469-2483: ``by.var <- dk$mf[[termk]][1:dk$nr[termk]]``, the
+    discretised unique values, applied as ``by.var[dk$k[, ks_by]]``, the
+    value each raw ``by`` was rounded to). :func:`build_discrete_design`
+    rebuilds that weight as ``by_unique[k_by]`` from this frame's ``mf`` and
+    ``k``. For a continuous ``by`` the result therefore differs from
+    ``discrete=False``, which weights by the raw values.
     """
     if rng is None:
         rng = RMersenneTwister(8547)
@@ -7378,13 +7590,16 @@ def discrete_mf(
             return  # already discretised — re-use the entry
         ik += 1
         dat: dict[str, np.ndarray] = {}
+        lev: dict[str, list] = {}
         for nm in termi:
             s = mf[nm]
             if is_matrix_col(s):
                 dat[nm] = matrix_to_2d(s)
             else:
                 dat[nm] = s.to_numpy()
-        cr = compress_df(dat, m=mi, rng=rng)
+                if (lv := _frame_levels(s)) is not None:
+                    lev[nm] = lv
+        cr = compress_df(dat, m=mi, rng=rng, levels=lev)
         ki = cr.k  # (n,) or (n, m_cols)
         if ki.ndim == 1:
             ks[ik, 0] = ks[ik - 1, 1] if ik > 0 else 0
@@ -7424,8 +7639,10 @@ def discrete_mf(
             nr[ik] = nr_first
             var_order.append(extra)
             mf0[extra] = cr.xu[extra]
+        # mgcv records its 1-based ``ik`` after the duplicates (bam.r:265);
+        # check.term's 0 means "not yet discretized"
         rec["vnames"].extend(termi)
-        rec["ki"].extend([ik - len(termi) + 1] * len(termi))
+        rec["ki"].extend([ik + 1] * len(termi))
         rec["d"].extend([len(termi)] * len(termi))
 
     def _set_k(k_new: np.ndarray):
@@ -7435,11 +7652,9 @@ def discrete_mf(
     for spec in smooth_specs:
         margins = spec.get("margins", [{"term": spec["term"]}])
         by = spec.get("by")
-        # ``by`` is processed first (matches mgcv jj==1 path). It is discretised
-        # like any other marginal — including a matrix-arg by= (RF summation
-        # convention), which mgcv ``bam(discrete=TRUE)`` also bins (bam.r:2469-
-        # 2483). ``build_discrete_design`` then weights the smooth by the
-        # *binned* by (``by_unique[k_by]``), so hea ``discrete=True`` == bamT.
+        # ``by`` first (mgcv's jj == 1), discretised like any other marginal,
+        # a matrix ``by`` (the summation convention) included (bam.r:2469-
+        # 2483); ``build_discrete_design`` weights the smooth by the binned by.
         if by not in (None, "NA"):
             _discretise_marginal([by], m)
         for marg in margins:
@@ -7469,7 +7684,10 @@ def discrete_mf(
             nr[ik] = mf_entry.shape[0]
         else:
             arr = s.to_numpy()
-            cr = compress_df({nm: arr}, m=m, rng=rng)
+            lv = _frame_levels(s)
+            cr = compress_df(
+                {nm: arr}, m=m, rng=rng, levels=None if lv is None else {nm: lv}
+            )
             mf_entry = cr.xu[nm]
             ki = cr.k
             nr[ik] = mf_entry.size
@@ -7616,6 +7834,10 @@ def param_tensor_blocks(
     X_param_full: np.ndarray | None,
     dframe: DiscretizedFrame,
     var_index: dict[str, int],
+    *,
+    templates: dict | None = None,
+    names_pmf: Sequence[str] = (),
+    source: pl.DataFrame | None = None,
 ) -> list[_ParamBlock]:
     """Split the parametric model matrix into mgcv's sequence of marginal
     model matrices — ``terms2tensor`` (bam.r:2091-2174) evaluated on the
@@ -7631,13 +7853,19 @@ def param_tensor_blocks(
     (``tensorXj``, discrete.c:301) where ``_khatri_rao`` takes the first atom as
     fastest.
 
-    A block is only discretised when every atom is a bare data column that
-    :func:`discrete_mf` compressed, and when the resulting marginal widths
+    A factor takes its levels, and their order, from the column of
+    ``source`` (the fit's data) of the same name, as predict.gam resets a
+    new frame's factors to the fit's levels.
+
+    A block is only discretised when every atom is a variable that
+    :func:`discrete_mf` compressed: a bare data column, or with ``templates``
+    (:func:`_model_frame`'s) an expression the model frame holds, read as
+    R's ``model.matrix`` reads it. The resulting marginal widths must also
     multiply out to the width the dense design actually emitted. The first
     block that fails leaves it — and every later block — dense: the factor
-    coding of a term depends on which margins earlier terms already covered
-    (``_encode_term_marginals`` mutates ``covered``), so once a term is skipped
-    that bookkeeping can no longer be trusted. The intercept is atom-free and
+    coding of a term depends on the terms coded before it (the
+    ``_TermCoding`` state), so once a term is skipped that state can no longer
+    be trusted. The intercept is atom-free and
     always decomposes, which is the case that matters: it turns the ``n×p_par``
     weighted product in every parametric×smooth block into mgcv's single
     scatter pass over one ``k`` column.
@@ -7650,14 +7878,13 @@ def param_tensor_blocks(
         groups.append((0, Term(())))
     groups += [(i + 1, t) for i, t in enumerate(expanded.terms)]
 
-    mf_dict = {
-        nm: arr
-        for nm, arr in dframe.mf.items()
-        if nm != "(Intercept)" and np.asarray(arr).ndim == 1
-    }
-    mf0 = pl.DataFrame(mf_dict) if mf_dict else pl.DataFrame()
+    mf0 = _discrete_frame_df(
+        _discrete_frame_columns(dframe, names_pmf),
+        pl.DataFrame() if source is None else source,
+    )
+    frame_vars = templates or {}
 
-    covered: set = {Term(())} if getattr(expanded, "intercept", False) else set()
+    coding = _TermCoding(bool(getattr(expanded, "intercept", False)))
     out: list[_ParamBlock] = []
     dense_from_here = False
     for gid, term in groups:
@@ -7677,15 +7904,22 @@ def param_tensor_blocks(
             xnames = ["(Intercept)"]
             values = [np.ones((1, 1))]
         else:
-            names = [a.ident for a in term.atoms if isinstance(a, Name)]
-            if len(names) != len(term.atoms) or any(
-                nm not in var_index or nm not in mf0.columns for nm in names
+            names = [
+                a.ident
+                if isinstance(a, Name)
+                else (_deparse(a) if _deparse(a) in frame_vars else None)
+                for a in term.atoms
+            ]
+            if any(
+                nm is None or nm not in var_index or nm not in mf0.columns
+                for nm in names
             ):
                 dense_from_here = True
                 out.append(_ParamBlock(label, c0, c1))
                 continue
-            margs = _encode_term_marginals(term, mf0, covered)
-            covered.add(term)
+            with model_frame_vars(frame_vars):
+                margs = _encode_term_marginals(term, mf0, coding)
+            coding.add(term)
             xnames = names[::-1]
             values = [np.asarray(b.values, dtype=float) for b in margs[::-1]]
         Xd_list = [
@@ -7890,7 +8124,7 @@ def _append_smooth_discrete_term(
             "replay is required for the discrete fitter"
         )
     term_vars = list(block.term)
-    raw = spec.predict_raw if spec.predict_raw is not None else spec.raw
+    raw = spec.raw
     # A t2 term is not a tensor.smooth to bam: one marginal, its
     # constructed design (bam.r:2520-2527). An fs term is one, as the
     # factor's indicators times the base basis (smooth.r:2128-2149).
@@ -8011,7 +8245,8 @@ def _append_smooth_discrete_term(
         and ab.nc == 1
         and ab.indi is None
     )
-    term_absorb = None if (constructed or applied) else spec.absorb
+    kron = isinstance(ab, _KronContrastTransform)
+    term_absorb = None if (constructed or applied or kron) else spec.absorb
     term_keep = None if (constructed or applied) else spec.keep_cols
     if (
         tensor
@@ -8029,11 +8264,11 @@ def _append_smooth_discrete_term(
         v_t = qr_col / sq
         v_t[0] = sq
         qc_t = 1
-    elif isinstance(raw, _SZRawBasis):
+    elif kron:
         # the Kronecker sum-to-zero constraint (bam.r:2508-2511): v holds
         # the number of contrasts, their dimensions and the constraint count
         p_raw = int(np.prod([Xd.shape[1] for Xd in Xd_list]))
-        v_t = np.array([len(raw.nf), *raw.nf, p_raw - p_term], dtype=float)
+        v_t = np.array([len(ab.m), *ab.m, p_raw - p_term], dtype=float)
         qc_t = -1
 
     terms.append(
@@ -8100,9 +8335,8 @@ def _split_term_vars_by_margins(
 def _term_constraint_T(term: _DiscreteTerm) -> np.ndarray | None:
     """The constraint matrix ``T`` (p_raw × p_post) with ``X_term_post =
     X_term_raw @ T``: the absorbed constraint applied to the identity, then
-    the kept columns. The Python X'WX path applies it as ``T_i' B_raw T_j``
-    where mgcv's XWXd0 applies a Householder constraint by ``Ztb``
-    (discrete.c:2230-2266)."""
+    the kept columns. ``Xbd``, ``XWyd`` and ``XWXd`` apply it to a term
+    whose constraint is not a Householder or Kronecker vector."""
     if term.kind == "param":
         return None
     p_raw = int(np.prod([Xd.shape[1] for Xd in term.Xd_list]))
@@ -8133,7 +8367,7 @@ def _term_Xb_raw(
     / ``tensorXb`` (discrete.c:375-444) do: a singleton's marginal times
     ``b`` by BLAS ``dgemv('N')``, gathered at the first index column and the
     further index columns added in order."""
-    from scipy.linalg.blas import dgemv
+    from .._rblas import dgemv
 
     b_raw = np.asarray(b_raw, dtype=float)
     if term.kind == "param":
@@ -8161,7 +8395,7 @@ def _tensor_Xb_raw(
     ``vec(B) = b``, then per index set and column ``i`` of the row tensor
     of the other marginals (``tensorXj``'s products, in marginal order) the
     fused update ``f += C[k, i] * work``."""
-    from scipy.linalg.blas import dgemm
+    from .._rblas import dgemm
 
     Xd_list = term.Xd_list
     d = len(Xd_list)
@@ -8214,7 +8448,7 @@ def _term_Xty_raw(
 def _single_xty(Xd: np.ndarray, temp: np.ndarray, Xy: np.ndarray | None) -> np.ndarray:
     """``singleXty``'s BLAS step: ``dgemv('T', m, p, 1, X, m, temp, 1, add,
     Xy, 1)`` - ``Xy`` overwritten when ``None``, else accumulated."""
-    from scipy.linalg.blas import dgemv
+    from .._rblas import dgemv
 
     A = np.asfortranarray(Xd, dtype=float)
     if Xy is None:
@@ -8250,33 +8484,6 @@ def _tensor_Xty_raw(
     return Xy
 
 
-def _khatri_rao_rows(A: np.ndarray, B: np.ndarray) -> np.ndarray:
-    """Row-wise tensor (Khatri-Rao) product: ``out[:, i*b+j] = A[:, i]·B[:, j]``.
-    convention (first marginal slowest-varying — ``tensorXj``, discrete.c:301).
-    """
-    n, a = A.shape
-    b = B.shape[1]
-    return (A[:, :, None] * B[:, None, :]).reshape(n, a * b)
-
-
-def _truncated_tensor(term: _DiscreteTerm, s: int, k: np.ndarray, n: int) -> np.ndarray:
-    """Row-tensor product of a term's *non-final* marginals at summation index
-    ``s`` — the ``dXi`` working columns of mgcv ``XWXijs`` (the matrix whose
-    column ``r`` is extracted by ``tensorXj``, discrete.c:1754/1828).
-    """
-    d = len(term.Xd_list)
-    if d == 1:
-        return np.ones((n, 1), dtype=float)
-    out = None
-    for ell in range(d - 1):
-        ks_l = term.k_cols[ell][0]
-        G = term.Xd_list[ell][k[:, ks_l + s], :]  # (n, p_l)
-        out = G if out is None else _khatri_rao_rows(out, G)
-    return out
-
-
-_XWX_DENSE_MSIZE_CAP = 4_000_000
-
 _XWX_EMPTY_F64 = np.empty(0, dtype=float)
 
 
@@ -8295,329 +8502,6 @@ def _bin_accum(
             m,
         )
     return np.bincount(kcol, weights=v if u is None else v * u, minlength=m)
-
-
-def _wbar_contract(
-    Ki_list: list[np.ndarray],
-    Kj_list: list[np.ndarray],
-    vals_list: list[np.ndarray],
-    Xim: np.ndarray,
-    Xjm: np.ndarray,
-) -> np.ndarray:
-    """Contract ``Xd_im' W̄ Xd_jm`` where ``W̄[a,b] = Σ vals·[K_i=a][K_j=b]``
-    (summed over the summation-convention sets ``(K_i, K_j, vals)``).
-    Three faithful paths from mgcv ``XWXijs`` (discrete.c:1793-2025), none
-    """
-    mim, pim = Xim.shape
-    mjm, pjm = Xjm.shape
-    msize = mim * mjm
-    nst = len(Ki_list)  # summation-convention sets s_i·s_j (×3 for AR1)
-    n = Ki_list[0].shape[0]
-    if n > msize or (
-        min(pim, pjm) > 15 and msize <= _XWX_DENSE_MSIZE_CAP and msize <= 16 * nst * n
-    ):
-        Wflat = np.zeros(msize, dtype=float)
-        for Ki, Kj, vals in zip(Ki_list, Kj_list, vals_list):
-            Wflat += np.bincount(Ki * mjm + Kj, weights=vals, minlength=msize)
-        return Xim.T @ Wflat.reshape(mim, mjm) @ Xjm
-    # Form the smaller factor (mgcv ``rfac`` cost choice, discrete.c:1810):
-    # ``C = W̄ Xd_jm`` (m_im × p_jm) or ``D = W̄' Xd_im`` (m_jm × p_im) — one
-    # bincount per column of the chosen factor, never an m_im×m_jm table.
-    if pjm <= pim:
-        C = np.zeros((mim, pjm), dtype=float)
-        for Ki, Kj, vals in zip(Ki_list, Kj_list, vals_list):
-            WX = vals[:, None] * Xjm[Kj]
-            for c in range(pjm):
-                C[:, c] += np.bincount(Ki, weights=WX[:, c], minlength=mim)
-        return Xim.T @ C
-    D = np.zeros((mjm, pim), dtype=float)
-    for Ki, Kj, vals in zip(Ki_list, Kj_list, vals_list):
-        WX = vals[:, None] * Xim[Ki]
-        for c in range(pim):
-            D[:, c] += np.bincount(Kj, weights=WX[:, c], minlength=mjm)
-    return D.T @ Xjm
-
-
-def _marginal_support_bins(term: _DiscreteTerm, ell: int) -> np.ndarray:
-    """Bins of ``term``'s marginal ``ell`` whose basis row is not all-zero."""
-    Xd = term.Xd_list[ell]
-    return np.flatnonzero(np.any(Xd != 0.0, axis=1))
-
-
-def _terms_row_disjoint(ti: _DiscreteTerm, tj: _DiscreteTerm) -> bool:
-    """``X_i' W X_j`` is structurally zero — for every weight — because no data
-    row is in both terms' supports.
-    lands on exact zeros the long way round (discrete.c:1924-2006 has no such
-    """
-    for ell_i in range(len(ti.Xd_list) - 1):
-        a0, a1 = ti.k_cols[ell_i]
-        if a1 - a0 != 1:
-            continue
-        for ell_j in range(len(tj.Xd_list) - 1):
-            b0, b1 = tj.k_cols[ell_j]
-            if b1 - b0 != 1 or a0 != b0:
-                continue
-            si = _marginal_support_bins(ti, ell_i)
-            sj = _marginal_support_bins(tj, ell_j)
-            if not np.intersect1d(si, sj, assume_unique=True).size:
-                return True
-    return False
-
-
-def _param_smooth_block(
-    pterm: _DiscreteTerm,
-    sterm: _DiscreteTerm,
-    w: np.ndarray,
-    k: np.ndarray,
-    n: int,
-    w_off: np.ndarray | None = None,
-) -> np.ndarray:
-    """Raw block ``X_param' W X_smooth`` (shape ``p_par × pt_smooth``).
-    accumulation when one term has ``m==n`` (discrete.c:1965-2006; the
-    ``mim==n ⇒ rfac=0`` guard at 1811 guarantees no ``n×p`` product). Each
-    parametric column ``a`` is fed as the "y" of ``X_smooth'(W·X_param[:,a])``,
-    the same scatter as ``XWyd``; for the AR1 ``tri`` weight (``w_off`` given)
-    ``W·X_param[:,a]`` is the tridiagonal matvec :func:`_tri_matvec`.
-    """
-    Xp = pterm.Xd_list[0]
-    p_par = Xp.shape[1]
-    WXp = (w[:, None] * Xp) if w_off is None else _tri_matvec(w, w_off, Xp)
-    rows = [_term_Xty_raw(sterm, WXp[:, a], k, n) for a in range(p_par)]
-    return np.vstack(rows)
-
-
-def _smooth_smooth_block(
-    ti: _DiscreteTerm,
-    tj: _DiscreteTerm,
-    w: np.ndarray,
-    k: np.ndarray,
-    n: int,
-    w_off: np.ndarray | None = None,
-) -> np.ndarray:
-    """Raw block ``X_i' W X_j`` for two smooth terms (shape ``pt_i × pt_j``).
-
-    Faithful port of mgcv ``XWXijs`` general case (discrete.c:1793-2027):
-    decompose each tensor term into (non-final row-tensor) ⊗ (final marginal);
-    for each sub-block ``(r,c)`` accumulate the final-marginal weight table
-    ``W̄[a,b] = Σ_{s,t,rows} w·dXi_r·dXj_c·[K_i=a][K_j=b]`` then contract
-    ``Xd_im' W̄ Xd_jm``. The ``n×pt`` term design is never materialised.
-
-    For the AR1 ``tri`` weight (``w_off`` given, length ``n-1``) each ``(s,t)``
-    contributes THREE scatters into ``W̄`` (mgcv XWXijs ``tri`` branches,
-    discrete.c:1843-1881) — the diagonal plus the super/sub couplings::
-
-        diag : (K_i[l],   K_j[l])   += w[l]·dXi[l]·dXj[l]          l=0..n-1
-        super: (K_i[l],   K_j[l+1]) += w_off[l]·dXi[l]·dXj[l+1]    l=0..n-2
-        sub  : (K_i[l+1], K_j[l])   += w_off[l]·dXi[l+1]·dXj[l]    l=0..n-2
-
-    :func:`_wbar_contract` already contracts an arbitrary list of scatter
-    triples, so the only ``tri`` change here is emitting the extra two per
-    ``(s,t)`` (and routing every block through it — the ``si==1`` diagonal
-    shortcut and the rust kernel assume a diagonal ``W̄`` and so are skipped).
-    """
-    Xim = ti.Xd_list[-1]
-    Xjm = tj.Xd_list[-1]
-    mim, pim = Xim.shape
-    mjm, pjm = Xjm.shape
-    ks_im = ti.k_cols[-1][0]
-    si = ti.k_cols[-1][1] - ks_im
-    ks_jm = tj.k_cols[-1][0]
-    sj = tj.k_cols[-1][1] - ks_jm
-    ndi = (
-        int(np.prod([Xd.shape[1] for Xd in ti.Xd_list[:-1]]))
-        if len(ti.Xd_list) > 1
-        else 1
-    )
-    ndj = (
-        int(np.prod([Xd.shape[1] for Xd in tj.Xd_list[:-1]]))
-        if len(tj.Xd_list) > 1
-        else 1
-    )
-
-    diag_term = ti is tj  # same term ⇒ K_i and K_j are the same columns
-    # mgcv's ``tensi``/``tensj`` (discrete.c:1797-1798): is the term a tensor at
-    # all? A singleton's truncated row-tensor is identically 1, and mgcv keeps
-    # four separate accumulation loops so the singleton case never touches it
-    # (``Cq[*Kik] += *p0 * Xj[*Kjk]``, :1959).
-    tens_i = len(ti.Xd_list) > 1
-    tens_j = len(tj.Xd_list) > 1
-    ar1 = w_off is not None
-    use_rust = _rs_xwx_smooth_block is not None and not (
-        diag_term and si == 1 and not ar1
-    )
-    # A singleton's truncated row-tensor is identically 1, so it is never
-    # materialised — the rust kernel is told "no tensor" and drops the factor,
-    # and the numpy paths below branch on ``tens_i``/``tens_j`` exactly as mgcv
-    # branches on ``dt[i]>1`` (the diagonal shortcut, discrete.c:1783-1787) and
-    # on ``tensi``/``tensj`` (the general case, :1927-1962). Building an
-    # ``(n, 1)`` ones array and multiplying by it is pure loss.
-    TTi = [_truncated_tensor(ti, s, k, n) for s in range(si)] if tens_i else []
-    if diag_term:
-        TTj = TTi
-    elif tens_j:
-        TTj = [_truncated_tensor(tj, t, k, n) for t in range(sj)]
-    else:
-        TTj = []
-
-    # Rust runs the (r,c)×(s,t)×rows accumulation in one tight pass, the way
-    # mgcv's C does (discrete.c:1924-2006). numpy cannot: `_wbar_contract`'s
-    # factor path has to materialise an (n, p) gather `vals[:,None]*Xjm[Kj]`
-    # and make p passes over n, where mgcv keeps one fused scalar loop with the
-    # p-column accumulator L1-resident. So every block goes to rust when it is
-    # built — including the plain single×single case, which an earlier revision
-    # excluded on the belief that numpy already beat mgcv there (measured: it is
-    # ~2× slower on the `s(x, by=fac)` blocks that dominate a by-factor fit).
-    # The one exception stays in numpy: the non-AR1 `si==1` diagonal shortcut
-    # below is a single bincount on a diagonal W̄ (mgcv's own simple branch,
-    # :1742-1792) and has no per-row scatter to beat. It never applies under
-    # AR1, where W̄ is tridiagonal, hence the `not ar1` guard.
-    if use_rust:
-        TTi3 = (
-            np.ascontiguousarray(np.stack([t.T for t in TTi]))
-            if tens_i
-            else np.zeros((si, ndi, 0))
-        )
-        if diag_term:
-            TTj3 = TTi3
-        elif tens_j:
-            TTj3 = np.ascontiguousarray(np.stack([t.T for t in TTj]))
-        else:
-            TTj3 = np.zeros((sj, ndj, 0))
-        Ki, lo_i, hi_i = _term_k_rows_bounds(ti, k, ks_im, si)
-        if diag_term:
-            Kj, lo_j, hi_j = Ki, lo_i, hi_i
-        else:
-            Kj, lo_j, hi_j = _term_k_rows_bounds(tj, k, ks_jm, sj)
-        bounds_ok = lo_i >= 0 and hi_i < mim and lo_j >= 0 and hi_j < mjm
-        woff_arg = np.ascontiguousarray(w_off, dtype=float) if ar1 else _XWX_EMPTY_F64
-        return _rs_xwx_smooth_block(
-            np.ascontiguousarray(Xim),
-            np.ascontiguousarray(Xjm),
-            Ki,
-            Kj,
-            TTi3,
-            TTj3,
-            np.ascontiguousarray(w),
-            woff_arg,
-            diag_term,
-            bounds_ok,
-        )
-
-    Ki_all = [k[:, ks_im + s].astype(np.int64) for s in range(si)]
-    Kj_all = [k[:, ks_jm + t] for t in range(sj)]
-    block = np.zeros((ndi * pim, ndj * pjm), dtype=float)
-    for r in range(ndi):
-        c0 = r if diag_term else 0  # symmetric term ⇒ only upper sub-blocks
-        for c in range(c0, ndj):
-            if diag_term and si == 1 and w_off is None:
-                # Same final marginal ⇒ K_i ≡ K_j ⇒ W̄ is diagonal; skip the
-                # m_im×m_jm table (mgcv simple branch, discrete.c:1742-1792).
-                # (The AR1 ``tri`` super/sub couplings break this — w_off path
-                # routes through the general three-scatter contraction.)
-                # mgcv splits tensor from singleton here (discrete.c:1783-1787):
-                # a singleton's dXi·dXj is identically 1, so the weight is `w`.
-                if tens_i:
-                    wb = _bin_accum(k[:, ks_im], w * TTi[0][:, r], mim, u=TTj[0][:, c])
-                else:
-                    wb = _bin_accum(k[:, ks_im], w, mim)
-                sub = (Xim * wb[:, None]).T @ Xjm
-            else:
-                Ki_list = []
-                Kj_list = []
-                vals_list = []
-                for s in range(si):
-                    Ki = Ki_all[s]
-                    dXi = TTi[s][:, r] if tens_i else None
-                    for t in range(sj):
-                        Kj = Kj_all[t]
-                        dXj = TTj[t][:, c] if tens_j else None
-                        Ki_list.append(Ki)
-                        Kj_list.append(Kj)
-                        if dXi is None and dXj is None:
-                            vals_list.append(w)
-                        elif dXj is None:
-                            vals_list.append(w * dXi)
-                        elif dXi is None:
-                            vals_list.append(w * dXj)
-                        else:
-                            vals_list.append(w * dXi * dXj)
-                        if w_off is not None:
-                            Ki_list.append(Ki[:-1])
-                            Kj_list.append(Kj[1:])
-                            v = w_off if dXi is None else w_off * dXi[:-1]
-                            vals_list.append(v if dXj is None else v * dXj[1:])
-                            Ki_list.append(Ki[1:])
-                            Kj_list.append(Kj[:-1])
-                            v = w_off if dXi is None else w_off * dXi[1:]
-                            vals_list.append(v if dXj is None else v * dXj[:-1])
-                sub = _wbar_contract(Ki_list, Kj_list, vals_list, Xim, Xjm)
-            block[r * pim : (r + 1) * pim, c * pjm : (c + 1) * pjm] = sub
-            if diag_term and c > r:
-                block[c * pim : (c + 1) * pim, r * pjm : (r + 1) * pjm] = sub.T
-    return block
-
-
-def _term_k_rows_bounds(
-    term, k: np.ndarray, ks: int, s_count: int
-) -> tuple[np.ndarray, int, int]:
-    """The term's final-marginal index columns as a contiguous ``(s_count, n)``
-    int64 block plus that block's ``(min, max)``, cached on the term.
-    """
-    cache = getattr(term, "_k_rows_cache", None)
-    key = (id(k), ks, s_count)
-    if cache is not None and cache[0] == key:
-        return cache[1], cache[2], cache[3]
-    rows = np.ascontiguousarray(k[:, ks : ks + s_count].T, dtype=np.int64)
-    lo = int(rows.min()) if rows.size else 0
-    hi = int(rows.max()) if rows.size else -1
-    term._k_rows_cache = (key, rows, lo, hi)
-    return rows, lo, hi
-
-
-def _tri_matvec(w: np.ndarray, w_off: np.ndarray, V: np.ndarray) -> np.ndarray:
-    """``W_eff · V`` for the symmetric tridiagonal ``W_eff`` (diagonal ``w``,
-    off-diagonal ``w_off``), ``V`` an ``n`` vector or ``n×c`` matrix.
-    """
-    col = V.ndim == 2
-    wb = w[:, None] if col else w
-    wo = w_off[:, None] if col else w_off
-    out = wb * V
-    out[:-1] += wo * V[1:]  # super: w_off[i]·V[i+1]
-    out[1:] += wo * V[:-1]  # sub:   w_off[i-1]·V[i-1]
-    return out
-
-
-def _term_pair_XWX_raw(
-    ti: _DiscreteTerm,
-    tj: _DiscreteTerm,
-    w: np.ndarray,
-    k: np.ndarray,
-    n: int,
-    w_off: np.ndarray | None = None,
-) -> np.ndarray:
-    """Raw (pre-constraint) cross-product block ``X_i' W X_j`` for one term
-    pair, dispatching on parametric (``m==n``) vs smooth (compressed) terms —
-    mgcv ``XWXijs`` (discrete.c:1672).
-    """
-    pi = ti.kind == "param"
-    pj = tj.kind == "param"
-    if pi and pj:
-        Xi = ti.Xd_list[0]
-        Xj = tj.Xd_list[0]
-        WXj = (w[:, None] * Xj) if w_off is None else _tri_matvec(w, w_off, Xj)
-        return Xi.T @ WXj
-    if pi:
-        return _param_smooth_block(ti, tj, w, k, n, w_off=w_off)
-    if pj:
-        return _param_smooth_block(tj, ti, w, k, n, w_off=w_off).T
-    if ti is not tj and _terms_row_disjoint(ti, tj):
-        return np.zeros((_term_ncol(ti), _term_ncol(tj)), dtype=float)
-    return _smooth_smooth_block(ti, tj, w, k, n, w_off=w_off)
-
-
-def _term_ncol(term: _DiscreteTerm) -> int:
-    """Raw (pre-constraint) column count of a term: ``Π_ell p_ell``."""
-    return int(np.prod([Xd.shape[1] for Xd in term.Xd_list]))
 
 
 def Xbd(
@@ -8710,6 +8594,30 @@ def _term_p_raw_list(Xd_list) -> int:
     return int(np.prod([np.asarray(Xd).shape[1] for Xd in Xd_list]))
 
 
+def _diag_xvx_lt(
+    design: DiscreteDesign, V: np.ndarray, lt: Sequence[int]
+) -> np.ndarray:
+    """``diagXVXd(..., lt = lt, rt = lt)`` (misc.r:453-517): ``V`` with zero
+    rows and columns put back at the ``drop`` positions, then cut to the
+    selected terms' coefficients in selection order."""
+    if not lt:
+        return np.zeros(design.n, dtype=float)
+    V = np.asarray(V, dtype=float)
+    if design.drop is not None:
+        keep = np.ones(_p_undropped(design), dtype=bool)
+        keep[design.drop] = False
+        V0 = np.zeros((keep.size, keep.size), dtype=float)
+        V0[np.ix_(keep, keep)] = V
+        V = V0
+    cols = np.concatenate(
+        [
+            np.arange(design.terms[i].coef_slice.start, design.terms[i].coef_slice.stop)
+            for i in lt
+        ]
+    )
+    return diagXVXd(design, V[np.ix_(cols, cols)], lt=lt)
+
+
 def _p_undropped(design: DiscreteDesign) -> int:
     """The coefficient count before ``drop``: the length the terms'
     ``coef_slice`` index."""
@@ -8797,18 +8705,15 @@ def _ztb_hh(v: np.ndarray, b0: np.ndarray) -> np.ndarray:
 
 def _xwxd0_mgcv(
     design: DiscreteDesign, w: np.ndarray, ar_weights: np.ndarray | None
-) -> np.ndarray | None:
+) -> np.ndarray:
     """``X'WX`` by mgcv's ``XWXd0`` as compiled (the extension's port, or
     its Python twin :func:`hea.models._xwxd.xwxd0` without it), on the
     design laid out as mgcv lays ``G$Xd``/``G$kd``/``G$ks`` out (cached on
-    the design, which the PIRLS iterations share). ``None`` when the design
-    carries something that kernel does not take: a constraint still held as
-    a dense post-hoc map (``absorb``/``keep_cols``)."""
+    the design, which the PIRLS iterations share), with the constraint
+    matrices of the terms the layout leaves unconstrained applied after."""
     if design._mgcv_cache is None:
         design._mgcv_cache = _mgcv_layout(design)
     lay = design._mgcv_cache
-    if lay is False:
-        return None
     arw = (
         np.zeros(0)
         if ar_weights is None
@@ -8828,7 +8733,10 @@ def _xwxd0_mgcv(
         lay["qc"],
         arw,
     )
-    return np.asarray(out).reshape((ptot, ptot), order="F")
+    every = range(len(design.terms))
+    return _constrain_block(
+        np.asarray(out).reshape((ptot, ptot), order="F"), lay, every, every
+    )
 
 
 _xwxd1_rs = rs_fn("xwxd1")
@@ -8838,19 +8746,17 @@ def _xwxd1_mgcv(
     design: DiscreteDesign,
     w: np.ndarray,
     ar_weights: np.ndarray | None,
-    lt: Sequence[int] | None,
+    lt: Sequence[int],
     rt: Sequence[int] | None,
-) -> np.ndarray | None:
+) -> np.ndarray:
     """The ``X'WX`` blocks of the left terms ``lt`` against the right terms
     ``rt`` by mgcv's ``XWXd1`` as compiled (the extension's port, or its
     Python twin :func:`hea.models._xwxd.xwxd1`), as ``XWXd(..., lt, rt)``
     calls it: one side given selects it for both and the result is
-    symmetric. ``None`` as for :func:`_xwxd0_mgcv`."""
+    symmetric. Constraint matrices as for :func:`_xwxd0_mgcv`."""
     if design._mgcv_cache is None:
         design._mgcv_cache = _mgcv_layout(design)
     lay = design._mgcv_cache
-    if lay is False:
-        return None
     arw = (
         np.zeros(0)
         if ar_weights is None
@@ -8869,10 +8775,14 @@ def _xwxd1_mgcv(
         lay["v"],
         lay["qc"],
         arw,
-        [] if lt is None else [int(i) for i in lt],
+        [int(i) for i in lt],
         [] if rt is None else [int(i) for i in rt],
     )
-    return np.asarray(out).reshape((ptot, ctot), order="F")
+    left = [int(i) for i in lt]
+    right = left if rt is None else [int(j) for j in rt]
+    return _constrain_block(
+        np.asarray(out).reshape((ptot, ctot), order="F"), lay, left, right
+    )
 
 
 def _lt_rt_drop(out: np.ndarray, design: DiscreteDesign, lt) -> np.ndarray:
@@ -8892,13 +8802,16 @@ def _lt_rt_drop(out: np.ndarray, design: DiscreteDesign, lt) -> np.ndarray:
     return out
 
 
-def _mgcv_layout(design: DiscreteDesign) -> dict | bool:
+def _mgcv_layout(design: DiscreteDesign) -> dict:
     """The design as mgcv lays ``G$Xd``/``G$kd``/``G$ks`` out for the C
     kernels: the marginals concatenated column-major, the index matrix (an
     identity column for an un-discretised n-row block) as int32 column-major,
     each marginal's index columns, sizes, and each term's first marginal and
-    count. ``False`` when a term still carries its constraint as a dense
-    post-hoc map."""
+    count. A term whose constraint is not a Householder or Kronecker one
+    (smoothCon's null space of the nonzero constraint columns only, or
+    columns gam.side keeps) goes in unconstrained, ``qc = 0``: ``"T"`` holds
+    its constraint matrix (``None`` for every other term) and ``"w"`` each
+    term's width in the kernels' result."""
     n = design.n
     xs: list[np.ndarray] = []
     m: list[int] = []
@@ -8910,15 +8823,19 @@ def _mgcv_layout(design: DiscreteDesign) -> dict | bool:
     nk = kcols[0].shape[1] if kcols[0].ndim == 2 else 0
     vs: list[np.ndarray] = []
     qcs: list[int] = []
-    for term in design.terms:
+    tl: list[np.ndarray | None] = []
+    widths: list[int] = []
+    for term, T in zip(design.terms, _design_constraint_Ts(design)):
         hh = term.qc in (1, -1) and term.v is not None
-        if not hh and (
-            term.absorb is not None or term.keep_cols is not None or term.qc != 0
-        ):
-            return False
         if hh:
             vs.append(np.asarray(term.v, dtype=float))
         qcs.append(term.qc if hh else 0)
+        tl.append(None if hh else T)
+        widths.append(
+            term.coef_slice.stop - term.coef_slice.start
+            if tl[-1] is None
+            else T.shape[0]
+        )
         ts.append(len(m))
         dt.append(len(term.Xd_list))
         for Xd, (a0, b0) in zip(term.Xd_list, term.k_cols):
@@ -8943,7 +8860,37 @@ def _mgcv_layout(design: DiscreteDesign) -> dict | bool:
         "dt": np.asarray(dt, dtype=np.int32),
         "v": np.concatenate(vs) if vs else np.zeros(0),
         "qc": np.asarray(qcs, dtype=np.int32),
+        "T": tl,
+        "w": widths,
     }
+
+
+def _constrain_block(
+    K: np.ndarray, lay: dict, lt: Sequence[int], rt: Sequence[int]
+) -> np.ndarray:
+    """The kernels' ``X'WX`` block of the terms ``lt`` against ``rt`` with
+    each term's constraint matrix ``T`` from the layout applied, to the
+    columns and then the rows as ``Ztb`` applies a Householder constraint
+    (discrete.c:2230-2266); a block of terms against themselves keeps its
+    upper triangle and mirrors it (``up2lo``, discrete.c:2269)."""
+    Ts, widths = lay["T"], lay["w"]
+    if all(Ts[i] is None for i in lt) and all(Ts[j] is None for j in rt):
+        return K
+    cols, c0 = [], 0
+    for j in rt:
+        blk = K[:, c0 : c0 + widths[j]]
+        cols.append(blk if Ts[j] is None else blk @ Ts[j])
+        c0 += widths[j]
+    K = np.hstack(cols)
+    rows, r0 = [], 0
+    for i in lt:
+        blk = K[r0 : r0 + widths[i], :]
+        rows.append(blk if Ts[i] is None else Ts[i].T @ blk)
+        r0 += widths[i]
+    K = np.vstack(rows)
+    if list(lt) == list(rt):
+        K = np.triu(K) + np.triu(K, 1).T
+    return K
 
 
 def XWXd(
@@ -8953,22 +8900,18 @@ def XWXd(
     lt: Sequence[int] | None = None,
     rt: Sequence[int] | None = None,
 ) -> np.ndarray:
-    """Compute ``X' W X`` (``p × p``, post-constraint) on the compressed design.
-
-    Direct port of mgcv ``XWXd0``/``XWXijs`` (src/discrete.c:1672-2273): for
-    each term pair ``(i ≤ j)`` form the raw cross-product block via
-    :func:`_term_pair_XWX_raw` (final-marginal weight-table scatter — never the
-    ``n×p`` design), then apply the term constraints. mgcv applies the
-    constraint post-hoc to the raw block column-by-column then row-by-row with
-    ``Ztb`` (discrete.c:2230-2266); hea applies the equivalent dense constraint
-    matrix ``T`` (= ``Z``) as ``T_i' B_raw T_j``. The upper triangle is mirrored
-    to the lower (mgcv ``up2lo``, discrete.c:2269).
+    """``X' W X`` (``p × p``, constrained) on the compressed design: mgcv's
+    ``XWXd`` (misc.r:191-327) through the ``XWXd0`` kernel, or ``XWXd1`` for
+    a selection of terms, as compiled (src/discrete.c:1672-2273), then
+    ``drop``. The ``n × p`` design is never formed. A term whose constraint
+    the kernels do not take as a Householder or Kronecker vector enters them
+    unconstrained and gets its constraint matrix ``T`` after, ``T_i' B_ij
+    T_j`` (:func:`_constrain_block`).
 
     ``ar_weights`` (the length-``2n-1`` ``ar.weight`` array) selects the AR1
-    error model: ``W`` becomes the symmetric tridiagonal ``D·Tᵀ·T·D`` built by
-    :func:`_ar1_tri_weight` (discrete.c:2143-2156), and the ``tri`` super/sub
-    couplings are scattered alongside the diagonal in the block kernels
-    (XWXijs ``tri`` branches). ``ar_weights=None`` is the plain ``diag(w)``.
+    error model: ``W`` becomes the symmetric tridiagonal ``D·Tᵀ·T·D`` the
+    kernel forms (discrete.c:2143-2156). ``ar_weights=None`` is the plain
+    ``diag(w)``.
 
     ``lt``/``rt`` select left/right term subsets (mgcv's ``lt``/``rt``,
     misc.r:260-327, the C ``XWXd1``): the result is then ONLY the selected
@@ -8982,70 +8925,8 @@ def XWXd(
     w = np.asarray(w, dtype=float)
     if lt is None:
         # misc.r:260 tests `is.null(lt)` twice: without lt the whole X'WX
-        rt = None
-        full = _xwxd0_mgcv(design, w, ar_weights)
-        if full is not None:
-            return _drop_rows_cols(full, design.drop)
-    else:
-        blk = _xwxd1_mgcv(design, w, ar_weights, lt, rt)
-        if blk is not None:
-            return _lt_rt_drop(blk, design, lt)
-    n = design.n
-    p = _p_undropped(design)
-    if ar_weights is None:
-        w_off = None
-    else:
-        w, w_off = _ar1_tri_weight(w, ar_weights)
-    Ts = _design_constraint_Ts(design)
-    terms = design.terms
-    if lt is not None:
-        # lt alone selects its terms against themselves
-        if rt is None:
-            rt = lt
-        lt = list(lt)
-        rt = list(rt)
-
-        def _width(idx: int) -> int:
-            csl = terms[idx].coef_slice
-            return csl.stop - csl.start
-
-        r_off = np.cumsum([0] + [_width(i) for i in lt])
-        c_off = np.cumsum([0] + [_width(j) for j in rt])
-        out = np.zeros((int(r_off[-1]), int(c_off[-1])), dtype=float)
-        same = lt == rt
-        for a, ia in enumerate(lt):
-            Ti = Ts[ia]
-            for b, ib in enumerate(rt):
-                if same and b < a:
-                    out[r_off[a] : r_off[a + 1], c_off[b] : c_off[b + 1]] = out[
-                        r_off[b] : r_off[b + 1], c_off[a] : c_off[a + 1]
-                    ].T
-                    continue
-                raw = _term_pair_XWX_raw(
-                    terms[ia], terms[ib], w, design.k, n, w_off=w_off
-                )
-                blk = raw if Ti is None else (Ti.T @ raw)
-                Tj = Ts[ib]
-                if Tj is not None:
-                    blk = blk @ Tj
-                out[r_off[a] : r_off[a + 1], c_off[b] : c_off[b + 1]] = blk
-        return _lt_rt_drop(out, design, lt)
-    nt = len(terms)
-    XWX = np.zeros((p, p), dtype=float)
-    for i in range(nt):
-        sl_i = terms[i].coef_slice
-        Ti = Ts[i]
-        for j in range(i, nt):
-            raw = _term_pair_XWX_raw(terms[i], terms[j], w, design.k, n, w_off=w_off)
-            Tj = Ts[j]
-            blk = raw if Ti is None else (Ti.T @ raw)
-            if Tj is not None:
-                blk = blk @ Tj
-            sl_j = terms[j].coef_slice
-            XWX[sl_i, sl_j] = blk
-            if i != j:
-                XWX[sl_j, sl_i] = blk.T
-    return _drop_rows_cols(XWX, design.drop)
+        return _drop_rows_cols(_xwxd0_mgcv(design, w, ar_weights), design.drop)
+    return _lt_rt_drop(_xwxd1_mgcv(design, w, ar_weights, lt, rt), design, lt)
 
 
 def _drop_rows_cols(A: np.ndarray, drop: np.ndarray | None) -> np.ndarray:
@@ -9169,7 +9050,9 @@ def diagXVXd(
         X[:, kk]    = X · e_kk          # the kk-th column of X, via Xbd(e_kk)
         diag       += (XV)[:, kk] · X[:, kk]
 
-    summed over ``kk`` gives ``diag(X V X')``. mgcv forms each X column on the
+    summed over ``kk`` gives ``diag(X V X')``, each step the one fused
+    multiply-add the compiled ``*p2 += *p0 * *p1`` is on arm64 (``_rfma_acc``).
+    mgcv forms each X column on the
     fly through ``Xbd`` (line 743-749) so the ``n×p`` design is NEVER
     materialised — this is the post-fit / predict de-materialisation kernel
     (used for the hat diagonal ``w·diag(X A⁻¹ X')`` and the prediction SE
@@ -9183,11 +9066,9 @@ def diagXVXd(
     ``V`` must arrive as the (Σ selected widths)² block in SELECTION
     order — the same convention as :func:`XWXd`'s ``lt``/``rt``. The
     general-family prediction SE uses ``lt = lpid[j]`` with
-    ``V = Vp[lpi[j], lpi[j]]``. mgcv's asymmetric ``rt`` (scattered
-    ``ijXVXd`` elements) has no hea caller and is not ported.
-
-    ``type='terms'``/``iterms`` per-term selection (mgcv ``rs``/``cs``)
-    is not wired — those callers stay on the exact-eval parent path.
+    ``V = Vp[lpi[j], lpi[j]]``, ``predict.bamd``'s term selection
+    :func:`_diag_xvx_lt`. mgcv's asymmetric ``rt`` (scattered ``ijXVXd``
+    elements) has no hea caller and is not ported.
     """
     n, p = design.n, design.p
     V = np.asarray(V, dtype=float)
@@ -9214,7 +9095,7 @@ def diagXVXd(
             e[cols[kk]] = 1.0
             xi = _xbd_undropped(design, e, lt)  # X_lt[:, kk]
             e[cols[kk]] = 0.0
-            diag += xv * xi
+            _rfma_acc(diag, xi, xv)
         return diag
     e = np.zeros(p, dtype=float)
     for kk in range(p):
@@ -9222,5 +9103,5 @@ def diagXVXd(
         e[kk] = 1.0
         xi = Xbd(design, e)  # X[:, kk]
         e[kk] = 0.0
-        diag += xv * xi
+        _rfma_acc(diag, xi, xv)
     return diag

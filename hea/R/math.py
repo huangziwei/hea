@@ -42,12 +42,22 @@ def exp(x):
 
 
 def log(x, base=None):
-    """R: elementwise log. Default is natural log; ``base`` for arbitrary base."""
+    """R: elementwise log, natural by default; with ``base`` (recycled
+    against ``x``) arithmetic.h's ``logbase``: ``log10`` for base 10,
+    ``log2`` for base 2, otherwise ``R_log(x) / R_log(base)``."""
     if base is None:
         return _elementwise(x, lambda v: v.log(), np.log)
     if isinstance(x, (pl.Expr, pl.Series)):
-        return x.log(base)
-    return np.log(x) / np.log(base)
+        return x.log10() if base == 10 else x.log(base)
+    xa = np.asarray(x, dtype=float)
+    ba = np.asarray(base, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        out = np.where(
+            ba == 10.0,
+            np.log10(xa),
+            np.where(ba == 2.0, np.log2(xa), np.log(xa) / np.log(ba)),
+        )
+    return out if out.ndim else float(out)
 
 
 def log2(x):
@@ -123,10 +133,11 @@ def ceiling(x):
 
 
 def round(x, digits=0):
-    """R: round half-to-even, ``digits`` decimal places. Shadows builtin."""
-    if isinstance(x, (pl.Expr, pl.Series)):
-        return x.round(int(digits))
-    return np.round(x, int(digits))
+    """R: ``round(x, digits)``, as :func:`hea.R.R_round` computes it.
+    Shadows builtin."""
+    from .matrix import R_round
+
+    return R_round(x, digits)
 
 
 def trunc(x):

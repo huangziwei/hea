@@ -30,6 +30,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from .._rfma import _R_FMA, _rfma_vec
+from .._rsort import revsort
 from ._mgcv_c import _inorder, dgemm, mat
 
 _HAVE_FMA = hasattr(math, "fma")
@@ -633,46 +634,6 @@ def _ztb(a, o1: int, o0: int, v, qc: int, di: int, p: int) -> None:
             a[o1 + l * di] = w0[l]
 
 
-def _revsort(a: list[float], ib: list[int]) -> None:
-    """R's ``revsort`` (sort.c): ``a`` into descending order by heapsort,
-    ``ib`` carried alongside."""
-    n = len(a)
-    if n <= 1:
-        return
-    # 1-based, as R writes it
-    lo = (n >> 1) + 1
-    ir = n
-    while True:
-        if lo > 1:
-            lo -= 1
-            ra = a[lo - 1]
-            ii = ib[lo - 1]
-        else:
-            ra = a[ir - 1]
-            ii = ib[ir - 1]
-            a[ir - 1] = a[0]
-            ib[ir - 1] = ib[0]
-            ir -= 1
-            if ir == 1:
-                a[0] = ra
-                ib[0] = ii
-                return
-        i = lo
-        j = lo << 1
-        while j <= ir:
-            if j < ir and a[j - 1] > a[j]:
-                j += 1
-            if ra > a[j - 1]:
-                a[i - 1] = a[j - 1]
-                ib[i - 1] = ib[j - 1]
-                i = j
-                j += i
-            else:
-                j = ir + 1
-        a[i - 1] = ra
-        ib[i - 1] = ii
-
-
 def _layout(m, p, ts, dt, v, qc):
     """Each term's coefficient count ``pt``, its last marginal's ``pd``, the
     marginals' offsets into ``x`` and the terms' into ``v``."""
@@ -920,7 +881,7 @@ def _xwxd1(x, w, k, ks, m, p, ts, dt, v, qc, ar_weights, rs, cs, symmetric):
             kb += 1
         owner[i] = kb
         cost[i] = bl_cost[kb]
-    _revsort(cost, order)
+    revsort(cost, order)
     per_block: list[list[int]] = [[] for _ in bl_r]
     for kk in order:
         per_block[owner[kk]].append(kk)

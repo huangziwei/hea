@@ -70,12 +70,10 @@ def _accelerate_ddot():
     darwin, when the extension's BLAS is Accelerate; ``None`` otherwise."""
     if not ACCELERATE:
         return None
-    lib = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
-    fn = lib.ddot_
-    fn.restype = ctypes.c_double
-    pi = ctypes.POINTER(ctypes.c_int)
-    fn.argtypes = [pi, ctypes.c_void_p, pi, ctypes.c_void_p, pi]
-    return fn
+    from .._rblas import blas_fn
+
+    p = ctypes.c_void_p
+    return blas_fn("ddot", ctypes.c_double, p, p, p, p, p)
 
 
 _ACCEL_DDOT = _accelerate_ddot()

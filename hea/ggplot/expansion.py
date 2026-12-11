@@ -2,16 +2,17 @@
 
 ggplot2's ``expansion(mult, add)`` produces a structured padding spec for
 a scale's ``expand`` argument. Each component can be a scalar (symmetric
-low/high) or a 2-tuple ``(low, high)`` (asymmetric). The interpretation:
+low/high) or a 2-tuple ``(low, high)`` (asymmetric). The interpretation,
+scales' ``expand_range``:
 
 ::
 
-    final_low  = data_min - mult_low  * range - add_low
-    final_high = data_max + mult_high * range + add_high
+    final_low  = data_min - (mult_low  * width + add_low)
+    final_high = data_max + (mult_high * width + add_high)
 
-Currently :class:`ScaleContinuous` accepts a tuple ``(mult, add)`` for
-``expand``; this helper produces a typed :class:`Expansion` that the
-renderer can introspect for asymmetric padding.
+with ``width`` the data range, or 1 when the range is zero.
+:class:`ScaleContinuous` also takes R's numeric ``c(mult, add)`` and
+``c(mult_low, add_low, mult_high, add_high)`` as tuples.
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ class Expansion:
     ``(low, high)`` is asymmetric.
     """
 
-    mult: Any = 0.05
+    mult: Any = 0.0
     add: Any = 0.0
 
     def split(self) -> tuple[float, float, float, float]:
@@ -50,7 +51,7 @@ class Expansion:
         raise ValueError(f"expansion: expected scalar or (low, high) tuple, got {v!r}")
 
 
-def expansion(mult=0.05, add=0.0) -> Expansion:
+def expansion(mult=0.0, add=0.0) -> Expansion:
     """Build an :class:`Expansion` for the ``expand=`` argument of a scale.
 
     Examples::

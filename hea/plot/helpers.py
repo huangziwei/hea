@@ -15,35 +15,48 @@ import polars as pl
 
 from .._polars_compat import cat_pool
 from ..R import nmath as _nmath
-from ._util import draw_points, r_lty, resolve_ax, to_value_series
+from ._util import draw_points, resolve_ax, to_value_series
 
 
 def qqnorm(
-    x,
+    y,
     *,
-    ax=None,
+    ylim=None,
+    main: str = "Normal Q-Q Plot",
+    xlab: str = "Theoretical Quantiles",
     ylab: str = "Sample Quantiles",
-    main: str = "Normal Q-Q",
-    pch=None,
+    plot_it: bool = True,
+    datax: bool = False,
+    ax=None,
+    **kwargs,
 ):
-    """Standard-normal Q-Q scatter — pair with ``qqline(x, ax=ax)`` for the
-    reference line. Mirrors R's ``stats::qqnorm``."""
-    ax = resolve_ax(ax)
-    s = to_value_series(x, "qqnorm")
-    vals = s.cast(pl.Float64).drop_nulls().to_numpy()
-    vals = vals[~np.isnan(vals)]
-    n = len(vals)
-    if n < 2:
-        return ax
-    sorted_vals = np.sort(vals)
-    probs = (np.arange(1, n + 1) - 0.5) / n
-    q = _nmath.qnorm5_vec(probs)
-    draw_points(ax, q, sorted_vals, pch=pch)
-    ax.set_xlabel("Theoretical Quantiles")
-    ax.set_ylabel(ylab)
-    if main:
-        ax.set_title(main)
-    return ax
+    """stats' ``qqnorm.default``: ``qnorm(ppoints(n))`` of the ``n`` values
+    of ``y`` that are not NA, each at its value's rank (``order(order(y))``),
+    NA where ``y`` is; drawn by ``plot`` (``plot.default``, with the other
+    arguments) against ``y`` over ``ylim`` (the range of ``y``), or with
+    ``datax`` ``y`` on the x axis. Returns the axes, or without
+    ``plot_it`` the coordinates ``{"x": ..., "y": ...}``."""
+    from ..R.stats_summary import ppoints
+    from .scatter import scatter
+
+    yv = to_value_series(y, "qqnorm").cast(pl.Float64).fill_null(np.nan).to_numpy()
+    ina = np.isnan(yv)
+    obs = yv[~ina]
+    n = len(obs)
+    if n == 0:
+        raise ValueError("y is empty or has only NAs")
+    if plot_it and ylim is None:
+        ylim = (float(np.min(obs)), float(np.max(obs)))
+    rank = np.argsort(np.argsort(obs, kind="stable"), kind="stable")
+    x = np.full(len(yv), np.nan)
+    x[~ina] = _nmath.qnorm5_vec(ppoints(n))[rank]
+    if not plot_it:
+        return {"x": yv, "y": x} if datax else {"x": x, "y": yv}
+    if datax:
+        return scatter(
+            yv, x, main=main, xlab=ylab, ylab=xlab, xlim=ylim, ax=ax, **kwargs
+        )
+    return scatter(x, yv, main=main, xlab=xlab, ylab=ylab, ylim=ylim, ax=ax, **kwargs)
 
 
 def halfnorm(
@@ -202,8 +215,9 @@ def pairs(
     All pairs of selected columns are plotted in an n×n grid. Cell at
     row i / column j shows ``cols[i]`` on the y-axis vs ``cols[j]`` on
     the x-axis (R's convention). The diagonal shows column names by
-    default; ``diag="hist"`` draws per-column histograms, ``diag="none"``
-    leaves the diagonal blank.
+    default; ``diag="hist"`` draws each column's histogram on the breaks
+    and counts of R's ``hist(x, plot = FALSE)`` (the ``panel.hist`` of
+    R's ``?pairs``), ``diag="none"`` leaves the diagonal blank.
 
     Tick labels alternate around the perimeter — top row at odd-index
     columns, bottom row at even-index columns, left column at odd-index
@@ -278,7 +292,17 @@ def pairs(
             y_arr = arrs[cols[i]]
             if i == j:
                 if diag == "hist":
-                    ax.hist(x_arr, color="lightgray", edgecolor="black")
+                    from .hist import hist_default
+
+                    h, _ = hist_default(x_arr)
+                    ax.bar(
+                        h.breaks[:-1],
+                        h.counts,
+                        width=np.diff(h.breaks),
+                        align="edge",
+                        color="lightgray",
+                        edgecolor="black",
+                    )
                 elif diag == "label":
                     ax.text(
                         0.5,
@@ -350,72 +374,138 @@ def interaction_plot(
     *,
     data: pl.DataFrame | None = None,
     fun=None,
-    ax=None,
-    xlab: str | None = None,
-    ylab: str | None = None,
-    main: str | None = None,
+    type: str = "l",
     legend: bool = True,
     trace_label: str | None = None,
-    type: str = "l",
+    fixed: bool = False,
+    xlab: str | None = None,
+    ylab: str | None = None,
+    ylim=None,
+    lty=None,
+    col=1,
+    pch=None,
+    xtick: bool = False,
+    main: str | None = None,
+    ax=None,
     figsize: tuple[float, float] | None = None,
 ):
-    """Port of R's ``interaction.plot`` — cell-statistic-vs-x.factor with
-    one line per ``trace.factor`` level.
+    """``interaction.plot`` (stats): ``fun`` (``mean``) of ``response`` in
+    each (``x_factor`` level, ``trace_factor`` level) cell, as ``tapply``
+    gives it, one ``matplot`` trace per ``trace_factor`` level against
+    ``1:nr`` (an ordered ``x_factor``'s levels when all are numbers), in
+    ``lty`` (``nc:1``), ``col`` (1) and ``pch`` (``c(1:9, 0, letters)``,
+    characters) recycled over the traces.
 
-    Computes ``fun(response)`` (default mean) over every
-    ``(x_factor, trace_factor)`` cell and draws one line per
-    ``trace_factor`` level across the ``x_factor`` x-axis. R's default
-    look: all lines black, line style cycled across trace levels — so
-    parallel-vs-crossing patterns read off as the *interaction*.
+    The x range is ``range(xvals)`` widened by ``0.2/nr`` of it on the left
+    and on the right by ``0.2 + 0.02 nch`` (``nch`` the longest trace
+    level) when there is a legend, else ``0.2/nr``; the x axis is labelled
+    with the levels, ticks only with ``xtick``; ``ylim`` defaults to the
+    cells' range. The legend's top-left corner is ``0.05`` of the x range
+    right of the last level and ``0.1`` of the y range below the top, the
+    trace label above it, its keys sorted by the last level's cells
+    (decreasing) unless ``fixed``; it shows ``pch`` for ``type`` ``"p"``
+    and ``"b"`` and ``lty`` for ``"l"`` and ``"b"``.
 
-    Each of ``x_factor`` / ``trace_factor`` / ``response`` accepts a
-    polars ``Series`` directly, or a string column name when ``data=``
-    is supplied. ``type=`` is R's ``"l"``/``"p"``/``"b"``/``"o"``.
+    Each of ``x_factor`` / ``trace_factor`` / ``response`` accepts a polars
+    ``Series`` directly, or a string column name when ``data=`` is
+    supplied.
     """
+    from .._rsum import r_mean
+    from ..R.formula_helpers import _series_is_ordered
+    from ._util import plot_window, plot_xy
+    from .annotate import legend as add_legend
+
+    if type not in ("l", "p", "b", "o", "c"):
+        raise ValueError("'arg' should be one of “l”, “p”, “b”, “o”, “c”")
     x_s, x_name = _resolve_arg(x_factor, data, "x_factor")
     t_s, t_name = _resolve_arg(trace_factor, data, "trace_factor")
     y_s, y_name = _resolve_arg(response, data, "response")
-
+    fun_name = "mean" if fun is None else getattr(fun, "__name__", "fun")
     if fun is None:
-        fun = np.mean
+        fun = r_mean
 
     x_levels = _level_order(x_s)
     t_levels = _level_order(t_s)
+    nr, nc = len(x_levels), len(t_levels)
+    xi = {v: i for i, v in enumerate(x_levels)}
+    ti = {v: j for j, v in enumerate(t_levels)}
+    groups: dict = {}
+    for xv, tv, yv in zip(x_s.to_list(), t_s.to_list(), y_s.to_list()):
+        if xv is None or tv is None:
+            continue
+        groups.setdefault((xi[xv], ti[tv]), []).append(np.nan if yv is None else yv)
+    cells = np.full((nr, nc), np.nan)
+    for (i, j), ys in groups.items():
+        cells[i, j] = float(fun(np.asarray(ys, dtype=float)))
 
-    df = pl.DataFrame({x_name: x_s, t_name: t_s, y_name: y_s})
+    xvals = np.arange(1.0, nr + 1.0)
+    if _series_is_ordered(x_s):
+        try:
+            xnm = np.array([float(v) for v in x_levels])
+        except ValueError:
+            xnm = None
+        if xnm is not None and not np.isnan(xnm).any():
+            xvals = xnm
+    xlabs = [str(v) for v in x_levels]
+    ylabs = [str(v) for v in t_levels]
+    nch = max((len(v) for v in ylabs), default=0)
+    lo, hi = float(xvals.min()), float(xvals.max())
+    d = hi - lo
+    xleg = hi + 0.05 * d
+    right = 0.2 + 0.02 * nch if legend else 0.2 / nr
+    xlim = (lo + (-0.2 / nr) * d, hi + right * d)
+    if ylim is None:
+        fin = cells[np.isfinite(cells)]
+        ylim = (float(fin.min()), float(fin.max()))
+    ylim = tuple(float(v) for v in ylim)
 
-    cells = np.full((len(t_levels), len(x_levels)), np.nan)
-    for ti, tl in enumerate(t_levels):
-        for xi, xl in enumerate(x_levels):
-            ys = df.filter((pl.col(x_name) == xl) & (pl.col(t_name) == tl))[
-                y_name
-            ].to_numpy()
-            if ys.size:
-                cells[ti, xi] = float(fun(ys))
+    def as_list(v) -> list:
+        return list(v) if isinstance(v, (list, tuple, np.ndarray, pl.Series)) else [v]
+
+    ltys = list(range(nc, 0, -1)) if lty is None else as_list(lty)
+    cols = as_list(col)
+    if pch is None:
+        pchs = [*"123456789", "0", *"abcdefghijklmnopqrstuvwxyz"]
+    else:
+        pchs = as_list(pch)
 
     ax = resolve_ax(ax, figsize=figsize)
-
-    x_pos = np.arange(len(x_levels))
-    show_line = type in ("l", "b", "o", "c")
-    show_pts = type in ("p", "b", "o")
-    for ti, tl in enumerate(t_levels):
-        ls = r_lty((ti % 6) + 1) if show_line else "None"
-        marker = "o" if show_pts else None
-        ax.plot(
-            x_pos, cells[ti], color="black", linestyle=ls, marker=marker, label=str(tl)
+    plot_window(ax, xlim, ylim)
+    for j in range(nc):
+        plot_xy(
+            ax,
+            xvals,
+            cells[:, j],
+            type=type,
+            lty=ltys[j % len(ltys)],
+            col=cols[j % len(cols)],
+            pch=pchs[j % len(pchs)],
         )
-
-    ax.set_xticks(x_pos)
-    ax.set_xticklabels([str(xl) for xl in x_levels])
+    ax.set_xticks(xvals, labels=xlabs)
+    if not xtick:
+        ax.tick_params(axis="x", length=0)
     ax.set_xlabel(xlab if xlab is not None else x_name)
-    ax.set_ylabel(ylab if ylab is not None else f"mean of {y_name}")
+    ax.set_ylabel(ylab if ylab is not None else f"{fun_name} of  {y_name}")
     if main is not None:
         ax.set_title(main)
     if legend:
-        ax.legend(
-            title=trace_label if trace_label is not None else t_name,
-            loc="best",
+        yrng = ylim[1] - ylim[0]
+        label = trace_label if trace_label is not None else t_name
+        ax.text(xleg, ylim[1] - 0.05 * yrng, f"   {label}", ha="left", va="center")
+        order = list(range(nc))
+        if not fixed:
+            last = cells[nr - 1]
+            order = sorted(order, key=lambda j: (np.isnan(last[j]), -last[j]))
+        add_legend(
+            xleg,
+            ylim[1] - 0.1 * yrng,
+            legend=[ylabs[j] for j in order],
+            col=[cols[j % len(cols)] for j in order],
+            pch=[pchs[j] if j < len(pchs) else None for j in order]
+            if type in ("p", "b")
+            else None,
+            lty=[ltys[j % len(ltys)] for j in order] if type in ("l", "b") else None,
+            ax=ax,
             frameon=False,
-            fontsize="small",
         )
     return ax

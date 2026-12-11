@@ -3,10 +3,11 @@
 ``r_matprod`` is ``%*%`` (``matprod`` in R's array.c). With R's default ``matprod`` option, a product whose operands are all finite
 is one BLAS call: ``dgemv('N')`` when ``y`` has one column, ``dgemv('T')`` on
 ``y`` when ``x`` has one row, ``dgemm('N', 'N')`` otherwise. Operands holding
-NaN or Inf go to ``simple_matprod``, a plain triple loop. numpy's ``@`` reaches
-the same library through different calls (row-major ``cblas`` layouts), and
-those round differently, so a port of R code that multiplies matrices calls
-this instead. scipy's BLAS is the library R links on this platform.
+NaN or Inf go to ``simple_matprod``, a plain triple loop. The BLAS calls go
+through :mod:`hea._rblas`, to the routines R's build calls (on darwin,
+Accelerate's Fortran symbols); numpy's ``@`` and SciPy's BLAS wrappers reach
+the same library through other interfaces, which round some products
+differently, so a port of R code that multiplies matrices calls this instead.
 
 ``r_eigen_sym`` is ``eigen(symmetric = TRUE)``, ``r_backsolve`` is
 ``backsolve`` / ``forwardsolve``, ``r_norm`` is ``norm`` and ``r_solve`` is
@@ -26,7 +27,7 @@ import math
 import numpy as np
 
 from ._dispatch import rs_fn
-from ._rfma import _rfma, _rfma_dot
+from ._rfma import _rfma, _rfma_dot, _rfma_vec
 
 _r_dsyevr_rs = rs_fn("r_dsyevr")
 _r_dgeqp3_rs = rs_fn("r_dgeqp3")
@@ -37,6 +38,7 @@ _r_dpstrf_rs = rs_fn("r_dpstrf")
 _r_dpotrf_rs = rs_fn("r_dpotrf")
 _r_dpotri_rs = rs_fn("r_dpotri")
 _r_dgesdd_rs = rs_fn("r_dgesdd")
+_all_abs_below_rs = rs_fn("all_abs_below")
 
 
 def r_may_have_nan_or_inf(a: np.ndarray) -> bool:
@@ -46,9 +48,13 @@ def r_may_have_nan_or_inf(a: np.ndarray) -> bool:
     finite values whose sum overflows count too. A pair can overflow only
     once an entry reaches 2^1023."""
     a = np.asarray(a, dtype=float)
-    if not np.isfinite(a).all():
+    if a.size == 0:
+        return False
+    if _finite_below(a, 2.0**1023):
+        return False
+    if not _finite_below(a, math.inf):
         return True
-    if a.size < 2 or float(np.abs(a).max()) < 2.0**1023:
+    if a.size < 2:
         return False
     v = a.ravel(order="F")
     i0 = v.size & 1
@@ -64,7 +70,22 @@ def r_matprod_safe(a: np.ndarray) -> bool:
     a = np.asarray(a, dtype=float)
     if a.size == 0:
         return True
-    return bool(np.isfinite(a).all()) and float(np.abs(a).max()) < 2.0**1023
+    return _finite_below(a, 2.0**1023)
+
+
+def _finite_below(a: np.ndarray, bound: float) -> bool:
+    """Whether every entry of the non-empty ``a`` is finite with magnitude
+    below ``bound``: its maximum and minimum, which a NaN makes NaN, are.
+    The extension tests a large contiguous ``a`` in one threaded pass."""
+    if (
+        _all_abs_below_rs is not None
+        and a.size >= 1 << 15
+        and (a.flags.c_contiguous or a.flags.f_contiguous)
+    ):
+        return bool(_all_abs_below_rs(a, bound))
+    mx = float(a.max())
+    mn = float(a.min())
+    return math.isfinite(mx) and math.isfinite(mn) and mx < bound and -mn < bound
 
 
 def r_matprod(x: np.ndarray, y: np.ndarray, *, x_finite: bool = False) -> np.ndarray:
@@ -72,7 +93,7 @@ def r_matprod(x: np.ndarray, y: np.ndarray, *, x_finite: bool = False) -> np.nda
     ``mayHaveNaNOrInf`` flags either operand, then the plain loop.
     ``x_finite`` says the caller already knows that test passes for ``x``,
     sparing the scan of a large ``x`` multiplied repeatedly."""
-    from scipy.linalg.blas import dgemm, dgemv
+    from ._rblas import dgemm, dgemv
 
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -83,13 +104,11 @@ def r_matprod(x: np.ndarray, y: np.ndarray, *, x_finite: bool = False) -> np.nda
     if nrx == 0 or ncx == 0 or nry == 0 or ncy == 0:
         return np.zeros((nrx, ncy))
     if (not x_finite and r_may_have_nan_or_inf(x)) or r_may_have_nan_or_inf(y):
-        z = np.empty((nrx, ncy))
-        for i in range(nrx):
-            for k in range(ncy):
-                s = 0.0
-                for j in range(ncx):
-                    s = _rfma(float(x[i, j]), float(y[j, k]), s)
-                z[i, k] = s
+        # simple_matprod: every z[i, k] accumulates j in order from 0.0,
+        # each step one contracted multiply-add; here a step over j at a time
+        z = np.zeros((nrx, ncy))
+        for j in range(ncx):
+            z = _rfma_vec(x[:, j, None], y[None, j, :], z)
         return z
     if ncy == 1:
         return np.asarray(dgemv(1.0, np.asfortranarray(x), y[:, 0])).reshape(nrx, 1)
@@ -98,6 +117,25 @@ def r_matprod(x: np.ndarray, y: np.ndarray, *, x_finite: bool = False) -> np.nda
             1, ncy
         )
     return np.asarray(dgemm(1.0, np.asfortranarray(x), np.asfortranarray(y)))
+
+
+def r_matvec(x: np.ndarray, b: np.ndarray, *, x_finite: bool = False) -> np.ndarray:
+    """``drop(x %*% b)`` for a matrix ``x`` and a vector ``b``
+    (:func:`r_matprod`: a ``dgemv`` on the column-major ``x``)."""
+    return r_matprod(x, np.asarray(b, dtype=float).reshape(-1, 1), x_finite=x_finite)[
+        :, 0
+    ]
+
+
+def r_rowsums_xvx(
+    x: np.ndarray, v: np.ndarray, *, x_finite: bool = False
+) -> np.ndarray:
+    """``rowSums((x %*% v) * x)``, the diagonal of ``x v x'`` in the
+    arithmetic of mgcv's predict methods: R's ``matprod`` then ``rowSums``."""
+    from ._rsum import r_rowsums_prod
+
+    x = np.asarray(x, dtype=float)
+    return r_rowsums_prod(r_matprod(x, v, x_finite=x_finite), x)
 
 
 # Blue's scaling constants for doubles (LAPACK la_constants.f90).
@@ -172,13 +210,17 @@ def _dlassq(x: np.ndarray, scale: float, sumsq: float) -> tuple[float, float]:
     return 1.0, amed
 
 
-def r_crossprod(x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
+def r_crossprod(
+    x: np.ndarray, y: np.ndarray | None = None, *, x_finite: bool = False
+) -> np.ndarray:
     """R ``crossprod(x)`` / ``crossprod(x, y)`` (array.c): ``t(x) %*% x`` by
     BLAS ``dsyrk('U', 'T')`` with the lower triangle copied from the upper
     (``symcrossprod``), ``t(x) %*% y`` by ``dgemv('T')`` when one side has a
-    single column and ``dgemm('T', 'N')`` otherwise. Operands holding NaN
-    or Inf go to the plain loop ``sum += x[j,i] * y[j,k]``, fused on arm64."""
-    from scipy.linalg.blas import dgemm, dgemv, dsyrk
+    single column and ``dgemm('T', 'N')`` otherwise. When
+    :func:`r_may_have_nan_or_inf` flags an operand, the plain loop ``sum +=
+    x[j,i] * y[j,k]``, fused on arm64. ``x_finite`` says the caller already
+    knows that test passes for ``x`` (:func:`r_matprod_safe`)."""
+    from ._rblas import dgemm, dgemv, dsyrk
 
     x = np.asarray(x, dtype=float)
     if x.ndim == 1:
@@ -192,7 +234,9 @@ def r_crossprod(x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
         raise ValueError("non-conformable arguments")
     if nrx == 0 or ncx == 0 or ncy == 0:
         return np.zeros((ncx, ncy))
-    if not (np.isfinite(x).all() and np.isfinite(yy).all()):
+    if (not x_finite and r_may_have_nan_or_inf(x)) or (
+        y is not None and r_may_have_nan_or_inf(yy)
+    ):
         z = np.empty((ncx, ncy))
         for i in range(ncx):
             for k in range(ncy):
@@ -216,20 +260,25 @@ def r_crossprod(x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
     return np.asarray(dgemm(1.0, xf, np.asfortranarray(yy), trans_a=1))
 
 
-def r_tcrossprod(x: np.ndarray) -> np.ndarray:
+def r_tcrossprod(x: np.ndarray, y: np.ndarray | None = None) -> np.ndarray:
     """R ``tcrossprod(x)`` (array.c ``symtcrossprod``): ``x %*% t(x)`` by
     BLAS ``dsyrk('U', 'N')`` with the lower triangle copied from the upper.
-    An operand holding NaN or Inf goes to the plain loop ``sum += x[i,j] *
-    x[k,j]``, fused on arm64."""
-    from scipy.linalg.blas import dsyrk
+    When :func:`r_may_have_nan_or_inf` flags the operand, the plain loop
+    ``sum += x[i,j] * x[k,j]``, fused on arm64. With ``y``, R's
+    ``tcrossprod(x, y)`` (``tcrossprod``): ``x %*% t(y)`` by ``dgemv('N')``
+    when either has one row and ``dgemm('N', 'T')`` otherwise, or the plain
+    loop when either operand is flagged."""
+    from ._rblas import dsyrk
 
     x = np.asarray(x, dtype=float)
     if x.ndim == 1:
         x = x.reshape(-1, 1)
+    if y is not None:
+        return _r_tcrossprod_xy(x, y)
     nr, nc = x.shape
     if nr == 0 or nc == 0:
         return np.zeros((nr, nr))
-    if not np.isfinite(x).all():
+    if r_may_have_nan_or_inf(x):
         z = np.empty((nr, nr))
         for i in range(nr):
             for k in range(nr):
@@ -242,6 +291,35 @@ def r_tcrossprod(x: np.ndarray) -> np.ndarray:
     lo = np.tril_indices(nr, -1)
     z[lo] = z.T[lo]
     return z
+
+
+def _r_tcrossprod_xy(x: np.ndarray, y) -> np.ndarray:
+    """array.c's ``tcrossprod`` for the 2-D ``x`` and ``y``."""
+    from ._rblas import dgemm, dgemv
+
+    y = np.asarray(y, dtype=float)
+    if y.ndim == 1:
+        y = y.reshape(-1, 1)
+    nrx, ncx = x.shape
+    nry, ncy = y.shape
+    if ncx != ncy:
+        raise ValueError("non-conformable arguments")
+    if nrx == 0 or ncx == 0 or nry == 0:
+        return np.zeros((nrx, nry))
+    if r_may_have_nan_or_inf(x) or r_may_have_nan_or_inf(y):
+        z = np.empty((nrx, nry))
+        for i in range(nrx):
+            for k in range(nry):
+                acc = 0.0
+                for j in range(ncx):
+                    acc = _rfma(float(x[i, j]), float(y[k, j]), acc)
+                z[i, k] = acc
+        return z
+    if nry == 1:
+        return np.asarray(dgemv(1.0, np.asfortranarray(x), y[0, :])).reshape(nrx, 1)
+    if nrx == 1:
+        return np.asarray(dgemv(1.0, np.asfortranarray(y), x[0, :])).reshape(1, nry)
+    return np.asarray(dgemm(1.0, np.asfortranarray(x), np.asfortranarray(y), trans_b=1))
 
 
 def r_norm(x: np.ndarray, type: str = "O") -> float:
@@ -314,7 +392,7 @@ def r_backsolve(
     ``k = ncol(r)`` (``do_backsolve``): the first k rows of x copied, then one
     BLAS ``dtrsm('L', uplo, trans, 'N')``. ``forwardsolve(l, x)`` is
     ``upper=False``."""
-    from scipy.linalg.blas import dtrsm
+    from ._rblas import dtrsm
 
     r = np.asarray(r, dtype=float)
     x = np.asarray(x, dtype=float)
@@ -735,11 +813,21 @@ def r_chol2inv(x: np.ndarray, size: int | None = None) -> np.ndarray:
     """R ``chol2inv(x, size)`` (``La_chol2inv``): the inverse of ``R'R`` from
     the upper triangle of the leading ``size x size`` block of ``x``, by
     R's bundled LAPACK ``dpotri('U')`` (the Rust port) and mirrored to the
-    lower triangle; scipy's ``dpotri`` when the extension is absent."""
+    lower triangle; scipy's ``dpotri`` when the extension is absent.
+    ``size`` defaults to ``NCOL(x)`` and must lie in ``1..min(dim(x))``; a
+    vector stands for the 1 x 1 matrix of its first element."""
     x = np.asarray(x, dtype=float)
-    if x.ndim < 2:
-        x = x.reshape(1, 1)
-    n = x.shape[1] if size is None else int(size)
+    n = (x.shape[1] if x.ndim == 2 else 1) if size is None else int(size)
+    if n < 1:
+        raise ValueError("'size' argument must be a positive integer")
+    if x.ndim != 2:
+        if n != 1:
+            raise ValueError("'a' must be a numeric matrix")
+        x = x.reshape(-1)[:1].reshape(1, 1)
+    if n > x.shape[1]:
+        raise ValueError(f"'size' cannot exceed ncol(x) = {x.shape[1]}")
+    if n > x.shape[0]:
+        raise ValueError(f"'size' cannot exceed nrow(x) = {x.shape[0]}")
     a = np.triu(x[:n, :n])
     if _r_dpotri_rs is not None:
         inv, info = _r_dpotri_rs(np.ascontiguousarray(a.T))

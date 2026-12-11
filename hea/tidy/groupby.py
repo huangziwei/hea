@@ -55,15 +55,18 @@ class GroupBy:
         return self._df
 
     def ggplot(self, mapping=None, **aes_kwargs):
-        """Plot the underlying frame; grouping has no plot-side meaning.
+        """Plot the frame as ``ggplot(grouped_tibble, aes(...))`` does in
+        R: ``fortify`` ungroups it, putting each row's group index in a
+        ``.group`` column; the grouping partitions nothing in the plot.
+        Aesthetic expressions resolve in the caller's frame."""
+        import inspect
 
-        dplyr's grouping is a per-row scope for verbs, not a plot
-        partition — ggplot2 handles its own faceting / aesthetics — so
-        ``df.group_by(...).mutate(...).ggplot(...)`` should work just
-        like ``df.group_by(...).mutate(...).ungroup().ggplot(...)``,
-        matching ``ggplot(grouped_tibble, aes(...))`` in R.
-        """
-        return self._df.ggplot(mapping, **aes_kwargs)
+        from hea.ggplot._util import fortify
+        from hea.ggplot.core import ggplot as _ggplot
+        from hea.plot.dispatch import _frame_env
+
+        env = _frame_env(inspect.currentframe().f_back)
+        return _ggplot(fortify(self), mapping, _env=env, **aes_kwargs)
 
     def summarize(
         self,

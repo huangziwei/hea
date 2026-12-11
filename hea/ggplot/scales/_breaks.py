@@ -1,9 +1,9 @@
-"""Wilkinson-style extended axis labelling — port of R's ``labeling::extended``.
+"""Wilkinson-style extended axis labelling — port of R's ``labeling::extended``
+(labeling 0.4.3, R/labeling.R:188-363).
 
 Reference: Talbot, Lin & Hanrahan, *An Extended Algorithm for Axis Labeling*,
 IEEE Vis 2010. ggplot2's ``scale_x/y_continuous`` defaults route through
-this algorithm. Our port mirrors the R sources line-for-line so that
-oracle parity is achievable when we wire R-oracle dumps later.
+this algorithm (scales' ``extended_breaks``).
 
 The score combines four components:
 
@@ -11,13 +11,19 @@ The score combines four components:
   inclusion of zero;
 * **coverage** — how well the break range covers the data range;
 * **density** — how close the number of breaks is to the target ``m``;
-* **legibility** — placeholder constant 1 (full legibility scoring is
-  layout-dependent in the paper; our axes inherit matplotlib's font metrics).
+* **legibility** — the constant 1 labeling's R code uses.
 """
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
+
+from ..._rpow import _r_div, _r_mod_scalar, _r_pow_scalar
+from ...R.vector import _seq_by, seq
+
+_EPS = float(np.finfo(float).eps) * 100
 
 
 def extended_breaks(
@@ -32,12 +38,15 @@ def extended_breaks(
 
     ``m`` is the target tick count; ``Q`` is the preferred step granularities
     (most-preferred first). ``only_loose=True`` requires breaks to bracket
-    the data; otherwise tight breaks (inside the data range) are allowed.
+    the data; otherwise tight breaks (inside the data range) are allowed. A
+    range under ``100 eps``, or over ``sqrt(.Machine$double.xmax)``, gives
+    ``m`` equally spaced values, as R's does.
     """
+    dmin, dmax = float(dmin), float(dmax)
     if dmin > dmax:
         dmin, dmax = dmax, dmin
-    if dmax - dmin < 1e-15:
-        return np.array([dmin])
+    if dmax - dmin < _EPS or dmax - dmin > math.sqrt(np.finfo(float).max):
+        return seq(dmin, dmax, length_out=m)
 
     n_Q = len(Q)
     w = weights
@@ -48,37 +57,37 @@ def extended_breaks(
     best_score = -2.0
 
     j = 1
-    while j < 100:
-        skip_j = False
+    while True:
+        stop_j = False
         for qi, q in enumerate(Q):
             sm = _simplicity_max(qi, n_Q, j)
             if (w[0] * sm + w[1] + w[2] + w[3]) < best_score:
-                skip_j = True
+                stop_j = True
                 break
 
             k = 2
-            while k < 100:
+            while True:
                 dm = _density_max(k, m)
                 if (w[0] * sm + w[1] + w[2] * dm + w[3]) < best_score:
                     break
 
                 delta = (dmax - dmin) / (k + 1) / j / q
-                z = int(np.ceil(np.log10(delta))) if delta > 0 else -300
+                z = float(math.ceil(math.log10(delta)))
 
-                while z < 300:
-                    step = j * q * 10.0**z
+                while True:
+                    step = j * q * _r_pow_scalar(10.0, z)
                     cm = _coverage_max(dmin, dmax, step * (k - 1))
                     if (w[0] * sm + w[1] * cm + w[2] * dm + w[3]) < best_score:
                         break
 
-                    min_start = int(np.floor(dmax / step) * j - (k - 1) * j)
-                    max_start = int(np.ceil(dmin / step) * j)
+                    min_start = float(np.floor(dmax / step)) * j - (k - 1) * j
+                    max_start = float(np.ceil(dmin / step)) * j
 
                     if min_start > max_start:
                         z += 1
                         continue
 
-                    for start in range(min_start, max_start + 1):
+                    for start in _colon(min_start, max_start):
                         lmin = start * (step / j)
                         lmax = lmin + step * (k - 1)
                         lstep = step
@@ -99,26 +108,33 @@ def extended_breaks(
                             best_score = score
                     z += 1
                 k += 1
-        if skip_j:
+        if stop_j:
             break
         j += 1
 
     if best_lmin is None:
-        return np.array([dmin, dmax])
+        raise ValueError("'from' must be of length 1")
+    return _seq_by(best_lmin, best_lmax, best_lstep)
 
-    n = round((best_lmax - best_lmin) / best_lstep) + 1
-    return best_lmin + best_lstep * np.arange(n)
+
+def _colon(n1: float, n2: float):
+    """R's ``n1:n2`` for whole-number doubles, ``n1 <= n2`` (seq.c's
+    ``seq_colon``, a compact sequence): ``n2 - n1 + 1`` values ``n1 + i``,
+    each rounded to a double, so past 2^53 neighbours can coincide."""
+    for i in range(int(n2) - int(n1) + 1):
+        yield n1 + float(i)
 
 
 def _simplicity(
     qi: int, n_Q: int, j: int, lmin: float, lmax: float, lstep: float
 ) -> float:
-    eps = 1e-10
-    v = (
-        1.0
-        if (abs(lmin - lstep * np.round(lmin / lstep)) < eps and lmin <= 0 <= lmax)
-        else 0.0
+    """``.simplicity``: 1 when the labels include zero, ``lmin %% lstep``
+    within ``100 eps`` of 0 or of ``lstep``; ``%%`` evaluated again for
+    the second test, as R's ``||`` does."""
+    near = (
+        _r_mod_scalar(lmin, lstep) < _EPS or lstep - _r_mod_scalar(lmin, lstep) < _EPS
     )
+    v = 1.0 if (near and lmin <= 0 and lmax >= 0) else 0.0
     return 1.0 - qi / (n_Q - 1) - j + v
 
 
@@ -128,26 +144,33 @@ def _simplicity_max(qi: int, n_Q: int, j: int) -> float:
 
 def _coverage(dmin: float, dmax: float, lmin: float, lmax: float) -> float:
     range_ = dmax - dmin
-    return 1.0 - 0.5 * ((dmax - lmax) ** 2 + (dmin - lmin) ** 2) / (0.1 * range_) ** 2
+    hi, lo, r = dmax - lmax, dmin - lmin, 0.1 * range_
+    return 1.0 - 0.5 * (hi * hi + lo * lo) / (r * r)
 
 
 def _coverage_max(dmin: float, dmax: float, span: float) -> float:
     range_ = dmax - dmin
     if span > range_:
         half = (span - range_) / 2.0
-        return 1.0 - 0.5 * (half**2 + half**2) / (0.1 * range_) ** 2
+        r = 0.1 * range_
+        return 1.0 - 0.5 * (half * half + half * half) / (r * r)
     return 1.0
 
 
 def _density(
     k: int, m: int, dmin: float, dmax: float, lmin: float, lmax: float
 ) -> float:
-    r = (k - 1) / (lmax - lmin)
-    rt = (m - 1) / (max(lmax, dmax) - min(dmin, lmin))
-    return 2.0 - max(r / rt, rt / r)
+    """``.density``; labels that collapse to one value (``lmax == lmin``)
+    score ``-Inf``, and a NaN ratio wins ``max`` as in R."""
+    r = _r_div(k - 1.0, lmax - lmin)
+    rt = _r_div(m - 1.0, max(lmax, dmax) - min(dmin, lmin))
+    a, b = _r_div(r, rt), _r_div(rt, r)
+    if math.isnan(a) or math.isnan(b):
+        return math.nan
+    return 2.0 - max(a, b)
 
 
 def _density_max(k: int, m: int) -> float:
     if k >= m:
-        return 2.0 - (k - 1) / (m - 1)
+        return 2.0 - _r_div(k - 1.0, m - 1.0)
     return 1.0

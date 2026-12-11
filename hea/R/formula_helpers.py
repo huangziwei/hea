@@ -36,9 +36,11 @@ from dataclasses import dataclass
 import numpy as np
 import polars as pl
 
+from .._rformat import NA_REAL
 from .._rpow import _rpow
 from .._rsum import r_colsums, r_mean
 from ..formula import (
+    _EMPTY_TERM,
     BinOp,
     Call,
     Dot,
@@ -48,7 +50,13 @@ from ..formula import (
     Name,
     Paren,
     Subscript,
+    Term,
     UnaryOp,
+    _contains_dot,
+    _deparse,
+    _expand_toplevel,
+    _is_bar,
+    _source_var_order,
     deparse,
     expand,
     parse,
@@ -233,18 +241,66 @@ def update_formula(old, new) -> str:
 
     Each ``.`` in ``new`` is replaced by the matching side of ``old`` (LHS with
     LHS, RHS with RHS); a one-sided ``new`` keeps ``old``'s response. The result
-    is then run through hea's term expander — exactly R's
-    ``terms.formula(simplify=TRUE)`` — so ``*`` expands, ``-`` removes terms,
-    duplicates collapse, and terms sort main-effects-first. Returns the
-    simplified formula string, e.g. ``update_formula("y ~ a*b", ". ~ . - a:b")``
-    → ``"y ~ a + b"``.
+    is then rebuilt as R's ``terms.formula(simplify=TRUE)`` does
+    (``fixFormulaObject``): ``*`` expands, ``-`` removes terms, duplicates
+    collapse, and terms sort main-effects-first; a random-effect bar is one
+    term, written in parentheses, and every ``offset(...)`` of the formula
+    follows the terms, even one a ``-`` removed. Returns the simplified
+    formula string, e.g. ``update_formula("y ~ a*b", ". ~ . - a:b")`` →
+    ``"y ~ a + b"``.
     """
     of = _as_formula_node(old)
     nf = _as_formula_node(new)
     lhs = of.lhs if nf.lhs is None else _subst_dot(nf.lhs, of.lhs)
     rhs = _subst_dot(nf.rhs, of.rhs)
-    ef = expand(Formula(lhs=lhs, rhs=rhs))
-    return _rebuild_from_expanded(lhs, ef.term_labels, ef.intercept)
+    if _contains_dot(rhs):
+        raise ValueError("'.' in formula and no 'data' argument")
+    terms = _expand_toplevel(BinOp("+", Literal(1, "num"), rhs), bars_as_terms=True)
+    intercept = _EMPTY_TERM in terms
+    offsets = _offset_variables(rhs)
+    kept = [
+        t
+        for t in terms
+        if t != _EMPTY_TERM and not any(k.startswith("offset(") for k in t._key)
+    ]
+    order = _source_var_order(rhs, bars=True)
+    kept = [
+        t
+        if len(t.atoms) <= 1
+        else Term(tuple(sorted(t.atoms, key=lambda a: order[_deparse(a)])))
+        for t in kept
+    ]
+    kept.sort(key=lambda t: len(t.atoms))
+    labels = [f"({t.label})" if "|" in t.label else t.label for t in kept]
+    return _rebuild_from_expanded(lhs, labels + offsets, intercept)
+
+
+def _offset_variables(node) -> list[str]:
+    """The ``offset(...)`` variables of a formula side, in order of first
+    appearance: R's ``termsform`` finds them among all the variables
+    ``ExtractVars`` collects, walking the formula operators, so a removed
+    term's offset is one too, and a bar is a single variable."""
+    out: list[str] = []
+
+    def walk(n):
+        if n is None or _is_bar(n):
+            return
+        if isinstance(n, Paren):
+            walk(n.expr)
+        elif isinstance(n, UnaryOp) and n.op in ("+", "-"):
+            walk(n.operand)
+        elif isinstance(n, BinOp) and n.op in ("+", "-", "*", "/", ":", "%in%"):
+            walk(n.left)
+            walk(n.right)
+        elif isinstance(n, BinOp) and n.op == "^":
+            walk(n.left)
+        elif isinstance(n, Call) and n.fn == "offset":
+            d = _deparse(n)
+            if d not in out:
+                out.append(d)
+
+    walk(node)
+    return out
 
 
 def _all_vars(node, out: list[str]) -> None:
@@ -380,7 +436,7 @@ def naresid(omit, x):
     """R: ``naresid(omit, x)`` — reconstruct residuals to the original length.
 
     For an ``"exclude"`` :class:`NAAction`, pad ``x`` (one value per kept row)
-    back to ``len(x) + len(omit)`` with NaN at the dropped positions (R's
+    back to ``len(x) + len(omit)`` with NA at the dropped positions (R's
     ``keep <- rep(NA, n+len(omit)); keep[-omit] <- 1:n; x[keep]``). For an
     ``"omit"`` action (or ``None``) ``x`` is returned unchanged. Works on a
     1-D vector or a 2-D array (rows padded)."""
@@ -405,10 +461,10 @@ def _na_reconstruct(omit, x):
     keep = np.ones(total, dtype=bool)
     keep[drop] = False
     if x.ndim == 1:
-        out = np.full(total, np.nan)
+        out = np.full(total, NA_REAL)
         out[keep] = x
     else:
-        out = np.full((total,) + x.shape[1:], np.nan)
+        out = np.full((total,) + x.shape[1:], NA_REAL)
         out[keep] = x
     return out
 

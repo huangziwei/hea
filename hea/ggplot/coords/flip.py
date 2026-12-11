@@ -33,8 +33,12 @@ class CoordFlip(CoordCartesian):
     """Cartesian coords with x and y swapped at render time."""
 
 
-def coord_flip(*, xlim=None, ylim=None, expand=True):
-    return CoordFlip(xlim=xlim, ylim=ylim, expand=expand)
+def coord_flip(*, xlim=None, ylim=None, expand=True, clip="on"):
+    from .cartesian import check_coord_limits
+
+    check_coord_limits(xlim, "xlim")
+    check_coord_limits(ylim, "ylim")
+    return CoordFlip(xlim=xlim, ylim=ylim, expand=expand, clip=clip)
 
 
 def flip_columns(df: pl.DataFrame) -> pl.DataFrame:
@@ -51,3 +55,18 @@ def flip_columns(df: pl.DataFrame) -> pl.DataFrame:
         elif has_y:
             df = df.rename({y_col: x_col})
     return df
+
+
+def before_coord(data: pl.DataFrame, ax) -> tuple[pl.DataFrame, bool]:
+    """A panel's rows as a ggplot2 draw sees them, before the coord: under
+    coord_flip render has swapped the paired x/y columns of the frame it
+    hands the geom (:func:`flip_columns`), so they are swapped back; and
+    whether they were."""
+    swapped = bool(getattr(ax, "_hea_coord_flipped", False))
+    return (flip_columns(data) if swapped else data), swapped
+
+
+def after_coord(frame: pl.DataFrame, swapped: bool) -> pl.DataFrame:
+    """A frame a draw built before the coord, as the coord draws it: its
+    paired x/y columns swapped under coord_flip."""
+    return flip_columns(frame) if swapped else frame

@@ -9,7 +9,6 @@ change rather than editing this file's ``__add__``.
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import inspect
 from dataclasses import dataclass, field
@@ -17,6 +16,7 @@ from functools import singledispatch
 
 import polars as pl
 
+from ._util import arg_match0, fortify
 from .aes import Aes
 from .coords.cartesian import CoordCartesian
 from .coords.coord import Coord
@@ -26,7 +26,7 @@ from .labels import Labels
 from .layer import Layer
 from .scales.list import ScalesList
 from .scales.scale import Scale
-from .theme import Theme, theme_default
+from .theme import Theme, plot_theme, theme
 
 
 class _PlotThemeHandle:
@@ -77,21 +77,40 @@ class _PlotThemeHandle:
         return repr(self._theme)
 
 
+_LAST_PLOT: list = [None]
+
+
+def set_last_plot(value) -> None:
+    """ggplot2's ``set_last_plot``: the plot :func:`last_plot` gives."""
+    _LAST_PLOT[0] = value
+
+
+def get_last_plot():
+    """ggplot2's ``get_last_plot``: the last plot made, added to or
+    shown; None before any."""
+    return _LAST_PLOT[0]
+
+
+last_plot = get_last_plot
+
+
 @dataclass
 class ggplot:
     data: pl.DataFrame
     mapping: Aes = field(default_factory=Aes)
     layers: list = field(default_factory=list)
     scales: ScalesList = field(default_factory=ScalesList)
-    coordinates: Coord = field(default_factory=CoordCartesian)
+    coordinates: Coord = field(default_factory=lambda: CoordCartesian(default=True))
     facet: Facet = field(default_factory=FacetNull)
-    _theme: Theme = field(default_factory=theme_default)
+    _theme: Theme = field(default_factory=theme)
     labels: dict = field(default_factory=dict)
     plot_env: dict = field(default_factory=dict, repr=False)
 
     @property
     def theme(self):
-        return _PlotThemeHandle(self, self._theme)
+        """The plot's theme completed with the current one (``plot_theme``),
+        as it is drawn; ``plot.theme(...)`` adds to the plot's own."""
+        return _PlotThemeHandle(self, plot_theme(self._theme))
 
     @theme.setter
     def theme(self, value):
@@ -101,7 +120,7 @@ class ggplot:
 
     def __init__(
         self,
-        data: pl.DataFrame,
+        data: pl.DataFrame | None = None,
         mapping: Aes | None = None,
         *,
         _env: dict | None = None,
@@ -132,25 +151,30 @@ class ggplot:
                 kwargs_aes[_canon(k)] = v
             mapping = (mapping if mapping is not None else Aes()) + kwargs_aes
 
-        self.data = data
+        self.data = fortify(data)
         self.mapping = mapping if mapping is not None else Aes()
         self.layers = []
         self.scales = ScalesList()
-        self.coordinates = CoordCartesian()
+        self.coordinates = CoordCartesian(default=True)
         self.facet = FacetNull()
-        self._theme = theme_default()
+        self._theme = theme()
         self.labels = {}
         self.plot_env = env
+        set_last_plot(self)
 
     def __add__(self, other):
         from .patchwork import GuideArea, PlotGrid, _grid_combine
 
         if isinstance(other, (ggplot, PlotGrid, GuideArea)):
             return _grid_combine(self, other)
-        return ggplot_add(other, self)
+        out = ggplot_add(other, self)
+        set_last_plot(out)
+        return out
 
     def __radd__(self, other):
-        return ggplot_add(other, self)
+        out = ggplot_add(other, self)
+        set_last_plot(out)
+        return out
 
     def __and__(self, other):
         """Patchwork's ``&`` — applied to a single plot, equivalent to ``+``.
@@ -239,6 +263,9 @@ class ggplot:
             fig_w, fig_h = target if target is not None else default_figsize_for(block)
             fig = plt.figure(figsize=(fig_w, fig_h))
             render_block(self, bo, block, fig=fig)
+            from .render import _apply_plot_background
+
+            _apply_plot_background(self.theme, fig, block.table_bbox)
             return fig
 
         fig = render(self, build(self), ax=ax, subplotspec=subplotspec)
@@ -247,6 +274,7 @@ class ggplot:
     def show(self, *, width=None, height=None, units="in", figsize=None) -> None:
         import matplotlib.pyplot as plt
 
+        set_last_plot(self)
         self.draw(width=width, height=height, units=units, figsize=figsize)
         plt.show()
 
@@ -260,15 +288,27 @@ class ggplot:
         units: str = "in",
         figsize=None,
     ) -> None:
-        fig = self.draw()
-        _resize_figure(fig, width=width, height=height, units=units, figsize=figsize)
-        fig.savefig(filename, dpi=dpi, bbox_inches="tight")
+        """The plot drawn at ``width`` by ``height`` in ``units`` (a pixel
+        ``1 / dpi`` inches) or at ``figsize`` inches, its natural size
+        without either, and written to ``filename`` at ``dpi``, as
+        ``ggsave`` draws on a device of that size."""
+        import matplotlib.pyplot as plt
+
+        target = _resolve_figsize(
+            width=width, height=height, units=units, figsize=figsize, dpi=dpi
+        )
+        fig = self.draw() if target is None else self.draw(figsize=target)
+        try:
+            fig.savefig(filename, dpi=dpi)
+        finally:
+            plt.close(fig)
 
     def _repr_png_(self):
         import io
 
         import matplotlib.pyplot as plt
 
+        set_last_plot(self)
         fig = self.draw()
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=100, bbox_inches="tight")
@@ -277,11 +317,20 @@ class ggplot:
         return buf.read()
 
 
-_UNIT_TO_INCHES = {"in": 1.0, "cm": 1 / 2.54, "mm": 1 / 25.4}
+def _to_inches(x, units, dpi=300) -> float:
+    """ggplot2's ``plot_dim``'s ``to_inches``: ``x`` in ``units`` (one of
+    "in", "cm", "mm", "px", by ``arg_match0``) as inches, a pixel ``1 /
+    dpi``."""
+    units = arg_match0(units, ("in", "cm", "mm", "px"), "units")
+    per_inch = {"in": 1, "cm": 2.54, "mm": 2.54 * 10, "px": dpi}[units]
+    return float(x) / per_inch
 
 
-def _resolve_figsize(*, width, height, units, figsize) -> tuple[float, float] | None:
-    """Resolve user-supplied size kwargs to ``(w_in, h_in)`` or ``None``."""
+def _resolve_figsize(
+    *, width, height, units, figsize, dpi=300
+) -> tuple[float, float] | None:
+    """Resolve user-supplied size kwargs to ``(w_in, h_in)`` or ``None``, a
+    pixel ``1 / dpi`` inches."""
     if figsize is not None:
         if width is not None or height is not None:
             raise TypeError(
@@ -294,42 +343,7 @@ def _resolve_figsize(*, width, height, units, figsize) -> tuple[float, float] | 
         return (float(figsize[0]), float(figsize[1]))
     if width is None or height is None:
         return None
-    if units not in _UNIT_TO_INCHES:
-        raise ValueError(
-            f"units must be one of {sorted(_UNIT_TO_INCHES)}; got {units!r}"
-        )
-    factor = _UNIT_TO_INCHES[units]
-    return (float(width) * factor, float(height) * factor)
-
-
-def _resize_figure(fig, *, width, height, units, figsize) -> None:
-    """Resize ``fig`` to the requested width/height (in ``units`` or via
-    matplotlib-style ``figsize=(w, h)``). No-op when nothing is requested.
-    Re-runs ``tight_layout`` so the new size doesn't leave dead space.
-    """
-    if figsize is not None:
-        if width is not None or height is not None:
-            raise TypeError(
-                "ggplot.draw/show/save: pass figsize=(w, h) OR width/height, not both"
-            )
-        if not (isinstance(figsize, (list, tuple)) and len(figsize) == 2):
-            raise TypeError(
-                f"figsize must be a (width, height) tuple/list; got {figsize!r}"
-            )
-        width, height = float(figsize[0]), float(figsize[1])
-        units_in_inches = 1.0
-    else:
-        if width is None or height is None:
-            return
-        if units not in _UNIT_TO_INCHES:
-            raise ValueError(
-                f"units must be one of {sorted(_UNIT_TO_INCHES)}; got {units!r}"
-            )
-        units_in_inches = _UNIT_TO_INCHES[units]
-
-    fig.set_size_inches(float(width) * units_in_inches, float(height) * units_in_inches)
-    with contextlib.suppress(Exception):
-        fig.tight_layout()
+    return (_to_inches(width, units, dpi), _to_inches(height, units, dpi))
 
 
 def _copy_plot(plot: ggplot) -> ggplot:
@@ -346,7 +360,7 @@ def _copy_plot(plot: ggplot) -> ggplot:
 def ggplot_add(thing, plot: ggplot) -> ggplot:
     raise TypeError(
         f"can't add {type(thing).__name__} to a ggplot — "
-        f"only Layers, Coords, Facets, Themes, Labels (and lists thereof) are supported"
+        f"only Layers, mappings, Coords, Facets, Themes, Labels (and lists thereof) are supported"
     )
 
 
@@ -366,6 +380,15 @@ def _(thing: Scale, plot):
 
 @ggplot_add.register
 def _(thing: Coord, plot):
+    """``update_ggplot`` of a coord: it replaces the plot's, with a message
+    unless the plot's is its default."""
+    if not getattr(plot.coordinates, "default", False):
+        from .._rmessage import message
+
+        message(
+            "Coordinate system already present.\n"
+            "ℹ Adding new coordinate system, which will replace the existing one."
+        )
     out = _copy_plot(plot)
     out.coordinates = thing
     return out
@@ -380,8 +403,21 @@ def _(thing: Facet, plot):
 
 @ggplot_add.register
 def _(thing: Theme, plot):
+    """``ggplot_add`` for a theme: ``add_theme`` of the plot's own theme
+    and ``thing``."""
     out = _copy_plot(plot)
-    out.theme = out.theme + thing
+    out._theme = out._theme + thing
+    return out
+
+
+@ggplot_add.register
+def _(thing: Aes, plot):
+    """``update_ggplot`` for a mapping: the plot's mapping becomes
+    ``defaults(new, old)``, the new aesthetics first."""
+    from .aes import defaults_aes
+
+    out = _copy_plot(plot)
+    out.mapping = defaults_aes(thing, plot.mapping)
     return out
 
 
@@ -446,6 +482,11 @@ _FLUENT_SKIP_EXACT = frozenset(
     {
         "aes",  # mapping arg, not addable
         "ggplot",  # the class itself (also not in __all__-style match anyway)
+        # the current theme's getters and setters, not themes to add
+        "theme_get",
+        "theme_replace",
+        "theme_set",
+        "theme_update",
     }
 )
 

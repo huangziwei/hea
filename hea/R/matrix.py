@@ -225,19 +225,42 @@ def R_round(x, digits=0):
 
     Named ``R_round`` to avoid colliding with Python's builtin ``round``;
     the translator routes R's ``round()`` here via FUNCTION_TABLE.
-    Handles dict (named-vector), ndarray, Series/Expr, scalar.
+    Scalars, arrays, dicts (named vectors), Series and the float columns
+    of a DataFrame take nmath's ``fround`` (:func:`hea.R.nmath.fround_vec`),
+    R's algorithm bit for bit; a ``pl.Expr`` stays a native polars
+    ``round`` so it runs inside the query engine.
     """
-    d = int(digits)
+    from .nmath import fround_vec
+
+    d = float(digits)
     if isinstance(x, dict):
-        return {k: round(v, d) for k, v in x.items()}
-    if isinstance(x, (pl.Expr, pl.Series)):
-        return x.round(d)
+        return {k: float(fround_vec(v, d)) for k, v in x.items()}
+    if isinstance(x, pl.Expr):
+        return x.round(int(d))
+    if isinstance(x, pl.Series):
+        return _round_series(x, d)
     if isinstance(x, pl.DataFrame):
-        return x.with_columns(pl.col(pl.Float64, pl.Float32).round(d))
-    arr = np.asarray(x)
+        return x.with_columns(
+            _round_series(x[c], d)
+            for c in x.columns
+            if x.schema[c] in (pl.Float64, pl.Float32)
+        )
+    arr = np.asarray(x, dtype=float)
     if arr.shape == ():
-        return round(float(arr), d)
-    return np.round(arr, d)
+        return float(fround_vec(arr, d))
+    return fround_vec(arr, d)
+
+
+def _round_series(x: pl.Series, d: float) -> pl.Series:
+    """``fround`` over a numeric Series, nulls kept."""
+    from .nmath import fround_vec
+
+    out = pl.Series(x.name, fround_vec(x.cast(pl.Float64).to_numpy(), d))
+    if x.null_count():
+        out = pl.select(
+            pl.when(pl.lit(x.is_null())).then(None).otherwise(pl.lit(out))
+        ).to_series()
+    return out.alias(x.name)
 
 
 def matrix(data, nrow=None, ncol=None, byrow=False):

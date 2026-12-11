@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ._util import r_lty, resolve_ax
+from . import _util
+from ._util import resolve_ax, resolve_overlay_ax
 
 
 def curve(
@@ -14,69 +15,98 @@ def curve(
     *,
     n: int = 101,
     add: bool = False,
+    type: str = "l",
+    xname: str = "x",
     xlab: str | None = None,
     ylab: str | None = None,
+    log: str | None = None,
+    xlim=None,
     main: str | None = None,
-    col: str = "black",
+    col=None,
     lty=None,
-    lwd: float | None = None,
+    lwd=None,
     ax=None,
 ):
-    """Evaluate and draw a function on ``[from_, to]``. Mirrors R's ``curve``.
+    """``curve`` (graphics): ``f`` at ``n`` points from ``from_`` to ``to``
+    (``seq.int``; on a log x axis ``exp`` of ``seq.int`` of the logs),
+    drawn by ``plot`` with ``type``, ``xlab`` (``xname`` by default) and
+    ``ylab``, or with ``add`` by ``lines`` on the current plot.
 
-    Parameters
-    ----------
-    f : callable
-        Numeric function evaluated on ``n`` points. R captures a math
-        expression via NSE (``curve(dnorm(x), -3, 3)``); in Python pass
-        a callable: ``curve(lambda x: norm.pdf(x), -3, 3)``.
-    from_, to
-        Evaluation range. Required when ``add=False`` and ``ax`` is
-        ``None``; when ``add=True`` (or ``ax`` has data already), the
-        existing x-limits are used as defaults.
-    n
-        Number of evaluation points (R default is 101).
-    add
-        ``True`` overlays the curve on ``ax`` without redrawing labels —
-        the typical R idiom for adding a theoretical density on top of
-        a histogram.
-    col, lty, lwd
-        Line color, R-style line type, line width.
-    ax
-        Existing matplotlib ``Axes``. Created if ``None``.
-
-    Notes
-    -----
-    ``from_`` (with a trailing underscore) is used because ``from`` is a
-    Python keyword.
+    A missing end comes from ``xlim``, else, when adding, from the current
+    plot's x range (``par("usr")`` less the 4% margin of ``xaxs = "r"``:
+    ``extendrange(usr, f = -1/27)``), else from 0 and 1. ``f`` is a
+    callable, R's expression in ``x``; a named function labels the y axis
+    ``name(x)`` as R deparses ``curve(sin)``. ``from_`` has a trailing
+    underscore because ``from`` is a Python keyword.
     """
-    ax = resolve_ax(ax)
+    import math
+    import warnings
 
+    from .._rmath1 import r_exp
+    from .._rpow import _r_pow_scalar
+    from ..R.vector import _length_out, _seq_int_length_out
+    from .annotate import lines
+    from .scatter import scatter
+
+    if add and ax is None and _util._LAST_AX is None:
+        warnings.warn(
+            "'add' will be ignored as there is no existing plot",
+            UserWarning,
+            stacklevel=2,
+        )
+        add = False
+    target = resolve_overlay_ax(ax, "curve") if add else None
+    if ylab is None:
+        name = getattr(f, "__name__", None)
+        if name and name != "<lambda>":
+            ylab = f"{name}({xname})"
     if from_ is None or to is None:
-        x_lo, x_hi = ax.get_xlim()
+        if xlim is not None:
+            xl = [float(v) for v in xlim]
+        elif add:
+            xlog = target.get_xscale() == "log"
+            pu = [float(v) for v in target.get_xlim()]
+            if xlog:
+                pu = [math.log10(v) for v in pu]
+            lo, hi = min(pu), max(pu)
+            d = hi - lo
+            xl = [lo + (1 / 27) * d, hi + (-(1 / 27)) * d]
+            if xlog:
+                xl = [_r_pow_scalar(10.0, v) for v in xl]
+        else:
+            xl = [0.0, 1.0]
         if from_ is None:
-            from_ = float(x_lo)
+            from_ = xl[0]
         if to is None:
-            to = float(x_hi)
-        if from_ == to:
-            raise ValueError(
-                "curve(): from_ / to could not be inferred from ax — "
-                "pass them explicitly."
-            )
-
-    xs = np.linspace(from_, to, n)
-    ys = np.asarray(f(xs), dtype=float)
-
-    line_kwargs = {"color": col, "linestyle": r_lty(lty)}
-    if lwd is not None:
-        line_kwargs["linewidth"] = float(lwd)
-    ax.plot(xs, ys, **line_kwargs)
-
-    if not add:
-        if xlab is not None:
-            ax.set_xlabel(xlab)
-        if ylab is not None:
-            ax.set_ylabel(ylab)
-        if main is not None:
-            ax.set_title(main)
-    return ax
+            to = xl[1]
+    if log:
+        lg = log
+    elif add and target.get_xscale() == "log":
+        lg = "x"
+    else:
+        lg = ""
+    if "x" in lg:
+        if from_ <= 0 or to <= 0:
+            raise ValueError("'from' and 'to' must be > 0 with log=\"x\"")
+        x = r_exp(_seq_int_length_out(math.log(from_), math.log(to), _length_out(n)))
+    else:
+        x = _seq_int_length_out(float(from_), float(to), _length_out(n))
+    y = np.atleast_1d(np.asarray(f(x), dtype=float))
+    if y.size != x.size:
+        raise ValueError("'expr' did not evaluate to an object of length 'n'")
+    if add:
+        return lines(x, y, type=type, col=col, lty=lty, lwd=lwd, ax=target)
+    return scatter(
+        x,
+        y,
+        type=type,
+        xlab=xname if xlab is None else xlab,
+        ylab=ylab,
+        xlim=xlim,
+        log=lg,
+        main=main,
+        col=col,
+        lty=lty,
+        lwd=lwd,
+        ax=resolve_ax(ax),
+    )

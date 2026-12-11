@@ -6,8 +6,8 @@ Each ``fct_*`` returns a callable ``data -> Series`` so the operation can
 fold into ``mutate`` / ``select`` (resolved by
 :func:`~hea.tidy._shared._resolve_lazy_factors`) or be supplied inline
 to ggplot ``aes(...)`` (resolved by the build pipeline). The callable
-carries ``__hea_label__`` / ``__hea_aes_source__`` so axis labels
-resolve to the source column name, not ``"<function>"``.
+carries ``__hea_label__``, so its plot label is the source column's
+name, and ``__hea_aes_source__``, which marks it for the tidy verbs.
 
 Composability — ``fct_rev`` and ``fct_relevel`` accept either a column
 name OR another ``fct_*`` callable, so ``fct_rev(fct_infreq("g"))``
@@ -26,7 +26,9 @@ ColInput = str | Callable[[pl.DataFrame], pl.Series]
 
 
 def _label_callable(fn: Callable, label: str) -> Callable:
-    """Tag ``fn`` so the renderer / aes_source can pull a label from it."""
+    """Tag ``fn`` with the label ggplot's ``make_labels`` takes for it
+    (``__hea_label__``) and as a lazy factor tidy verbs resolve
+    (``__hea_aes_source__``)."""
     fn.__hea_label__ = label
     fn.__hea_aes_source__ = label
     return fn

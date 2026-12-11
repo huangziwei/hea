@@ -8,10 +8,11 @@ use super::consts::{DBL_MIN, M_LN2, M_LN_SQRT_2PI};
 use super::discrete::dbeta_scalar;
 use super::gamma::{dgamma_scalar, pgamma_scalar, qgamma_scalar, r_dt_qiv, r_log1_exp};
 use super::lgamma::lgammafn;
-use super::loader::dpois_raw;
+use super::loader::{dpois_raw, libm_lgamma};
 use super::norm::{dnorm5_scalar, dt0, dt1, pnorm5_scalar, qnorm5_scalar};
 use super::tf::{dt_scalar, pt_scalar, qt_scalar};
 use super::toms708::{bratio, lbeta_scalar, logspace_add, pbeta_scalar};
+use super::util::rfma;
 
 const PNCH_DBL_MIN_EXP: f64 = M_LN2 * (-1021.0); // M_LN2 * DBL_MIN_EXP
 const M_SQRT_2DPI: f64 = 0.797884560802865355879892119869; // sqrt(2/pi)
@@ -72,7 +73,12 @@ pub(crate) fn pnchisq_raw(
     if theta < 80.0 {
         if lower_tail
             && f > 0.0
-            && x.ln() < M_LN2 + 2.0 / f * (lgammafn(f / 2.0 + 1.0) + PNCH_DBL_MIN_EXP)
+            && x.ln()
+                < rfma(
+                    2.0 / f,
+                    libm_lgamma(f / 2.0 + 1.0) + PNCH_DBL_MIN_EXP,
+                    M_LN2,
+                )
         {
             let lam = 0.5 * theta;
             let mut pr = -lam;
@@ -99,7 +105,7 @@ pub(crate) fn pnchisq_raw(
         let mut i: i32 = 0;
         while i < 110 {
             sum2 += pr;
-            sum += pr * pchisq(x, f + 2.0 * i as f64, lower_tail, false);
+            sum = rfma(pr, pchisq(x, f + 2.0 * i as f64, lower_tail, false), sum);
             if sum2 >= 1.0 - 1e-15 {
                 break;
             }
@@ -131,9 +137,9 @@ pub(crate) fn pnchisq_raw(
     let mut t = x2 - f2;
     let mut lt;
     if f2 * f64::EPSILON > 0.125 && t.abs() < f64::EPSILON.sqrt() * f2 {
-        lt = (1.0 - t) * (2.0 - t / (f2 + 1.0)) - M_LN_SQRT_2PI - 0.5 * (f2 + 1.0).ln();
+        lt = rfma(1.0 - t, 2.0 - t / (f2 + 1.0), -M_LN_SQRT_2PI) - 0.5 * (f2 + 1.0).ln();
     } else {
-        lt = f2 * x2.ln() - x2 - lgammafn(f2 + 1.0);
+        lt = rfma(f2, x2.ln(), -x2) - lgammafn(f2 + 1.0);
     }
 
     let mut l_x = -1.0f64;
@@ -141,7 +147,7 @@ pub(crate) fn pnchisq_raw(
     let mut term;
     let mut ans;
     if t_sml {
-        if x > f + theta + 5.0 * (2.0 * (f + 2.0 * theta)).sqrt() {
+        if x > rfma(5.0, (2.0 * (f + 2.0 * theta)).sqrt(), f + theta) {
             return dt1(lower_tail, log_p);
         }
         l_x = x.ln();
@@ -269,7 +275,7 @@ pub(crate) fn dnchisq_scalar(x: f64, df: f64, ncp: f64, give_log: bool) -> f64 {
     }
 
     let ncp2 = 0.5 * ncp;
-    let mut imax = ((-(2.0 + df) + ((2.0 - df) * (2.0 - df) + 4.0 * ncp * x).sqrt()) / 4.0).ceil();
+    let mut imax = ((-(2.0 + df) + rfma(2.0 - df, 2.0 - df, 4.0 * ncp * x).sqrt()) / 4.0).ceil();
     if imax < 0.0 {
         imax = 0.0;
     }
@@ -367,10 +373,10 @@ pub(crate) fn qnchisq_scalar(p: f64, df: f64, ncp: f64, mut lower_tail: bool, lo
         return if lower_tail { f64::INFINITY } else { 0.0 };
     }
 
-    let b = (ncp * ncp) / (df + 3.0 * ncp);
-    let c = (df + 3.0 * ncp) / (df + 2.0 * ncp);
+    let b = (ncp * ncp) / rfma(3.0, ncp, df);
+    let c = rfma(3.0, ncp, df) / (df + 2.0 * ncp);
     let ff = (df + 2.0 * ncp) / (c * c);
-    let mut ux = b + c * qchisq(p, ff, lower_tail, log_p);
+    let mut ux = rfma(c, qchisq(p, ff, lower_tail, log_p), b);
     if ux <= 0.0 {
         ux = 1.0;
     }
@@ -472,7 +478,7 @@ pub(crate) fn pnt_scalar(t: f64, df: f64, ncp: f64, mut lower_tail: bool, log_p:
         return pnorm5_scalar(
             tt * (1.0 - s),
             del,
-            (1.0 + tt * tt * 2.0 * s).sqrt(),
+            rfma(tt * tt * 2.0, s, 1.0).sqrt(),
             lower_tail != negdel,
             log_p,
         );
@@ -502,7 +508,7 @@ pub(crate) fn pnt_scalar(t: f64, df: f64, ncp: f64, mut lower_tail: bool, log_p:
         let bx = b * x;
         let mut xeven = if bx < f64::EPSILON { bx } else { 1.0 - rxb };
         let mut geven = bx * rxb;
-        tnc = p * xodd + q * xeven;
+        tnc = rfma(p, xodd, q * xeven);
         let mut it = 1;
         while it <= itrmax {
             a += 1.0;
@@ -512,7 +518,7 @@ pub(crate) fn pnt_scalar(t: f64, df: f64, ncp: f64, mut lower_tail: bool, log_p:
             geven *= x * (a + b - 0.5) / (a + 0.5);
             p *= lambda / (2.0 * it as f64);
             q *= lambda / (2.0 * it as f64 + 1.0);
-            tnc += p * xodd + q * xeven;
+            tnc += rfma(p, xodd, q * xeven);
             s -= p;
             if s < -1e-10 {
                 break;
@@ -559,7 +565,7 @@ pub(crate) fn dnt_scalar(x: f64, df: f64, ncp: f64, give_log: bool) -> f64 {
     } else {
         lgammafn((df + 1.0) / 2.0)
             - lgammafn(df / 2.0)
-            - (M_LN_SQRT_PI + 0.5 * (df.ln() + ncp * ncp))
+            - (M_LN_SQRT_PI + 0.5 * rfma(ncp, ncp, df.ln()))
     };
     if give_log {
         u
@@ -662,15 +668,19 @@ fn pnbeta_raw(x: f64, o_x: f64, a: f64, b: f64, ncp: f64) -> f64 {
         return 1.0;
     }
     let c = ncp / 2.0;
-    let x0 = (c - 7.0 * c.sqrt()).max(0.0).floor();
+    let x0 = rfma(-7.0, c.sqrt(), c).max(0.0).floor();
     let a0 = a + x0;
     let l_beta = lbeta_scalar(a0, b);
     let (mut temp, _tmp_c, _ierr) = bratio(a0, b, x, o_x, false);
-    let mut gx =
-        (a0 * x.ln() + b * (if x < 0.5 { (-x).ln_1p() } else { o_x.ln() }) - l_beta - a0.ln())
-            .exp();
+    let mut gx = (rfma(
+        a0,
+        x.ln(),
+        b * (if x < 0.5 { (-x).ln_1p() } else { o_x.ln() }),
+    ) - l_beta
+        - a0.ln())
+    .exp();
     let mut q = if a0 > a {
-        (-c + x0 * c.ln() - lgammafn(x0 + 1.0)).exp()
+        (rfma(x0, c.ln(), -c) - lgammafn(x0 + 1.0)).exp()
     } else {
         (-c).exp()
     };
@@ -748,7 +758,7 @@ pub(crate) fn dnbeta_scalar(x: f64, a: f64, b: f64, ncp: f64, give_log: bool) ->
     let ncp2 = 0.5 * ncp;
     let dx2 = ncp2 * x;
     let d = 0.5 * (dx2 - a - 1.0);
-    let mut dd = d * d + dx2 * (a + b) - a;
+    let mut dd = rfma(d, d, dx2 * (a + b)) - a;
     let k_max = if dd <= 0.0 {
         0.0
     } else {

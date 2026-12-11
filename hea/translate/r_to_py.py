@@ -52,6 +52,22 @@ def _callable_exports(module_name: str) -> frozenset[str]:
     return frozenset(out)
 
 
+def _is_hea_callable(name: str) -> bool:
+    """Whether hea exports a function of this name (imported like any
+    other), as ``scales::squish`` names a function, not a dataset."""
+    return any(
+        name in exports()
+        for exports in (
+            _hea_exports,
+            _hea_r_exports,
+            _hea_tidy_exports,
+            _hea_models_exports,
+            _hea_family_exports,
+            _hea_ggplot_exports,
+        )
+    )
+
+
 @functools.cache
 def _hea_exports() -> frozenset[str]:
     return _callable_exports("hea") - {"R", "plot", "ggplot"}
@@ -540,6 +556,10 @@ class Translator:
         for name, pkg in sorted(self._namespaced_refs.items()):
             if name in defined or name not in referenced:
                 continue
+            if pkg not in _datasets.dataset_registry().get(name, ()) and (
+                _is_hea_callable(name)
+            ):
+                continue
             out.append(_make_data_load_stmt(name, pkg))
             emitted.add(name)
         for name in candidates:
@@ -707,6 +727,14 @@ class Translator:
         if op == "%*%":
             return P.BinOp(left=left, op=P.MatMult(), right=right)
 
+        if op == "%+%":
+            # ggplot2's deprecated alias of ``+`` (``add_gg``)
+            return P.BinOp(left=left, op=P.Add(), right=right)
+
+        if op == "%+replace%":
+            # ggplot2's ``%+replace%`` of two themes: ``Theme.replace``
+            return _call(_attr(left, "replace"), [right])
+
         if op.startswith("%") and op.endswith("%"):
             fname = "".join(c for c in op.strip("%") if c.isalnum() or c == "_")
             if not fname:
@@ -776,6 +804,9 @@ class Translator:
 
             if name == "with":
                 return self._emit_with_call(n.args)
+
+            if name == "vars":
+                return self._emit_vars_call(n.args)
 
             if name == "slice" and n.args:
                 emitted = self._maybe_emit_slice(n.args)
@@ -927,6 +958,25 @@ class Translator:
                         value = self._visit(arg.value)
                 kwargs.append(P.keyword(arg=alias.py_name, value=value))
         return kwargs
+
+    def _emit_vars_call(self, args: tuple[R.Node, ...]) -> P.AST:
+        """ggplot2's ``vars(...)`` (quoted facet expressions) → the list of
+        their R text that hea's facets take, or a dict when some are named
+        (each name the facet's)."""
+        if any(isinstance(a, R.NamedArg) for a in args):
+            keys: list[P.AST | None] = []
+            values: list[P.AST] = []
+            for arg in args:
+                node = arg.value if isinstance(arg, R.NamedArg) else arg
+                text = _unparse_for_formula(node)
+                keys.append(
+                    P.Constant(arg.name if isinstance(arg, R.NamedArg) else text)
+                )
+                values.append(P.Constant(text))
+            return P.Dict(keys=keys, values=values)
+        return P.List(
+            elts=[P.Constant(_unparse_for_formula(a)) for a in args], ctx=P.Load()
+        )
 
     _AES_POS_AESTHETICS = ("x", "y")
 
@@ -1390,6 +1440,10 @@ class Translator:
                     merged_values[alias.py_name].append(value)
             elif isinstance(arg, R.MissingArg):
                 py_args.append(P.Constant(value=None))
+            elif isinstance(arg, R.Identifier) and arg.name == "...":
+                # a function's dots, passed on: its ``*args, **kwargs``
+                py_args.append(P.Starred(value=_name("args"), ctx=P.Load()))
+                py_kwargs.append(P.keyword(arg=None, value=_name("kwargs")))
             else:
                 py_args.append(self._visit(arg))
         if merged_keys:
@@ -1611,19 +1665,33 @@ class Translator:
         return P.Continue()
 
     def _visit_FunctionDef(self, n: R.FunctionDef) -> P.AST:
-        """``function(x) body`` → Python ``lambda`` for simple expression
-        bodies, ``def`` otherwise. Currently always emits a lambda.
-        Top-level ``f <- function(...) ...`` becomes ``f = lambda ...``."""
+        """``function(x) body`` → a Python ``lambda``; top-level
+        ``f <- function(...) ...`` becomes ``f = lambda ...``. Parameter
+        names are made Python identifiers as the body's are; ``...`` is
+        ``*args, **kwargs`` and the parameters after it keyword-only (R
+        binds them by name only). A parameter without a default after one
+        with a default defaults to None, which Python requires."""
+        names = [p.name for p in n.params]
+        dots = names.index("...") if "..." in names else None
+        before = n.params if dots is None else n.params[:dots]
+        after = () if dots is None else n.params[dots + 1 :]
+        defaults: list[P.AST] = []
+        for prm in before:
+            if prm.default is not None:
+                defaults.append(self._visit(prm.default))
+            elif defaults:
+                defaults.append(P.Constant(value=None))
         py_args = P.arguments(
             posonlyargs=[],
-            args=[P.arg(arg=p.name) for p in n.params],
-            kwonlyargs=[],
-            kw_defaults=[],
-            defaults=[
-                self._visit(p.default) for p in n.params if p.default is not None
+            args=[P.arg(arg=_to_py_identifier(prm.name)) for prm in before],
+            kwonlyargs=[P.arg(arg=_to_py_identifier(prm.name)) for prm in after],
+            kw_defaults=[
+                self._visit(prm.default) if prm.default is not None else None
+                for prm in after
             ],
-            vararg=None,
-            kwarg=None,
+            defaults=defaults,
+            vararg=P.arg(arg="args") if dots is not None else None,
+            kwarg=P.arg(arg="kwargs") if dots is not None else None,
         )
         with self.nse.enter(Slot.NONE):
             body = self._visit(n.body)
@@ -1653,11 +1721,18 @@ def _is_numeric_literal(node: R.Node) -> bool:
     return False
 
 
+# R names hea exports under another name: ggplot2's ``.pt`` and ``.stroke``
+# are hea.ggplot's ``PT`` and ``STROKE`` (a leading-underscore name would
+# be private, and never imported).
+_RENAMED_IDENTIFIERS = {".pt": "PT", ".stroke": "STROKE"}
+
+
 def _to_py_identifier(name: str) -> str:
     """Normalize an R identifier into a valid Python identifier:
 
-    1. ``.`` → ``_`` (``data.frame`` → ``data_frame``).
-    2. A trailing ``_`` if the result is a hard Python keyword (``lambda``
+    1. A name hea exports under another (``.pt`` → ``PT``).
+    2. ``.`` → ``_`` (``data.frame`` → ``data_frame``).
+    3. A trailing ``_`` if the result is a hard Python keyword (``lambda``
        → ``lambda_``, ``class`` → ``class_``).
 
     Soft keywords (``match``, ``case``, ``type``, ``_``) are left alone;
@@ -1665,6 +1740,8 @@ def _to_py_identifier(name: str) -> str:
     """
     import keyword
 
+    if name in _RENAMED_IDENTIFIERS:
+        return _RENAMED_IDENTIFIERS[name]
     py = name.replace(".", "_")
     if keyword.iskeyword(py):
         py = py + "_"

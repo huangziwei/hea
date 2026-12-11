@@ -11,8 +11,9 @@ Spec
   ``fig, axes = plt.subplots(...)`` and pass ``axes[i, j]`` to each
   call, or use the scoped ``with par(mfrow=(r, c)):`` context manager
   (R's ``par()`` idiom, but bounded by ``with`` so state can't leak).
-- Categorical kwargs (``pch=``, ``col=``) accept polars Series/Enum
-  directly; integer codes are derived internally via ``to_physical()``.
+- ``col=`` reads a polars Enum (a factor) by its level numbers, as R
+  indexes ``palette()`` with a factor's codes; ``pch=`` takes numbers,
+  characters or NA, a factor being an error as in R.
 - Formula evaluation routes through ``hea.formula.parse``. Both LHS
   and RHS may be expressions (``residuals(m) ~ fitted(m)``,
   ``log(NOx) ~ E``, ``tail(r,n-1) ~ head(r,n-1)``). The evaluator pulls
@@ -30,14 +31,14 @@ Dispatch table
     factor ~ num                                       → spineplot (unimplemented)
     factor ~ factor                                    → mosaic (unimplemented)
 ``plot(x, y)``                  : two numeric vectors  → scatter
-``plot(vec)``                   : single vector        → vec vs index
+``plot(vec)``                   : single vector        → vec vs its index 1..n
 ``plot(lm_or_glm)``             : 4-panel diagnostic   → resid-fit / QQ / scale-loc / leverage
 
-Unimplemented: annotations (``abline``/``points``/``lines``/``legend``/
-``segments``/``qqline``), Faraway helpers (``qqnorm``/``halfnorm``/
-``termplot``), and ``matplot``/``stripchart``/``interaction_plot``/``r_expr``.
+Not ported: ``matplot``, ``stripchart`` and ``image`` (no-op stubs, with
+``pdf``/``dev_off``), ``spineplot``, ``mosaicplot`` and ``r_expr``.
 """
 
+from .._rcolor import gray
 from .annotate import abline, legend, lines, points, qqline, rug, segments
 from .barplot import barplot
 from .boxplot import boxplot
@@ -47,7 +48,7 @@ from .dispatch import plot
 from .helpers import halfnorm, interaction_plot, pairs, qqnorm, termplot
 from .hist import hist
 from .par import par
-from .stubs import dev_off, gray, image, pdf, stripchart
+from .stubs import dev_off, image, pdf, stripchart
 
 __all__ = [
     "abline",

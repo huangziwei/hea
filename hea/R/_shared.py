@@ -53,6 +53,36 @@ def _as_array(x) -> np.ndarray:
     return np.asarray(x, dtype=float)
 
 
+def _pmatch(x: str, table) -> int | None:
+    """R's ``pmatch(x, table)`` for one string: the index of the exact
+    match, else of the only entry ``x`` is a prefix of; None for no match,
+    an ambiguous one, or an empty ``x`` (which matches nothing)."""
+    if x == "":
+        return None
+    table = list(table)
+    if x in table:
+        return table.index(x)
+    hits = [i for i, t in enumerate(table) if t.startswith(x)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def match_arg(arg, choices):
+    """R's ``match.arg(arg, choices)`` for one string: an exact match, else
+    the one choice ``arg`` is a prefix of (``pmatch``); ``None`` is the first
+    choice."""
+    if arg is None:
+        return choices[0]
+    if not isinstance(arg, str):
+        raise TypeError("'arg' must be NULL or a character vector")
+    if arg in choices:
+        return arg
+    hits = [c for c in choices if c.startswith(arg)] if arg else []
+    if len(hits) != 1:
+        opts = ", ".join(f"\u201c{c}\u201d" for c in choices)
+        raise ValueError(f"'arg' should be one of {opts}")
+    return hits[0]
+
+
 def _caller_names(models, frame, fallback: str = "model") -> list[str]:
     """Recover caller-bound variable names for ``models``, like R's
     ``match.call``. Walks ``frame``'s locals + globals; falls back to

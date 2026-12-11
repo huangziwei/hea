@@ -16,8 +16,8 @@ model class consumes.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import combinations
 from types import MappingProxyType
@@ -87,6 +87,17 @@ _SINGLE_OPS = {
 }
 
 
+def _isdigit(c: str) -> bool:
+    """C's ``isdigit``: 0-9 only, which is all gram.y reads as digits."""
+    return "0" <= c <= "9"
+
+
+def _skip_space(c: str) -> bool:
+    """gram.y ``SkipSpace``: a space, tab or form feed, or a non-ASCII
+    character R's tables class as blank."""
+    return c in " \t\f" or (c >= "\x80" and iswblank(c))
+
+
 def tokenize(src: str) -> list[Token]:
     """Split an R-flavoured formula string into tokens.
 
@@ -94,6 +105,12 @@ def tokenize(src: str) -> list[Token]:
     identifiers (`stack.loss`), standalone `.` (all-vars sentinel), numbers,
     quoted strings, backticked identifiers, R keywords (TRUE, FALSE, NA), and
     %op% (custom infix like %in%).
+
+    Characters are gram.y's: blanks are a space, tab, form feed or a wide
+    blank of R's tables; a newline is skipped, as within the parentheses
+    of the call a formula is given to, and ``#`` starts a comment; digits
+    are ASCII; a symbol starts with ``.`` or an alphabetic character and
+    goes on in alphanumerics, ``.`` and ``_`` (R's classes).
     """
     i, n = 0, len(src)
     out: list[Token] = []
@@ -101,8 +118,13 @@ def tokenize(src: str) -> list[Token]:
     while i < n:
         c = src[i]
 
-        if c.isspace():
+        if _skip_space(c) or c == "\n":
             i += 1
+            continue
+
+        if c == "#":
+            while i < n and src[i] != "\n":
+                i += 1
             continue
 
         if c == "|" and i + 1 < n and src[i + 1] == "|":
@@ -112,6 +134,16 @@ def tokenize(src: str) -> list[Token]:
 
         if c == "|":
             out.append(Token("BAR", "|", i))
+            i += 1
+            continue
+
+        if c == "&" and i + 1 < n and src[i + 1] == "&":
+            out.append(Token("DOUBLE_AMP", "&&", i))
+            i += 2
+            continue
+
+        if c == "&":
+            out.append(Token("AMP", "&", i))
             i += 1
             continue
 
@@ -134,20 +166,8 @@ def tokenize(src: str) -> list[Token]:
             i += 1
             continue
 
-        if c.isdigit() or (c == "." and i + 1 < n and src[i + 1].isdigit()):
-            j = i
-            while j < n and src[j].isdigit():
-                j += 1
-            if j < n and src[j] == "." and (j + 1 >= n or src[j + 1].isdigit()):
-                j += 1
-                while j < n and src[j].isdigit():
-                    j += 1
-            if j < n and src[j] in "eE":
-                j += 1
-                if j < n and src[j] in "+-":
-                    j += 1
-                while j < n and src[j].isdigit():
-                    j += 1
+        if _isdigit(c) or (c == "." and i + 1 < n and _isdigit(src[i + 1])):
+            j = _numeric_value(src, i)
             out.append(Token("NUMBER", src[i:j], i))
             i = j
             continue
@@ -173,9 +193,9 @@ def tokenize(src: str) -> list[Token]:
             i = j + 1
             continue
 
-        if c.isalpha() or c == "_" or c == ".":
-            j = i
-            while j < n and (src[j].isalnum() or src[j] in "_."):
+        if c == "." or iswalpha(c):
+            j = i + 1
+            while j < n and (src[j] in "._" or iswalnum(src[j])):
                 j += 1
             ident = src[i:j]
             out.append(
@@ -190,6 +210,270 @@ def tokenize(src: str) -> list[Token]:
     return out
 
 
+_DBL_MAX = 1.7976931348623157e308
+
+
+def _numeric_value(src: str, i: int) -> int:
+    """gram.y's ``NumericValue``: where the numeric constant that starts at
+    ``src[i]`` ends, its ``L`` (integer) or ``i`` (complex) suffix
+    included. Digits, one ``.`` and an ``e`` exponent, or ``0x`` and hex
+    digits with a ``p`` exponent; a malformed exponent or a ``0x`` without
+    digits is R's syntax error."""
+    n = len(src)
+    c = src[i]
+    seendot = 1 if c == "." else 0
+    seenexp = False
+    last = c
+    count = 1
+    j = i + 1
+    while True:
+        c = src[j] if j < n else ""
+        if not (c and (_isdigit(c) or c in ".eExXL")):
+            break
+        count += 1
+        if c == "L":
+            j += 1
+            break
+        if c in "xX":
+            if count > 2 or last != "0":
+                break
+            j += 1
+            nd = 0
+            while j < n and (_isdigit(src[j]) or src[j] in "abcdefABCDEF."):
+                if src[j] == ".":
+                    if seendot:
+                        raise ParseError(f"unexpected numeric constant at {i}")
+                    seendot = 1
+                j += 1
+                nd += 1
+            if nd == 0:
+                raise ParseError(f"unexpected numeric constant at {i}")
+            if j < n and src[j] in "pP":
+                j += 1
+                if not (j < n and (_isdigit(src[j]) or src[j] in "+-")):
+                    raise ParseError(f"unexpected numeric constant at {i}")
+                if src[j] in "+-":
+                    j += 1
+                nd = 0
+                while j < n and _isdigit(src[j]):
+                    j += 1
+                    nd += 1
+                if nd == 0:
+                    raise ParseError(f"unexpected numeric constant at {i}")
+            c = src[j] if j < n else ""
+            if c == "L":
+                j += 1
+            break
+        if c in "eE":
+            if seenexp:
+                break
+            seenexp = True
+            seendot = seendot if seendot == 1 else 2
+            j += 1
+            c = src[j] if j < n else ""
+            if not (c and (_isdigit(c) or c in "+-")):
+                raise ParseError(f"unexpected numeric constant at {i}")
+            if c in "+-":
+                j += 1
+                c = src[j] if j < n else ""
+                if not (c and _isdigit(c)):
+                    raise ParseError(f"unexpected numeric constant at {i}")
+        if c == ".":
+            if seendot:
+                break
+            seendot = 1
+        j += 1
+        last = c
+    if c == "i":
+        j += 1
+    return j
+
+
+def _c_int(a: float) -> int:
+    """C's ``(int) a`` as arm64 converts: toward zero, saturating at the
+    int range, NaN to 0."""
+    if math.isnan(a):
+        return 0
+    if a >= 2147483647.0:
+        return 2147483647
+    if a <= -2147483648.0:
+        return -2147483648
+    return int(a)
+
+
+def _num_const(text: str, *, warn: bool = True) -> Literal:
+    """gram.y's ``NumericValue``'s constant for the token ``text``: with an
+    ``L`` suffix the integer (``mkInt``) when ``R_atof`` gives a whole
+    number of the int range, else, with R's warning, the double;
+    without, the double (``mkFloat``). A complex ``i`` constant is not
+    supported."""
+    if text.endswith("i"):
+        raise NotImplementedError(f"complex constant {text}")
+    if not text.endswith("L"):
+        exact_int = text.isdigit() and len(text) <= 15
+        return Literal(int(text) if exact_int else _r_atof(text), "num")
+    body = text[:-1]
+    hexa = body[:2] in ("0x", "0X")
+    seendot = "." in body
+    # a hex digit can be an e, so a hex constant's exponent is its p
+    seenexp = any(ch in body for ch in ("pP" if hexa else "eE"))
+    a = _r_atof(body)
+    b = _c_int(a)
+    if a != b:
+        if warn:
+            if seendot and not seenexp:
+                msg = f"integer literal {text} contains decimal; using numeric value"
+            else:
+                msg = f"non-integer value {text} qualified with L; using numeric value"
+            warnings.warn(msg, UserWarning, stacklevel=3)
+        return Literal(a, "num")
+    if warn and seendot and not seenexp:
+        warnings.warn(
+            f"integer literal {text} contains unnecessary decimal point",
+            UserWarning,
+            stacklevel=3,
+        )
+    return Literal(b, "num", integer=True)
+
+
+def _r_atof_hex(text: str) -> float:
+    """util.c's ``R_strtod5`` for a ``0x`` constant: the hex digits
+    accumulated as ``16 * ans + d``, those after a ``.`` counted four bits
+    each, then scaled by two to the ``p`` exponent less those bits (the
+    fraction divided out first when that would underflow the factor)."""
+    n = len(text)
+    ans = 0.0
+    exph = -1
+    i = 2
+    while i < n:
+        ch = text[i]
+        if "0" <= ch <= "9":
+            ans = 16 * ans + (ord(ch) - 48)
+        elif "a" <= ch <= "f":
+            ans = 16 * ans + (ord(ch) - 97 + 10)
+        elif "A" <= ch <= "F":
+            ans = 16 * ans + (ord(ch) - 65 + 10)
+        elif ch == ".":
+            exph = 0
+            i += 1
+            continue
+        else:
+            break
+        if exph >= 0:
+            exph += 4
+        i += 1
+    expn = 0
+    if i < n and text[i] in "pP":
+        i += 1
+        expsign = 1
+        if i < n and text[i] in "+-":
+            expsign = -1 if text[i] == "-" else 1
+            i += 1
+        e = 0
+        ndig = 0
+        while i < n and _isdigit(text[i]):
+            e = e * 10 + (ord(text[i]) - 48) if e < 9999 else e
+            i += 1
+            ndig += 1
+        if ndig == 0:
+            return float("nan")
+        expn += expsign * e
+    if ans != 0.0:
+        p2 = 2.0
+        if exph > 0:
+            if expn - exph < -122:
+                fac = 1.0
+                k = exph
+                while k:
+                    if k & 1:
+                        fac *= p2
+                    k >>= 1
+                    p2 *= p2
+                ans /= fac
+                p2 = 2.0
+            else:
+                expn -= exph
+        fac = 1.0
+        k = -expn if expn < 0 else expn
+        while k:
+            if k & 1:
+                fac *= p2
+            k >>= 1
+            p2 *= p2
+        ans = ans / fac if expn < 0 else ans * fac
+    return ans
+
+
+def _r_atof(text: str) -> float:
+    """util.c's ``R_strtod5`` for a decimal numeric constant, as R's parser
+    reads one, in double arithmetic: the digits accumulated as ``10 * ans +
+    d`` (one contracted multiply-add, as R's build compiles it), then scaled by a power of ten built by repeated squaring (divided
+    for a negative exponent, the scale inverted below ``1e-307``); a ``0x``
+    constant by :func:`_r_atof_hex`."""
+    if len(text) > 2 and text[0] == "0" and text[1] in "xX":
+        return _r_atof_hex(text)
+    i = 0
+    n = len(text)
+    ans = 0.0
+    ndigits = 0
+    expn = 0
+    while i < n and _isdigit(text[i]):
+        ans = _rfma(10.0, ans, float(ord(text[i]) - 48))
+        i += 1
+        ndigits += 1
+    if i < n and text[i] == ".":
+        i += 1
+        while i < n and _isdigit(text[i]):
+            ans = _rfma(10.0, ans, float(ord(text[i]) - 48))
+            i += 1
+            ndigits += 1
+            expn -= 1
+    if i < n and text[i] in "eE":
+        i += 1
+        expsign = 1
+        if i < n and text[i] in "+-":
+            expsign = -1 if text[i] == "-" else 1
+            i += 1
+        e = 0
+        while i < n and _isdigit(text[i]):
+            e = e * 10 + (ord(text[i]) - 48) if e < 9999 else e
+            i += 1
+        expn += expsign * e
+    if expn + ndigits < -300:
+        for _ in range(ndigits):
+            ans /= 10.0
+        expn += ndigits
+    p10 = 10.0
+    fac = 1.0
+    if expn < -307:
+        k = -expn
+        while k:
+            if k & 1:
+                fac /= p10
+            k >>= 1
+            p10 *= p10
+        ans *= fac
+    elif expn < 0:
+        k = -expn
+        while k:
+            if k & 1:
+                fac *= p10
+            k >>= 1
+            p10 *= p10
+        ans /= fac
+    elif ans != 0.0:
+        k = expn
+        while k:
+            if k & 1:
+                fac *= p10
+            k >>= 1
+            p10 *= p10
+        ans *= fac
+    if ans > _DBL_MAX:
+        return float("inf")
+    return ans
+
+
 @dataclass(slots=True)
 class Name:
     ident: str
@@ -199,6 +483,8 @@ class Name:
 class Literal:
     value: int | float | str | bool | None
     kind: str  # "num" | "str" | "bool" | "NA"
+    # an R integer constant (``1L``), which deparses with its ``L``
+    integer: bool = False
 
 
 @dataclass(slots=True)
@@ -226,9 +512,17 @@ class BinOp:
 
 @dataclass(slots=True)
 class Call:
+    """``fn(args..., name = value...)``. ``kwpos`` gives each named
+    argument's place among the positional ones (the count before it), for
+    R's matching of a name that is not a formal into ``...``. A name given
+    twice keeps its first value in ``kwargs``, as ``[[`` finds it, and the
+    call's arguments in the order written are then in ``items``."""
+
     fn: str
     args: list[Node]
     kwargs: dict[str, Node] = field(default_factory=dict)
+    kwpos: dict[str, int] = field(default_factory=dict, compare=False, repr=False)
+    items: tuple[tuple[str | None, Node], ...] | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -253,24 +547,31 @@ class Formula:
 Node = Name | Literal | Dot | Empty | UnaryOp | BinOp | Call | Paren | Subscript
 
 
+# R's gram.y precedence, loosest first: ``~``; ``|`` ``||``; ``&`` ``&&``;
+# unary ``!`` (4); comparisons; binary ``+`` ``-``; ``*`` ``/``; ``%op%``;
+# ``:``; unary ``-`` ``+`` (10); ``^`` (right-associative).
 _BINOPS: dict[str, tuple[int, bool]] = {
     "TILDE": (1, False),
     "BAR": (2, False),
     "DOUBLE_BAR": (2, False),
-    "EQEQ": (3, False),
-    "NEQ": (3, False),
-    "LT": (3, False),
-    "GT": (3, False),
-    "LE": (3, False),
-    "GE": (3, False),
-    "PLUS": (4, False),
-    "MINUS": (4, False),
-    "STAR": (5, False),
-    "SLASH": (5, False),
-    "COLON": (7, False),
-    "PERCENT_OP": (7, False),
-    "CARET": (8, True),
+    "AMP": (3, False),
+    "DOUBLE_AMP": (3, False),
+    "EQEQ": (5, False),
+    "NEQ": (5, False),
+    "LT": (5, False),
+    "GT": (5, False),
+    "LE": (5, False),
+    "GE": (5, False),
+    "PLUS": (6, False),
+    "MINUS": (6, False),
+    "STAR": (7, False),
+    "SLASH": (7, False),
+    "PERCENT_OP": (8, False),
+    "COLON": (9, False),
+    "CARET": (11, True),
 }
+_PREC_NOT = 4
+_PREC_UMINUS = 10
 
 
 class _Parser:
@@ -309,16 +610,19 @@ class _Parser:
         return left
 
     def _parse_prefix(self) -> Node:
+        """A unary operator's operand holds the binary operators that bind
+        tighter than it: ``-x^2`` is ``-(x^2)``, ``!a == b`` is
+        ``!(a == b)``."""
         t = self.peek()
         if t.kind == "MINUS":
             self.advance()
-            return UnaryOp("-", self._parse_prefix())
+            return UnaryOp("-", self.parse_expr(_PREC_UMINUS + 1))
         if t.kind == "PLUS":
             self.advance()
-            return self._parse_prefix()
+            return self.parse_expr(_PREC_UMINUS + 1)
         if t.kind == "BANG":
             self.advance()
-            return UnaryOp("!", self._parse_prefix())
+            return UnaryOp("!", self.parse_expr(_PREC_NOT + 1))
         return self._parse_postfix()
 
     def _parse_postfix(self) -> Node:
@@ -372,10 +676,7 @@ class _Parser:
             return Paren(e)
         if t.kind == "NUMBER":
             self.advance()
-            v = t.value
-            return Literal(
-                float(v) if ("." in v or "e" in v or "E" in v) else int(v), "num"
-            )
+            return _num_const(t.value)
         if t.kind == "STRING":
             self.advance()
             return Literal(t.value, "str")
@@ -386,9 +687,9 @@ class _Parser:
             self.advance()
             if self.peek().kind == "LPAREN":
                 return self._parse_call_tail(t.value)
-            if t.value in ("TRUE", "T"):
+            if t.value == "TRUE":
                 return Literal(True, "bool")
-            if t.value in ("FALSE", "F"):
+            if t.value == "FALSE":
                 return Literal(False, "bool")
             if t.value == "NA":
                 return Literal(None, "NA")
@@ -399,18 +700,37 @@ class _Parser:
         self.expect("LPAREN")
         args: list[Node] = []
         kwargs: dict[str, Node] = {}
+        kwpos: dict[str, int] = {}
+        items: list[tuple[str | None, Node]] = []
+        repeated = False
 
         while self.peek().kind != "RPAREN":
             if self.peek().kind == "COMMA":
                 args.append(Empty())
+                items.append((None, args[-1]))
                 self.advance()
                 continue
             if self.peek().kind == "IDENT" and self.peek(1).kind == "EQUALS":
                 name = self.advance().value
                 self.advance()  # consume '='
-                kwargs[name] = self.parse_expr(0)
+                value = self.parse_expr(0)
+                # an option is evaluated in the formula's environment, where
+                # T and F are TRUE and FALSE; ``by`` names a data variable
+                if (
+                    name != "by"
+                    and isinstance(value, Name)
+                    and value.ident in ("T", "F")
+                ):
+                    value = Literal(value.ident == "T", "bool")
+                items.append((name, value))
+                if name in kwargs:
+                    repeated = True
+                else:
+                    kwargs[name] = value
+                    kwpos[name] = len(args)
             else:
                 args.append(self.parse_expr(0))
+                items.append((None, args[-1]))
             if self.peek().kind == "COMMA":
                 self.advance()
                 continue
@@ -422,7 +742,7 @@ class _Parser:
             )
 
         self.expect("RPAREN")
-        return Call(fn, args, kwargs)
+        return Call(fn, args, kwargs, kwpos, tuple(items) if repeated else None)
 
 
 @lru_cache(maxsize=1024)
@@ -460,17 +780,136 @@ def parse(src: str) -> Formula:
     return Formula(lhs=None, rhs=expr)
 
 
-_TIGHT_BINOPS = frozenset({":", "^", "$", "/"})
+# names.c's PP_BINARY2 and PP_DOLLAR operators, which deparse.c writes
+# without spaces; a user ``%op%`` deparses as PP_BINARY, spaced
+_TIGHT_BINOPS = frozenset({"/", "^", "%%", "%/%", ":", "::", ":::", "$", "@"})
+
+_C_ESCAPES = {
+    "\a": "a",
+    "\b": "b",
+    "\f": "f",
+    "\n": "n",
+    "\r": "r",
+    "\t": "t",
+    "\v": "v",
+    "\0": "0",
+}
+_R_SOURCE_ESCAPES = {
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+    "`": "`",
+    **{v: k for k, v in _C_ESCAPES.items()},
+}
+
+
+def _encode_string(text: str, quote: str) -> str:
+    """printutils.c's ``EncodeString`` with a quote character: backslash
+    and the quote escaped, control characters as their C escapes or
+    three-digit octal."""
+    out = [quote]
+    for ch in text:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == quote:
+            out.append("\\" + ch)
+        elif ch.isprintable() or ord(ch) > 0x7F:
+            out.append(ch)
+        elif ch in _C_ESCAPES:
+            out.append("\\" + _C_ESCAPES[ch])
+        else:
+            out.append(f"\\{ord(ch):03o}")
+    out.append(quote)
+    return "".join(out)
+
+
+def _decode_source_string(raw: str) -> str:
+    """The value of a string literal from its source text between the
+    quotes: R's single-character escapes resolved."""
+    if "\\" not in raw:
+        return raw
+    out = []
+    i = 0
+    while i < len(raw):
+        if raw[i] == "\\" and i + 1 < len(raw) and raw[i + 1] in _R_SOURCE_ESCAPES:
+            out.append(_R_SOURCE_ESCAPES[raw[i + 1]])
+            i += 2
+            continue
+        out.append(raw[i])
+        i += 1
+    return "".join(out)
+
+
+def _quotify(name: str) -> str:
+    """deparse.c's ``quotify(name, '`')``: a syntactic (or empty) name as
+    is, any other name backquoted."""
+    if not name or r_is_valid_name(name):
+        return name
+    return _encode_string(name, "`")
+
+
+@lru_cache(maxsize=1024)
+def _deparse_num(value) -> str:
+    """A numeric constant as ``deparse`` writes it: ``formatReal`` at
+    ``DBL_DIG`` (15) significant digits."""
+    from ._rformat import r_format_num
+
+    return r_format_num([float(value)], digits=15)[0]
+
+
+_TYPED_NA = frozenset(("NA_real_", "NA_integer_", "NA_character_"))
+
+
+def interpret_gam_literals(formula):
+    """A gam formula's constants as mgcv reads them. interpret.gam rebuilds
+    the formula from the text of its terms (mgcv.r:304-308, 366-368, 388,
+    392): each smooth is evaluated from its term label, and the response,
+    parametric terms and offsets are pasted into new formulas. That text
+    is ``deparse``'s, which writes a number at 15 significant digits and a
+    typed ``NA`` as plain, logical, ``NA``. So each number that the round
+    trip changes is replaced by its deparse, and each typed ``NA`` by
+    ``NA``; the rest of the text is kept. A list or tuple of formulas is
+    treated element by element; anything that is not a string is returned
+    unchanged."""
+    if isinstance(formula, (list, tuple)):
+        return type(formula)(interpret_gam_literals(f) for f in formula)
+    if not isinstance(formula, str):
+        return formula
+    out: list[str] = []
+    last = 0
+    for t in tokenize(formula):
+        if t.kind == "NUMBER":
+            if t.value.isdigit() and len(t.value) <= 15:
+                continue
+            lit = _num_const(t.value, warn=False)
+            if lit.integer:
+                continue
+            text = _deparse_num(lit.value)
+            if _r_atof(text) == lit.value:
+                continue
+        elif t.kind == "IDENT" and t.value in _TYPED_NA and formula[t.pos] != "`":
+            text = "NA"
+        else:
+            continue
+        out.append(formula[last : t.pos])
+        out.append(text)
+        last = t.pos + len(t.value)
+    if not out:
+        return formula
+    out.append(formula[last:])
+    return "".join(out)
 
 
 def _deparse(node) -> str:
     if isinstance(node, Name):
-        return node.ident
+        return _quotify(node.ident)
     if isinstance(node, Literal):
+        if node.integer:
+            return f"{node.value}L"
         if node.kind == "num":
-            return str(node.value)
+            return _deparse_num(node.value)
         if node.kind == "str":
-            return f'"{node.value}"'
+            return _encode_string(_decode_source_string(node.value), '"')
         if node.kind == "bool":
             return "TRUE" if node.value else "FALSE"
         if node.kind == "NA":
@@ -490,15 +929,163 @@ def _deparse(node) -> str:
     if isinstance(node, Subscript):
         return f"{_deparse(node.obj)}[{', '.join(_deparse(i) for i in node.idx)}]"
     if isinstance(node, Call):
-        parts = [_deparse(a) for a in node.args]
-        parts.extend(f"{k} = {_deparse(v)}" for k, v in node.kwargs.items())
+        parts = [
+            _deparse(v) if k is None else f"{k} = {_deparse(v)}"
+            for k, v in _call_items(node)
+        ]
         return f"{node.fn}({', '.join(parts)})"
     raise TypeError(f"cannot deparse {type(node).__name__}")
+
+
+def _call_items(node: Call) -> list[tuple[str | None, Node]]:
+    """A call's arguments in the order written, ``(None, value)`` for a
+    positional one: each named argument after the ``kwpos`` positional ones
+    that preceded it, at the end when its place is not recorded."""
+    if node.items is not None:
+        return list(node.items)
+    nargs = len(node.args)
+    out: list[tuple[str | None, Node]] = []
+    for pos in range(nargs + 1):
+        out.extend(
+            (k, v) for k, v in node.kwargs.items() if node.kwpos.get(k, nargs) == pos
+        )
+        if pos < nargs:
+            out.append((None, node.args[pos]))
+    return out
 
 
 def deparse(node) -> str:
     """Public deparser: canonical R-style source for any AST node."""
     return _deparse(node)
+
+
+class _DeparseBuffer:
+    """deparse.c's line buffer: ``print2buff`` tabs over by the indent at
+    the start of a line (four spaces a level for four levels, then two) and
+    counts every character written, the indent included; ``writeline``
+    closes the line."""
+
+    __slots__ = ("cutoff", "indent", "len", "line", "lines", "startline")
+
+    def __init__(self, cutoff: int):
+        self.cutoff = cutoff
+        self.lines: list[str] = []
+        self.line: list[str] = []
+        self.len = 0
+        self.indent = 0
+        self.startline = True
+
+    def put(self, text: str) -> None:
+        if self.startline:
+            self.startline = False
+            for i in range(1, self.indent + 1):
+                self.put("    " if i <= 4 else "  ")
+        self.line.append(text)
+        self.len += len(text.encode())
+
+    def writeline(self) -> None:
+        self.lines.append("".join(self.line))
+        self.line = []
+        self.len = 0
+        self.startline = True
+
+    def linebreak(self, lbreak: bool) -> bool:
+        if self.len > self.cutoff:
+            if not lbreak:
+                lbreak = True
+                self.indent += 1
+            self.writeline()
+        return lbreak
+
+    def args(self, items) -> None:
+        """``args2buff``: ``name = value`` or ``value``, comma-separated,
+        breaking after a comma once the line is past the cutoff."""
+        lbreak = False
+        for k, (name, value) in enumerate(items):
+            if name is not None:
+                self.put(_quotify(name))
+                self.put(" = ")
+            if not isinstance(value, Empty):
+                self.node(value)
+            if k < len(items) - 1:
+                self.put(", ")
+                lbreak = self.linebreak(lbreak)
+        if lbreak:
+            self.indent -= 1
+
+    def node(self, node) -> None:
+        if isinstance(node, Formula):
+            if node.lhs is None:
+                self.put("~")
+                self.node(node.rhs)
+            else:
+                self.node(BinOp("~", node.lhs, node.rhs))
+        elif isinstance(node, BinOp):
+            self.node(node.left)
+            if node.op in _TIGHT_BINOPS:
+                self.put(node.op)
+                self.node(node.right)
+            else:
+                self.put(" ")
+                self.put(node.op)
+                self.put(" ")
+                lbreak = self.linebreak(False)
+                self.node(node.right)
+                if lbreak:
+                    self.indent -= 1
+        elif isinstance(node, UnaryOp):
+            self.put(node.op)
+            self.node(node.operand)
+        elif isinstance(node, Paren):
+            self.put("(")
+            self.node(node.expr)
+            self.put(")")
+        elif isinstance(node, Call):
+            self.put(_quotify(node.fn))
+            self.put("(")
+            self.args(_call_items(node))
+            self.put(")")
+        elif isinstance(node, Subscript):
+            self.node(node.obj)
+            self.put("[")
+            self.args([(None, i) for i in node.idx])
+            self.put("]")
+        else:
+            self.put(_deparse(node))
+
+
+def deparse_lines(node, cutoff: int = 60) -> list[str]:
+    """``deparse(expr)``'s lines: a line is broken after a spaced binary
+    operator or an argument comma once it is longer than ``cutoff`` bytes,
+    and the continuation indented one level per open break."""
+    buf = _DeparseBuffer(cutoff)
+    buf.node(node)
+    buf.writeline()
+    return buf.lines
+
+
+def expand_double_verts(node):
+    """reformulas' ``expandDoubleVerts`` on a formula's right-hand side, as
+    ``lFormula`` applies it before storing the formula: each ``(lhs || g)``
+    becomes ``((1 | g) + (0 + t | g) + ...)``, one ``0 + t`` per term label
+    of ``~lhs`` and ``1`` while ``lhs`` keeps its intercept, reparsed from
+    that text as R does."""
+    if isinstance(node, Paren):
+        return Paren(expand_double_verts(node.expr))
+    if isinstance(node, BinOp):
+        if node.op == "||":
+            lhs_ef = _bar_lhs_to_ef(node.left)
+            newtrms = (["1"] if lhs_ef.intercept else []) + [
+                f"0+{t.label}" for t in lhs_ef.terms
+            ]
+            g = _deparse(node.right)
+            return parse("~(" + ")+(".join(f"{t}|{g}" for t in newtrms) + ")").rhs
+        return BinOp(
+            node.op, expand_double_verts(node.left), expand_double_verts(node.right)
+        )
+    if isinstance(node, UnaryOp):
+        return UnaryOp(node.op, expand_double_verts(node.operand))
+    return node
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,22 +1194,26 @@ def _split_additive(node) -> list[tuple[int, object]]:
     return out
 
 
-def _expand_non_additive(node) -> list[Term]:
-    """Expand a subexpression that has no top-level + or -."""
+def _expand_non_additive(node, bars_as_terms: bool = False) -> list[Term]:
+    """Expand a subexpression that has no top-level + or -; a bar as
+    :func:`_expand_toplevel` takes it."""
     if _is_bar(node):
-        return []
+        return [Term((_bar_node(node),))] if bars_as_terms else []
     if isinstance(node, Paren):
-        return _expand_toplevel(node.expr)
+        return _expand_toplevel(node.expr, bars_as_terms)
     if isinstance(node, BinOp):
         if node.op == "*":
-            L = _expand_toplevel(node.left)
-            R = _expand_toplevel(node.right)
+            L = _expand_toplevel(node.left, bars_as_terms)
+            R = _expand_toplevel(node.right, bars_as_terms)
             return _dedup(L + R + _interact(L, R))
         if node.op in (":", "%in%"):
-            return _interact(_expand_toplevel(node.left), _expand_toplevel(node.right))
+            return _interact(
+                _expand_toplevel(node.left, bars_as_terms),
+                _expand_toplevel(node.right, bars_as_terms),
+            )
         if node.op == "/":
-            L = _expand_toplevel(node.left)
-            R = _expand_toplevel(node.right)
+            L = _expand_toplevel(node.left, bars_as_terms)
+            R = _expand_toplevel(node.right, bars_as_terms)
             parent = _EMPTY_TERM
             for t in L:
                 parent = parent.union(t)
@@ -631,18 +1222,22 @@ def _expand_non_additive(node) -> list[Term]:
         if node.op == "^":
             if not (isinstance(node.right, Literal) and node.right.kind == "num"):
                 return [Term((node,))]
-            L = _expand_toplevel(node.left)
+            L = _expand_toplevel(node.left, bars_as_terms)
             return _power_expand(L, int(node.right.value))
     return [Term((node,))]
 
 
-def _expand_toplevel(node) -> list[Term]:
-    """Expand at a level where + and - still count as formula operators."""
+def _expand_toplevel(node, bars_as_terms: bool = False) -> list[Term]:
+    """Expand at a level where + and - still count as formula operators.
+    A random-effect bar is skipped, or with ``bars_as_terms`` a term of
+    its own (one variable, as R's ``terms`` sees it)."""
     pieces = _split_additive(node)
     added: list[Term] = []
     removed: list[Term] = []
     for sign, sub in pieces:
         if _is_bar(sub):
+            if bars_as_terms:
+                (added if sign > 0 else removed).append(Term((_bar_node(sub),)))
             continue
         if isinstance(sub, Literal) and sub.kind == "num":
             if sub.value == 1:
@@ -651,7 +1246,7 @@ def _expand_toplevel(node) -> list[Term]:
             if sub.value == 0:
                 (removed if sign > 0 else added).append(_EMPTY_TERM)
                 continue
-        sub_terms = _expand_non_additive(sub)
+        sub_terms = _expand_non_additive(sub, bars_as_terms)
         for t in sub_terms:
             (added if sign > 0 else removed).append(t)
 
@@ -708,9 +1303,22 @@ def _collect_bars(node) -> list[BinOp]:
     return bars
 
 
+# R's ExpandDots: for each operator, the operators of the value that put a
+# ``.`` in parentheses as its left and as its right operand.
+_DOT_PARENS = {
+    "-": ({"+", "-"}, {"+", "-"}),
+    "*": ({"+", "-"}, {"+", "-"}),
+    "/": ({"+", "-"}, {"+", "-"}),
+    ":": ({"+", "-", "*", "/"}, {"+", "-"}),
+    "^": ({"+", "-", "*", "/", ":"}, {"+", "-"}),
+}
+
+
 def _expand_dot(node, data_columns: list[str], response_names: set[str]):
-    """Substitute every `Dot()` in the tree with `col1 + col2 + ...` over the
-    non-response data columns. Returns a new node.
+    """R's ``ExpandDots``: substitute every `Dot()` in the tree with `col1 +
+    col2 + ...` over the non-response data columns, in parentheses where
+    it is an operand of ``-``, ``*``, ``/``, ``:`` or ``^``. Returns a new
+    node.
     """
     skip = response_names | {"rowname"}
     cols = [c for c in data_columns if c not in skip]
@@ -719,16 +1327,30 @@ def _expand_dot(node, data_columns: list[str], response_names: set[str]):
     expansion: object = Name(cols[0])
     for c in cols[1:]:
         expansion = BinOp("+", expansion, Name(c))
+    op = expansion.op if isinstance(expansion, BinOp) else None
+
+    def operand(n, ops):
+        if isinstance(n, Dot) and op in ops:
+            return Paren(expansion)
+        return rewrite(n)
 
     def rewrite(n):
         if isinstance(n, Dot):
             return expansion
         if isinstance(n, BinOp):
-            return BinOp(n.op, rewrite(n.left), rewrite(n.right))
+            left_ops, right_ops = _DOT_PARENS.get(n.op, ((), ()))
+            return BinOp(n.op, operand(n.left, left_ops), operand(n.right, right_ops))
         if isinstance(n, UnaryOp):
-            return UnaryOp(n.op, rewrite(n.operand))
+            ops = _DOT_PARENS["-"][0] if n.op == "-" else ()
+            return UnaryOp(n.op, operand(n.operand, ops))
         if isinstance(n, Paren):
             return Paren(rewrite(n.expr))
+        if isinstance(n, Call):
+            return Call(
+                n.fn,
+                [rewrite(a) for a in n.args],
+                {k: rewrite(v) for k, v in n.kwargs.items()},
+            )
         return n
 
     return rewrite(node)
@@ -760,19 +1382,23 @@ def _response_names(lhs) -> set[str]:
     return out
 
 
-def _source_var_order(node) -> dict[str, int]:
-    """First-appearance order of atom leaves scanning the RHS left-to-right."""
+def _source_var_order(node, bars: bool = False) -> dict[str, int]:
+    """First-appearance order of atom leaves scanning the RHS left-to-right.
+    A random-effect bar contributes nothing, or with ``bars`` itself, whole
+    (R's ``terms`` takes ``a | g`` as one variable)."""
     order: dict[str, int] = {}
 
     def walk(n):
+        if _is_bar(n):
+            if bars:
+                order.setdefault(_deparse(_bar_node(n)), len(order))
+            return
         if isinstance(n, Paren):
             walk(n.expr)
             return
         if isinstance(n, UnaryOp) and n.op in ("+", "-"):
             walk(n.operand)
             return
-        if _is_bar(n):
-            return  # bars never contribute fixed-effect variables
         if isinstance(n, BinOp):
             if n.op in ("+", "-", "*", ":", "/", "%in%"):
                 walk(n.left)
@@ -785,6 +1411,65 @@ def _source_var_order(node) -> dict[str, int]:
 
     walk(node)
     return order
+
+
+# The formals after ``...`` of mgcv's smooth constructors (smooth.r:359, 375,
+# 492, 614).
+_SMOOTH_FORMALS = {
+    "s": frozenset(("k", "fx", "bs", "m", "by", "xt", "id", "sp", "pc")),
+    "te": frozenset(("k", "bs", "m", "d", "by", "fx", "np", "xt", "id", "sp", "pc")),
+    "ti": frozenset(
+        ("k", "bs", "m", "d", "by", "fx", "np", "xt", "id", "sp", "mc", "pc")
+    ),
+    "t2": frozenset(("k", "bs", "m", "d", "by", "xt", "id", "sp", "full", "ord", "pc")),
+}
+
+
+def _smooth_dots(call: Call) -> Call:
+    """``call`` with R's argument matching for mgcv's ``s``/``te``/``ti``/
+    ``t2``: their covariates come through ``...``, and R matches a named
+    argument after ``...`` by its exact name only, so a name that is not a
+    formal is a covariate, at its place in the call (``s(x, foo = w)`` is
+    ``s(x, w)``)."""
+    formals = _SMOOTH_FORMALS[call.fn]
+    if call.items is not None:
+        seen: set[str] = set()
+        for name, _ in call.items:
+            if name in formals and name in seen:
+                raise ValueError(
+                    f'formal argument "{name}" matched by multiple actual arguments'
+                )
+            if name is not None:
+                seen.add(name)
+    elif all(n in formals for n in call.kwargs):
+        return call
+    args: list[Node] = []
+    kwargs: dict[str, Node] = {}
+    kwpos: dict[str, int] = {}
+    for name, value in _call_items(call):
+        if name is None or name not in formals:
+            args.append(value)
+        else:
+            kwargs[name] = value
+            kwpos[name] = len(args)
+    return Call(call.fn, args, kwargs, kwpos)
+
+
+def _check_smooth_covariates(call: Call) -> None:
+    """R's error for a constant among a smooth's covariates. mgcv puts the
+    covariates into a formula for ``model.frame``, whose ``ExtractVars``
+    rejects a constant other than 0 or 1 (a logical counts as a number; a
+    sign is looked through); a 0 or 1 gets past it, and mgcv fails naming
+    the term instead."""
+    for a in call.args:
+        node = a
+        while isinstance(node, UnaryOp) and node.op in ("-", "+"):
+            node = node.operand
+        if not isinstance(node, Literal):
+            continue
+        if node.kind in ("num", "bool") and node.value in (0, 1):
+            raise ValueError("replacement has length zero")
+        raise ValueError("invalid model formula in ExtractVars")
 
 
 def expand(
@@ -818,7 +1503,9 @@ def expand(
                 if c.args:
                     offsets.append(c.args[0])
                 continue
-            if c.fn in ("s", "te", "ti", "t2"):
+            if c.fn in _SMOOTH_FORMALS:
+                c = _smooth_dots(c)
+                _check_smooth_covariates(c)
                 smooths.append(c)
                 continue
         kept.append(t)
@@ -864,25 +1551,32 @@ import warnings
 import numpy as np
 import polars as pl
 from scipy.linalg.lapack import dstevd as _dstevd
+from scipy.sparse import csc_array
 
 from hea._bandchol import bandchol
 from hea._crspl import crspl
 from hea._dispatch import rs_fn
 from hea._polars_compat import cat_pool
-from hea._rfma import _rfma, _rfma_dot, _rfma_vec
+from hea._rfma import _mgcv_strict8_dot, _rfma, _rfma_dot, _rfma_vec
+from hea._rformat import r_is_valid_name
 from hea._rlinalg import (
     r_backsolve,
+    r_chol,
     r_crossprod,
     r_eigen_sym,
     r_matprod,
     r_norm,
+    r_qr_qy,
     r_solve,
     r_svd,
 )
-from hea._rpow import _r_mod, _r_pow_scalar, _rpow
+from hea._rlocale import iswalnum, iswalpha, iswblank
+from hea._rmath1 import r_acos, r_cos, r_sin
+from hea._rpow import _r_mod, _rpow, _rpow_ew, _rpow_int
 from hea._rquantile import r_quantile7
 from hea._rsplines import spline_design
 from hea._rsum import r_colsums, r_mean, r_var
+from hea._uniquecombs import _uniquecombs
 
 _tp_eval_b_rs = rs_fn("tp_eval_b")
 _tp_eval_E_rs = rs_fn("tp_eval_E")
@@ -894,6 +1588,7 @@ _tp_matmult_ta_rs = rs_fn("tp_matmult_ta")
 _dqrqty_rows_rs = rs_fn("dqrqty_rows")
 _r_dstedc_rs = rs_fn("r_dstedc")
 _tp_rlanczos_rs = rs_fn("tp_rlanczos")
+_rksos_rs = rs_fn("rksos")
 
 
 _ORDERED_COLS_CV: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
@@ -904,6 +1599,10 @@ _ORDERED_COLS_CV: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVa
 _SPARSE_CONS_CV: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_hea_sparse_cons", default=0
 )
+# gam(xt=), which the point constraint's ``sumConv`` reads
+_GAM_XT_CV: contextvars.ContextVar[Mapping | None] = contextvars.ContextVar(
+    "_hea_gam_xt", default=None
+)
 _MOD_CON_CV: contextvars.ContextVar[int] = contextvars.ContextVar(
     "_hea_mod_con", default=0
 )
@@ -912,6 +1611,51 @@ _MOD_CON_CV: contextvars.ContextVar[int] = contextvars.ContextVar(
 _MATRIX_ARG_CV: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_hea_matrix_arg", default=False
 )
+
+# ``(n, q)`` while a constructor holds a matrix argument whole, under
+# ``xt$sumConv = FALSE`` (ExtractData's ``vecMat``, smooth.r:3718-3722): the
+# covariate it reads is the n x q matrix, held as its long form ``c(X)``.
+_WHOLE_MATRIX_CV: contextvars.ContextVar[tuple[int, int] | None] = (
+    contextvars.ContextVar("_hea_whole_matrix", default=None)
+)
+
+
+def _whole_matrix(x: np.ndarray) -> tuple[int, int] | None:
+    """The ``(n, q)`` of the matrix ``x`` is the long form of, or ``None``
+    when a constructor reads ``x`` as a vector."""
+    shape = _WHOLE_MATRIX_CV.get()
+    if shape is None or x.size != shape[0] * shape[1]:
+        return None
+    return shape
+
+
+def _r_unique(x: np.ndarray) -> np.ndarray:
+    """The values of R's ``unique(x)`` for a constructor's covariate: the
+    distinct values of a vector, or of a matrix held whole its distinct
+    rows, compared as ``unique.matrix`` does by the ``as.character`` text
+    of their values, the first of each kept in row order and returned as
+    ``c()`` of the result."""
+    from ._rformat import r_as_character
+
+    shape = _whole_matrix(x)
+    if shape is None:
+        return np.unique(x)
+    n, q = shape
+    rows = np.asarray(x, dtype=float).reshape(q, n).T
+    text = np.asarray(r_as_character(rows.ravel()), dtype=object).reshape(n, q)
+    seen: set[tuple] = set()
+    keep = []
+    for i in range(n):
+        key = tuple(text[i])
+        if key not in seen:
+            seen.add(key)
+            keep.append(i)
+    return rows[keep].ravel(order="F")
+
+
+def _r_unique_length(x: np.ndarray) -> int:
+    """``length(unique(x))`` of a constructor's covariate (`_r_unique`)."""
+    return int(_r_unique(x).size)
 
 
 # mgcv's ``tero`` (bam.r:1900-1917) reorders te/ti/t2 margins so the largest
@@ -932,6 +1676,47 @@ _TERO_CV: contextvars.ContextVar[bool] = contextvars.ContextVar(
 _BASIS_STATE_CV: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "_hea_basis_state", default=None
 )
+
+
+_MODEL_FRAME_VARS: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "_hea_model_frame_vars", default=None
+)
+
+
+@contextlib.contextmanager
+def model_frame_vars(templates: Mapping):
+    """Inside the block, an expression atom (``log(u)``, ``poly(x, 2)``,
+    ``factor(g)``) whose deparse is a key of ``templates`` and a column of
+    the data reads that column, as R's ``model.matrix`` reads the variables
+    a model frame already holds instead of evaluating them again. Each
+    template is the atom's block evaluated on the fit's data: its levels,
+    contrasts and column suffixes code the column."""
+    token = _MODEL_FRAME_VARS.set(dict(templates))
+    try:
+        yield
+    finally:
+        _MODEL_FRAME_VARS.reset(token)
+
+
+def _model_frame_block(s: pl.Series, template):
+    """A model-frame column as the block ``template`` describes."""
+    if isinstance(template, _FactorBlock):
+        index = {str(v): i for i, v in enumerate(template.levels)}
+        codes = np.array([index[str(v)] for v in s.to_list()], dtype=np.int64)
+        return _FactorBlock(
+            codes=codes,
+            levels=list(template.levels),
+            ordered=template.ordered,
+            label=template.label,
+            forced_contrast=template.forced_contrast,
+            how_many=template.how_many,
+        )
+    values = (
+        matrix_to_2d(s) if is_matrix_col(s) else s.to_numpy().reshape(-1, 1)
+    ).astype(float)
+    return _NumBlock(
+        values=values, suffixes=list(template.suffixes), label=template.label
+    )
 
 
 def _basis_capture_replay(label: str):
@@ -959,6 +1744,23 @@ def with_ordered_cols(cols):
     """Context manager: inside the `with` block, the given column names are
     treated as R-style ordered factors (poly contrasts, drop-first in `by=`)."""
     token = _ORDERED_COLS_CV.set(frozenset(cols))
+    try:
+        yield
+    finally:
+        _ORDERED_COLS_CV.reset(token)
+
+
+@contextlib.contextmanager
+def model_frame_ordered(templates: Mapping):
+    """Inside the block, the model-frame columns whose templates are ordered
+    factors (``ordered(g)``) are ordered too, as R's model frame stores
+    them, so a smooth set up on that frame reads them as ordered."""
+    extra = {
+        name
+        for name, t in templates.items()
+        if isinstance(t, _FactorBlock) and t.ordered
+    }
+    token = _ORDERED_COLS_CV.set(_ORDERED_COLS_CV.get() | extra)
     try:
         yield
     finally:
@@ -1092,8 +1894,12 @@ except _locale.Error:
     pass  # fall back to whatever collation was already set
 
 
+# base's bindings a formula variable falls back to when the data has no
+# column of that name
 _R_CONSTANTS = {
     "pi": math.pi,
+    "T": 1.0,
+    "F": 0.0,
 }
 
 
@@ -1144,14 +1950,41 @@ def _is_categorical(series: pl.Series) -> bool:
     return dt == pl.Boolean
 
 
+def _r_level_text(v) -> str:
+    """``as.character`` of one factor level value: a double at 15
+    significant digits, a logical as ``TRUE``/``FALSE``."""
+    from ._rformat import r_as_character_double
+
+    if isinstance(v, str):
+        return v
+    if isinstance(v, (bool, np.bool_)):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, (int, np.integer)):
+        return str(int(v))
+    return r_as_character_double(float(v))
+
+
+def _numeric_level_texts(uniq: list) -> list[str]:
+    """factor()'s levels of numeric values (factor.R): the unique values in
+    ``order()``'s order, NaN last, as text, duplicates of the text
+    dropped."""
+    nan = [v for v in uniq if isinstance(v, float) and math.isnan(v)]
+    rest = sorted(v for v in uniq if not (isinstance(v, float) and math.isnan(v)))
+    return list(dict.fromkeys(_r_level_text(v) for v in rest + nan[:1]))
+
+
 def _factor_from_series(
     series: pl.Series, label: str, ordered_hint: bool = False
 ) -> _FactorBlock:
-    """Build a factor block, honouring R's ``xlevels`` when one is in scope.
-    present here (``model.frame(..., xlev=object$xlevels)``, models.R:568-593).
-    (models.R:753-763): every factor/character variable in the model frame,
-    keyed by its deparsed name (``g``, ``factor(g)``, ``ordered(g)``).
-    """
+    """Build a factor block. With a fit's ``xlevels`` in scope, keyed by
+    the variable's deparsed name (``g``, ``factor(g)``, ``ordered(g)``),
+    the values are coded by those levels, as ``model.frame(..., xlev =
+    object$xlevels)`` does (models.R:568-593); while a fit records them,
+    the block's levels are added (``.getXlevels``, models.R:753-763)."""
+    if series.dtype == pl.Boolean:
+        # .getXlevels keeps the levels of factors and character vectors
+        # only (models.R:753-763): a logical is never releveled
+        return _factor_from_series_impl(series, label, ordered_hint)
     xl = _XLEV_CV.get().get(label)
     blk = (
         _relevel_to_xlevels(series, xl, label, ordered_hint)
@@ -1167,19 +2000,24 @@ def _factor_from_series(
 def _relevel_to_xlevels(
     series: pl.Series, xl: list, label: str, ordered_hint: bool
 ) -> _FactorBlock:
-    """R's ``model.frame`` xlev fix-up (models.R:568-593)."""
-    present = _factor_levels(series)
+    """R's ``model.frame`` xlev fix-up (models.R:568-593). A numeric
+    variable's values are compared as the text factor() gives them."""
+    vals = series.to_list()
+    if series.dtype.is_numeric():
+        uniq = [v for v in series.drop_nulls().unique().to_list()]
+        present = _numeric_level_texts(uniq)
+        vals = [None if v is None else _r_level_text(v) for v in vals]
+    else:
+        present = _factor_levels(series)
     known = set(xl)
     new = [v for v in present if v not in known]
     if new:
-        # models.R:583-587, ngettext singular/plural.
-        plural = "s" if len(new) > 1 else ""
+        # models.R:583-587: ngettext counts the new data's levels
+        plural = "s" if len(present) != 1 else ""
         joined = ", ".join(str(v) for v in new)
         raise ValueError(f"factor {label} has new level{plural} {joined}")
     code_map = {lv: i for i, lv in enumerate(xl)}
-    codes = np.array(
-        [-1 if v is None else code_map[v] for v in series.to_list()], dtype=int
-    )
+    codes = np.array([-1 if v is None else code_map[v] for v in vals], dtype=int)
     return _FactorBlock(
         codes=codes,
         levels=list(xl),
@@ -1256,7 +2094,12 @@ def _factor_from_series_impl(
     else:
         uniq = series.unique().to_list()
     if dt.is_numeric():
-        levels = sorted(uniq)
+        # factor() matches the values to the levels by their text
+        levels = _numeric_level_texts(uniq)
+        values = np.array(
+            [None if v is None else _r_level_text(v) for v in series.to_list()],
+            dtype=object,
+        )
     else:
         levels = sorted(uniq, key=_factor_sort_key)
     code_map = {lv: i for i, lv in enumerate(levels)}
@@ -1282,7 +2125,7 @@ def _eval_maybe_string(node, data: pl.DataFrame) -> np.ndarray:
     if isinstance(node, Literal) and node.kind == "str":
         return np.full(len(data), node.value, dtype=object)
     if isinstance(node, Name):
-        if node.ident in _R_CONSTANTS:
+        if node.ident in _R_CONSTANTS and node.ident not in data.columns:
             return np.full(len(data), float(_R_CONSTANTS[node.ident]))
         s = _series(data, node.ident)
         if s.dtype in (pl.Categorical, pl.Enum, pl.String, pl.Utf8, pl.Object):
@@ -1296,7 +2139,7 @@ def _eval_numeric(node, data: pl.DataFrame) -> np.ndarray:
     if isinstance(node, Paren):
         return _eval_numeric(node.expr, data)
     if isinstance(node, Name):
-        if node.ident in _R_CONSTANTS:
+        if node.ident in _R_CONSTANTS and node.ident not in data.columns:
             return np.full(len(data), float(_R_CONSTANTS[node.ident]))
         s = _series(data, node.ident)
         return _as_float(s.to_numpy())
@@ -1326,6 +2169,13 @@ def _eval_numeric(node, data: pl.DataFrame) -> np.ndarray:
         if op in ("==", "!=", "<", ">", "<=", ">="):
             lhs = _eval_maybe_string(node.left, data)
             r = _eval_maybe_string(node.right, data)
+            # a number compared with text (a character vector or a factor's
+            # levels, Ops.factor) is compared as its as.character text
+            l_text, r_text = lhs.dtype.kind in "OUS", r.dtype.kind in "OUS"
+            if l_text and not r_text:
+                r = np.array([_r_level_text(v) for v in r], dtype=object)
+            elif r_text and not l_text:
+                lhs = np.array([_r_level_text(v) for v in lhs], dtype=object)
             if op == "==":
                 return (lhs == r).astype(float)
             if op == "!=":
@@ -1340,6 +2190,10 @@ def _eval_numeric(node, data: pl.DataFrame) -> np.ndarray:
                 return (lhs >= r).astype(float)
         lhs = _eval_numeric(node.left, data)
         r = _eval_numeric(node.right, data)
+        if op == "&":
+            return ((lhs != 0) & (r != 0)).astype(float)
+        if op == "|":
+            return ((lhs != 0) | (r != 0)).astype(float)
         if op == "+":
             return lhs + r
         if op == "-":
@@ -1349,7 +2203,7 @@ def _eval_numeric(node, data: pl.DataFrame) -> np.ndarray:
         if op == "/":
             return lhs / r
         if op == "^":
-            return _r_pow_vec(lhs, r)
+            return _rpow_ew(lhs, r)
         raise TypeError(f"unsupported binop {op!r} in numeric context")
     if isinstance(node, Call):
         block = _eval_call(node, data)
@@ -1402,20 +2256,43 @@ def _apply_factor_levels_labels(
     if not has_levels and not has_labels:
         return blk
     if has_levels:
-        keys = _eval_level_list(call.kwargs["levels"])
-        code_map = {lv: i for i, lv in enumerate(keys)}
-        codes = np.array([code_map.get(v, -1) for v in s.to_list()], dtype=int)
+        # factor.R: the values are matched to the levels as text (match()
+        # takes the first of a repeated level), an NA level dropped
+        keys = [
+            _r_level_text(v)
+            for v in _eval_level_list(call.kwargs["levels"])
+            if v is not None
+        ]
+        code_map: dict = {}
+        for i, lv in enumerate(keys):
+            code_map.setdefault(lv, i)
+        codes = np.array(
+            [
+                -1 if v is None else code_map.get(_r_level_text(v), -1)
+                for v in s.to_list()
+            ],
+            dtype=int,
+        )
     else:
         keys = list(blk.levels)
         codes = blk.codes
-    if has_labels:
-        labels = [str(v) for v in _eval_level_list(call.kwargs["labels"])]
-        if len(labels) == 1 and len(keys) > 1:  # R: single label → prefix
-            labels = [f"{labels[0]}{i + 1}" for i in range(len(keys))]
-        display = labels
-    else:
-        display = keys
-    return _FactorBlock(codes=codes, levels=display, ordered=blk.ordered, label=label)
+    if not has_labels:
+        return _FactorBlock(codes=codes, levels=keys, ordered=blk.ordered, label=label)
+    labels = [_r_level_text(v) for v in _eval_level_list(call.kwargs["labels"])]
+    if len(labels) == len(keys):
+        # repeated labels merge their levels
+        nlevs = list(dict.fromkeys(labels))
+        remap = np.array([nlevs.index(lb) for lb in labels] + [-1], dtype=int)
+        codes = remap[np.where(codes >= 0, codes, len(labels))]
+        return _FactorBlock(codes=codes, levels=nlevs, ordered=blk.ordered, label=label)
+    if len(labels) == 1:
+        display = [f"{labels[0]}{i + 1}" for i in range(len(keys))]
+        return _FactorBlock(
+            codes=codes, levels=display, ordered=blk.ordered, label=label
+        )
+    raise ValueError(
+        f"invalid 'labels'; length {len(labels)} should be 1 or {len(keys)}"
+    )
 
 
 def _logical_factor_block(node, data: pl.DataFrame, label: str) -> _FactorBlock:
@@ -1476,6 +2353,32 @@ def _eval_call(call: Call, data: pl.DataFrame):
             "log2": np.log2,
             "log10": np.log10,
         }[fn]
+        return _NumBlock(values=f(v).reshape(-1, 1), suffixes=[""], label=label)
+
+    if fn in ("round", "signif"):
+        # round(x, digits = 0) and signif(x, digits = 6) are nmath's fround
+        # and fprec
+        from .R.nmath import fprec, fround_vec
+
+        v = _eval_numeric(call.args[0], data)
+        d_node = call.args[1] if len(call.args) >= 2 else call.kwargs.get("digits")
+        digits = (
+            (0.0 if fn == "round" else 6.0)
+            if d_node is None
+            else float(_eval_numeric(d_node, data)[0])
+        )
+        out = (
+            fround_vec(v, digits)
+            if fn == "round"
+            else np.array([fprec(float(t), digits) for t in v])
+        )
+        return _NumBlock(values=out.reshape(-1, 1), suffixes=[""], label=label)
+
+    if fn in ("floor", "ceiling", "trunc", "sign") and len(call.args) == 1:
+        v = _eval_numeric(call.args[0], data)
+        f = {"floor": np.floor, "ceiling": np.ceil, "trunc": np.trunc, "sign": np.sign}[
+            fn
+        ]
         return _NumBlock(values=f(v).reshape(-1, 1), suffixes=[""], label=label)
 
     if fn == "scale":
@@ -1558,15 +2461,12 @@ def _eval_call(call: Call, data: pl.DataFrame):
         return _NumBlock(values=values, suffixes=[""], label=label)
 
     if fn == "relevel":
+        # relevel.R: a character ref names a level, a number is its index
         inner = _eval_atom(call.args[0], data)
         if not isinstance(inner, _FactorBlock):
-            if isinstance(call.args[0], Name):
-                inner = _factor_from_series(
-                    _series(data, call.args[0].ident),
-                    label=label,
-                )
-            else:
-                raise TypeError("relevel() requires a factor-like first argument")
+            raise ValueError("'relevel' only for (unordered) factors")
+        if inner.ordered:
+            raise ValueError("'relevel' only for unordered factors")
         ref_node = call.kwargs.get("ref")
         if ref_node is None and len(call.args) >= 2:
             ref_node = call.args[1]
@@ -1576,9 +2476,15 @@ def _eval_call(call: Call, data: pl.DataFrame):
             ref = ref_node.ident
         else:
             raise TypeError("relevel(ref=) must be a literal")
-        if ref not in inner.levels:
-            raise ValueError(f"relevel: ref {ref!r} not in levels {inner.levels}")
-        new_levels = [ref] + [lv for lv in inner.levels if lv != ref]
+        lev = list(inner.levels)
+        if isinstance(ref, str):
+            ref = lev.index(ref) + 1 if ref in lev else None
+        if ref is None or (isinstance(ref, float) and math.isnan(ref)):
+            raise ValueError("'ref' must be an existing level")
+        if ref < 1 or ref > len(lev):
+            raise ValueError(f"ref = {int(ref)} must be in 1L:{len(lev)}")
+        ref_level = lev[int(ref) - 1]
+        new_levels = [ref_level] + [lv for lv in lev if lv != ref_level]
         old_to_new = {lv: i for i, lv in enumerate(new_levels)}
         new_codes = np.array(
             [old_to_new[inner.levels[c]] if c >= 0 else -1 for c in inner.codes],
@@ -1726,7 +2632,7 @@ def _eval_call(call: Call, data: pl.DataFrame):
         raw_k = call.kwargs.get("raw")
         is_raw = isinstance(raw_k, Literal) and raw_k.value is True
         if is_raw:
-            cols = np.stack([v**d for d in range(1, degree + 1)], axis=1)
+            cols = np.stack([_rpow(v, d) for d in range(1, degree + 1)], axis=1)
         else:
             store, st = _basis_capture_replay(label)
             if st is not None:  # replay training basis
@@ -2043,6 +2949,11 @@ def _poly_orthogonal(
 
 def _eval_atom(node, data: pl.DataFrame, cache: dict | None = None):
     """Per-atom entry point: returns _NumBlock or _FactorBlock."""
+    mfv = _MODEL_FRAME_VARS.get()
+    if mfv is not None and not isinstance(node, (Name, Literal)):
+        key = _deparse(node)
+        if key in mfv and key in data.columns:
+            return _model_frame_block(data[key], mfv[key])
     if isinstance(node, Name):
         if cache is not None:
             hit = cache.get(node.ident)
@@ -2051,6 +2962,15 @@ def _eval_atom(node, data: pl.DataFrame, cache: dict | None = None):
         s = _series(data, node.ident)
         if _is_categorical(s):
             blk = _factor_from_series(s, label=node.ident)
+        elif is_matrix_col(s):
+            # a matrix variable: one column per matrix column, named by its
+            # index as model.matrix names a matrix without column names
+            M = matrix_to_2d(s).astype(float)
+            blk = _NumBlock(
+                values=M,
+                suffixes=[str(j + 1) for j in range(M.shape[1])],
+                label=node.ident,
+            )
         else:
             blk = _NumBlock(
                 values=_as_float(s.to_numpy()).reshape(-1, 1),
@@ -2190,25 +3110,25 @@ def _contrast_matrix(fb: _FactorBlock, reduced: bool) -> tuple[np.ndarray, list[
         if isinstance(name, str) and name.startswith("contr.treatment:base="):
             base = int(name.split("=")[1]) - 1  # R is 1-indexed
             M = _contrast_treatment(k, base=base)
-            kept = [str(fb.levels[i]) for i in range(k) if i != base]
+            kept = [_r_level_text(fb.levels[i]) for i in range(k) if i != base]
             return _truncate_contrast(M, kept, fb.how_many)
         fn = _CONTRAST_FNS.get(name)
         if fn is None:
             raise ValueError(f"unknown contrast {name!r}")
         M = fn(k)
         if name == "contr.treatment":
-            suffs = [str(lv) for lv in fb.levels[1:]]
+            suffs = [_r_level_text(lv) for lv in fb.levels[1:]]
         elif name == "contr.SAS":
-            suffs = [str(lv) for lv in fb.levels[:-1]]
+            suffs = [_r_level_text(lv) for lv in fb.levels[:-1]]
         elif name == "contr.sum" or name == "contr.helmert":
             suffs = [str(i + 1) for i in range(k - 1)]
         elif name == "contr.poly":
             suff = [".L", ".Q", ".C"] + [f"^{i}" for i in range(4, k)]
             suffs = suff[: k - 1]
         else:
-            suffs = [str(lv) for lv in fb.levels[1:]]
+            suffs = [_r_level_text(lv) for lv in fb.levels[1:]]
         return _truncate_contrast(M, suffs, fb.how_many)
-    return _contrast_full(k), [str(lv) for lv in fb.levels]
+    return _contrast_full(k), [_r_level_text(lv) for lv in fb.levels]
 
 
 def _truncate_contrast(M: np.ndarray, suffs: list[str], how_many):
@@ -2248,17 +3168,36 @@ def _khatri_rao(blocks: list[_NumBlock]) -> _NumBlock:
     return _NumBlock(values=cur_values, suffixes=cur_names, label="")
 
 
+class _TermCoding:
+    """The state R's factor coding reads across a formula's terms: the
+    variables of the terms already coded, which ``TermCode`` searches
+    (model.c:1717-1750), and, in a model without an intercept, whether the
+    first term with a factor is still to come (model.c:458-471)."""
+
+    __slots__ = ("adjust_pending", "preceding")
+
+    def __init__(self, intercept: bool):
+        self.preceding: list[frozenset] = []
+        self.adjust_pending = not intercept
+
+    def add(self, term: Term) -> None:
+        """Record a coded term for the terms after it."""
+        self.preceding.append(term._key)
+
+
 def _encode_term_marginals(
     term: Term,
     data: pl.DataFrame,
-    covered: set[Term],
+    coding: _TermCoding,
     cache: dict | None = None,
 ) -> list[_NumBlock]:
     """The term's per-atom column blocks, before the row-tensor product.
     (mgcv ``terms2tensor``, bam.r:2091-2174). Blocks come back in atom order,
-    which ``_khatri_rao`` treats as fastest-varying first. The factor-coding
-    (marginality) rule of :func:`_encode_term` is applied here, and
-    ``covered`` is updated in place.
+    which ``_khatri_rao`` treats as fastest-varying first. A factor is coded
+    by contrasts when the term without it is empty or lies within a term
+    before it (``TermCode``, model.c:1717-1750), else by indicators; without
+    an intercept the first factor of the first term that has one is coded by
+    indicators (model.c:458-471). The caller records the term in ``coding``.
     """
     if not term.atoms:
         return [
@@ -2270,14 +3209,21 @@ def _encode_term_marginals(
     atom_blocks: list[_NumBlock | _FactorBlock] = [
         _eval_atom(a, data, cache) for a in term.atoms
     ]
+    contrasts: list[bool] = []
+    for i, blk in enumerate(atom_blocks):
+        hole = frozenset(_deparse(a) for j, a in enumerate(term.atoms) if j != i)
+        contrasts.append(not hole or any(hole <= t for t in coding.preceding))
+    if coding.adjust_pending:
+        for i, blk in enumerate(atom_blocks):
+            if isinstance(blk, _FactorBlock) and len(blk.levels) > 1:
+                contrasts[i] = False
+                coding.adjust_pending = False
+                break
 
     encoded_blocks: list[_NumBlock] = []
     for i, blk in enumerate(atom_blocks):
         if isinstance(blk, _FactorBlock):
-            hole = Term(tuple(a for j, a in enumerate(term.atoms) if j != i))
-            reduced = hole in covered
-            if not reduced:
-                covered.add(hole)
+            reduced = contrasts[i]
             if cache is not None:
                 enc_key = ("enc", blk.label, reduced)
                 enc = cache.get(enc_key)
@@ -2295,20 +3241,20 @@ def _encode_term_marginals(
 def _encode_term(
     term: Term,
     data: pl.DataFrame,
-    covered: set[Term],
+    coding: _TermCoding,
     cache: dict | None = None,
 ) -> _NumBlock:
     """Encode a single term to its numeric column block."""
-    return _khatri_rao(_encode_term_marginals(term, data, covered, cache))
+    return _khatri_rao(_encode_term_marginals(term, data, coding, cache))
 
 
 def _collect_names(node, names: set[str]) -> None:
-    """Gather every data-column Name referenced in a term AST."""
+    """Gather every Name referenced in a term AST (callers keep those that
+    are columns of their data)."""
     if node is None:
         return
     if isinstance(node, Name):
-        if node.ident not in _R_CONSTANTS:
-            names.add(node.ident)
+        names.add(node.ident)
     elif isinstance(node, BinOp):
         if node.op == "$":
             if isinstance(node.right, Name):
@@ -2490,17 +3436,17 @@ def _build_design_impl(
 
         blocks: list[_NumBlock] = []
         block_term_idx: list[int] = []  # R assign value per block
-        covered: set[Term] = {_EMPTY_TERM} if expanded.intercept else set()
+        coding = _TermCoding(expanded.intercept)
         atom_cache: dict = {}
 
         if expanded.intercept:
-            blocks.append(_encode_term(_EMPTY_TERM, data, covered, atom_cache))
+            blocks.append(_encode_term(_EMPTY_TERM, data, coding, atom_cache))
             block_term_idx.append(0)
 
         for i, t in enumerate(expanded.terms):
-            blocks.append(_encode_term(t, data, covered, atom_cache))
+            blocks.append(_encode_term(t, data, coding, atom_cache))
             block_term_idx.append(i + 1)
-            covered.add(t)
+            coding.add(t)
 
         all_names: list[str] = []
         assign: list[int] = []
@@ -2528,22 +3474,33 @@ class ReTerms:
     """Materialized random-effect side of a mixed-effects formula.
 
     Matches the layout lme4 produces internally:
-      * ``Z``        — ``(n, q)`` dense RE design matrix.
-      * ``Lambdat``  — ``(q, q)`` integer template; each nonzero's value is a
-        1-indexed θ position so callers can fill in real parameters later.
+      * ``Z``        — ``(n, q)`` sparse (CSC) RE design matrix, ``t(Zt)``
+        with ``Zt`` as mkReTrms builds it: zeros dropped.
+      * ``Lambdat``  — ``(q, q)`` sparse (CSC) integer template; each stored
+        value is a 1-indexed θ position (lme4's ``Lind``) so callers can fill
+        in real parameters later.
       * ``theta``    — ``(n_theta,)`` initial θ (identity: 1 on the diagonal
         of each per-level Cholesky factor, 0 off-diagonal).
       * ``flist_names`` / ``flist_levels`` / ``cnms`` / ``Gp`` — bookkeeping
         that mirrors lme4's ``reTrms`` fields for downstream consumers.
+      * ``flist_codes`` — each grouping factor's 0-based level code per
+        observation, ``reTrms$flist``'s columns.
+      * ``term_names`` — each term's bar as R deparses it (``"0 + x | g"``),
+        ``names(reTrms$Ztlist)``.
+      * ``assign`` — each term's grouping factor as a 0-based position in
+        ``flist_names``, ``attr(reTrms$flist, "assign")`` less one.
     """
 
-    Z: np.ndarray
-    Lambdat: np.ndarray
+    Z: csc_array
+    Lambdat: csc_array
     theta: np.ndarray
     flist_names: list[str]
     flist_levels: dict[str, list]
     cnms: dict[str, object]
     Gp: list[int]
+    flist_codes: dict[str, np.ndarray] = field(default_factory=dict)
+    term_names: list[str] = field(default_factory=list)
+    assign: list[int] = field(default_factory=list)
 
 
 def _bar_lhs_to_ef(lhs_node) -> ExpandedFormula:
@@ -2556,13 +3513,13 @@ def _materialize_re_lhs(
 ) -> tuple[np.ndarray, list[str]]:
     """Materialize a bar's LHS as a dense (n, c) matrix + component names."""
     blocks: list[_NumBlock] = []
-    covered: set[Term] = {_EMPTY_TERM} if lhs_ef.intercept else set()
+    coding = _TermCoding(lhs_ef.intercept)
     atom_cache: dict = {}
     if lhs_ef.intercept:
-        blocks.append(_encode_term(_EMPTY_TERM, data, covered, atom_cache))
+        blocks.append(_encode_term(_EMPTY_TERM, data, coding, atom_cache))
     for t in lhs_ef.terms:
-        blocks.append(_encode_term(t, data, covered, atom_cache))
-        covered.add(t)
+        blocks.append(_encode_term(t, data, coding, atom_cache))
+        coding.add(t)
     if not blocks:
         return np.zeros((len(data), 0)), []
     values = np.hstack([b.values for b in blocks])
@@ -2572,20 +3529,41 @@ def _materialize_re_lhs(
     return values, names
 
 
-def _flatten_nested_group(node) -> list:
-    """Expand ``a/b`` in a bar's RHS. ``a/b`` → ``[a, b:a]`` (lme4 names the
-    interaction child:parent). Deeper chains ``a/b/c`` recurse the same way.
-    """
+def _has_binop(node, op: str) -> bool:
+    """reformulas' ``inForm(form, as.name(op))``: whether the operator
+    ``op`` occurs anywhere in the expression."""
+    if isinstance(node, BinOp):
+        return node.op == op or _has_binop(node.left, op) or _has_binop(node.right, op)
     if isinstance(node, Paren):
-        return _flatten_nested_group(node.expr)
-    if isinstance(node, BinOp) and node.op == "/":
-        left = _flatten_nested_group(node.left)
-        right = _flatten_nested_group(node.right)
-        out = list(left)
-        for r in right:
-            out.append(BinOp(op=":", left=r, right=out[-1]))
-        return out
-    return [node]
+        return _has_binop(node.expr, op)
+    if isinstance(node, UnaryOp):
+        return _has_binop(node.operand, op)
+    if isinstance(node, Call):
+        return any(_has_binop(a, op) for a in node.args) or any(
+            _has_binop(v, op) for v in node.kwargs.values()
+        )
+    if isinstance(node, Subscript):
+        return _has_binop(node.obj, op) or any(_has_binop(i, op) for i in node.idx)
+    return False
+
+
+def _expand_grp_var(node) -> list:
+    """reformulas' ``expandGrpVar``: a bar's grouping expression split into
+    the term labels of ``~ <grouping>``, in ``terms()``' order. When the
+    expression contains ``/``, each label's ``:`` components are reversed
+    and so is the list (``a/b`` gives ``[b:a, a]``, ``a/b/c`` gives
+    ``[c:b:a, b:a, a]``). Each label comes back as the left-associative
+    ``:`` chain R parses it into."""
+    terms = [t.atoms for t in expand(Formula(lhs=None, rhs=node)).terms]
+    if _has_binop(node, "/"):
+        terms = [tuple(reversed(a)) for a in terms][::-1]
+    out = []
+    for atoms in terms:
+        g = atoms[0]
+        for a in atoms[1:]:
+            g = BinOp(op=":", left=g, right=a)
+        out.append(g)
+    return out
 
 
 def _eval_group(node, data: pl.DataFrame) -> tuple[np.ndarray, list, str]:
@@ -2600,23 +3578,15 @@ def _eval_group(node, data: pl.DataFrame) -> tuple[np.ndarray, list, str]:
         lc, lv, ln = _eval_group(node.left, data)
         rc, rv, rn = _eval_group(node.right, data)
         label = f"{ln}:{rn}"
-        n = len(lc)
-        seen: set[tuple[int, int]] = set()
-        for i in range(n):
-            if lc[i] >= 0 and rc[i] >= 0:
-                seen.add((int(lc[i]), int(rc[i])))
-        ordered = sorted(seen)
-        pair_to_idx = {p: i for i, p in enumerate(ordered)}
-        codes = np.array(
-            [
-                pair_to_idx.get((int(lc[i]), int(rc[i])), -1)
-                if lc[i] >= 0 and rc[i] >= 0
-                else -1
-                for i in range(n)
-            ],
-            dtype=int,
-        )
-        levels = [f"{lv[a]}:{rv[b]}" for a, b in ordered]
+        # reformulas' %i%: the levels are the observed combinations only,
+        # ordered by levs_rank = length(levels(f2)) * f1 + f2.
+        nr = len(rv)
+        valid = (lc >= 0) & (rc >= 0)
+        rank = np.asarray(lc, dtype=np.int64) * nr + rc
+        observed, inv = np.unique(rank[valid], return_inverse=True)
+        codes = np.full(len(lc), -1, dtype=int)
+        codes[valid] = inv
+        levels = [f"{lv[r // nr]}:{rv[r % nr]}" for r in observed.tolist()]
         return codes, levels, label
     if isinstance(node, Call):
         blk = _eval_atom(node, data)
@@ -2631,13 +3601,62 @@ def _eval_group(node, data: pl.DataFrame) -> tuple[np.ndarray, list, str]:
         raise TypeError(f"can't resolve grouping {_deparse(node)!r}: {e}") from e
 
 
+def _re_bar_terms(expanded: ExpandedFormula) -> list[tuple]:
+    """The random-effect terms of ``expanded`` in the order ``lFormula``
+    hands them to ``mkReTrms``, as ``(lhs, lhs_label, grouping)`` triples:
+    each ``(lhs || g)`` becomes ``(1 | g)`` (when ``lhs`` keeps its
+    intercept) and ``(0 + t | g)`` per term label ``t`` (reformulas'
+    ``expandDoubleVerts``, run before ``findbars_x``), then each bar's
+    grouping is split by :func:`_expand_grp_var`. ``lhs_label`` is the
+    left-hand side as R deparses it."""
+    out: list[tuple] = []
+    for bar in expanded.bars:
+        if not (isinstance(bar, BinOp) and bar.op in ("|", "||")):
+            continue
+        lhs_ef = _bar_lhs_to_ef(bar.left)
+        if bar.op == "||":
+            parts: list[tuple[ExpandedFormula, str]] = []
+            if lhs_ef.intercept:
+                parts.append(
+                    (
+                        ExpandedFormula(intercept=True, terms=[], bars=[], offsets=[]),
+                        "1",
+                    )
+                )
+            for t in lhs_ef.terms:
+                parts.append(
+                    (
+                        ExpandedFormula(
+                            intercept=False, terms=[t], bars=[], offsets=[]
+                        ),
+                        f"0 + {t.label}",
+                    )
+                )
+        else:
+            parts = [(lhs_ef, _deparse(bar.left))]
+        groups = _expand_grp_var(bar.right)
+        for lef, lhs_label in parts:
+            for g_node in groups:
+                out.append((lef, lhs_label, g_node))
+    return out
+
+
+def _reorder_terms(nl: list[int]) -> list[int]:
+    """``mkReTrms``' ``reorder.terms`` permutation of the terms whose
+    grouping factors have ``nl`` levels: ``rev(order(nl))`` when the counts
+    rise anywhere, else the identity. ``order`` is stable, so terms with
+    equal counts come out in reverse."""
+    if any(b > a for a, b in itertools.pairwise(nl)):
+        return sorted(range(len(nl)), key=nl.__getitem__)[::-1]
+    return list(range(len(nl)))
+
+
 def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
     """Build lme4's Z / Λᵀ template / θ from the bars of an expanded formula.
 
-    Matches lme4's conventions: bars with nested groupings ``a/b`` split into
-    ``(lhs|a) + (lhs|b:a)``; ``(lhs||g)`` splits into independent scalar bars
-    per LHS column; final bar order is stable-sorted by descending number of
-    grouping-factor levels. θ is initialized to the identity Cholesky factor.
+    The terms are :func:`_re_bar_terms`' (lme4's ``lFormula``), put in
+    ``mkReTrms``' order by :func:`_reorder_terms`. θ is initialized to the
+    identity Cholesky factor.
     """
     referenced = referenced_columns(expanded) & set(data.columns)
     ref_list = list(referenced)
@@ -2652,90 +3671,68 @@ def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
         g_codes: np.ndarray  # (n,) int codes into g_levels
         g_levels: list
         g_label: str
+        term_name: str
 
     simple: list[_SimpleBar] = []
-    for bar in expanded.bars:
-        if not (isinstance(bar, BinOp) and bar.op in ("|", "||")):
+    lhs_cache: dict[int, tuple[np.ndarray, list[str]]] = {}
+    for lef, lhs_label, g_node in _re_bar_terms(expanded):
+        if id(lef) not in lhs_cache:
+            lhs_cache[id(lef)] = _materialize_re_lhs(lef, data)
+        Z_lhs, cnames = lhs_cache[id(lef)]
+        if Z_lhs.shape[1] == 0:
             continue
-        lhs_node = bar.left
-        group_nodes = _flatten_nested_group(bar.right)
-        is_double = bar.op == "||"
-        lhs_ef = _bar_lhs_to_ef(lhs_node)
-        if is_double:
-            lhs_parts: list[ExpandedFormula] = []
-            if lhs_ef.intercept:
-                lhs_parts.append(
-                    ExpandedFormula(
-                        intercept=True,
-                        terms=[],
-                        bars=[],
-                        offsets=[],
-                    )
-                )
-            for t in lhs_ef.terms:
-                lhs_parts.append(
-                    ExpandedFormula(
-                        intercept=False,
-                        terms=[t],
-                        bars=[],
-                        offsets=[],
-                    )
-                )
-        else:
-            lhs_parts = [lhs_ef]
-        for g_node in group_nodes:
-            g_codes, g_levels, g_label = _eval_group(g_node, data)
-            for lef in lhs_parts:
-                Z_lhs, cnames = _materialize_re_lhs(lef, data)
-                if Z_lhs.shape[1] == 0:
-                    continue
-                simple.append(
-                    _SimpleBar(
-                        Z_lhs=Z_lhs,
-                        cnames=cnames,
-                        g_codes=g_codes,
-                        g_levels=g_levels,
-                        g_label=g_label,
-                    )
-                )
+        g_codes, g_levels, g_label = _eval_group(g_node, data)
+        simple.append(
+            _SimpleBar(
+                Z_lhs=Z_lhs,
+                cnames=cnames,
+                g_codes=g_codes,
+                g_levels=g_levels,
+                g_label=g_label,
+                term_name=f"{lhs_label} | {_deparse(g_node)}",
+            )
+        )
+    simple = [simple[i] for i in _reorder_terms([len(sb.g_levels) for sb in simple])]
 
-    simple.sort(key=lambda sb: -len(sb.g_levels))
-
-    Z_blocks: list[np.ndarray] = []
-    Lt_sizes: list[int] = []  # per-bar q contribution
-    Lt_templates: list[np.ndarray] = []  # per-bar full (k*c, k*c) template
+    # mkReTrms (mkReTrms.R) keeps Zt and Lambdat sparse. A term's Zt block is
+    # KhatriRao(fac2sparse(ff), t(mm)) — one entry per observation and LHS
+    # component, at row level * c + component — and Zt is drop0()'d; Lambdat
+    # carries c(c+1)/2 entries per level. Both are assembled here from those
+    # (row, column, value) triplets, Z as the transpose of Zt.
+    z_rows: list[np.ndarray] = []
+    z_cols: list[np.ndarray] = []
+    z_vals: list[np.ndarray] = []
+    lt_rows: list[np.ndarray] = []
+    lt_cols: list[np.ndarray] = []
+    lt_vals: list[np.ndarray] = []
     theta_parts: list[np.ndarray] = []
     theta_offset = 0
 
     Gp = [0]
     flist_names: list[str] = []
     flist_levels: dict[str, list] = {}
+    flist_codes: dict[str, np.ndarray] = {}
     cnms: dict[str, object] = {}
+    assign: list[int] = []
 
     for sb in simple:
         c = sb.Z_lhs.shape[1]
         k = len(sb.g_levels)
         n_theta_block = c * (c + 1) // 2
+        q_off = Gp[-1]
 
-        Zb = np.zeros((n, k * c))
         valid = sb.g_codes >= 0
-        lvl = sb.g_codes[valid]
-        rows = np.where(valid)[0]
-        for comp in range(c):
-            Zb[rows, lvl * c + comp] = sb.Z_lhs[rows, comp]
-        Z_blocks.append(Zb)
+        z_rows.append(np.repeat(np.flatnonzero(valid), c))
+        z_cols.append((q_off + sb.g_codes[valid][:, None] * c + np.arange(c)).ravel())
+        z_vals.append(sb.Z_lhs[valid].ravel())
 
-        tmpl = np.zeros((c, c), dtype=int)
-        idx = 0
-        for i in range(c):
-            for j in range(i, c):
-                idx += 1
-                tmpl[i, j] = theta_offset + idx
-        Ltb = np.zeros((k * c, k * c), dtype=int)
-        for b in range(k):
-            Ltb[b * c : (b + 1) * c, b * c : (b + 1) * c] = tmpl
-        Lt_templates.append(Ltb)
-        Lt_sizes.append(k * c)
+        # Each level's c×c block holds θ positions over its upper triangle in
+        # row order: the transpose of mkReTrms' column-major lower.tri order.
+        ti, tj = np.triu_indices(c)
+        level_off = q_off + np.arange(k)[:, None] * c
+        lt_rows.append((level_off + ti).ravel())
+        lt_cols.append((level_off + tj).ravel())
+        lt_vals.append(np.tile(theta_offset + 1 + np.arange(ti.size), k))
 
         theta_block = np.zeros(n_theta_block)
         idx = 0
@@ -2747,12 +3744,14 @@ def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
         theta_parts.append(theta_block)
 
         theta_offset += n_theta_block
-        Gp.append(Gp[-1] + k * c)
+        Gp.append(q_off + k * c)
 
         gname = sb.g_label
         if gname not in flist_names:
             flist_names.append(gname)
             flist_levels[gname] = list(sb.g_levels)
+            flist_codes[gname] = sb.g_codes
+        assign.append(flist_names.index(gname))
         cnms_key = gname
         suffix = 0
         while cnms_key in cnms:
@@ -2760,19 +3759,25 @@ def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
             cnms_key = f"{gname}.{suffix}"
         cnms[cnms_key] = sb.cnames if c > 1 else sb.cnames[0]
 
-    q_total = sum(Lt_sizes)
+    q_total = Gp[-1]
     if q_total == 0:
-        Z = np.zeros((n, 0))
-        Lambdat = np.zeros((0, 0), dtype=int)
+        Z = csc_array((n, 0), dtype=np.float64)
+        Lambdat = csc_array((0, 0), dtype=np.int64)
         theta = np.zeros(0)
     else:
-        Z = np.hstack(Z_blocks)
-        Lambdat = np.zeros((q_total, q_total), dtype=int)
-        off = 0
-        for blk in Lt_templates:
-            s = blk.shape[0]
-            Lambdat[off : off + s, off : off + s] = blk
-            off += s
+        zv = np.concatenate(z_vals)
+        nz = zv != 0
+        Z = csc_array(
+            (zv[nz], (np.concatenate(z_rows)[nz], np.concatenate(z_cols)[nz])),
+            shape=(n, q_total),
+        )
+        Lambdat = csc_array(
+            (
+                np.concatenate(lt_vals).astype(np.int64),
+                (np.concatenate(lt_rows), np.concatenate(lt_cols)),
+            ),
+            shape=(q_total, q_total),
+        )
         theta = np.concatenate(theta_parts)
 
     return ReTerms(
@@ -2783,6 +3788,9 @@ def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
         flist_levels=flist_levels,
         cnms=cnms,
         Gp=Gp,
+        flist_codes=flist_codes,
+        term_names=[sb.term_name for sb in simple],
+        assign=assign,
     )
 
 
@@ -2811,6 +3819,34 @@ class SmoothBlock:
     # a tensor smooth's margin designs as constructed (mgcv
     # ``margin[[j]]$X``, after any np reparameterization), row for row with X
     margin_X: list[np.ndarray] | None = None
+    # mgcv's ``plot.me``: False for a tensor product with a margin that
+    # declares itself unplottable (``te.ok == 2``: re, mrf), which plot.gam
+    # then leaves out
+    plot_me: bool = True
+    # a matrix-argument smooth before smoothCon: the constraint its
+    # constructor or a point constraint supplies (``sm$C``), absorbed after
+    # the summation; None for smoothCon's default centering
+    sum_con: _SmoothCon | None = None
+    # its prediction constraint ``sm$Cp`` (t2's), absorbed after the
+    # summation into the prediction parameterization ``Xp``
+    sum_cp: np.ndarray | None = None
+    # mgcv's ``sm$rank`` where the model supplies it rather than the
+    # penalties (a re smooth's ``xt$rank``, gam.side's recomputed ranks), one
+    # per penalty; None where it is the rank of each penalty, which the fit
+    # counts
+    rank: list[int] | None = None
+    # mgcv's ``sm$null.space.dim`` where the constructor declares it apart
+    # from the penalties (re: 0); None where the fit counts it
+    null_space_dim: int | None = None
+    # summary.gam's ``fx`` (mgcv.r:4021-4022): an ``s(fx = TRUE)``'s
+    # ``fixed``, or every margin of a te/ti fixed; such a term is tested by
+    # testStat whatever its null space
+    fixed: bool = False
+    # mgcv's ``sm$dim`` where the constructor leaves it apart from the
+    # number of terms: an fs smooth restores its term list after building
+    # the base smooth but keeps the base's dimension (smooth.r:2053-2073);
+    # None where it is ``len(term)``
+    dim: int | None = None
 
 
 class _RawBasis:
@@ -2898,17 +3934,63 @@ class _SweepDropTransform:
 
 
 @dataclass(slots=True)
+class _KronContrastTransform:
+    """Replay smoothCon's Kronecker sum-to-zero contrasts, PredictMat's
+    ``t(XZKr(X, m))`` (smooth.r:4416-4418): ``m`` are the contrast
+    dimensions, the trailing identity dimension is ``ncol(X)/prod(m)``."""
+
+    m: tuple[int, ...]
+
+    def apply(self, X: np.ndarray) -> np.ndarray:
+        X = np.asarray(X, dtype=float)
+        return _xz_kr_contrast(X, list(self.m), X.shape[1] // math.prod(self.m))
+
+
+@dataclass(slots=True)
+class _DropColTransform:
+    """Replay smoothCon's set-to-zero constraint, PredictMat's
+    ``X[, -qrc]`` (smooth.r:4419-4420), with ``col`` the 0-based column."""
+
+    col: int
+
+    def apply(self, X: np.ndarray) -> np.ndarray:
+        return np.delete(np.asarray(X, dtype=float), self.col, axis=1)
+
+
+@dataclass(frozen=True, slots=True)
+class _SmoothCon:
+    """A constructor's identifiability constraint ``sm$C`` as smoothCon
+    absorbs it (smooth.r:4074-4170): ``"none"`` is a zero-row matrix,
+    ``"matrix"`` the constraint rows ``C``, ``"kron"`` Kronecker sum-to-zero
+    contrasts of dimensions ``m`` (a vector ``C``), ``"zero"`` the
+    coefficient ``col`` (0-based) set to zero (a positive scalar ``C``).
+    ``always`` is ``attr(sm$C, "always.apply")``, set by a point
+    constraint (smooth.r:3675, 3678): a numeric ``by`` then keeps it."""
+
+    kind: str
+    C: np.ndarray | None = None
+    m: tuple[int, ...] = ()
+    col: int = -1
+    always: bool = False
+
+
+_NO_CON = _SmoothCon("none")
+
+
+@dataclass(slots=True)
 class _ByMask:
     """Replay ``by=`` masking. Factor: indicator ``by_col == level``. Numeric:
-    multiply by ``by_col`` value.
+    multiply by ``by_col`` value. ``matrix_arg`` marks a matrix-argument
+    smooth's ``by``, which a logical value leaves as ones.
     """
 
     expr: str
     kind: str  # "factor" | "numeric"
     level: object = None  # for factor; None for numeric
+    matrix_arg: bool = False
 
     def apply(self, X: np.ndarray, data: pl.DataFrame) -> np.ndarray:
-        col = _eval_by_col(self.expr, data)
+        col = _eval_by(self.expr, data, matrix_arg=self.matrix_arg)[0]
         if self.kind == "factor":
             arr = col.to_numpy() if isinstance(col, pl.Series) else col
             mask = (arr == self.level).astype(float)
@@ -2928,27 +4010,38 @@ class BasisSpec:
     drop of linearly-dependent columns from this block's design (matches
     mgcv's ``fixDependence``). All other steps run unchanged.
 
-    ``predict_raw`` overrides ``raw`` at predict time when mgcv's predict
-    basis differs from the fit basis. The case is ``t2``: ``smoothCon``
-    returns the partial absorb (``sm$X``) for fit, but ``PredictMat`` applies
-    the full absorb (via ``sm$qrc`` from ``sm$Cp``). The two span different
-    24-d subspaces of the same 25-d raw column space, so no remap from one
-    to the other exists; we instead carry a separate raw evaluator for
-    predict that re-applies the full-absorb ``Z_p`` from raw.
+    ``absorb`` is the constraint ``PredictMat`` replays, smoothCon's
+    ``attr(sm, "qrc")``: the prediction constraint ``sm$Cp`` when the
+    constructor gives one (t2, smooth.r:4061-4073, 4172-4178), the fit
+    constraint otherwise. ``Xp`` and ``Sp`` are then the block's model
+    matrix and penalties in that prediction basis (smoothCon's ``sm$Xp``,
+    ``sm$Sp``): the model assembles mgcv's ``G$P`` from ``Xp``, and gam.side
+    finds the columns to delete in the prediction basis from both; the
+    fitted ``X`` keeps the fit constraint.
 
-    ``Xp`` is the block's model matrix in the prediction basis when that
-    differs from the fit basis (smoothCon's ``sm$Xp``, also t2 only); the
-    model assembles mgcv's ``G$P`` from it.
+    ``mean_l1`` is smoothCon's ``sm$meanL1`` for a matrix-argument smooth
+    whose by matrix has constant row sums ``L1`` (all ones without a by),
+    which keeps its constraint: ``mean(L1)``, by which ``predict.gam``'s
+    ``"iterms"`` scales the column means it adds.
     """
 
     raw: _RawBasis
     by: _ByMask | None = None
-    absorb: _AbsorbTransform | _SweepDropTransform | None = None
+    absorb: (
+        _AbsorbTransform
+        | _SweepDropTransform
+        | _KronContrastTransform
+        | _DropColTransform
+        | None
+    ) = None
     keep_cols: np.ndarray | None = None
-    predict_raw: _RawBasis | None = None
     Xp: np.ndarray | None = None
+    Sp: list[np.ndarray] | None = None
     summation_dim: int | None = None
     matrix_vars: tuple[str, ...] | None = None
+    # the smooth's covariates, which ExtractData's packing reads
+    summation_term: tuple[str, ...] = ()
+    mean_l1: float | None = None
 
     def predict_mat(self, data: pl.DataFrame, *, apply_by: bool = True) -> np.ndarray:
         # ``apply_by=False`` skips the ``by=`` step, reproducing mgcv's
@@ -2957,16 +4050,14 @@ class BasisSpec:
         # then takes its numeric branch and multiplies through by 1
         # (smooth.r:4350), so the basis comes back unmasked/unscaled even
         # for a factor by. Doing it here rather than by synthesising a
-        # by column covers the comparison forms ``_eval_by_col`` accepts
-        # (``g == "a"``, ``as.numeric(...)``), which have no single
-        # column to set.
+        # by column covers a ``by`` given as an expression
+        # (``as.numeric(g == "a")``), which has no single column to set.
         #
         # mgcv applies the summation convention from the PREDICT data's SHAPE,
         # not a stored flag: ``PredictMat`` row-sums the model matrix down to
         # ``n`` points only when it has more than ``n`` rows (smooth.r:4361),
         # so a length-``n`` vector and an ``(n, 1)`` matrix both mean "no
-        # summation" and predict identically (verified against mgcv 1.9.4:
-        # ``predict`` accepts either and ``max|vec - mat| == 0``). Take the
+        # summation" and predict identically. Take the
         # long-form/summation branch only when this smooth's matrix variables
         # are actually supplied as matrix columns; plain vector columns (which
         # mgcv accepts for a summation smooth) fall through to the per-row
@@ -2978,31 +4069,41 @@ class BasisSpec:
             and any(v in data.columns and is_matrix_col(data[v]) for v in matrix_vars)
         ):
             # PredictMat (smooth.r:4330-4378): a sweep-and-drop constraint
-            # acts on the basis before the by and the summation, which
-            # accumulates the m columns in order as ``colSums``; a QR
+            # acts on the basis before the by and the summation, which adds
+            # the m blocks of rows in order, from the first block itself, or
+            # from 0 as ``colSums`` when ExtractData packed the data; a QR
             # constraint is applied to the summed design.
             long_data, n, m = long_form_view(data, list(matrix_vars))
-            raw = self.predict_raw if self.predict_raw is not None else self.raw
-            X = raw.eval(long_data)
+            X = self.raw.eval(long_data)
             sweep = isinstance(self.absorb, _SweepDropTransform)
             if sweep:
                 X = self.absorb.apply(X)
             if self.by is not None and apply_by:
                 X = self.by.apply(X, long_data)
-            X3 = X.reshape(n, m, X.shape[1])
-            X = 0.0 + X3[:, 0, :]
+            X3 = X.reshape(m, n, X.shape[1])
+            packed = (
+                _extract_data_pack(
+                    data, list(self.summation_term), list(matrix_vars), n, m
+                )
+                is not None
+            )
+            X = 0.0 + X3[0] if packed else X3[0].copy()
             for col in range(1, m):
-                X = X + X3[:, col, :]
+                X = X + X3[col]
             if self.absorb is not None and not sweep:
                 X = self.absorb.apply(X)
             if self.keep_cols is not None:
                 X = X[:, self.keep_cols]
             return X
-        raw = self.predict_raw if self.predict_raw is not None else self.raw
-        X = raw.eval(data)
+        # a sweep-and-drop constraint acts before the by, any other after it
+        # (PredictMat, smooth.r:4307-4315)
+        X = self.raw.eval(data)
+        sweep = isinstance(self.absorb, _SweepDropTransform)
+        if sweep:
+            X = self.absorb.apply(X)
         if self.by is not None and apply_by:
             X = self.by.apply(X, data)
-        if self.absorb is not None:
+        if self.absorb is not None and not sweep:
             X = self.absorb.apply(X)
         if self.keep_cols is not None:
             X = X[:, self.keep_cols]
@@ -3140,63 +4241,44 @@ class _TPDropNullRawBasis(_RawBasis):
 
 
 @dataclass(slots=True)
-class _ADRawBasis(_RawBasis):
-    """`smooth.construct.ad.smooth.spec` — adaptive P-spline (1D or 2D).
-
-    Underlying basis is ps (1D) or row-Kron of two ps margins (2D). The
-    adaptive part lives entirely in S, so predict re-evaluates the ps basis
-    at new x.
-    """
-
-    term: list[str]
-    knots_per_term: list[np.ndarray]
-    m0: int
-    k_per_term: list[int]
-
-    def eval(self, data: pl.DataFrame) -> np.ndarray:
-        cols = [data[t].to_numpy().astype(float) for t in self.term]
-        bases = [
-            _pspline_predict(cols[i], self.knots_per_term[i], self.m0)
-            for i in range(len(self.term))
-        ]
-        if len(bases) == 1:
-            return bases[0]
-        Xi, Xj = bases
-        n = Xi.shape[0]
-        ki, kj = self.k_per_term
-        return (Xi[:, :, None] * Xj[:, None, :]).reshape(n, ki * kj)
-
-
-@dataclass(slots=True)
 class _RERawBasis(_RawBasis):
     """`smooth.construct.re.smooth.spec` — ``model.matrix(~ t1:t2:... - 1)``
     (Predict.matrix.random.effect, smooth.r): every factor in the term coded
-    by indicators of its fit-time ``levels`` (no intercept, no main effects),
-    one column per level combination with the first factor varying fastest,
-    each column the product over the term's variables in order of the
-    indicators and the numeric variables; non-finite entries are 0.
-    ``levels[i]`` is None for a numeric variable."""
+    by indicators of its fit-time ``levels`` (no intercept, no main effects)
+    and a matrix variable by its columns, one column per combination with
+    the first variable varying fastest, each column the product over the
+    term's variables in order of the indicators and the numeric columns;
+    non-finite entries are 0. ``levels[i]`` is None for a numeric
+    variable."""
 
     term: list[str]
     levels: list
 
     def eval(self, data: pl.DataFrame) -> np.ndarray:
         n = data.shape[0]
-        fac = [i for i, lv in enumerate(self.levels) if lv is not None]
+        # each variable's columns in model.matrix: a factor's indicators of
+        # its levels, a matrix variable's columns (``xt$sumConv = FALSE``
+        # hands the constructor the matrix whole), a numeric vector itself
+        var_cols = []
+        for t, lv in zip(self.term, self.levels):
+            col = data[t]
+            if lv is not None:
+                c = col.to_numpy()
+                var_cols.append([(c == L).astype(float) for L in lv])
+            elif is_matrix_col(col):
+                M = matrix_to_2d(col)
+                var_cols.append([M[:, j] for j in range(M.shape[1])])
+            else:
+                var_cols.append([col.to_numpy().astype(float)])
         combos = [
             tuple(reversed(c))
-            for c in itertools.product(*(self.levels[i] for i in reversed(fac)))
+            for c in itertools.product(*(range(len(v)) for v in reversed(var_cols)))
         ]
-        cols = [data[t].to_numpy() for t in self.term]
         out = np.empty((n, len(combos)))
         for j, combo in enumerate(combos):
-            lev_of = dict(zip(fac, combo))
             v = np.ones(n)
-            for i, ci in enumerate(cols):
-                if i in lev_of:
-                    v = v * (ci == lev_of[i]).astype(float)
-                else:
-                    v = v * ci.astype(float)
+            for i, k in enumerate(combo):
+                v = v * var_cols[i][k]
             out[:, j] = v
         out[~np.isfinite(out)] = 0.0
         return out
@@ -3208,7 +4290,7 @@ class _MRFRawBasis(_RawBasis):
 
     The basis is a region indicator: ``model.matrix(~ factor(x, levels=k) - 1)``,
     one column per knot region (regions with no data included — they still get a
-    column). Predict (``Predict.matrix.mrf.smooth``, smooth.r:2868-2875)
+    column), values matched to the regions as text. Predict (``Predict.matrix.mrf.smooth``, smooth.r:2868-2875)
     re-evaluates the indicator on new data's region labels and, for a low-rank
     fit, post-multiplies by the reparameterization matrix ``P``.
     """
@@ -3218,12 +4300,14 @@ class _MRFRawBasis(_RawBasis):
     P: np.ndarray | None = None
 
     def eval(self, data: pl.DataFrame) -> np.ndarray:
-        col = data[self.term].to_numpy()
-        out = np.zeros((len(col), len(self.levels)))
-        for j, lev in enumerate(self.levels):
-            out[:, j] = col == lev
+        _, vals = _mrf_level_texts(data[self.term])
+        pos = {lev: j for j, lev in enumerate(self.levels)}
+        out = np.zeros((len(vals), len(self.levels)))
+        for i, v in enumerate(vals):
+            if v in pos:
+                out[i, pos[v]] = 1.0
         if self.P is not None:
-            out = out @ self.P
+            out = r_matprod(out, self.P)
         return out
 
 
@@ -3331,71 +4415,40 @@ class _TensorRawBasis(_RawBasis):
 
 @dataclass(slots=True)
 class _T2RawBasis(_RawBasis):
-    """Wood's t2 tensor — like ``_TensorRawBasis`` but each margin's columns
-    are pre-rotated by the stored ``nat.param`` ``P_i`` (so the margin design
-    splits into [range | null]), and the final output is the
-    ``t2.model.matrix`` block-Kronecker structure with optional
-    null-space-block sum-to-zero ``Zn``.
+    """Wood's t2 tensor (``Predict.matrix.t2.smooth``): each margin's
+    columns rotated by its stored ``nat.param`` ``P_i``, so the margin
+    design splits into [range | null], then the ``t2.model.matrix``
+    block-Kronecker product. The constraints are smoothCon's, applied
+    after.
 
     Stored state mirrors ``_build_t2_smooth``:
       * ``margins``     — raw margin bases (no nat.param applied)
-      * ``P_per_margin`` — per-margin nat.param transform; ``Xi_np = Xi_raw @ P``
+      * ``P_per_margin`` — per-margin nat.param transform, ``Xi_raw %*% P``
       * ``ranks``       — per-margin range size (range first, null after)
-      * ``null_dim``    — overall null dimension (controls drop-last-col / Zn)
-      * ``absorb``      — smoothCon's partial absorption of the null-block
-        constraint when ``null_dim >= 2`` (None otherwise: null_dim 0 needs no
-        constraint, null_dim 1 drops the last column).
     """
 
     margins: list[_RawBasis]
     P_per_margin: list[np.ndarray]
     ranks: list[int]
-    null_dim: int
-    absorb: _AbsorbTransform | None
 
     def eval(self, data: pl.DataFrame) -> np.ndarray:
-        Xm_np = [m.eval(data) @ P for m, P in zip(self.margins, self.P_per_margin)]
+        Xm_np = [
+            r_matprod(m.eval(data), P) for m, P in zip(self.margins, self.P_per_margin)
+        ]
         X, _ = _t2_model_matrix(Xm_np, self.ranks)
-        if self.null_dim == 0:
-            return X
-        if self.null_dim == 1:
-            return X[:, :-1]
-        return self.absorb.apply(X)
-
-
-@dataclass(slots=True)
-class _T2PredictRawBasis(_RawBasis):
-    """`Predict.matrix.t2.smooth` — full absorb.cons via ``sm$qrc``.
-
-    Where ``_T2RawBasis`` mirrors ``smoothCon``'s partial-absorb output
-    (``sm$X`` keeps a constant component in the range cols), this mirrors
-    ``PredictMat``: re-evaluate the raw t2 design at new data and replay the
-    full ``qr(t(Cp))`` absorption of the prediction constraint
-    ``Cp = colSums(X)`` fixed at fit time.
-    """
-
-    margins: list[_RawBasis]
-    P_per_margin: list[np.ndarray]
-    ranks: list[int]
-    absorb: _AbsorbTransform
-
-    def eval(self, data: pl.DataFrame) -> np.ndarray:
-        Xm_np = [m.eval(data) @ P for m, P in zip(self.margins, self.P_per_margin)]
-        X, _ = _t2_model_matrix(Xm_np, self.ranks)
-        return self.absorb.apply(X)
+        return X
 
 
 @dataclass(slots=True)
 class _SZRawBasis(_RawBasis):
-    """`smooth.construct.sz.smooth.spec` — zero-center nested smooth.
-
-    Predict replays:
-      1. base smooth (typically tp) at new non-factor terms
-      2. block-wise expansion across all combinations of factor levels
-      3. Kronecker sum-to-zero contrast (XZKr) — drops last-level block per
-         factor and subtracts it from each non-last block.
+    """`smooth.construct.sz.smooth.spec` — zero-center nested smooth, as
+    ``Predict.matrix.sz.interaction`` evaluates it: the base smooth (tp by
+    default) at the non-factor terms, one block of it per combination of
+    the factors' levels. The Kronecker sum-to-zero contrasts (``XZKr``) are
+    the smooth's constraint, applied by smoothCon and replayed through
+    ``BasisSpec.absorb``.
     Stored state matches `_build_sz_smooth`: factor terms + their levels in
-    schema order, the base raw evaluator, and the per-factor sizes for XZKr.
+    schema order, the base raw evaluator, and the per-factor sizes.
     """
 
     term_full: list[str]
@@ -3443,7 +4496,7 @@ class _SZRawBasis(_RawBasis):
             for j, a in enumerate(combo):
                 mask *= (fac_arrs[j] == self.flev[j][a]).astype(float)
             X[:, blk_pos * self.p0 : (blk_pos + 1) * self.p0] = Xb * mask[:, None]
-        return _xz_kr_contrast(X, self.nf, self.p0)
+        return X
 
 
 def _smooth_bs(call: Call) -> str:
@@ -3584,24 +4637,59 @@ def _clone_smooth_spec(base: Call, member: Call) -> Call:
 
 
 def _id_basis_frame(group_calls: list[Call], data: pl.DataFrame) -> pl.DataFrame:
-    """Pooled basis-setup data for an ``id`` group — mgcv's
-    ``id.list[[id]]$data`` (mgcv.r:1217-1227): the j-th covariate of every
-    linked smooth, stacked under the *base* smooth's term names, so knot
-    placement / tp anchors / eigen ranges see the union of covariate
-    values (smoothCon's ``n=``/``dataX=`` path then evaluates the model
-    matrix at each smooth's own values).
+    """Basis-setup data for an ``id`` group, as the base smooth's
+    constructor sees it. gam.setup pools the j-th covariate of every
+    linked smooth with ``cbind`` under the base smooth's term names
+    (mgcv.r:1217-1227), a matrix argument giving all its columns.
+    ExtractData reads each pooled covariate column after column, recycles
+    the shorter ones as ``data.frame`` does, and keeps only the unique rows
+    when the first covariate is a matrix of several columns
+    (smooth.r:3708-3741, :func:`_pack_unique_rows`); smoothCon's
+    ``dataX`` then evaluates the model matrix on each smooth's own data. A
+    factor is pooled as a factor, where gam.setup's ``cbind`` would take
+    its codes.
     """
     base_vars = _smooth_term_vars(group_calls[0])
     cols: dict[str, pl.Series] = {}
+    widths: list[int] = []
     for j, bname in enumerate(base_vars):
         pieces: list[pl.Series] = []
         for c in group_calls:
             s = data[_smooth_term_vars(c)[j]]
+            if is_matrix_col(s):
+                a = matrix_to_2d(s).astype(float)
+                pieces.extend(pl.Series(bname, a[:, k]) for k in range(a.shape[1]))
+                continue
             if s.dtype.is_numeric() and s.dtype != pl.Float64:
                 s = s.cast(pl.Float64)
             pieces.append(s.rename(bname))
+        widths.append(len(pieces))
         cols[bname] = pl.concat(pieces) if len(pieces) > 1 else pieces[0]
-    return pl.DataFrame(cols)
+    N = max(len(v) for v in cols.values())
+    for bname, v in cols.items():
+        if N % len(v):
+            raise ValueError(
+                "arguments imply differing number of rows: "
+                + ", ".join(str(len(w)) for w in cols.values())
+            )
+        if len(v) < N:
+            cols[bname] = pl.concat([v] * (N // len(v)))
+    frame = pl.DataFrame(cols)
+    if widths[0] > 1:
+        pack = _pack_unique_rows([_pack_codes(frame[b]) for b in base_vars])
+        if pack is not None:
+            frame = frame[pack[0]]
+    return frame
+
+
+def _pack_codes(s: pl.Series) -> np.ndarray:
+    """A covariate as ``uniquecombs`` compares it: a factor, string or
+    logical by its codes (smooth.r:166-171), a number by its value."""
+    if s.dtype == pl.Utf8:
+        s = s.cast(pl.Categorical)
+    if s.dtype == pl.Categorical or isinstance(s.dtype, pl.Enum):
+        return s.to_physical().to_numpy().astype(float)
+    return s.cast(pl.Float64).to_numpy()
 
 
 def _smooth_arg_expr_map(expanded: ExpandedFormula) -> dict[str, Node]:
@@ -3662,92 +4750,428 @@ def _smooth_by_expr(call: Call) -> str | None:
     return _deparse(by)
 
 
-def _smooth_pc_value(call: Call) -> tuple[float, ...] | None:
-    """The smooth's ``pc=`` argument (s/te/ti/t2): a **point constraint**
-    forcing the smooth through zero at the given covariate value(s).
-    mgcv (s/te/ti/t2, smooth.r:480-486/600-606/656-662) stores ``pc`` as
-    ``ret$point.con``; ``smooth.construct3`` (smooth.r:3655-3679) then makes
-    smooth.r:3656-3675) is not supported — honest raise.
-    """
-    node = call.kwargs.get("pc")
-    if node is None:
-        return None
+def _r_all_vars(node, out: list[str]) -> list[str]:
+    """R's ``all.vars``: the symbols of an expression, each once, in the
+    order met; function names are not variables."""
+    if isinstance(node, Name):
+        if node.ident not in out:
+            out.append(node.ident)
+    elif isinstance(node, BinOp):
+        _r_all_vars(node.left, out)
+        _r_all_vars(node.right, out)
+    elif isinstance(node, UnaryOp):
+        _r_all_vars(node.operand, out)
+    elif isinstance(node, Paren):
+        _r_all_vars(node.expr, out)
+    elif isinstance(node, Call):
+        for _, v in _call_items(node):
+            _r_all_vars(v, out)
+    elif isinstance(node, Subscript):
+        _r_all_vars(node.obj, out)
+        for i in node.idx:
+            _r_all_vars(i, out)
+    return out
+
+
+def _r_const_value(node: Node, fn: str):
+    """An R constant written in a formula, as ``s()`` evaluates its ``pc``
+    argument, in R's type: ``NULL`` is None, a double vector a float array,
+    a logical one a bool array (an object array of bools and None when it
+    holds ``NA``), a character one an object array of strings,
+    ``matrix()`` a 2-D array filled by column unless ``byrow``, and
+    ``list()`` a list of ``(name, value)`` pairs, ``name`` None for an
+    unnamed element. ``c()`` concatenates its elements' values, a matrix
+    column by column, at the highest of their types; any other expression
+    is evaluated as a number."""
+    if isinstance(node, Paren):
+        return _r_const_value(node.expr, fn)
     if isinstance(node, Name) and node.ident == "NULL":
         return None
     if isinstance(node, Call) and node.fn == "list":
-        raise NotImplementedError(
-            f"pc= general (list-of-lists) point/inequality constraints in "
-            f"{call.fn}() are not supported; only a simple point constraint "
-            f"pc=value or pc=c(v1, v2, ...) is."
-        )
-
-    def scalar(nd) -> float:
-        if isinstance(nd, Paren):
-            return scalar(nd.expr)
-        if isinstance(nd, UnaryOp) and nd.op in ("-", "+"):
-            v = scalar(nd.operand)
-            return -v if nd.op == "-" else v
-        if isinstance(nd, Literal) and nd.kind == "num":
-            return float(nd.value)
-        raise ValueError(
-            f"pc= in {call.fn}() must be numeric (a scalar or c(...)); "
-            f"got {_deparse(nd)!r}"
-        )
-
+        return [(nm, _r_const_value(v, fn)) for nm, v in _call_items(node)]
     if isinstance(node, Call) and node.fn == "c":
-        if node.kwargs:
-            raise ValueError("pc=c(...) takes no named arguments")
-        return tuple(scalar(a) for a in node.args)
-    return (scalar(node),)
-
-
-def _eval_by_col(by_expr: str, data: pl.DataFrame) -> pl.Series | np.ndarray:
-    """Evaluate a smooth's ``by=`` expression against ``data``."""
-    expr = by_expr.strip()
-    if expr in data.columns:
-        return data[expr]
-
-    import re as _re
-
-    m = _re.fullmatch(r"as\.numeric\((.*)\)", expr)
-    if m:
-        inner = _eval_by_col(m.group(1).strip(), data)
-        if isinstance(inner, pl.Series):
-            inner = inner.to_numpy()
-        return np.asarray(inner).astype(float)
-
-    m = _re.fullmatch(
-        r'(\w+(?:\.\w+)*)\s*(==|!=)\s*(?:"([^"]*)"|\'([^\']*)\'|([-+]?\d+(?:\.\d+)?))',
-        expr,
-    )
-    if m:
-        col_name, op, s_dq, s_sq, num = (
-            m.group(1),
-            m.group(2),
-            m.group(3),
-            m.group(4),
-            m.group(5),
+        parts = []
+        for _, v in _call_items(node):
+            val = _r_const_value(v, fn)
+            if val is None:
+                continue
+            if isinstance(val, list):
+                raise NotImplementedError(f"pc= in {fn}(): c() of a list")
+            parts.append(np.asarray(val).ravel(order="F"))
+        return _r_c(parts) if parts else None
+    if isinstance(node, Call) and node.fn == "matrix":
+        # named arguments match their formals, the positional ones fill the
+        # rest in order
+        items = _call_items(node)
+        args = {nm: v for nm, v in items if nm is not None}
+        unknown = set(args) - {"data", "nrow", "ncol", "byrow"}
+        if unknown:
+            raise NotImplementedError(
+                f"pc= in {fn}(): matrix() argument {min(unknown)!r}"
+            )
+        free = [f for f in ("data", "nrow", "ncol", "byrow") if f not in args]
+        positional = [v for nm, v in items if nm is None]
+        if len(positional) > len(free):
+            raise NotImplementedError(f"pc= in {fn}(): matrix() with dimnames")
+        args.update(zip(free, positional))
+        data = (
+            np.array([None], dtype=object)
+            if "data" not in args
+            else np.asarray(_r_const_value(args["data"], fn)).ravel(order="F")
         )
-        if col_name not in data.columns:
-            raise KeyError(f"by=: column {col_name!r} not in data")
-        col = data[col_name]
-        if num is not None:
-            if col.dtype in (pl.Categorical, pl.Enum, pl.String, pl.Utf8):
-                n_num = float(num)
-                n_int = int(n_num)
-                lit = str(n_int) if n_num == n_int else str(n_num)
-            else:
-                lit = float(num)
-        else:
-            lit = s_dq if s_dq is not None else s_sq
-        arr = col.to_numpy()
-        mask = (arr == lit) if op == "==" else (arr != lit)
-        return mask.astype(bool)
 
-    raise ValueError(
-        f"by={by_expr!r} is not supported; expected a column name, "
-        "`col == lit`, `col != lit`, or `as.numeric(...)` wrapping one of those"
+        def _dim(key):
+            v = np.asarray(_r_const_value(args[key], fn), dtype=float).ravel()
+            return int(v[0])
+
+        if "nrow" in args and "ncol" in args:
+            nr, nc = _dim("nrow"), _dim("ncol")
+        elif "nrow" in args:
+            nr = _dim("nrow")
+            nc = math.ceil(data.size / nr)
+        elif "ncol" in args:
+            nc = _dim("ncol")
+            nr = math.ceil(data.size / nc)
+        else:
+            nr, nc = data.size, 1
+        byrow = "byrow" in args and bool(
+            np.asarray(_r_const_value(args["byrow"], fn)).ravel()[0]
+        )
+        vals = np.resize(data, nr * nc)
+        return vals.reshape((nr, nc), order="C" if byrow else "F")
+    if isinstance(node, Literal) and node.kind == "bool":
+        return np.array([bool(node.value)])
+    if isinstance(node, Literal) and node.kind == "str":
+        return np.array([node.value], dtype=object)
+    if (isinstance(node, Literal) and node.kind == "NA") or (
+        isinstance(node, Name) and node.ident == "NA"
+    ):
+        return np.array([None], dtype=object)
+    if isinstance(node, Name) and node.ident in ("NA_real_", "NA_integer_"):
+        return np.array([math.nan])
+    try:
+        v = np.asarray(_eval_numeric(node, pl.DataFrame({"": [0.0]})), dtype=float)
+    except Exception as e:
+        raise ValueError(
+            f"pc= in {fn}() could not evaluate {_deparse(node)!r}: {e}"
+        ) from e
+    return v.ravel()
+
+
+def _r_type(v: np.ndarray) -> int:
+    """An R constant's type in ``c()``'s order: 0 logical, 1 double, 2
+    character."""
+    if v.dtype.kind == "b":
+        return 0
+    if v.dtype.kind in "fiu":
+        return 1
+    if all(x is None or isinstance(x, (bool, np.bool_)) for x in v.tolist()):
+        return 0
+    return 2
+
+
+def _r_c(parts: list[np.ndarray]) -> np.ndarray:
+    """``c()`` of constants: every part coerced to the highest type among
+    them, a logical ``NA`` kept as None (NaN in a double)."""
+    top = max(_r_type(p) for p in parts)
+    vals = [x for p in parts for x in p.tolist()]
+    if top == 1:
+        return np.array([math.nan if x is None else float(x) for x in vals])
+    if top == 0:
+        if any(x is None for x in vals):
+            return np.array(vals, dtype=object)
+        return np.array(vals, dtype=bool)
+    return np.array(
+        [
+            None
+            if x is None or (isinstance(x, float) and math.isnan(x))
+            else _r_level_text(x)
+            for x in vals
+        ],
+        dtype=object,
     )
+
+
+@dataclass(slots=True)
+class _GeneralPointCon:
+    """``pc`` as a list of lists (smooth.r:3640-3649): ``parts[0]`` the
+    equality constraint and ``parts[1]``, when given, the inequality, each
+    None or the list of ``(name, value)`` pairs that holds the named
+    matrices of evaluation points, an unnamed weight matrix ``W`` and an
+    unnamed right-hand side ``d``."""
+
+    parts: list
+
+
+def _smooth_point_con(
+    call: Call,
+) -> list[tuple[str | None, object]] | _GeneralPointCon | None:
+    """The smooth's point constraint ``ret$point.con`` as s/te/ti/t2 make
+    it from ``pc`` (smooth.r:480-486, 600-606, 656-662): the values in
+    order with their names, an error when there are fewer values than
+    covariates, and, when none is named, the names of the covariates'
+    variables (``all.vars``) in turn, a value past them unnamed. ``t2``
+    counts its covariates as s and te do: mgcv compares ``length(pc)``
+    with its vector of margin dimensions there, which is an error for any
+    t2 of more than one margin. None without ``pc``."""
+    node = call.kwargs.get("pc")
+    if node is None or (isinstance(node, Name) and node.ident == "NULL"):
+        return None
+    if isinstance(node, Call) and node.fn in ("c", "list"):
+        items = _call_items(node)
+        if node.fn == "list" and items:
+            first = items[0][1]
+            if isinstance(first, Call) and first.fn == "list":
+                # a list of lists is a general constraint, which skips the
+                # point constraint's checks (smooth.r:480-484)
+                return _GeneralPointCon(
+                    parts=[_r_const_value(v, call.fn) for _, v in items]
+                )
+        if node.fn == "c" and any(
+            isinstance(v, Call) and v.fn in ("c", "list") for _, v in items
+        ):
+            raise NotImplementedError(
+                f"pc= in {call.fn}() as a nested c() is not supported"
+            )
+    else:
+        items = [(None, node)]
+    if len(items) < len(call.args):
+        raise ValueError("supply a value for each variable for a point constraint")
+    names = [nm for nm, _ in items]
+    if all(nm is None for nm in names):
+        av: list[str] = []
+        for a in call.args:
+            av.extend(_r_all_vars(a, []))
+        if len(av) > len(items):
+            raise ValueError(
+                f"'names' attribute [{len(av)}] must be the same length as "
+                f"the vector [{len(items)}]"
+            )
+        names = av + [None] * (len(items) - len(av))
+    return [(nm, _r_const_value(v, call.fn)) for nm, (_, v) in zip(names, items)]
+
+
+def _point_con(
+    call: Call, term: list[str], raw_basis: _RawBasis | None, label: str
+) -> tuple[bool, np.ndarray | None]:
+    """smooth.construct3's constraint from ``pc`` (smooth.r:3655-3679):
+    whether one is requested, and its rows, which replace the
+    constructor's constraint. None for the rows is ``sm$C <- NULL``, which
+    leaves smoothCon its default (a general constraint with no equality
+    part)."""
+    pc = _smooth_point_con(call)
+    if pc is None:
+        return False, None
+    if raw_basis is None:
+        raise NotImplementedError(
+            f"pc= point constraint on {label} needs a basis with a "
+            "predict hook (unavailable for this smooth class)"
+        )
+    if isinstance(pc, _GeneralPointCon):
+        return True, _general_con_rows(call, term, raw_basis, pc)
+    return True, _con_basis(call, term, raw_basis, pc, pack=True)
+
+
+def _general_con_rows(
+    call: Call, term: list[str], raw_basis: _RawBasis, pc: _GeneralPointCon
+) -> np.ndarray | None:
+    """smooth.construct3's general constraint (smooth.r:3656-3675): for
+    each part, last to first, ``C = sum_i X_i * W[, i]``, ``X_i`` the basis
+    at the ``i``-th column of the named evaluation-point matrices, ``W``
+    the first unnamed element when it is a matrix and the second
+    otherwise. The first part's ``C`` is the constraint; the inequality's
+    and the right-hand sides are unused by gam.
+
+    The basis is evaluated at every point. mgcv indexes the rows of
+    ``Predict.matrix3``'s ``X`` without its ``ind``, so points that
+    ExtractData packs (fewer than 90% unique) run past its rows and R stops
+    with "subscript out of bounds"."""
+    C = None
+    for a in reversed(pc.parts):
+        if a is None or len(a) == 0:
+            C = None
+            continue
+        Wb = [v for nm, v in a if not nm] if isinstance(a, list) else []
+        if len(Wb) < 2:
+            raise ValueError("subscript out of bounds")
+        if isinstance(Wb[0], np.ndarray) and Wb[0].ndim == 2:
+            W = Wb[0]
+        else:
+            W = Wb[1]
+        X = _con_basis(call, term, raw_basis, a, pack=False)
+        if not (isinstance(W, np.ndarray) and W.ndim == 2):
+            raise ValueError("argument of length 0")
+        if _r_type(W) == 2:
+            raise ValueError("non-numeric argument to binary operator")
+        W = np.array(
+            [[math.nan if x is None else float(x) for x in row] for row in W.tolist()]
+        )
+        nr, nw = W.shape
+        if X.shape[0] < nr * nw:
+            raise ValueError("subscript out of bounds")
+        C = X[:nr] * W[:, :1]
+        for i in range(1, nw):
+            C = C + X[i * nr : (i + 1) * nr] * W[:, i : i + 1]
+    return C
+
+
+def _con_basis(
+    call: Call, term: list[str], raw_basis: _RawBasis, a: list, *, pack: bool
+) -> np.ndarray:
+    """``Predict.matrix3(object, a)$X`` (smooth.r:3699-3705): the basis at
+    the points the list ``a`` of ``(name, value)`` pairs gives. ExtractData
+    takes each of the smooth's terms with ``get.var`` (smooth.r:319-352):
+    the first element of that name when it is numeric, else, when it is
+    NULL, the term evaluated as an expression of the numeric elements
+    (``s(log(x), pc = .5)`` at ``log(.5)``; a logical counts as numeric
+    there), a matrix taken column by column. Naming the values after the
+    terms fails when a term has none (smooth.r:3724). When ``pack`` and the
+    first term is a matrix of several columns, and ``sumConv`` is not
+    FALSE, the rows are cut to the unique combinations when fewer than 90%
+    are unique (smooth.r:3725-3736). Values of different lengths stop with
+    "arguments of smooth not same dimension", as the thin-plate bases do."""
+    # the first element of each name, as ``[[`` and eval() find it
+    first: dict[str, object] = {}
+    for nm, v in a:
+        if nm and nm not in first:
+            first[nm] = v
+    env_vals = {
+        nm: np.asarray(v)
+        for nm, v in first.items()
+        if isinstance(v, np.ndarray) and v.dtype.kind in "fiub"
+    }
+    nodes = {(n.ident if isinstance(n, Name) else _deparse(n)): n for n in call.args}
+    cols: list[np.ndarray] = []
+    first_mat = False
+    for i, t in enumerate(term):
+        v = first.get(t)
+        if v is None:
+            v = _con_term_eval(nodes.get(t), env_vals)
+        elif not (isinstance(v, np.ndarray) and v.dtype.kind in "fiu"):
+            v = None
+        if v is None:
+            break
+        if i == 0:
+            first_mat = v.ndim == 2 and v.shape[1] > 1
+        cols.append(np.asarray(v, dtype=float).ravel(order="F"))
+    if len(cols) != len(term):
+        raise ValueError(
+            f"'names' attribute [{len(term)}] must be the same length as the "
+            f"vector [{len(cols)}]"
+        )
+    if len({c.size for c in cols}) > 1:
+        raise ValueError("arguments of smooth not same dimension")
+    if pack and first_mat and _smooth_sum_conv(call, _GAM_XT_CV.get()):
+        packed = _pack_unique_rows(cols)
+        if packed is not None:
+            cols = [c[packed[0]] for c in cols]
+    frame = pl.DataFrame({t: c for t, c in zip(term, cols)})
+    return np.asarray(raw_basis.eval(frame), dtype=float)
+
+
+def _con_term_eval(
+    node: Node | None, env_vals: dict[str, np.ndarray]
+) -> np.ndarray | None:
+    """``get.var``'s evaluation of a term in a constraint's values: None when
+    a variable it uses is not among them or cannot be evaluated. Values of
+    length one are recycled, as R's arithmetic does; an elementwise
+    expression of a matrix keeps its shape."""
+    if node is None:
+        return None
+    refs = list(dict.fromkeys(_r_all_vars(node, [])))
+    if not refs or any(r not in env_vals for r in refs):
+        return None
+    sizes = {env_vals[r].size for r in refs}
+    n = max(sizes)
+    if not sizes <= {1, n}:
+        return None
+    env = pl.DataFrame(
+        {
+            r: np.resize(np.asarray(env_vals[r], dtype=float).ravel(order="F"), n)
+            for r in refs
+        }
+    )
+    try:
+        out = np.asarray(_eval_numeric(node, env), dtype=float)
+    except (KeyError, TypeError, ValueError, pl.exceptions.PolarsError):
+        return None
+    shapes = {env_vals[r].shape for r in refs if env_vals[r].size == n}
+    if len(shapes) == 1:
+        shape = next(iter(shapes))
+        if len(shape) == 2 and out.size == n:
+            return out.reshape(shape, order="F")
+    return out
+
+
+def _eval_by(
+    by_expr: str, data: pl.DataFrame, *, matrix_arg: bool = False
+) -> tuple[pl.Series | np.ndarray, bool]:
+    """A smooth's ``by`` variable and whether it is an ordered factor.
+    smoothCon takes it with ``get.var`` (smooth.r:3916-3921), which gives
+    NULL for a value that is neither numeric nor a factor: a logical stops
+    with "Can't find by variable", except under matrix arguments, where a
+    NULL ``by`` is a column of ones."""
+    kind, value, ordered = _by_value(by_expr.strip(), data)
+    if kind == "logical":
+        if not matrix_arg:
+            raise ValueError("Can't find by variable")
+        return np.ones(len(value)), False
+    return value, ordered
+
+
+def _by_value(
+    expr: str, data: pl.DataFrame
+) -> tuple[str, pl.Series | np.ndarray, bool]:
+    """The value of a ``by`` variable's text as the model frame evaluates
+    it: ``("numeric", values, False)``, ``("factor", series, ordered)`` or
+    ``("logical", values, False)``. A column named by the text is taken as
+    is; otherwise ``I()`` keeps its argument's type, ``as.numeric()`` gives
+    a factor's codes and a logical's 0 and 1, a comparison, ``!``, ``&``
+    or ``|`` gives a logical, and any other expression is evaluated as a
+    model term, a factor as an Enum series of its levels."""
+    if expr in data.columns:
+        col = data[expr]
+        if col.dtype == pl.Boolean:
+            return "logical", col.to_numpy(), False
+        if _is_factor_like(col):
+            return "factor", col, _is_ordered_by(col)
+        return "numeric", col, False
+    node = parse(expr).rhs
+    if isinstance(node, Paren) or (
+        isinstance(node, Call) and node.fn == "I" and len(node.args) == 1
+    ):
+        return _by_value(
+            _deparse(node.expr if isinstance(node, Paren) else node.args[0]), data
+        )
+    if (
+        isinstance(node, Call)
+        and node.fn in ("as.numeric", "as.double")
+        and len(node.args) == 1
+        and not node.kwargs
+    ):
+        kind, v, _ = _by_value(_deparse(node.args[0]), data)
+        if kind == "factor":
+            levels = _factor_levels(v)
+            code = {lv: i + 1.0 for i, lv in enumerate(levels)}
+            return (
+                "numeric",
+                np.array([code.get(x, math.nan) for x in v.to_list()]),
+                False,
+            )
+        arr = v.to_numpy() if isinstance(v, pl.Series) else np.asarray(v)
+        return "numeric", np.asarray(arr, dtype=float), False
+    if _is_logical_node(node) or (
+        isinstance(node, BinOp) and node.op in ("&", "&&", "|", "||")
+    ):
+        return "logical", _eval_numeric(node, data) != 0, False
+    blk = _eval_atom(node, data)
+    if isinstance(blk, _FactorBlock):
+        levels = [_r_level_text(v) for v in blk.levels]
+        vals = [levels[c] if c >= 0 else None for c in np.asarray(blk.codes).tolist()]
+        return "factor", pl.Series(expr, vals, dtype=pl.Enum(levels)), bool(blk.ordered)
+    if blk.values.shape[1] != 1:
+        raise NotImplementedError(f"by={expr!r} evaluates to a matrix")
+    return "numeric", blk.values[:, 0], False
 
 
 def _is_factor_like(col: pl.Series | np.ndarray) -> bool:
@@ -3786,6 +5210,8 @@ def _defer_matrix_block(
     term: list[str],
     raw_basis: _RawBasis | None,
     label: str | None = None,
+    con: _SmoothCon | None = None,
+    Cp: np.ndarray | None = None,
 ) -> list[SmoothBlock]:
     """Matrix-argument (summation-convention) deferral.
 
@@ -3798,35 +5224,54 @@ def _defer_matrix_block(
     row-sums vary, smooth.r:3925-3943) and check.rank (smooth.r:4035) on the
     row-summed (n, p) design.
 
-    Factor ``by`` and ``pc=`` are rejected: mgcv itself stops on a factor by
-    with matrix arguments (smooth.r:3970), and the point-constraint path has no
-    summation-convention analogue.
+    A factor ``by`` is rejected, as mgcv stops on one with matrix arguments
+    (smooth.r:3970). ``con`` is the constructor's constraint (None for the
+    default centering) and ``Cp`` its prediction constraint (t2's); a point
+    constraint replaces ``con`` with the basis rows at its points, always
+    applied (smooth.r:3655-3679), and under ``modCon = 2`` a supplied
+    constraint is replaced by ``Cp`` (smooth.r:3856). Both are kept on the
+    block for the summation step.
     """
     base_label = label if label is not None else _smooth_label(call)
-    if _smooth_pc_value(call) is not None:
-        raise NotImplementedError(
-            f"pc= point constraint with a matrix-argument (summation "
-            f"convention) smooth ({base_label}) is not supported"
-        )
+    pc_requested, pc_C = _point_con(call, term, raw_basis, base_label)
+    if pc_requested:
+        con = None if pc_C is None else _SmoothCon("matrix", C=pc_C, always=True)
+    if con is not None and Cp is not None and _MOD_CON_CV.get() == 2:
+        con = _SmoothCon("matrix", C=Cp)
     by_expr = _smooth_by_expr(call)
     by_mask: _ByMask | None = None
     label = base_label
     if by_expr is not None:
-        by_col = _eval_by_col(by_expr, data)
+        by_col = _eval_by(by_expr, data, matrix_arg=True)[0]
         if _is_factor_like(by_col):
             raise NotImplementedError(
                 f"factor by= cannot be used with matrix-argument (summation "
                 f"convention) smooths ({base_label}); mgcv stops here too "
                 "(smooth.r:3970). Use a numeric by."
             )
-        by_mask = _ByMask(expr=by_expr, kind="numeric")
+        by_mask = _ByMask(expr=by_expr, kind="numeric", matrix_arg=True)
         label = f"{base_label}:{by_expr}"
     spec = (
         BasisSpec(raw=raw_basis, by=by_mask, absorb=None)
         if raw_basis is not None
         else None
     )
-    return [SmoothBlock(label=label, term=term, cls=cls, X=X, S=S_list, spec=spec)]
+    fixed = _smooth_fixed(call)
+    return [
+        SmoothBlock(
+            label=label,
+            term=term,
+            cls=cls,
+            X=X,
+            # smoothCon discards a fixed term's penalties before the
+            # summation (smooth.r:3866-3868)
+            S=[] if fixed else S_list,
+            spec=spec,
+            sum_con=con,
+            sum_cp=Cp,
+            fixed=fixed,
+        )
+    ]
 
 
 def _apply_by_and_absorb(
@@ -3841,183 +5286,164 @@ def _apply_by_and_absorb(
     C_source: np.ndarray | None = None,
     S_scale: list[float] | None = None,
     label: str | None = None,
+    con: _SmoothCon | None = None,
+    Cp: np.ndarray | None = None,
+    rank: int | None = None,
+    attrs: Mapping[str, object] | None = None,
 ) -> list[SmoothBlock]:
-    """Apply mgcv's smoothCon post-processing to a constructor's ``X`` and
-    penalties: scale.penalty, by-variable handling, absorb.cons, then the
-    SmoothBlock(s). The penalties are taken as the constructor returns them:
-    smoothCon never symmetrizes, the constructors that need it (tp, cr, cc,
-    tensor products) do so themselves. ``label`` is the smooth's label when
-    the constructor changed it from the call's (``tero``).
+    """mgcv's smoothCon (smooth.r:3790-4185) applied to a constructor's
+    ``X`` and penalties: the point constraint, scale.penalty, the by
+    variable, then absorb.cons, giving the SmoothBlock(s).
+
+    ``con`` is the constructor's constraint ``sm$C``, None when it sets
+    none, which gives the default centering ``colMeans(sm$X)`` (of
+    ``C_source`` when the model matrix is evaluated on other data than the
+    basis was set up on) or, under ``sparse.cons = -1``, sweep and drop.
+    ``Cp`` is a separate prediction constraint ``sm$Cp`` (t2's): each block
+    is then also formed in its basis (``Xp``), which prediction replays.
+    The penalties are taken as the constructor returns them: smoothCon
+    never symmetrizes, the constructors that need it (tp, cr, cc, tensor
+    products) do so themselves. ``label`` is the smooth's label when the
+    constructor changed it from the call's (``tero``). ``rank`` is the
+    constructor's ``object$rank``, which only the capture records (a tensor
+    product's margin, :func:`_te_margin`). ``attrs`` are the other
+    ``SmoothBlock`` fields the constructor sets on its object (``margin_X``,
+    ``plot_me``, ``fixed``, ``rank``, ``null_space_dim``), given to every
+    block; smoothCon leaves them as the constructor set them.
     """
     _id_cap = _ID_RAW_CAPTURE.get()
     if _id_cap is not None:
-        _id_cap.update(X=X, S=S_list, raw=raw_basis, cls=cls)
+        _id_cap.update(
+            X=X,
+            S=S_list,
+            raw=raw_basis,
+            cls=cls,
+            con=con,
+            Cp=Cp,
+            rank=rank,
+            attrs=dict(attrs or {}),
+        )
         return []
     if _MATRIX_ARG_CV.get():
-        return _defer_matrix_block(call, data, X, S_list, cls, term, raw_basis)
+        return _set_block_attrs(
+            _defer_matrix_block(
+                call,
+                data,
+                X,
+                S_list,
+                cls,
+                term,
+                raw_basis,
+                label=label,
+                con=con,
+                Cp=Cp,
+            ),
+            attrs,
+        )
+    base_label = label if label is not None else _smooth_label(call)
+
+    pc_requested, pc_C = _point_con(call, term, raw_basis, base_label)
+    if pc_requested:
+        con = None if pc_C is None else _SmoothCon("matrix", C=pc_C, always=True)
+    if con is not None and Cp is not None and _MOD_CON_CV.get() == 2:
+        # a supplied constraint is replaced by the prediction one
+        # (smooth.r:3856), so the smooth is fitted in its prediction basis
+        con = _SmoothCon("matrix", C=Cp)
+    sweep = con is None and _SPARSE_CONS_CV.get() == -1
+    if con is None:
+        C0 = r_colsums(C_source if C_source is not None else X, mean=True)
+        con = _SmoothCon("matrix", C=C0.reshape(1, -1))
+
+    if _smooth_fixed(call):
+        # smoothCon discards a fixed term's penalties (smooth.r:3866-3868)
+        S_list, S_scale = [], []
     if not pre_scaled:
         S_list, S_scale = _scale_penalty(X, S_list)
     elif S_scale is None:
         S_scale = [1.0] * len(S_list)
 
-    sparse_cons = _SPARSE_CONS_CV.get()
     by_expr = _smooth_by_expr(call)
-    base_label = label if label is not None else _smooth_label(call)
+    by_col, by_ordered = (None, False) if by_expr is None else _eval_by(by_expr, data)
+    factor_by = by_col is not None and _is_factor_like(by_col)
+    by_arr = None
+    if by_col is not None and not factor_by:
+        by_arr = np.asarray(
+            by_col.to_numpy() if isinstance(by_col, pl.Series) else by_col,
+            dtype=float,
+        )
+        # smooth.r:3925-3942: a numeric by removes the need for centering
+        # unless it is constant, and leaves a constraint asked to be
+        # always applied in place
+        eps = float(np.finfo(float).eps)
+        if not con.always and math.sqrt(r_var(by_arr)) > r_mean(by_arr) * eps * 1000.0:
+            con, Cp, sweep = _NO_CON, None, False
 
-    # pc= point constraint (smooth.r:3676-3679): mgcv REPLACES the default
-    # sum-to-zero C = colMeans(X) with the smooth's basis row evaluated at the
-    # point (Predict.matrix at pc), always-applied. Build that row in the same
-    # pre-absorb column space as X and feed it as C_source to the standard
-    # sum-to-zero absorb (whose colMeans of a 1-row matrix is the row itself),
-    # so the existing Householder-drop + predict-replay machinery carries it.
-    pc_vals = _smooth_pc_value(call)
-    pc_C: np.ndarray | None = None
-    if pc_vals is not None:
-        if raw_basis is None:
-            raise NotImplementedError(
-                f"pc= point constraint on {base_label} needs a basis with a "
-                "predict hook (unavailable for this smooth class)"
-            )
-        if len(pc_vals) != len(term):
-            raise ValueError(  # mgcv: "supply a value for each variable"
-                f"pc= must supply one value per smooth covariate: {base_label} "
-                f"has {len(term)} covariate(s) but pc= has {len(pc_vals)}"
-            )
-        pc_frame = pl.DataFrame({t: [float(v)] for t, v in zip(term, pc_vals)})
-        pc_C = np.asarray(raw_basis.eval(pc_frame), dtype=float).reshape(1, X.shape[1])
+    # sweep and drop acts on the basis before the by variable
+    # (smooth.r:3947-3962)
+    T_sweep = None
+    if sweep:
+        X, S_list, T_sweep = _absorb_sweep_drop(X, S_list, C_source=C_source)
 
-    if by_expr is None:
-        if sparse_cons == -1:
-            if pc_C is not None:
-                raise NotImplementedError(
-                    f"pc= point constraint with the sweep-drop constraint "
-                    f"(bs with sparse.cons=-1) on {base_label} is not supported"
-                )
-            X2, S2, T = _absorb_sweep_drop(X, S_list, C_source=C_source)
+    parts: list[tuple[np.ndarray | None, _ByMask | None, str]]
+    if factor_by:
+        levels = _factor_levels(by_col)
+        if by_ordered and len(levels) > 1:
+            levels = levels[1:]
+        by_np = by_col.to_numpy()
+        parts = [
+            (
+                (by_np == lev).astype(float),
+                _ByMask(expr=by_expr, kind="factor", level=lev),
+                f"{base_label}:{by_expr}{lev}",
+            )
+            for lev in levels
+        ]
+    elif by_arr is not None:
+        parts = [
+            (by_arr, _ByMask(expr=by_expr, kind="numeric"), f"{base_label}:{by_expr}")
+        ]
+    else:
+        parts = [(None, None, base_label)]
+
+    blocks: list[SmoothBlock] = []
+    for w, mask, lab in parts:
+        Xi = X if w is None else X * w[:, None]
+        if sweep:
+            X2, S2, T = Xi, list(S_list), T_sweep
         else:
-            X2, S2, T = _absorb_sumzero(
-                X,
-                S_list,
-                C_source=pc_C if pc_C is not None else C_source,
-            )
+            X2, S2, T = _absorb_con(Xi, S_list, con)
+        Xp = Sp = None
+        if Cp is not None:
+            Xp, Sp, T = _absorb_sumzero(Xi, S_list, C=Cp, full=True)
         spec = (
-            BasisSpec(raw=raw_basis, by=None, absorb=T)
+            BasisSpec(raw=raw_basis, by=mask, absorb=T, Xp=Xp, Sp=Sp)
             if raw_basis is not None
             else None
         )
-        return [
+        blocks.append(
             SmoothBlock(
-                label=base_label,
+                label=lab,
                 term=term,
                 cls=cls,
                 X=X2,
                 S=S2,
                 spec=spec,
                 S_scale=S_scale,
+                fixed=_smooth_fixed(call),
             )
-        ]
+        )
+    return _set_block_attrs(blocks, attrs)
 
-    by_col = _eval_by_col(by_expr, data)
-    if _is_factor_like(by_col):
-        levels = _factor_levels(by_col)
-        if _is_ordered_by(by_col) and len(levels) > 1:
-            levels = levels[1:]
-        by_arr = by_col.to_numpy()
-        # mgcv applies the identifiability constraint to the SHARED pre-by
-        # basis, then multiplies each level by its 0/1 dummy
-        # (smoothCon, smooth.r:3947-3991):
-        #  * sumzero (sparse.cons=0): C = colSums(sm$X) is computed once on
-        #    the full X; the same Householder Q absorbs every per-level X_lev
-        #    (passed as ``C_source`` below). Without it each level's absorb
-        #    would use colSums(X_lev) → a divergent Z.
-        #  * sweep-drop (sparse.cons=-1, smooth.r:3947-3962): the drop column
-        #    and the de-meaning colMeans are taken from the SHARED sm$X ONCE,
-        #    BEFORE by (smooth.r:3947 "sweep and drop constraints have to be
-        #    applied before by variables"); each level is then ``by.dum *
-        #    (constrained sm$X)`` (smooth.r:3982). Deriving drop/colMeans from
-        #    the masked X_lev instead reads the by-zeroed rows' (near-zero)
-        #    variance/means — wrong, and worst for the sparsest level (P20:
-        #    s(x2,by=fac) lowest-amplitude level edf 7.5 vs mgcv-bam 4.5).
-        if pc_C is not None and sparse_cons == -1:
-            raise NotImplementedError(
-                f"pc= point constraint with the sweep-drop constraint "
-                f"(bs with sparse.cons=-1) on {base_label} is not supported"
-            )
-        sd_shared = (
-            _absorb_sweep_drop(X, S_list, C_source=C_source)
-            if sparse_cons == -1
-            else None
-        )
-        blocks: list[SmoothBlock] = []
-        for lev in levels:
-            mask = (by_arr == lev).astype(float)
-            if sparse_cons == -1:
-                X2_sh, S2, T = sd_shared
-                X2 = X2_sh * mask[:, None]  # by.dum * constrained shared X
-            else:
-                X_lev = X * mask[:, None]
-                X2, S2, T = _absorb_sumzero(
-                    X_lev,
-                    S_list,
-                    C_source=(
-                        pc_C
-                        if pc_C is not None
-                        else (C_source if C_source is not None else X)
-                    ),
-                )
-            label = f"{base_label}:{by_expr}{lev}"
-            spec = (
-                BasisSpec(
-                    raw=raw_basis,
-                    by=_ByMask(expr=by_expr, kind="factor", level=lev),
-                    absorb=T,
-                )
-                if raw_basis is not None
-                else None
-            )
-            blocks.append(
-                SmoothBlock(
-                    label=label,
-                    term=term,
-                    cls=cls,
-                    X=X2,
-                    S=S2,
-                    spec=spec,
-                    S_scale=S_scale,
-                )
-            )
-        return blocks
 
-    if pc_C is not None:
-        raise NotImplementedError(
-            f"pc= point constraint with a numeric by= on {base_label} is not "
-            "supported (numeric-by smooths skip identifiability absorption)"
-        )
-    if isinstance(by_col, pl.Series):
-        by_arr = by_col.to_numpy().astype(float)
-    else:
-        by_arr = np.asarray(by_col, dtype=float)
-    X2 = X * by_arr[:, None]
-    spec = (
-        BasisSpec(
-            raw=raw_basis,
-            by=_ByMask(expr=by_expr, kind="numeric"),
-            absorb=None,
-        )
-        if raw_basis is not None
-        else None
-    )
-    return [
-        SmoothBlock(
-            label=f"{base_label}:{by_expr}",
-            term=term,
-            cls=cls,
-            X=X2,
-            S=S_list,
-            spec=spec,
-            S_scale=S_scale,
-        )
-    ]
+def _set_block_attrs(
+    blocks: list[SmoothBlock], attrs: Mapping[str, object] | None
+) -> list[SmoothBlock]:
+    """Give every block the constructor's own ``SmoothBlock`` fields, each
+    block its own copy of a list."""
+    for block in blocks:
+        for name, value in (attrs or {}).items():
+            setattr(block, name, list(value) if isinstance(value, list) else value)
+    return blocks
 
 
 def _scale_penalty(
@@ -4054,9 +5480,47 @@ def _scale_penalty(
     return out, scales
 
 
-def _build_re_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
-    """`bs="re"` → `model.matrix(~ term1:term2:...-1, data)`."""
+def _smooth_sum_conv(call: Call, xt: Mapping | None) -> bool:
+    """ExtractData's ``vecMat`` (smooth.r:3718): an ``s()`` whose ``xt``
+    sets ``sumConv`` takes its matrix arguments whole when it is FALSE,
+    from the formula's ``xt = list(sumConv = )`` or ``gam(xt=)``; te, ti and
+    t2 keep no ``xt`` of their own, so their matrix arguments are summed."""
+    if call.fn != "s":
+        return True
+    node = call.kwargs.get("xt")
+    out = True
+    if isinstance(node, Call) and node.fn == "list" and "sumConv" in node.kwargs:
+        v = node.kwargs["sumConv"]
+        if not (isinstance(v, Literal) and v.kind in ("bool", "num")):
+            raise ValueError(f"xt$sumConv must be TRUE or FALSE; got {_deparse(v)!r}")
+        out = bool(v.value)
+    spec = _smooth_xt(call, xt)
+    if "sumConv" in spec:
+        out = bool(spec["sumConv"])
+    return out
+
+
+def _smooth_xt(call: Call, xt: Mapping | None) -> dict:
+    """One smooth's entries of ``gam(xt=)``, the channel for mgcv's
+    object-valued ``xt`` that a formula string cannot carry: keyed by the
+    smooth's variable, or by its label when it has several."""
+    if not xt:
+        return {}
+    term = _smooth_term_vars(call)
+    key = term[0] if len(term) == 1 else _smooth_label(call)
+    return dict(xt.get(key) or {})
+
+
+def _build_re_smooth(
+    call: Call, data: pl.DataFrame, xt: Mapping | None = None
+) -> list[SmoothBlock]:
+    """`bs="re"` → `model.matrix(~ term1:term2:...-1, data)`, penalized by
+    the identity or by the penalties ``xt`` supplies with their ranks
+    (smooth.r:2571-2646)."""
+    if call.kwargs.get("id") is not None:
+        raise ValueError("random effects don't work with ids.")
     term_vars = _smooth_term_vars(call)
+    spec = _smooth_xt(call, xt)
     levels = [
         _factor_levels(data[t]) if _is_factor_like(data[t]) else None for t in term_vars
     ]
@@ -4081,6 +5545,11 @@ def _build_re_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
             order[maxi], order[-1] = order[-1], order[maxi]
             term_vars = [term_vars[i] for i in order]
             base_label = f"s({','.join(term_vars)})"
+            if spec.get("S") is not None:
+                raise ValueError(
+                    "Please put term with most levels last in 're' to avoid "
+                    "spoiling supplied penalties"
+                )
         margins = [margins[i] for i in order]
         Xm = [Xm[i] for i in order]
         raw = _TensorRawBasis(margins=margins)
@@ -4088,62 +5557,49 @@ def _build_re_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
     else:
         raw = _RERawBasis(term=list(term_vars), levels=levels)
         X = raw.eval(data)
-    S_list = [np.eye(X.shape[1])]
-    S_list, S_scale = _scale_penalty(X, S_list)
-    by_expr = _smooth_by_expr(call)
-    if by_expr is None:
-        return [
-            SmoothBlock(
-                label=base_label,
-                term=term_vars,
-                cls="re.smooth.spec",
-                X=X,
-                S=S_list,
-                spec=BasisSpec(raw=raw, by=None, absorb=None),
-                S_scale=S_scale,
-            )
-        ]
-    by_col = _eval_by_col(by_expr, data)
-    if _is_factor_like(by_col):
-        levels = _factor_levels(by_col)
-        if _is_ordered_by(by_col) and len(levels) > 1:
-            levels = levels[1:]
-        by_arr = by_col.to_numpy()
-        return [
-            SmoothBlock(
-                label=f"{base_label}:{by_expr}{lev}",
-                term=term_vars,
-                cls="re.smooth.spec",
-                X=X * (by_arr == lev).astype(float)[:, None],
-                S=S_list,
-                spec=BasisSpec(
-                    raw=raw,
-                    by=_ByMask(expr=by_expr, kind="factor", level=lev),
-                    absorb=None,
-                ),
-                S_scale=S_scale,
-            )
-            for lev in levels
-        ]
-    if isinstance(by_col, pl.Series):
-        by_arr = by_col.to_numpy().astype(float)
+    bs_dim = X.shape[1]
+    declared = None
+    if spec.get("S") is None:
+        S_list = [np.eye(bs_dim)]
+        rank: int | list[int] = bs_dim
     else:
-        by_arr = np.asarray(by_col, dtype=float)
-    return [
-        SmoothBlock(
-            label=f"{base_label}:{by_expr}",
-            term=term_vars,
-            cls="re.smooth.spec",
-            X=X * by_arr[:, None],
-            S=S_list,
-            spec=BasisSpec(
-                raw=raw,
-                by=_ByMask(expr=by_expr, kind="numeric"),
-                absorb=None,
-            ),
-            S_scale=S_scale,
-        )
-    ]
+        Sx = spec["S"]
+        S_list = [
+            np.asarray(Si, dtype=float)
+            for Si in (Sx if isinstance(Sx, (list, tuple)) else [Sx])
+        ]
+        for Si in S_list:
+            if Si.ndim != 2 or Si.shape != (bs_dim, bs_dim):
+                raise ValueError("supplied S matrices are wrong diminsion")
+        if spec.get("rank") is None:
+            raise ValueError(
+                f"{base_label}: xt supplies S without its rank; give "
+                "'rank', one per penalty"
+            )
+        declared = [int(r) for r in np.atleast_1d(spec["rank"])]
+        if len(declared) != len(S_list):
+            raise ValueError(
+                f"{base_label}: xt 'rank' needs one entry per penalty in 'S'"
+            )
+        rank = declared if len(declared) > 1 else declared[0]
+    # the re constructor sets no constraint and a null space of dimension
+    # 0 whatever its penalties (smooth.r:2626-2628)
+    attrs: dict[str, object] = {"null_space_dim": 0}
+    if declared is not None:
+        attrs["rank"] = list(declared)
+    return _apply_by_and_absorb(
+        call,
+        data,
+        X,
+        S_list,
+        "re.smooth.spec",
+        term_vars,
+        raw_basis=raw,
+        label=base_label,
+        con=_NO_CON,
+        rank=rank,
+        attrs=attrs,
+    )
 
 
 def _pol2nb(polys: Mapping) -> dict[str, list[str]]:
@@ -4194,28 +5650,76 @@ def _pol2nb(polys: Mapping) -> dict[str, list[str]]:
     return {name: list(dict.fromkeys(neigh)) for name, neigh in nb.items()}
 
 
-def _mrf_penalty_from_nb(nb: Mapping, levels: list) -> np.ndarray:
-    """Graph-Laplacian penalty from a neighbour list (smooth.r:2807-2816)."""
+def _mrf_level_texts(col: pl.Series) -> tuple[list[str], list[str | None]]:
+    """``as.factor(x)``'s levels and each value's level, as text: a number
+    is matched by the text ``factor()`` gives it (factor.R), a factor keeps
+    the levels the model frame left it (``drop.unused.levels``)."""
+    if col.dtype.is_numeric() or col.dtype == pl.Boolean:
+        levels = _numeric_level_texts(col.drop_nulls().unique().to_list())
+        return levels, [None if v is None else _r_level_text(v) for v in col.to_list()]
+    return [str(v) for v in _factor_levels(col)], [
+        None if v is None else str(v) for v in col.to_list()
+    ]
+
+
+def _mrf_penalty_from_nb(nb: Mapping, levels: list[str]) -> np.ndarray:
+    """The neighbourhood penalty (smooth.r:2795-2816). ``names(nb)`` are
+    the regions; the entries of the first decide whether every entry gives
+    neighbours by name (``which(nb.names %in% nb[[i]])``) or by 1-based
+    position in ``nb``. Each region's diagonal is its number of entries,
+    each neighbour other than itself -1."""
+    names = [_r_level_text(key) for key in nb]
+    entries = [list(np.ravel(np.asarray(v, dtype=object))) for v in nb.values()]
+    first = entries[0] if entries else []
+    by_index = len(first) > 0 and all(
+        isinstance(v, (int, float, np.integer, np.floating))
+        and not isinstance(v, (bool, np.bool_))
+        for v in first
+    )
+    if by_index:
+        index = [[int(v) for v in e] for e in entries]
+    else:
+        index = [
+            [j + 1 for j, nm in enumerate(names) if nm in {str(v) for v in e}]
+            for e in entries
+        ]
+    if sorted(names) != sorted(levels):
+        raise ValueError(
+            "mismatch between nb/polys supplied area names and data area names"
+        )
     k = len(levels)
-    pos = {str(lev): i for i, lev in enumerate(levels)}
-    if {str(key) for key in nb} != set(pos):
-        raise ValueError(
-            "mrf nb names must match the region levels exactly "
-            "(every region needs a neighbour-list entry)"
-        )
+    pos = {lev: i for i, lev in enumerate(levels)}
     S = np.zeros((k, k))
-    for name, neighbours in nb.items():
-        i = pos[str(name)]
-        idx = [pos[str(v)] for v in neighbours]
-        S[i, i] = len(idx)
-        for j in idx:
-            if j != i:
-                S[i, j] = -1.0
-    if not np.allclose(S, S.T):
-        raise ValueError(
-            "mrf neighbour relation is not symmetric (if j is a neighbour of "
-            "i, i must be a neighbour of j)"
-        )
+    for i in range(k):
+        ind = index[i]
+        S[pos[names[i]], pos[names[i]]] = len(ind)
+        for j in ind:
+            if j == 0 or j == i + 1:
+                continue
+            if not 1 <= j <= len(names):
+                raise ValueError("subscript out of bounds")
+            S[pos[names[i]], pos[names[j - 1]]] = -1.0
+    if np.any(S != S.T):
+        raise ValueError("Something wrong with auto- penalty construction")
+    return S
+
+
+def _mrf_given_penalty(penalty, levels: list[str]) -> np.ndarray:
+    """A supplied penalty, checked (smooth.r:2817-2830): square, one row per
+    region, and a ``pl.DataFrame``'s column names (its rows named alike)
+    must be the regions, its rows and columns then put in their order."""
+    names = list(penalty.columns) if isinstance(penalty, pl.DataFrame) else None
+    S = np.asarray(penalty.to_numpy() if names is not None else penalty, dtype=float)
+    if S.ndim != 2 or S.shape[0] != S.shape[1]:
+        raise ValueError("supplied penalty not square!")
+    if S.shape[1] != len(levels):
+        raise ValueError("supplied penalty wrong dimension!")
+    if names is not None:
+        if list(levels) != sorted(names, key=_factor_sort_key):
+            raise ValueError("penalty column names don't match supplied area names!")
+        if sorted(names, key=_factor_sort_key) != names:
+            order = [names.index(lev) for lev in levels]
+            S = S[np.ix_(order, order)]
     return S
 
 
@@ -4223,24 +5727,36 @@ def _build_mrf_smooth(
     call: Call,
     data: pl.DataFrame,
     xt: Mapping | None = None,
+    knots: Mapping | None = None,
 ) -> list[SmoothBlock]:
     """`bs="mrf"` — Markov random field smooth (smooth.construct.mrf.smooth.spec,
-    smooth.r:2726-2866).
+    smooth.r:2726-2866). The regions are the levels of ``gam(knots=)``'s
+    entry for the covariate when there is one, which may name regions
+    without data, else those of the covariate.
     """
     term_vars = _smooth_term_vars(call)
     if len(term_vars) != 1:
         raise ValueError("bs='mrf' takes exactly one (region) argument")
     term = term_vars[0]
-    spec = dict((xt or {}).get(term) or {})
-    if not spec:
-        raise ValueError(
-            f"s({term}, bs='mrf') needs xt with a penalty matrix, neighbour "
-            f"list, or boundary polygons — pass gam(..., xt={{{term!r}: "
-            f"{{'nb': ...}}}}) (or 'penalty'/'polys')"
-        )
-
+    spec = _smooth_xt(call, xt)
     col = data[term]
-    k_levels = _factor_levels(col)  # mgcv: as.factor; knots = levels(x)
+    if not _is_factor_like(col):
+        warnings.warn("argument of mrf should be a factor variable", stacklevel=2)
+    x_levels, x_vals = _mrf_level_texts(col)
+    kv = knots.get(term) if knots else None
+    if kv is None:
+        # k <- as.factor(levels(x)): the regions are x's levels as text,
+        # sorted (smooth.r:2747-2750)
+        k_levels = sorted(x_levels, key=_factor_sort_key)
+    else:
+        # ``as.factor(k)``: a factor keeps all of its levels, anything else
+        # takes its sorted unique values (smooth.r:2751)
+        ks = kv if isinstance(kv, pl.Series) else pl.Series(list(np.ravel(kv)))
+        k_levels = (
+            [str(v) for v in cat_pool(ks).to_list()]
+            if ks.dtype == pl.Enum
+            else _mrf_level_texts(ks)[0]
+        )
     nlev = len(k_levels)
     k_node = call.kwargs.get("k")
     bs_dim = (
@@ -4252,25 +5768,30 @@ def _build_mrf_smooth(
         bs_dim = nlev  # default knots = all regions
     if bs_dim > nlev:
         raise ValueError("MRF basis dimension set too high")
+    if any(lev not in k_levels for lev in x_levels):
+        raise ValueError(
+            "data contain regions that are not contained in the knot specification"
+        )
 
-    vals = col.to_numpy()
-    X = np.zeros((len(vals), nlev))
-    for j, lev in enumerate(k_levels):
-        X[:, j] = vals == lev
+    pos = {lev: j for j, lev in enumerate(k_levels)}
+    X = np.zeros((len(x_vals), nlev))
+    for i, v in enumerate(x_vals):
+        if v in pos:
+            X[i, pos[v]] = 1.0
 
+    if not spec:
+        raise ValueError(
+            "penalty matrix, boundary polygons and/or neighbours list must be "
+            "supplied in xt"
+        )
     if spec.get("penalty") is not None:
-        S = np.asarray(spec["penalty"], dtype=float)
-        if S.shape != (nlev, nlev):
-            raise ValueError(
-                f"supplied mrf penalty is {S.shape}, expected "
-                f"({nlev}, {nlev}) for {nlev} regions"
-            )
+        S = _mrf_given_penalty(spec["penalty"], k_levels)
     elif spec.get("nb") is not None:
         S = _mrf_penalty_from_nb(spec["nb"], k_levels)
     elif spec.get("polys") is not None:
         S = _mrf_penalty_from_nb(_pol2nb(spec["polys"]), k_levels)
     else:
-        raise ValueError("mrf xt must contain 'penalty', 'nb', or 'polys'")
+        raise ValueError("no spatial information provided!")
 
     P = None
     if bs_dim < nlev:
@@ -4301,6 +5822,11 @@ def _build_mrf_smooth(
         S = np.diag(
             np.concatenate([D[in_range], np.zeros(int(np.sum(ind >= rp_rank)))])
         )
+        rank = len(in_range)
+    else:
+        # the full-rank basis's penalty rank, counted (smooth.r:2856-2857)
+        ev = r_eigen_sym(S, only_values=True)
+        rank = int(np.sum(ev > float(np.finfo(float).eps) ** 0.8 * float(ev.max())))
 
     raw = _MRFRawBasis(term=term, levels=list(k_levels), P=P)
     return _apply_by_and_absorb(
@@ -4311,6 +5837,7 @@ def _build_mrf_smooth(
         "mrf.smooth",
         term_vars,
         raw_basis=raw,
+        rank=rank,
     )
 
 
@@ -4330,7 +5857,7 @@ def _dqrsl_qty_rows(
     n = x.shape[1]
     if _dqrqty_rows_rs is not None:
         return np.asarray(_dqrqty_rows_rs(x, qraux, int(rank), Y))
-    from scipy.linalg.blas import daxpy, ddot
+    from ._rblas import daxpy, ddot
 
     for r in range(Y.shape[0]):
         qty = Y[r]
@@ -4350,12 +5877,15 @@ def _absorb_sumzero(
     S_list: list[np.ndarray],
     C_source: np.ndarray | None = None,
     C: np.ndarray | None = None,
+    full: bool = False,
 ) -> tuple[np.ndarray, list[np.ndarray], _AbsorbTransform]:
     """mgcv smoothCon's ``absorb.cons=TRUE`` (smooth.r:4076-4120) for the
     sum-to-zero row ``C = colMeans(sm$X)`` (or a given ``C``). With every
     column constrained, ``qrc <- qr(t(C))`` and ``X Z``, ``Z'SZ`` come from
     ``qr.qty`` with the first row dropped; when some columns of ``C`` are
-    zero only those (``indi``) are rotated and the last of them dropped."""
+    zero only those (``indi``) are rotated and the last of them dropped.
+    ``full`` takes the first route whatever ``C`` holds, as the prediction
+    constraint ``qrcp <- qr(t(sm$Cp))`` does (smooth.r:4061-4073)."""
     from .R.linalg import dqrdc2
 
     _n, k = X.shape
@@ -4363,11 +5893,11 @@ def _absorb_sumzero(
         return X, list(S_list), _AbsorbTransform()
     if C is None:
         C = r_colsums(C_source if C_source is not None else X, mean=True)
-    C = np.asarray(C, dtype=float).reshape(1, k)
+    C = np.asarray(C, dtype=float).reshape(-1, k)
     j = C.shape[0]
     indi = np.flatnonzero(r_colsums(C) != 0)
     nx = len(indi)
-    if nx < k:
+    if nx < k and not full:
         nc = j
         nz = nx - nc
         qr, qraux, _pv, rank = dqrdc2(np.ascontiguousarray(C[:, indi].T))
@@ -4402,6 +5932,38 @@ def _absorb_sumzero(
         S_new.append(_dqrsl_qty_rows(ZSZ, qr, qraux, rank)[:, j:])
     X_new = _dqrsl_qty_rows(X, qr, qraux, rank)[:, j:]
     return X_new, S_new, _AbsorbTransform(qr=qr, qraux=qraux, rank=rank, nc=j)
+
+
+def _absorb_con(
+    X: np.ndarray, S_list: list[np.ndarray], con: _SmoothCon
+) -> tuple[
+    np.ndarray,
+    list[np.ndarray],
+    _AbsorbTransform | _KronContrastTransform | _DropColTransform | None,
+]:
+    """smoothCon's absorb.cons (smooth.r:4074-4170) of the constraint
+    ``con`` into ``X`` and the penalties: QR for constraint rows, ``XZKr``
+    on ``X`` and on both sides of each penalty for Kronecker contrasts,
+    deletion of the column (and the penalties' row and column) for a
+    set-to-zero constraint, nothing for a zero-row constraint."""
+    if con.kind == "none":
+        return X, list(S_list), None
+    if con.kind == "matrix":
+        return _absorb_sumzero(X, S_list, C=con.C)
+    if con.kind == "kron":
+        m = list(con.m)
+        p0 = X.shape[1] // math.prod(m)
+        S_new = [_xz_kr_contrast(_xz_kr_contrast(S, m, p0).T, m, p0).T for S in S_list]
+        return _xz_kr_contrast(X, m, p0), S_new, _KronContrastTransform(m=con.m)
+    if con.kind == "zero":
+        keep = np.ones(X.shape[1], dtype=bool)
+        keep[con.col] = False
+        return (
+            X[:, keep],
+            [np.asarray(S, dtype=float)[np.ix_(keep, keep)] for S in S_list],
+            _DropColTransform(col=con.col),
+        )
+    raise ValueError(f"unknown smooth constraint kind {con.kind!r}")
 
 
 def _absorb_sweep_drop(
@@ -4446,6 +6008,13 @@ def _cr_default_k(call: Call) -> int:
     return 10
 
 
+def _smooth_fixed(call: Call) -> bool:
+    """The smooth specification's ``fixed`` that smoothCon reads
+    (smooth.r:3866): ``s()`` sets it to ``fx`` (smooth.r:654); te, ti and
+    t2 set none, their ``fx`` acting per margin in their constructors."""
+    return call.fn == "s" and _cr_is_fixed(call)
+
+
 def _cr_is_fixed(call: Call) -> bool:
     """Honor `fx = TRUE` ⇒ fixed / unpenalized."""
     fx = call.kwargs.get("fx")
@@ -4469,23 +6038,28 @@ def _cr_raw(
     if term is None:
         term = _smooth_term_vars(call)
     if len(term) != 1:
-        raise ValueError("cr smooth must be 1D")
+        raise ValueError("Basis only handles 1D smooths")
     x = data[term[0]].to_numpy().astype(float)
     nk = _cr_default_k(call)
+    if nk < 3:  # smooth.r:1460-1462
+        nk = 3
+        warnings.warn(
+            "basis dimension, k, increased to minimum possible\n", stacklevel=2
+        )
     if knots_vec is None:
-        xu = np.unique(x[~np.isnan(x)])
+        xu = _r_unique(x) if _whole_matrix(x) else np.unique(x[~np.isnan(x)])
         if len(xu) < nk:
-            raise ValueError(f"cr smooth: fewer unique x than knots ({len(xu)} < {nk})")
+            raise ValueError(
+                f"{term[0]} has insufficient unique values to support {nk} "
+                "knots: reduce k."
+            )
         # quantile(unique(x), seq(0, 1, length = nk)), smooth.r:1477
         probs = np.concatenate([[0.0], np.arange(1, nk - 1) * (1.0 / (nk - 1)), [1.0]])
         knots = r_quantile7(xu, probs)
     else:
         knots = np.asarray(knots_vec, dtype=float).ravel()
         if knots.size != nk:
-            raise ValueError(
-                f"number of supplied knots != k for a cr smooth on {term[0]!r}: "
-                f"got {knots.size}, need {nk}"
-            )
+            raise ValueError("number of supplied knots != k for a cr smooth")
     X, S, _F = crspl(x, knots)
     S_list = []
     if not _cr_is_fixed(call):
@@ -4511,6 +6085,7 @@ def _build_cr_smooth(
         "cr.smooth.spec",
         term,
         raw_basis=raw,
+        rank=X.shape[1] - 2,  # nk - 2 (smooth.r:1502)
     )
 
 
@@ -4549,6 +6124,7 @@ def _build_cs_smooth(
     if S_list:  # un-fixed: cr null.space.dim = 2, cascade rule
         S_list = [_shrink_null_penalty(S_list[0], null_dim=2, cascade=True)]
     raw = _CRRawBasis(term=term[0], knots=knots_vec)
+    # with shrinkage the penalty has full rank nk (smooth.r:1504-1506)
     return _apply_by_and_absorb(
         call,
         data,
@@ -4557,12 +6133,13 @@ def _build_cs_smooth(
         "cs.smooth",
         term,
         raw_basis=raw,
+        rank=X.shape[1],
     )
 
 
 def _cc_place_knots(x: np.ndarray, nk: int) -> np.ndarray:
     """mgcv's `place.knots` for cc: evenly-spaced knots over range of unique x."""
-    xs = np.sort(np.unique(x))
+    xs = np.sort(_r_unique(x))
     n = len(xs)
     if nk > n:
         raise ValueError("more knots than unique data values is not allowed")
@@ -4685,10 +6262,14 @@ def _cc_raw(
     if term is None:
         term = _smooth_term_vars(call)
     if len(term) != 1:
-        raise ValueError("cc smooth must be 1D")
+        raise ValueError("Basis only handles 1D smooths")
     x = data[term[0]].to_numpy().astype(float)
     nk = _cc_default_k(call)
-    nk = max(nk, 4)
+    if nk < 4:  # smooth.r:1609-1611
+        nk = 4
+        warnings.warn(
+            "basis dimension, k, increased to minimum possible\n", stacklevel=2
+        )
     if knots_vec is None:
         kn = _cc_place_knots(x, nk)
     else:
@@ -4698,10 +6279,11 @@ def _cc_raw(
         elif kv.size == nk:
             kn = kv
         else:
-            raise ValueError(
-                f"number of supplied knots != k for a cc smooth on {term[0]!r}: "
-                f"got {kv.size}, need 2 or {nk}"
-            )
+            raise ValueError("number of supplied knots != k for a cc smooth")
+    if _whole_matrix(x) and (knots_vec is None or kv.size == 2):
+        # place.knots returns a 1-d array, which the basis evaluation then
+        # combines with the matrix (smooth.r:1574, 1671)
+        raise ValueError("non-conformable arrays")
     B, D = _cc_getBD(kn)
     BD = r_solve(B, D)
     X = _cc_basis(x, kn, BD)
@@ -4729,6 +6311,7 @@ def _build_cc_smooth(
         "cc.smooth.spec",
         term,
         raw_basis=raw,
+        rank=X.shape[1] - 1,  # ncol(X) - 1 (smooth.r:1634)
     )
 
 
@@ -4747,6 +6330,26 @@ def _eval_c_vec_ints(node) -> list[int] | None:
                 return None
         return out
     return None
+
+
+def _eval_c_vec_ints_na(node) -> list[int | None] | None:
+    """`_eval_c_vec_ints` that also takes ``NA`` entries, as ``None``."""
+
+    def _one(a):
+        if isinstance(a, Literal) and a.kind == "num":
+            return int(a.value)
+        if (isinstance(a, Literal) and a.kind == "NA") or (
+            isinstance(a, Name) and a.ident == "NA"
+        ):
+            return None
+        raise LookupError
+
+    try:
+        if isinstance(node, Call) and node.fn == "c":
+            return [_one(a) for a in node.args]
+        return None if node is None else [_one(node)]
+    except LookupError:
+        return None
 
 
 def _eval_c_vec_floats(node) -> list[float] | None:
@@ -4774,15 +6377,14 @@ def _eval_c_vec_floats(node) -> list[float] | None:
 
 
 def _ps_order_m(call: Call) -> tuple[int, int]:
-    """Resolve p.order: m=c(basis_order, penalty_order). Single scalar → both.
-    Default (2, 2)."""
-    m_src = call.kwargs.get("m")
-    vals = _eval_c_vec_ints(m_src) if m_src is not None else None
-    if not vals:
-        return (2, 2)
+    """The ps and cp ``p.order``: ``m = c(basis order, penalty order)``, a
+    single value for both and 2 for each NA (smooth.r:1696-1698,
+    1764-1766)."""
+    vals = _eval_c_vec_ints_na(call.kwargs.get("m")) or [None]
     if len(vals) == 1:
-        return (vals[0], vals[0])
-    return (vals[0], vals[1])
+        vals = vals * 2
+    m = [2 if v is None else v for v in vals]
+    return (m[0], m[1])
 
 
 def _ps_default_k(call: Call, m0: int) -> int:
@@ -4790,6 +6392,20 @@ def _ps_default_k(call: Call, m0: int) -> int:
     if isinstance(k, Literal) and k.kind == "num":
         return int(k.value)
     return max(10, m0 + 1)
+
+
+def _bspline_data_warnings(X: np.ndarray, x: np.ndarray, bs_dim: int) -> None:
+    """The ps and bs constructors' warnings on the data (smooth.r:1790-1793,
+    1913-1916): a basis function no datum reaches, and fewer unique
+    covariate values than the basis dimension."""
+    if np.any(X.sum(axis=0) == 0):
+        warnings.warn(
+            "there is *no* information about some basis coefficients", stacklevel=3
+        )
+    if _r_unique_length(x) < bs_dim:
+        warnings.warn(
+            "basis dimension is larger than number of unique covariates", stacklevel=3
+        )
 
 
 def _ps_knots(
@@ -4803,7 +6419,7 @@ def _ps_knots(
     """
     nk = k - m0
     if nk <= 0:
-        raise ValueError(f"basis dimension {k} too small for B-spline order {m0}")
+        raise ValueError("basis dimension too small for b-spline order")
     if xrange is None:
         xl = float(np.min(x))
         xu = float(np.max(x))
@@ -4883,11 +6499,13 @@ def _ps_raw(
     """
     if term is None:
         term = _smooth_term_vars(call)
-    if len(term) != 1:
-        raise ValueError('bs="ps" only handles 1D smooths')
-    x = data[term[0]].to_numpy().astype(float)
     m = _ps_order_m(call)
     k = _ps_default_k(call, m[0])
+    if k - m[0] <= 0:  # smooth.r:1769-1770
+        raise ValueError("basis dimension too small for b-spline order")
+    if len(term) != 1:
+        raise ValueError("Basis only handles 1D smooths")
+    x = data[term[0]].to_numpy().astype(float)
     if knots_vec is None:
         kn = _ps_knots(x, m[0], k)
     else:
@@ -4896,18 +6514,14 @@ def _ps_raw(
         if kv.size == 2:
             lo, hi = float(np.min(kv)), float(np.max(kv))
             if lo > float(np.min(x)) or hi < float(np.max(x)):
-                raise ValueError(
-                    f"ps knots for {term[0]!r}: knot range does not include data"
-                )
+                raise ValueError("knot range does not include data")
             kn = _ps_knots(x, m[0], k, xrange=(lo, hi))
         elif kv.size == n_full:
             kn = kv
         else:
-            raise ValueError(
-                f"there should be {n_full} supplied knots for a ps smooth on "
-                f"{term[0]!r}; got {kv.size}"
-            )
+            raise ValueError(f"there should be  {n_full}  supplied knots")
     X = _ps_basis(x, kn, m[0])
+    _bspline_data_warnings(X, x, k)
     S = _ps_penalty(k, m[1])
     return X, [S], kn, m[0]
 
@@ -4929,6 +6543,7 @@ def _build_ps_smooth(
         "pspline.smooth",
         term,
         raw_basis=raw,
+        rank=X.shape[1] - _ps_order_m(call)[1],  # bs.dim - m[2] (smooth.r:1825)
     )
 
 
@@ -4992,14 +6607,21 @@ def _cp_penalty(np_cols: int, p_ord: int) -> np.ndarray:
 
 
 def _bs_order_m(call: Call) -> list[int]:
-    """Resolve p.order for bs: returns [basis_order, m2_1, m2_2, ...].
-    Defaults per mgcv: scalar m → (m, max(0, m-1)); NA-handling → (3, 2)."""
-    m_src = call.kwargs.get("m")
-    vals = _eval_c_vec_ints(m_src) if m_src is not None else None
-    if not vals:
-        return [3, 2]
+    """The bs ``p.order``, ``[basis order, penalty orders...]``: a single
+    value m gives ``(m, max(0, m - 1))``; an NA basis order is one more
+    than the first penalty order, ``(3, 2)`` when both are NA, and an NA
+    penalty order is ``max(0, m[1] - 1)`` (smooth.r:1877-1880)."""
+    vals = _eval_c_vec_ints_na(call.kwargs.get("m")) or [None]
     if len(vals) == 1:
-        return [vals[0], max(0, vals[0] - 1)]
+        v = vals[0]
+        vals = [v, None if v is None else max(0, v - 1)]
+    if vals[0] is None:
+        if vals[1] is None:
+            vals = [3, 2]
+        else:
+            vals[0] = vals[1] + 1
+    if vals[1] is None:
+        vals[1] = max(0, vals[0] - 1)
     return list(vals)
 
 
@@ -5021,7 +6643,7 @@ def _bs_knots_eval(
     """
     nk = k - m0 + 1
     if nk <= 0:
-        raise ValueError(f"basis dimension {k} too small for b-spline order {m0}")
+        raise ValueError("basis dimension too small for b-spline order")
     if xrange is None:
         xl = float(np.min(x))
         xu = float(np.max(x))
@@ -5115,13 +6737,15 @@ def _bs_raw(
     """
     if term is None:
         term = _smooth_term_vars(call)
-    if len(term) != 1:
-        raise ValueError('bs="bs" only handles 1D smooths')
-    x = data[term[0]].to_numpy().astype(float)
     m = _bs_order_m(call)
     m0 = m[0]
     bs_dim = _bs_default_k(call, m0)
     nk = bs_dim - m0 + 1
+    if nk <= 0:  # smooth.r:1883-1884
+        raise ValueError("basis dimension too small for b-spline order")
+    if len(term) != 1:
+        raise ValueError("Basis only handles 1D smooths")
+    x = data[term[0]].to_numpy().astype(float)
     n_full = nk + 2 * m0
     if knots_vec is None:
         kn = _bs_knots_eval(x, m0, bs_dim)
@@ -5130,9 +6754,7 @@ def _bs_raw(
         if kv.size == 2:
             lo, hi = float(np.min(kv)), float(np.max(kv))
             if lo > float(np.min(x)) or hi < float(np.max(x)):
-                raise ValueError(
-                    f"bs knots for {term[0]!r}: knot range does not include data"
-                )
+                raise ValueError("knot range does not include data")
             kn = _bs_knots_eval(x, m0, bs_dim, xrange=(lo, hi))
         elif kv.size == 4 and 4 < n_full:
             ks = np.sort(kv)
@@ -5148,11 +6770,11 @@ def _bs_raw(
         elif kv.size == n_full:
             kn = kv
         else:
-            raise ValueError(
-                f"there should be {n_full} supplied knots for a bs smooth on "
-                f"{term[0]!r}; got {kv.size}"
-            )
+            raise ValueError(f"there should be  {n_full}  supplied knots")
     X = _bs_design(x, kn, m0, deriv=0)
+    _bspline_data_warnings(X, x, bs_dim)
+    if len(set(m[1:])) < len(m[1:]):  # smooth.r:1927
+        raise ValueError("multiple penalties of the same order is silly")
     S_list = [_bs_penalty(kn, m0, m2) for m2 in m[1:]]
     return X, S_list, kn, m0
 
@@ -5166,6 +6788,9 @@ def _build_bs_smooth(
     kv = None if knots is None else knots.get(term[0])
     X, S_list, kn, m0 = _bs_raw(call, data, term, knots_vec=kv)
     raw = _BSRawBasis(term=term[0], knots=kn, m0=m0)
+    # bs.dim - m2 (smooth.r:1975), one rank per penalty; the capture records
+    # a single penalty's
+    m2 = _bs_order_m(call)[1:]
     return _apply_by_and_absorb(
         call,
         data,
@@ -5174,6 +6799,7 @@ def _build_bs_smooth(
         "Bspline.smooth",
         term,
         raw_basis=raw,
+        rank=X.shape[1] - m2[0] if len(m2) == 1 else None,
     )
 
 
@@ -5188,14 +6814,14 @@ def _cp_raw(
     """
     if term is None:
         term = _smooth_term_vars(call)
-    if len(term) != 1:
-        raise ValueError('bs="cp" only handles 1D smooths')
-    x = data[term[0]].to_numpy().astype(float)
     m = _ps_order_m(call)
     bs_dim = _cp_default_k(call, m[0])
     nk = bs_dim + 1
-    if nk <= m[0]:
-        raise ValueError(f"basis dim {bs_dim} too small for b-spline order {m[0]}")
+    if nk <= m[0]:  # smooth.r:1701-1702
+        raise ValueError("basis dimension too small for b-spline order")
+    if len(term) != 1:
+        raise ValueError("Basis only handles 1D smooths")
+    x = data[term[0]].to_numpy().astype(float)
     ord_ = m[0] + 2
     if knots_vec is None:
         kn = np.linspace(float(np.min(x)), float(np.max(x)), nk)
@@ -5204,18 +6830,19 @@ def _cp_raw(
         if kv.size == 2:
             lo, hi = float(np.min(kv)), float(np.max(kv))
             if lo > float(np.min(x)) or hi < float(np.max(x)):
-                raise ValueError(
-                    f"cp knots for {term[0]!r}: knot range does not include data"
-                )
+                raise ValueError("knot range does not include data")
             kn = np.linspace(lo, hi, nk)
         elif kv.size == nk:
             kn = kv
         else:
-            raise ValueError(
-                f"there should be {nk} supplied knots for a cp smooth on "
-                f"{term[0]!r}; got {kv.size}"
-            )
+            raise ValueError(f"there should be  {nk}  supplied knots")
     X = _cp_basis(x, kn, ord_)
+    if np.any(X.sum(axis=0) == 0):  # smooth.r:1723-1725
+        warnings.warn(
+            "knot range is so wide that there is *no* information about some "
+            "basis coefficients",
+            stacklevel=2,
+        )
     if m[1] > X.shape[1] - 1:
         raise ValueError("penalty order too high for basis dimension")
     S = _cp_penalty(X.shape[1], m[1])
@@ -5239,6 +6866,7 @@ def _build_cp_smooth(
         "cpspline.smooth",
         term,
         raw_basis=raw,
+        rank=X.shape[1] - 1,  # np - 1 (smooth.r:1741)
     )
 
 
@@ -5251,9 +6879,9 @@ def _gp_p_order(call: Call) -> tuple[float, ...] | None:
 
 def _gp_apply_kernel(E: np.ndarray, type_: int, power_k: float) -> np.ndarray:
     if type_ == 1:  # spherical (compact support on [0,1])
-        return (1.0 - 1.5 * E + 0.5 * E**3) * (E <= 1.0)
+        return (1.0 - 1.5 * E + 0.5 * _rpow_int(E, 3)) * (E <= 1.0)
     if type_ == 2:  # power exponential
-        return np.exp(-(E**power_k))
+        return np.exp(-_rpow(E, power_k))
     eE = np.exp(-E)
     if type_ == 3:  # Matern ν=1.5
         return (1.0 + E) * eE
@@ -5309,15 +6937,13 @@ def _gp_T(x_c: np.ndarray, stationary: bool) -> np.ndarray:
     return np.column_stack([np.ones(n), x_c])
 
 
-def _gp_default_k(call: Call, d: int, null_space_dim: int) -> int:
-    k = call.kwargs.get("k")
-    if isinstance(k, Literal) and k.kind == "num":
-        return int(k.value)
-    table = {1: 10, 2: 30, 3: 100}
-    add = table.get(d, 100)
-    bs_dim = d + 1 + add
-    bs_dim = max(bs_dim, d + 2)
-    return bs_dim
+def _gp_default_k(call: Call, d: int) -> int:
+    """gp's basis dimension as given, else ``d + 1`` plus 10, 30 or 100 by
+    dimension (smooth.r:3508-3509)."""
+    k = _given_k(call)
+    if k is None:
+        k = d + 1 + {1: 10, 2: 30, 3: 100}.get(d, 100)
+    return k
 
 
 def _gp_predict(
@@ -5348,10 +6974,13 @@ def _gp_predict(
     return X
 
 
-def _build_gp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
-    """mgcv ``smooth.construct.gp.smooth.spec``: knots are the ordered unique
-    covariate rows (a seeded ``max.knots`` subsample of them for large data),
-    centred on ``colMeans(x)``; the radial basis is the ``k`` eigenvectors of
+def _build_gp_smooth(
+    call: Call, data: pl.DataFrame, knots: Mapping | None = None
+) -> list[SmoothBlock]:
+    """mgcv ``smooth.construct.gp.smooth.spec``: knots are ``gam(knots=)``'s
+    for the covariates, else the ordered unique covariate rows (a seeded
+    ``max.knots`` subsample of them for large data), centred on
+    ``colMeans(x)``; the radial basis is the ``k`` eigenvectors of
     largest-magnitude eigenvalue of ``gpE(knt, knt)`` from ``slanczos``
     (mgcv's Lanczos, tolerance ``eps^0.5``), and the model matrix is
     ``Predict.matrix.gp.smooth`` at the data."""
@@ -5363,26 +6992,57 @@ def _build_gp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
     stationary = p_order is not None and p_order[0] < 0
     max_knots, seed = _xt_max_knots_seed(call)
 
-    bs_dim = _gp_default_k(call, d, 1 if stationary else d + 1)
+    # supplied knots, used only when every covariate has some
+    # (smooth.r:3469-3484)
+    knt = None
+    nk = 0
+    if knots is not None:
+        cols = []
+        for i, v in enumerate(term):
+            kv = knots.get(v)
+            if kv is None:
+                nk = 0
+                break
+            a = np.asarray(kv, dtype=float).ravel()
+            if i > 0 and nk != a.size:
+                raise ValueError(
+                    "components of knots relating to a single smooth must be "
+                    "of same length"
+                )
+            nk = a.size
+            cols.append(a)
+        if nk > n:
+            nk = 0
+            warnings.warn(
+                "more knots than data in an ms term: knots ignored.", stacklevel=2
+            )
+        if nk:
+            knt = np.column_stack(cols)
 
+    # the check reads ``bs.dim`` as given, -1 for the default (smooth.r:3487)
     xu = _mgcv_ordered_unique(x)
-    if xu.shape[0] < bs_dim:
+    k_given = _given_k(call)
+    if k_given is not None and xu.shape[0] < k_given:
         raise ValueError(
             "A term has fewer unique covariate combinations than specified "
             "maximum degrees of freedom"
         )
-    nu = xu.shape[0]
-    if n > max_knots and nu > max_knots:
-        knt = xu[_RUnif(seed).sample_int(nu, max_knots)]
-    else:
-        knt = xu
-    nk = knt.shape[0]
+    if nk == 0:
+        nu = xu.shape[0]
+        if n > max_knots and nu > max_knots:
+            knt = xu[_RUnif(seed).sample_int(nu, max_knots)]
+        else:
+            knt = xu
+        nk = knt.shape[0]
 
     shift = r_colsums(x, mean=True)
     knt_c = knt - shift
     E, defn = _gp_E(knt_c, knt_c, p_order)
 
-    bs_dim = max(bs_dim, d + 2)
+    bs_dim = _gp_default_k(call, d)
+    if bs_dim < d + 2:
+        bs_dim = d + 2
+        warnings.warn("basis dimension reset to minimum possible", stacklevel=2)
     null_space_dim = 1 if stationary else d + 1
     k = bs_dim - null_space_dim
     if k < nk:
@@ -5411,6 +7071,7 @@ def _build_gp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
         "gp.smooth.spec",
         term,
         raw_basis=raw,
+        rank=k,
     )
 
 
@@ -5423,8 +7084,8 @@ def _build_gp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
 #   3. Build E: E_ij = η(||Xu_i - Xu_j||) where η has closed form from mgcv.
 #   4. Build T: polynomial basis of null space (1, x, x^2, ..., x^(m-1) in 1D;
 #      generalized multivariate in higher d).
-#   5. Top-k eigendecomposition of E (by |eigenvalue|), then reorder DESCENDING
-#      by signed value — this matches mgcv's Lanczos output order.
+#   5. The k eigenpairs of E of largest magnitude, positive first and
+#      negative last, from mgcv's Lanczos (`_tp_rlanczos`, mat.c Rlanczos).
 #   6. TU = T' U (M × k). QT-factorize TU via Householder reflections.
 #   7. Build X1 = U @ diag(v) @ Q, pad polynomial part with T.
 #   8. Build UZ: first nu rows = U @ Q for radial cols, last M rows = identity
@@ -5432,9 +7093,8 @@ def _build_gp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
 #   9. Build S = Q' @ diag(v) @ Q (zero out polynomial part).
 #   10. Rescale each X column so its RMS = 1 (equiv. to col-norm² = n),
 #       apply the same scaling to UZ and S.
-# Sign convention for U eigenvectors is not unique; we match R's eigen by
-# using np.linalg.eigh and then sign-normalizing each column (largest-abs
-# element positive). The per-column result is the same up to a sign flip.
+# The Lanczos port reproduces mgcv's Ritz vectors bit for bit, so each
+# column's sign is mgcv's.
 
 
 def _tp_eta_const(m: int, d: int) -> float:
@@ -5565,7 +7225,7 @@ def _tp_drop_null(call: Call) -> bool:
         if (
             isinstance(second, Literal)
             and second.kind == "num"
-            and int(second.value) == 0
+            and float(second.value) == 0.0
         ):
             return True
     return False
@@ -5715,7 +7375,7 @@ def _tp_uz_rows(B: np.ndarray, UZ: np.ndarray) -> np.ndarray:
     UZ = np.asarray(UZ, dtype=float)
     if _tp_uz_rows_rs is not None:
         return np.asarray(_tp_uz_rows_rs(B, np.ascontiguousarray(UZ)))
-    from scipy.linalg.blas import dgemv
+    from ._rblas import dgemv
 
     out = np.empty((B.shape[0], UZ.shape[1]))
     if UZ.shape[1] == 0:
@@ -5724,23 +7384,6 @@ def _tp_uz_rows(B: np.ndarray, UZ: np.ndarray) -> np.ndarray:
     for i in range(B.shape[0]):
         out[i] = dgemv(1.0, UZF, B[i], trans=1)
     return out
-
-
-def _mgcv_strict8_dot(x: np.ndarray, y: np.ndarray) -> float:
-    """``s = 0; for (k < L) s += x[k]*y[k];`` as mgcv's shipped arm64 build
-    compiles it in matrix.c's ``QT`` and ``HQmult``: for L >= 8 clang
-    vectorizes the products eight at a time and adds them to ``s`` one by
-    one in index order, unfused (an in-order reduction); the last ``L % 8``
-    terms, and every term when L < 8, are fused ``fmadd``s. Without FMA
-    (x86-64) both paths round each product and sum in order."""
-    L = x.shape[0]
-    nv = L - L % 8 if L >= 8 else 0
-    s = 0.0
-    for xi, yi in zip(x[:nv].tolist(), y[:nv].tolist()):
-        s = s + xi * yi
-    for xi, yi in zip(x[nv:].tolist(), y[nv:].tolist()):
-        s = _rfma(xi, yi, s)
-    return s
 
 
 def _tp_qt(A_in: np.ndarray, full_q: bool = False) -> np.ndarray:
@@ -5927,7 +7570,7 @@ def _tp_rlanczos(
             np.ascontiguousarray(A, dtype=float), int(m), int(lm), float(tol)
         )
         return np.asarray(D_rs), np.asarray(U_rs)
-    from scipy.linalg.blas import daxpy, ddot, dsymv
+    from ._rblas import daxpy, ddot, dsymv
 
     n = A.shape[0]
     eps_stop = tol
@@ -6059,25 +7702,23 @@ def _RUnif(seed: int):
 
 
 def _mgcv_ordered_unique(xm: np.ndarray) -> np.ndarray:
-    """mgcv ``uniquecombs(x, ordered=TRUE)`` (smooth.r:156-236): unique
-    rows of an (n × d) matrix. d=1: numerically sorted unique. d>1: rows
-    de-duplicated *by text label* ``paste0(col1,"*",col2,...)`` (R's
-    as.character ≈ ``%.15g``) keeping first occurrence, then ordered by
-    the C-locale (byte) sort of those labels. The order matters because
-    mgcv's seeded knot subsample indexes into these rows."""
-    if xm.shape[1] == 1:
-        return np.unique(xm[:, 0])[:, None]
-    labels = np.array(["*".join(f"{v:.15g}" for v in row) for row in xm])
-    _, idx = np.unique(labels, return_index=True)
-    return xm[idx]
+    """mgcv ``uniquecombs(x, ordered = TRUE)`` (smooth.r:156-236) of an (n
+    x d) numeric matrix: its unique rows in R's order
+    (:func:`hea._uniquecombs._uniquecombs`). The knots it yields, and the
+    seeded subsample that indexes into them, follow that order."""
+    xm = np.asarray(xm, dtype=float)
+    names = [str(j) for j in range(xm.shape[1])]
+    xu, _ = _uniquecombs({nm: xm[:, j] for j, nm in enumerate(names)}, names)
+    return np.column_stack([xu[nm] for nm in names])
 
 
 def _xt_max_knots_seed(call: Call) -> tuple[int, int]:
     """tp/ds/sos ``xt=list(max.knots=, seed=)`` — the large-n knot-
     subsample controls (smooth.r:1286-1302 tp, :3239-3266 ds,
-    :3031-3050 sos). Defaults (2000, 1), mgcv's. Other ``xt`` entries
-    are an error here — no other xt semantics are ported for these
-    bases (never silent)."""
+    :3031-3050 sos). Defaults (2000, 1), mgcv's. ``sumConv`` is
+    ExtractData's (:func:`_smooth_sum_conv`); any other ``xt`` entry is an
+    error here — no other xt semantics are ported for these bases (never
+    silent)."""
     node = call.kwargs.get("xt")
     mk, seed = 2000, 1
     if node is None or (isinstance(node, Name) and node.ident == "NULL"):
@@ -6098,10 +7739,10 @@ def _xt_max_knots_seed(call: Call) -> tuple[int, int]:
             mk = _int(v, "max.knots")
         elif key == "seed":
             seed = _int(v, "seed")
-        else:
+        elif key != "sumConv":
             raise ValueError(
                 f"unsupported xt entry {key!r} for {call.fn}() "
-                "(ported: max.knots, seed)"
+                "(ported: max.knots, seed, sumConv)"
             )
     if node.args:
         raise ValueError("xt=list(...) entries must be named (max.knots=, seed=)")
@@ -6131,11 +7772,13 @@ def _tp_raw(
     call: Call,
     data: pl.DataFrame,
     term: list[str],
+    knots: Mapping | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], int, int, int, dict]:
     """Bare `smooth.construct.tp.smooth.spec` output: no scale.penalty,
     no absorb.cons, no drop_null. Returns `(X_raw, S_list, M, k, rank, state)`
     where `rank = k - M` and ``state`` carries the predict-time replay
-    fields (``shift``, ``Xu``, ``m``, ``d``, ``UZ``, ``w``).
+    fields (``shift``, ``Xu``, ``m``, ``d``, ``UZ``, ``w``). ``knots`` is
+    ``gam(knots=)``, keyed by covariate.
     """
     d = len(term)
     x_full = np.column_stack([data[v].to_numpy().astype(float) for v in term])
@@ -6143,29 +7786,66 @@ def _tp_raw(
     x_c = x_full - shift
     n = x_c.shape[0]
 
+    # supplied knots, shifted like the covariates (smooth.r:1268-1282); a
+    # covariate without any contributes ``NULL - shift``, a zero-length
+    # vector, so its count differs from the others'
+    knt = None
+    nk = 0
+    if knots is not None:
+        cols = []
+        for i, v in enumerate(term):
+            kv = knots.get(v)
+            dum = (
+                np.empty(0)
+                if kv is None
+                else np.asarray(kv, dtype=float).ravel() - shift[i]
+            )
+            if i > 0 and nk != dum.size:
+                raise ValueError(
+                    "components of knots relating to a single smooth must be "
+                    "of same length"
+                )
+            nk = dum.size
+            cols.append(dum)
+        if nk > n:
+            nk = 0
+            warnings.warn(
+                "more knots than data in a tp term: knots ignored.", stacklevel=2
+            )
+        elif nk:
+            knt = np.column_stack(cols)
+
     m = _tp_order_m(call, d)
     M = _tp_null_space_dim(d, m)
     k = _tp_default_k(call, d, m)
-    k = max(k, M + 1)
+    if k < M + 1:
+        k = M + 1
+        warnings.warn(
+            "basis dimension, k, increased to minimum possible\n", stacklevel=2
+        )
 
-    # Collapse to unique rows (Xu). mgcv large-n rule (smooth.r:1286-1302):
-    # with no user knots, more than max.knots=2000 unique locations means
-    # the knots become a seeded random subsample of the ordered unique
-    # rows — in which case data rows no longer index into Xu and the model
-    # matrix is built by kernel evaluation instead (yxindex=None).
-    # Otherwise preserve the index mapping from data rows to Xu.
+    # with no knots supplied, more than max.knots unique locations make the
+    # knots a seeded subsample of the ordered unique rows
+    # (smooth.r:1286-1302)
     mk_tp, seed_tp = _xt_max_knots_seed(call)
-    Xu_sub = _mgcv_knot_subsample(x_c, mk_tp, seed=seed_tp)
-    if Xu_sub is not None:
-        # tprs_setup passes supplied knots through Xd_strip like data rows,
-        # and its msort leaves them in lexicographic row order.
-        Xu = np.unique(Xu_sub, axis=0)
+    if nk == 0:
+        knt = _mgcv_knot_subsample(x_c, mk_tp, seed=seed_tp)
+        nk = 0 if knt is None else knt.shape[0]
+    # tprs_setup (tprs.c:350-357): fewer knots than k count as none and the
+    # covariates serve, their rows indexing Xu; otherwise Xu is the knots,
+    # Xd_strip's msort leaving them in lexicographic row order, and the
+    # model matrix is the basis evaluated at the data (tprs.c:432)
+    if nk >= k:
+        Xu = np.unique(knt, axis=0)
         yxindex = None
     else:
         Xu, yxindex = np.unique(x_c, axis=0, return_inverse=True)
     nu = Xu.shape[0]
     if nu < k:
-        raise ValueError(f"tp smooth: fewer unique covariate rows than k ({nu} < {k})")
+        raise ValueError(
+            "A term has fewer unique covariate combinations than specified "
+            "maximum degrees of freedom"
+        )
 
     E = _tp_E(Xu, m, d)
     T_mat = _tp_T(Xu, m, d)
@@ -6246,10 +7926,12 @@ def _tp_raw(
     return X_raw, S_list, M, k, k - M, state
 
 
-def _build_tp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
+def _build_tp_smooth(
+    call: Call, data: pl.DataFrame, knots: Mapping | None = None
+) -> list[SmoothBlock]:
     """Build thin-plate regression spline (`bs="tp"`, the default) block."""
     term = _smooth_term_vars(call)
-    X_raw, S_list, M, k, _rank, state = _tp_raw(call, data, term)
+    X_raw, S_list, M, k, rank, state = _tp_raw(call, data, term, knots=knots)
 
     if _tp_drop_null(call):
         keep = k - M
@@ -6269,19 +7951,20 @@ def _build_tp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
         X_raw = X_raw - col_means[None, :]
         S_list = [S[:keep, :keep] for S in S_list]
         S_list = [(S + S.T) / 2.0 for S in S_list]
-        S_list, S_scale = _scale_penalty(X_raw, S_list)
         raw = _TPDropNullRawBasis(inner=full_raw, keep=keep, col_means=col_means)
-        return [
-            SmoothBlock(
-                label=_smooth_label(call),
-                term=term,
-                cls="tprs.smooth",
-                X=X_raw,
-                S=S_list,
-                spec=BasisSpec(raw=raw, by=None, absorb=None),
-                S_scale=S_scale,
-            )
-        ]
+        # the null space dropped and the columns centred, the constructor
+        # sets no constraint (smooth.r:1363-1380)
+        return _apply_by_and_absorb(
+            call,
+            data,
+            X_raw,
+            S_list,
+            "tprs.smooth",
+            term,
+            raw_basis=raw,
+            con=_NO_CON,
+            rank=rank,
+        )
 
     raw = _TPRawBasis(
         term=list(term),
@@ -6302,16 +7985,19 @@ def _build_tp_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
         "tprs.smooth",
         term,
         raw_basis=raw,
+        rank=rank,
     )
 
 
-def _build_ts_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
+def _build_ts_smooth(
+    call: Call, data: pl.DataFrame, knots: Mapping | None = None
+) -> list[SmoothBlock]:
     """`bs="ts"` — thin-plate spline with shrinkage (mgcv smooth.construct.ts:
-    tp + ``shrink=0.1`` on the M-dim polynomial null space). tp ignores knots,
-    so ts does too."""
+    tp + ``shrink=0.1`` on the M-dim polynomial null space)."""
     term = _smooth_term_vars(call)
-    X_raw, S_list, M, k, _rank, state = _tp_raw(call, data, term)
-    S_list = [_shrink_null_penalty(S_list[0], null_dim=M, cascade=False)]
+    X_raw, S_list, M, k, _rank, state = _tp_raw(call, data, term, knots=knots)
+    if S_list:  # the shrinkage sits inside tp's ``!object$fixed`` (smooth.r:1340-1352)
+        S_list = [_shrink_null_penalty(S_list[0], null_dim=M, cascade=False)]
     raw = _TPRawBasis(
         term=list(term),
         shift=state["shift"],
@@ -6323,6 +8009,7 @@ def _build_ts_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
         UZ=state["UZ"],
         w=state["w"],
     )
+    # with shrinkage the null space is penalized: rank k (smooth.r:1359-1360)
     return _apply_by_and_absorb(
         call,
         data,
@@ -6331,6 +8018,7 @@ def _build_ts_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
         "ts.smooth",
         term,
         raw_basis=raw,
+        rank=k,
     )
 
 
@@ -6358,19 +8046,34 @@ def _lowrank_kernel_reduce(
         UZ  <- t(qr.qty(qru, t(er$vectors))[-ind,])
 
     with ``ind = 1:M``; ``slanczos`` is mgcv's Rlanczos at ``tol = eps^0.5``
-    and ``qr``/``qr.qty`` are LINPACK ``dqrdc2``/``dqrsl``.
+    and ``qr``/``qr.qty`` are LINPACK ``dqrdc2``/``dqrsl``. When ``k >=
+    nk`` the eigen step is skipped: ``vectors = diag(k)`` and ``K`` is the
+    penalty, which only fits together when ``k == nk``.
+
+    The arrays keep their shape when a single penalized column is left
+    (``k == M + 1``), where mgcv's ``[-ind, ]`` drops a one-row matrix to a
+    vector and R stops: this is R's code with ``drop = FALSE``. ``k <= M``
+    leaves no penalized column, and is an error.
     """
     from .R.linalg import dqrdc2
 
     nk = K.shape[0]
     M = T.shape[1]
+    if k <= M:
+        raise ValueError(
+            f"basis dimension {k} leaves no penalized basis function beside "
+            f"the {M}-dimensional null space"
+        )
     if k < nk:
         vals, vecs = _tp_rlanczos(K, k, -1, tol=float(np.finfo(float).eps) ** 0.5)
         D = np.diag(vals)
-    else:
-        k = nk
+    elif k == nk:
         vecs = np.eye(nk)
         D = np.asarray(K, dtype=float)
+    else:
+        # mgcv goes on with diag(k) as the vectors, and the penalty's
+        # cbind(S, matrix(0, k - M, M)) meets an S of nk - M rows
+        raise ValueError("number of rows of matrices must match (see arg 2)")
     U1 = np.ascontiguousarray(r_matprod(np.ascontiguousarray(T.T), vecs).T)  # (k, M)
     qr, qraux, _pv, rank_q = dqrdc2(U1)
     A = _dqrsl_qty_rows(np.ascontiguousarray(D.T), qr, qraux, rank_q).T[M:, :]
@@ -6451,14 +8154,24 @@ def _ds_order_ms(call: Call, d: int) -> tuple[int, float]:
     return m, float(s)
 
 
+def _given_k(call: Call) -> int | None:
+    """A smooth's ``bs.dim`` as given: ``None`` when absent or negative,
+    mgcv's signal for the constructor's default."""
+    v = _signed_num(call.kwargs.get("k"))
+    return None if v is None or v < 0 else int(v)
+
+
 def _ds_default_k(call: Call, M: int, d: int) -> int:
-    k_src = call.kwargs.get("k")
-    if isinstance(k_src, Literal) and k_src.kind == "num":
-        k = int(k_src.value)
-    else:
+    """ds's basis dimension (smooth.r:3313-3320): ``M`` plus 10, 30 or 100
+    by dimension when not given, raised to ``M + 1`` with a warning."""
+    k = _given_k(call)
+    if k is None:
         defk = (10, 30, 100)
         k = M + defk[min(d, 3) - 1]
-    return max(k, M + 1)
+    if k < M + 1:
+        warnings.warn("basis dimension reset to minimum possible", stacklevel=3)
+        k = M + 1
+    return k
 
 
 @dataclass(slots=True)
@@ -6511,47 +8224,58 @@ def _ds_raw(
     data: pl.DataFrame,
     term: list[str],
     knots: dict | None = None,
-) -> tuple[np.ndarray, list[np.ndarray], _DSRawBasis]:
+) -> tuple[np.ndarray, list[np.ndarray], _DSRawBasis, int]:
     from math import comb
 
     d = len(term)
     x = np.column_stack([data[t].to_numpy().astype(float) for t in term])
-    m, s = _ds_order_ms(call, d)
-    # knots: explicit locations only if every covariate is keyed (mgcv form);
-    # otherwise the unique data, with mgcv's seeded max.knots subsample
-    # above 2000 unique locations (smooth.r:3239-3266, bit-exact R RNG).
+    # knots: explicit locations only if every covariate is keyed, and no
+    # more of them than data (smooth.r:3220-3237)
     kdict = knots or {}
     kcols = [kdict.get(t) for t in term]
+    knt = None
     if all(kc is not None for kc in kcols):
         arrs = [np.asarray(kc, dtype=float).ravel() for kc in kcols]
         if len({a.size for a in arrs}) != 1:
-            raise ValueError("ds knots: components must have the same length")
+            raise ValueError(
+                "components of knots relating to a single smooth must be of same length"
+            )
         knt = np.column_stack(arrs)
-    else:
-        # mgcv ds always takes knt <- xu in uniquecombs(·,TRUE) order
-        # (smooth.r:3239/3263) — order is *not* cosmetic: the Lanczos
-        # reduction's basis (hence the S normalization that the reported
-        # sp compensates for) depends on knot order. np.unique's lexsort
-        # ordering left 2-D ds sp off mgcv by a data-dependent factor
-        # while leaving the fitted model identical.
+        if knt.shape[0] > x.shape[0]:
+            warnings.warn(
+                "more knots than data in a ds term: knots ignored.", stacklevel=2
+            )
+            knt = None
+    # the unique locations in uniquecombs order, checked against a given k,
+    # and the knots when none are given: all of them, or above max.knots
+    # the seeded subsample (smooth.r:3239-3266); the Lanczos reduction's
+    # basis depends on the knots' order
+    xu = _mgcv_ordered_unique(x)
+    k_user = _given_k(call)
+    if k_user is not None and xu.shape[0] < k_user:
+        raise ValueError(
+            "A term has fewer unique covariate combinations than specified "
+            "maximum degrees of freedom"
+        )
+    if knt is None:
         mk_ds, seed_ds = _xt_max_knots_seed(call)
-        knt = _mgcv_knot_subsample(x, mk_ds, seed=seed_ds)
-        if knt is None:
-            knt = _mgcv_ordered_unique(x)
-    nk = knt.shape[0]
+        nu = xu.shape[0]
+        if x.shape[0] > mk_ds and nu > mk_ds:
+            knt = xu[_RUnif(seed_ds).sample_int(nu, mk_ds)]
+        else:
+            knt = xu
+    m, s = _ds_order_ms(call, d)
     M = comb(m + d - 1, d)
-    if nk < M + 1:
-        raise ValueError("ds smooth: too few unique covariate combinations")
     k = _ds_default_k(call, M, d)
     shift = r_colsums(x, mean=True)  # object$shift <- colMeans(x)
     x_c = x - shift
     knt_c = knt - shift
     E_kk = _duchon_E(knt_c, knt_c, m, s, d)
     T_kk = _duchon_T(knt_c, m, d)
-    S, UZ, _null, _rank = _lowrank_kernel_reduce(E_kk, T_kk, k)
+    S, UZ, _null, rank = _lowrank_kernel_reduce(E_kk, T_kk, k)
     X = _ds_predict(x_c, knt_c, UZ, m, s, d)
     raw = _DSRawBasis(term=list(term), shift=shift, knt=knt_c, UZ=UZ, m=m, s=s, d=d)
-    return X, [S], raw
+    return X, [S], raw, rank
 
 
 def _build_ds_smooth(
@@ -6561,7 +8285,7 @@ def _build_ds_smooth(
 ) -> list[SmoothBlock]:
     """Build a Duchon spline (`bs="ds"`) — mgcv smooth.construct.ds."""
     term = _smooth_term_vars(call)
-    X, S_list, raw = _ds_raw(call, data, term, knots=knots)
+    X, S_list, raw, rank = _ds_raw(call, data, term, knots=knots)
     return _apply_by_and_absorb(
         call,
         data,
@@ -6570,26 +8294,67 @@ def _build_ds_smooth(
         "duchon.spline",
         term,
         raw_basis=raw,
+        rank=rank,
     )
 
 
 def _rksos(z: np.ndarray) -> np.ndarray:
-    """mgcv's `rksos` (m=0 sphere kernel), as a dilogarithm closed form.
-    z = cos(geodesic angle). Verified to ≤3e-10 vs mgcv's C series. With
-    ``W = (1−z)/2`` and ``Li2(x) = scipy.special.spence(1−x)``:
-      z>0 : 1 − log(1−W)·log(W) − Li2(W);  z≤0 : 1 − π²/6 + Li2(1−W);  z≥1 : 1.
-    """
-    from scipy.special import spence
+    """mgcv's ``rksos`` (misc.c:39) at each ``z = cos(gamma)``, with ``eps``
+    the ``.Machine$double.eps`` ``makeR`` passes (smooth.r:2939): the
+    reproducing kernel of Wendelberger's spline on the sphere. For ``z <= 0``
+    (clamped at -1) ``1 - pi^2/6`` plus the dilogarithm series ``sum xi^k /
+    k^2`` at ``xi = z/2 + 1/2``, stopping after the first term below
+    ``eps``; else (clamped at 1) ``1 - log(1/2 + z/2) log(1/2 - z/2)``,
+    contracted as R's build does, or 1 at ``z = 1``, minus the series at ``xi
+    = 1/2 - z/2``, stopping once the running power falls below ``eps``. A
+    series runs at most 999 terms. The extension maps the elements on
+    separate threads; here they advance a term at a time together, each
+    leaving once its own stopping test passes."""
+    z = np.asarray(z, dtype=float)
+    eps = float(np.finfo(float).eps)
+    if _rksos_rs is not None:
+        return np.asarray(_rksos_rs(np.ascontiguousarray(z).ravel(), eps)).reshape(
+            z.shape
+        )
+    x = z.ravel()
+    out = np.empty(x.size)
+    dl1 = math.acos(0.0) * 2
+    dl1 = dl1 * dl1 / 6
+    lo = x <= 0.0
+    xi = x[lo]
+    xi = np.where(xi < -1.0, -1.0, xi) / 2 + 0.5
+    out[lo] = _rksos_series(np.full(xi.size, 1.0 - dl1), xi, eps, add=True)
+    hi = ~lo
+    xi = x[hi]
+    xi = np.where(xi > 1.0, 1.0, xi)
+    rk = np.ones(xi.size)
+    part = ~(xi / 2 >= 0.5)
+    h = xi[part] / 2
+    rk[part] = _rfma_vec(-np.log(0.5 + h), np.log(0.5 - h), 1.0)
+    out[hi] = _rksos_series(rk, 0.5 - xi / 2, eps, add=False)
+    return out.reshape(z.shape)
 
-    z = np.clip(np.asarray(z, dtype=float), -1.0, 1.0)
-    W = (1.0 - z) / 2.0
-    rk = np.empty(z.shape, dtype=float)
-    m_lo = z <= 0.0
-    rk[m_lo] = 1.0 - np.pi**2 / 6.0 + spence(W[m_lo])  # Li2(1−W)
-    m_mid = (z > 0.0) & (z < 1.0)
-    Wm = W[m_mid]
-    rk[m_mid] = 1.0 - np.log(1.0 - Wm) * np.log(Wm) - spence(1.0 - Wm)  # Li2(W)
-    rk[z >= 1.0] = 1.0
+
+def _rksos_series(rk: np.ndarray, xi: np.ndarray, eps: float, add: bool):
+    """``rksos``'s loop ``for (k = 1; k < 1000; k++) { xx = xk/(k*k); rk +=
+    xx (or -xx); xk *= xi; if (xx < eps) break; }`` (or ``xk < eps``) from
+    ``xk = xi``, for all elements at once: an element leaves when its test
+    passes, keeping the ``rk`` of that pass."""
+    rk = np.array(rk, dtype=float)
+    idx = np.arange(rk.size)
+    r, xk, xi = rk.copy(), xi.copy(), xi.copy()
+    for k in range(1, 1000):
+        xx = xk / float(k * k)
+        r = r + xx if add else r - xx
+        xk = xk * xi
+        done = xx < eps if add else xk < eps
+        if done.any():
+            rk[idx[done]] = r[done]
+            keep = ~done
+            idx, r, xk, xi = idx[keep], r[keep], xk[keep], xi[keep]
+            if idx.size == 0:
+                return rk
+    rk[idx] = r
     return rk
 
 
@@ -6603,39 +8368,42 @@ def _makeR(
     """mgcv's `makeR`: geodesic reproducing-kernel matrix between points
     (la, lo) and knots (lak, lok) (degrees), plus the null-space bases at each
     (``attr T``/``Tc``). Returns ``(R (n,nk), T_la (n,p), T_lak (nk,p))`` with
-    p = 4 for m=−1 (sphere linears) else 1."""
+    p = 4 for m=−1 (sphere linears) else 1. The trigonometric functions are
+    R's (:mod:`hea._rmath1`), as the R code calls them."""
     p180 = np.pi / 180.0
     la_r = np.asarray(la, dtype=float) * p180
     lo_r = np.asarray(lo, dtype=float) * p180
     lak_r = np.asarray(lak, dtype=float) * p180
     lok_r = np.asarray(lok, dtype=float) * p180
-    v = np.sin(la_r)[:, None] * np.sin(lak_r)[None, :] + np.cos(la_r)[:, None] * np.cos(
+    v = r_sin(la_r)[:, None] * r_sin(lak_r)[None, :] + r_cos(la_r)[:, None] * r_cos(
         lak_r
-    )[None, :] * np.cos(lo_r[:, None] - lok_r[None, :])
+    )[None, :] * r_cos(lo_r[:, None] - lok_r[None, :])
     v = np.clip(v, -1.0, 1.0)
-    gamma = np.arccos(v)
+    gamma = r_acos(v)
 
     def _tcols(lar, lor):
         if m == -1:
-            zc = np.sin(lar)
-            xc = np.cos(lar) * np.sin(lor)
-            yc = np.cos(lar) * np.cos(lor)
+            zc = r_sin(lar)
+            xc = r_cos(lar) * r_sin(lor)
+            yc = r_cos(lar) * r_cos(lor)
             return np.column_stack([np.ones_like(zc), xc, yc, zc])
         return np.ones((len(lar), 1))
 
     t_la = _tcols(la_r, lo_r)
     t_lak = _tcols(lak_r, lok_r)
     if m == -2:
-        zz = 2.0 * np.sin(gamma / 2.0)
+        zz = 2.0 * r_sin(gamma / 2.0)
         zz = np.maximum(zz, np.finfo(float).tiny * 10)
         return -zz, t_la, t_lak
     if m == -1:
-        zz = 2.0 * np.sin(gamma / 2.0)
+        zz = 2.0 * r_sin(gamma / 2.0)
         zz = np.maximum(zz, np.finfo(float).tiny * 10)
         return zz * zz * np.log(zz) / (8.0 * np.pi), t_la, t_lak
     if m == 0:
-        return _rksos(v) / (4.0 * np.pi), t_la, t_lak
-    zz = np.maximum(1.0 - v, np.finfo(float).eps * 1e-4)
+        return _rksos(r_cos(gamma)) / (4.0 * np.pi), t_la, t_lak
+    zz = 1.0 - r_cos(gamma)
+    eps = np.finfo(float).eps * 1e-4
+    zz[zz < eps] = eps
     W = zz / 2.0
     C = np.sqrt(W)
     A = np.log(1.0 + 1.0 / C)
@@ -6674,24 +8442,39 @@ def _makeR(
     return R, t_la, t_lak
 
 
+def _signed_num(node) -> float | None:
+    """The value of a numeric literal, signed or not; ``None`` for anything
+    else."""
+    if isinstance(node, Literal) and node.kind == "num":
+        return float(node.value)
+    if isinstance(node, UnaryOp) and node.op in ("-", "+"):
+        v = _signed_num(node.operand)
+        if v is not None:
+            return -v if node.op == "-" else v
+    return None
+
+
 def _sos_order_m(call: Call) -> int:
-    """sos penalty order m (single int): default 0; <−2 → −1; >4 → 4."""
+    """sos's ``p.order`` (smooth.r:3062-3065): 0 when absent or NA, else
+    rounded, then below -2 set to -1 and above 4 to 4."""
     m_src = call.kwargs.get("m")
-    if isinstance(m_src, Literal) and m_src.kind == "num":
-        m = round(m_src.value)
-    else:
-        m = 0
+    if m_src is None or (isinstance(m_src, Name) and m_src.ident == "NA"):
+        return 0
+    v = _signed_num(m_src)
+    if v is None:
+        raise ValueError(
+            f"m= for s(bs='sos') must be a number; got {_deparse(m_src)!r}"
+        )
+    m = round(v)
     if m < -2:
         m = -1
-    m = min(m, 4)
-    return m
+    return min(m, 4)
 
 
 def _sos_default_k(call: Call) -> int:
-    k_src = call.kwargs.get("k")
-    if isinstance(k_src, Literal) and k_src.kind == "num":
-        return int(k_src.value)
-    return 50
+    """sos's ``bs.dim``: 50 when not given (smooth.r:3056)."""
+    k = _given_k(call)
+    return 50 if k is None else k
 
 
 @dataclass(slots=True)
@@ -6708,9 +8491,26 @@ class _SOSRawBasis(_RawBasis):
     def eval(self, data: pl.DataFrame) -> np.ndarray:
         la = data[self.term[0]].to_numpy().astype(float)
         lo = data[self.term[1]].to_numpy().astype(float)
-        R, t_la, _ = _makeR(la, lo, self.la_k, self.lo_k, self.m)
-        X = np.hstack([R @ self.UZ, t_la])
-        return X * self.xc_scale
+        return _sos_predict_matrix(
+            la, lo, self.la_k, self.lo_k, self.UZ, self.m, self.xc_scale
+        )
+
+
+def _sos_predict_matrix(la, lo, la_k, lo_k, UZ, m, xc_scale=None) -> np.ndarray:
+    """mgcv's ``Predict.matrix.sos.smooth`` (smooth.r:3115-3145): for each
+    block of ``nk`` rows (the number of knots), the last one shorter,
+    ``cbind(makeR(...) %*% UZ, attr(, "T"))``, the blocks stacked; then each
+    column times its ``xc.scale``, when there is one."""
+    n, nk = la.size, la_k.size
+    parts = []
+    for a in range(0, n, nk) if n > nk else (0,):
+        b = min(a + nk, n) if n > nk else n
+        R, t_la, _ = _makeR(la[a:b], lo[a:b], la_k, lo_k, m)
+        parts.append(np.hstack([r_matprod(R, UZ), t_la]))
+    X = parts[0] if len(parts) == 1 else np.vstack(parts)
+    if xc_scale is not None:
+        X = X * xc_scale
+    return X
 
 
 def _sos_raw(
@@ -6718,39 +8518,48 @@ def _sos_raw(
     data: pl.DataFrame,
     term: list[str],
     knots: dict | None = None,
-) -> tuple[np.ndarray, list[np.ndarray], _SOSRawBasis]:
+) -> tuple[np.ndarray, list[np.ndarray], _SOSRawBasis, int]:
     if len(term) != 2:
-        raise ValueError('bs="sos" needs exactly 2 covariates (lat, long)')
+        raise ValueError("Can only deal with a sphere")
     la = data[term[0]].to_numpy().astype(float)
     lo = data[term[1]].to_numpy().astype(float)
     m = _sos_order_m(call)
     kdict = knots or {}
     kla, klo = kdict.get(term[0]), kdict.get(term[1])
+    la_k = None
     if kla is not None and klo is not None:
         la_k = np.asarray(kla, dtype=float).ravel()
         lo_k = np.asarray(klo, dtype=float).ravel()
         if la_k.size != lo_k.size:
-            raise ValueError("sos knots: components must have the same length")
-    else:
-        # mgcv's seeded max.knots subsample above 2000 unique (lat,long)
-        # locations (smooth.r:3031-3050, bit-exact R RNG).
+            raise ValueError(
+                "components of knots relating to a single smooth must be of same length"
+            )
+        if la_k.size > la.size:
+            warnings.warn(
+                "more knots than data in an sos term: knots ignored.", stacklevel=2
+            )
+            la_k = None
+    if la_k is None:
+        # the unique locations, or above max.knots of them the seeded
+        # subsample (smooth.r:3030-3054)
+        xm = np.column_stack([la, lo])
         mk_sos, seed_sos = _xt_max_knots_seed(call)
-        pts = _mgcv_knot_subsample(np.column_stack([la, lo]), mk_sos, seed=seed_sos)
+        pts = _mgcv_knot_subsample(xm, mk_sos, seed=seed_sos)
         if pts is None:
-            pts = np.unique(np.column_stack([la, lo]), axis=0)
+            pts = _mgcv_ordered_unique(xm)
         la_k, lo_k = pts[:, 0], pts[:, 1]
     k = _sos_default_k(call)
     R_kk, _t, T_kk = _makeR(la_k, lo_k, la_k, lo_k, m)
-    S, UZ, _nd, _rank = _lowrank_kernel_reduce(R_kk, T_kk, k)
-    R_xk, T_x, _ = _makeR(la, lo, la_k, lo_k, m)
-    X = np.hstack([R_xk @ UZ, T_x])
-    xs = X.std(axis=0, ddof=1)
+    S, UZ, _nd, rank = _lowrank_kernel_reduce(R_kk, T_kk, k)
+    X = _sos_predict_matrix(la, lo, la_k, lo_k, UZ, m)
+    # xs <- as.numeric(apply(object$X, 2, sd)), the smallest set to 1
+    xs = np.sqrt(np.array([r_var(X[:, j]) for j in range(X.shape[1])]))
     xs[xs == xs.min()] = 1.0
     xs = 1.0 / xs
     X = X * xs
     S = S * xs[:, None] * xs[None, :]
     raw = _SOSRawBasis(term=list(term), la_k=la_k, lo_k=lo_k, UZ=UZ, m=m, xc_scale=xs)
-    return X, [S], raw
+    return X, [S], raw, rank
 
 
 def _build_sos_smooth(
@@ -6760,7 +8569,7 @@ def _build_sos_smooth(
 ) -> list[SmoothBlock]:
     """Build a spline on the sphere (`bs="sos"`) — mgcv smooth.construct.sos."""
     term = _smooth_term_vars(call)
-    X, S_list, raw = _sos_raw(call, data, term, knots=knots)
+    X, S_list, raw, rank = _sos_raw(call, data, term, knots=knots)
     return _apply_by_and_absorb(
         call,
         data,
@@ -6769,6 +8578,7 @@ def _build_sos_smooth(
         "sos.smooth",
         term,
         raw_basis=raw,
+        rank=rank,
     )
 
 
@@ -6795,7 +8605,7 @@ def _nat_param(
     unpenalized blocks of X are each scaled to unit mean square; mgcv scales
     the matching rows of P for types 2-3 (columns for 0-1), which agrees with
     the columns of X because both blocks end with the same scale."""
-    from .R.linalg import dqrdc2, dqrsl
+    from .R.linalg import dqrdc2
 
     tol = float(np.finfo(float).eps) ** 0.8
     X = np.asarray(X, dtype=float)
@@ -6861,12 +8671,8 @@ def _nat_param(
         rank = int(np.sum(vals > vals.max() * tol))
     null_exists = rank < p
     D = vals[:rank].copy()
-    Q = np.empty((n, kq))
-    eye_cols = np.zeros(n)
-    for j in range(kq):
-        eye_cols[:] = 0.0
-        eye_cols[j] = 1.0
-        Q[:, j] = dqrsl(qr, n, qrank, qraux, eye_cols.copy(), 10000)[0]
+    # qr.Q(qrx): qr.qy(qrx, D), D the n x min(dim) identity
+    Q = r_qr_qy({"qr": qr, "rank": qrank, "qraux": qraux}, np.eye(n, kq))
     X = r_matprod(Q, vecs)
     P = r_backsolve(R, vecs)
     if type_ == 1:
@@ -6887,6 +8693,67 @@ def _nat_param(
     return (X, D, P, rank) if return_rank else (X, D, P)
 
 
+def _fs_base_spec(call: Call, term: list[str] | None = None) -> Call:
+    """The base smooth an fs or sz smooth is built on (smooth.r:2008-2016,
+    2195-2203): the smooth's own specification with the class ``xt`` names
+    (tp when it names none) and the covariates ``term`` (all of them when
+    None). A character ``xt`` is the class and the base sees no ``xt``; a
+    list names it in ``bs`` and is passed on, less ``bs``, which only fs and
+    sz read."""
+    node = call.kwargs.get("xt")
+    xt_node = None
+    if node is None or (isinstance(node, Name) and node.ident == "NULL"):
+        base = "tp"
+    elif isinstance(node, Literal) and node.kind == "str":
+        base = str(node.value)
+    elif isinstance(node, Call) and node.fn == "list":
+        bs = node.kwargs.get("bs")
+        if bs is None:
+            base = "tp"
+        elif isinstance(bs, Literal) and bs.kind == "str":
+            base = str(bs.value)
+        else:
+            raise ValueError(f"xt$bs must be a character string; got {_deparse(bs)!r}")
+        rest = {k: v for k, v in node.kwargs.items() if k != "bs"}
+        if rest or node.args:
+            xt_node = Call(fn="list", args=list(node.args), kwargs=rest)
+    else:
+        raise ValueError(
+            "xt= for an fs or sz smooth must be a basis name or list(bs=, ...); "
+            f"got {_deparse(node)!r}"
+        )
+    kwargs = {k: v for k, v in call.kwargs.items() if k not in ("bs", "xt")}
+    kwargs["bs"] = Literal(value=base, kind="str")
+    if xt_node is not None:
+        kwargs["xt"] = xt_node
+    args = call.args if term is None else [Name(ident=t) for t in term]
+    return Call(fn=call.fn, args=args, kwargs=kwargs)
+
+
+def _fs_base_construct(
+    call: Call,
+    term: list[str],
+    data: pl.DataFrame,
+    knots: Mapping | None,
+    xt: Mapping | None,
+) -> dict:
+    """``smooth.construct`` of an fs or sz smooth's base on the covariates
+    ``term`` (smooth.r:2051-2054, 2237-2240): the constructor's model matrix
+    ``X``, penalties ``S``, prediction basis ``raw`` and declared ``rank``,
+    as :func:`_apply_by_and_absorb` records them before smoothCon."""
+    cap: dict = {}
+    token = _ID_RAW_CAPTURE.set(cap)
+    try:
+        _construct_smooth(_fs_base_spec(call, term), data, knots=knots, xt=xt)
+    finally:
+        _ID_RAW_CAPTURE.reset(token)
+    if "X" not in cap or cap["raw"] is None:
+        raise NotImplementedError(
+            f"{_smooth_label(call)}: no prediction basis for its base smooth"
+        )
+    return cap
+
+
 def _fs_find_factor(
     term: list[str], data: pl.DataFrame
 ) -> tuple[str | None, list[str]]:
@@ -6904,16 +8771,44 @@ def _fs_find_factor(
     return fterm, others
 
 
-def _build_fs_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
-    """`bs="fs"` — factor-smooth interaction."""
+def _build_fs_smooth(
+    call: Call,
+    data: pl.DataFrame,
+    xt: Mapping | None = None,
+    knots: Mapping | None = None,
+) -> list[SmoothBlock]:
+    """`bs="fs"` — factor-smooth interaction on the base smooth ``xt`` names
+    (:func:`_fs_base_spec`). With no factor it is the base smooth, with only
+    the factor a random effect (smooth.r:2024-2033)."""
     term = _smooth_term_vars(call)
     fterm, others = _fs_find_factor(term, data)
     if fterm is None:
-        return _build_tp_smooth(call, data)
+        return _construct_smooth(_fs_base_spec(call), data, knots=knots, xt=xt)
+    if not others:
+        return _build_re_smooth(call, data, xt=xt)
 
-    Xb, Sb_list, M, k, rank, state = _tp_raw(call, data, others)
-    null_d = k - rank
+    base = _fs_base_construct(call, others, data, knots, xt)
+    Xb = np.asarray(base["X"], dtype=float)
+    Sb_list = list(base["S"])
+    if len(Sb_list) > 1:
+        raise ValueError(
+            '"fs" smooth cannot use a multiply penalized basis (wrong basis in xt)'
+        )
+    if not Sb_list:
+        # a fixed base has no penalty for nat.param's ``object$S[[1]]``
+        # (smooth.r:2067)
+        raise ValueError("subscript out of bounds")
     Sb = Sb_list[0]
+    rank = base["rank"]
+    if rank is None:
+        raise NotImplementedError(
+            f"{_smooth_label(call)}: its base smooth declares no penalty rank"
+        )
+    null_d = Xb.shape[1] - rank
+    if null_d == 0:
+        # a base without a null space: ``for (i in 1:null.d)`` runs i = 1
+        # and indexes past the penalty (smooth.r:2072-2075)
+        raise ValueError("subscript out of bounds")
 
     Xr, D, P = _nat_param(Xb, Sb, rank=rank, type_=1, unit_fnorm=True)
     p = Xr.shape[1]
@@ -6938,41 +8833,28 @@ def _build_fs_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
         um[rank + i] = 1.0
         S_list.append(np.diag(np.tile(um, nf)))
 
-    S_list, S_scale = _scale_penalty(X, S_list)
-
-    base_raw = _TPRawBasis(
-        term=list(others),
-        shift=state["shift"],
-        Xu=state["Xu"],
-        m=state["m"],
-        d=state["d"],
-        M=M,
-        k=k,
-        UZ=state["UZ"],
-        w=state["w"],
-    )
     raw = _FSRawBasis(
         fterm=fterm,
         flev=list(flev),
         p=p,
         rank=rank,
         null_d=null_d,
-        base_raw=base_raw,
+        base_raw=base["raw"],
         P=P,
     )
     dummy = np.column_stack([(fac_arr == lev).astype(float) for lev in flev])
-    return [
-        SmoothBlock(
-            label=_smooth_label(call),
-            term=term,
-            cls="fs.interaction",
-            X=X,
-            S=S_list,
-            spec=BasisSpec(raw=raw, by=None, absorb=None),
-            S_scale=S_scale,
-            margin_X=[dummy, Xr],
-        )
-    ]
+    # the fs constructor sets no constraint (smooth.r:2123)
+    return _apply_by_and_absorb(
+        call,
+        data,
+        X,
+        S_list,
+        "fs.interaction",
+        term,
+        raw_basis=raw,
+        con=_NO_CON,
+        attrs={"margin_X": [dummy, Xr], "dim": len(others)},
+    )
 
 
 def _xz_kr_contrast(X: np.ndarray, m: list[int], inner_p: int) -> np.ndarray:
@@ -6989,25 +8871,36 @@ def _xz_kr_contrast(X: np.ndarray, m: list[int], inner_p: int) -> np.ndarray:
     return X.reshape(X.size // n, n, order="F").T
 
 
-def _build_sz_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
+def _build_sz_smooth(
+    call: Call,
+    data: pl.DataFrame,
+    xt: Mapping | None = None,
+    knots: Mapping | None = None,
+) -> list[SmoothBlock]:
     """`bs="sz"` — mgcv's sz.smooth.spec: a smooth of the non-factor
-    variables for each combination of the factors' levels, constrained to
-    sum to zero over each factor (the Kronecker contrasts ``XZKr``). With no
-    factor it is the base smooth."""
+    variables, on the base smooth ``xt`` names (:func:`_fs_base_spec`), for
+    each combination of the factors' levels, constrained to sum to zero over
+    each factor (the Kronecker contrasts ``XZKr``). With no factor it is the
+    base smooth, with only factors a random effect (smooth.r:2211-2219)."""
     term = _smooth_term_vars(call)
     # every factor in the term (smooth.r sz constructor); none -> the base
     ftermlist = [t for t in term if _is_factor_like(data[t])]
     otherlist = [t for t in term if t not in ftermlist]
     if not ftermlist:
-        return _build_tp_smooth(call, data)
+        return _construct_smooth(_fs_base_spec(call), data, knots=knots, xt=xt)
     if not otherlist:
-        raise NotImplementedError(
-            "sz smooth with only factor terms (→ re fallback) not supported"
-        )
+        return _build_re_smooth(call, data, xt=xt)
 
-    Xb, Sb_list, M, k, _rank, state = _tp_raw(call, data, otherlist)
-    if len(Sb_list) != 1:
-        raise NotImplementedError("sz with multiply-penalized base basis not supported")
+    base = _fs_base_construct(call, otherlist, data, knots, xt)
+    Xb = np.asarray(base["X"], dtype=float)
+    Sb_list = list(base["S"])
+    if len(Sb_list) > 1:
+        raise ValueError(
+            '"sz" smooth cannot use a multiply penalized basis (wrong basis in xt)'
+        )
+    if not Sb_list:
+        # a fixed base has no penalty for ``object$S[[1]]`` (smooth.r:2283)
+        raise ValueError("subscript out of bounds")
     S_base = Sb_list[0]
     p0 = Xb.shape[1]
     n = Xb.shape[0]
@@ -7061,51 +8954,31 @@ def _build_sz_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
             S_b[b * p0 : (b + 1) * p0, b * p0 : (b + 1) * p0] = S_base
             S_list.append(S_b)
 
-    S_list = [(S + S.T) / 2.0 for S in S_list]
-    S_list, S_scale = _scale_penalty(X, S_list)
-
-    X_out = _xz_kr_contrast(X, nf, p0)
-    S_out: list[np.ndarray] = []
-    for S in S_list:
-        S_k = _xz_kr_contrast(_xz_kr_contrast(S, nf, p0).T, nf, p0).T
-        S_out.append(S_k)
-
-    label = _smooth_label(call)
-    base_raw = _TPRawBasis(
-        term=list(otherlist),
-        shift=state["shift"],
-        Xu=state["Xu"],
-        m=state["m"],
-        d=state["d"],
-        M=M,
-        k=k,
-        UZ=state["UZ"],
-        w=state["w"],
-    )
     raw = _SZRawBasis(
         term_full=list(term),
         ftermlist=list(ftermlist),
         flev=[list(lv) for lv in flev],
         nf=list(nf),
-        base_raw=base_raw,
+        base_raw=base["raw"],
         p0=p0,
     )
     margin_X = [
         np.column_stack([(fa == lev).astype(float) for lev in lv])
         for fa, lv in zip(fac_arrs, flev)
     ] + [Xb]
-    return [
-        SmoothBlock(
-            label=label,
-            term=term,
-            cls="sz.interaction",
-            X=X_out,
-            S=S_out,
-            spec=BasisSpec(raw=raw, by=None, absorb=None),
-            S_scale=S_scale,
-            margin_X=margin_X,
-        )
-    ]
+    # the constraint is the Kronecker product of sum-to-zero contrasts over
+    # the factors, ``object$C <- c(0, nf)`` (smooth.r:2307)
+    return _apply_by_and_absorb(
+        call,
+        data,
+        X,
+        S_list,
+        "sz.interaction",
+        term,
+        raw_basis=raw,
+        con=_SmoothCon("kron", m=tuple(nf)),
+        attrs={"margin_X": margin_X},
+    )
 
 
 # ---- ad (adaptive P-spline) -------------------------------------------------
@@ -7124,53 +8997,10 @@ def _build_sz_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
 # single fixed penalty.
 
 
-def _ad_order_m(call: Call, d: int) -> tuple[int, int]:
-    """Parse `m` for ad; default 5 in 1D, 3 in 2D. Single value reused per dim."""
-    m_src = call.kwargs.get("m")
-    vals = _eval_c_vec_ints(m_src) if m_src is not None else None
-    if d == 1:
-        if not vals:
-            return (5, 0)
-        return (vals[0], 0)
-    if not vals:
-        return (3, 3)
-    if len(vals) == 1:
-        return (vals[0], vals[0])
-    return (vals[0], vals[1])
-
-
-def _ad_default_k(call: Call, d: int) -> tuple[int, ...]:
-    """Default k: 40 in 1D, 15 per-margin in 2D."""
-    k_src = call.kwargs.get("k")
-    default = 40 if d == 1 else 15
-    if k_src is None:
-        return tuple([default] * d)
-    if isinstance(k_src, Literal) and k_src.kind == "num":
-        return tuple([int(k_src.value)] * d)
-    vals = _eval_c_vec_ints(k_src)
-    if not vals:
-        return tuple([default] * d)
-    if len(vals) == 1:
-        return tuple([vals[0]] * d)
-    return tuple(vals[:d])
-
-
 def _ad_Db_1d(nk: int) -> np.ndarray:
     """2nd-order finite difference matrix on R^nk — mgcv's `diff(diff(diag(nk)))`."""
     D = np.eye(nk)
     return np.diff(np.diff(D, axis=0), axis=0)
-
-
-def _ad_penalty_basis_1d(nk: int, k_pen: int) -> np.ndarray:
-    """The inner ps basis V (shape (nk-2, k_pen)) that weights the rows of
-    the outer 2nd-difference matrix Db. Matches mgcv's::
-
-        x <- 1:(nk-2)/nk
-        s(x, k=k_pen, bs="ps", m=2, fx=TRUE)
-    """
-    x_v = np.arange(1, nk - 1, dtype=float) / nk
-    knots = _ps_knots(x_v, m0=2, k=k_pen)
-    return _ps_basis(x_v, knots, m0=2)
 
 
 def _ad_D2(ni: int, nj: int) -> dict:
@@ -7237,116 +9067,201 @@ def _ad_D2(ni: int, nj: int) -> dict:
     }
 
 
-def _ad_inner_2d_basis(
-    kp: tuple[int, int], Db: dict
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Build the inner penalty-weight matrices Vrr, Vcc, Vcr (one column per
-    adaptive penalty) for the 2D adaptive case with `kp.tot > 1`.
-    """
-    kp_tot = kp[0] * kp[1]
-    if kp_tot == 3:
-        raise NotImplementedError("ad 2D kp.tot=3 planar adaptiveness not implemented")
-    m_inner = min(min(kp) - 2, 1)
-    rmt = Db["rmt"].astype(float)
-    cmt = Db["cmt"].astype(float)
-    ki, kj = kp
-    knots_i = _ps_knots(rmt, m0=m_inner, k=ki)
-    knots_j = _ps_knots(cmt, m0=m_inner, k=kj)
+_AD_BASE_CLS = {
+    "ps": "pspline.smooth",
+    "cr": "cr.smooth.spec",
+    "cc": "cc.smooth.spec",
+    "cp": "cpspline.smooth",
+}
 
-    def _eval_V(ri: np.ndarray, ci: np.ndarray) -> np.ndarray:
-        Bi = _ps_basis(ri.astype(float), knots_i, m0=m_inner)
-        Bj = _ps_basis(ci.astype(float), knots_j, m0=m_inner)
-        n = Bi.shape[0]
-        return (Bi[:, :, None] * Bj[:, None, :]).reshape(n, ki * kj)
 
-    Vrr = _eval_V(Db["rr_ri"], Db["rr_ci"])
-    Vcc = _eval_V(Db["cc_ri"], Db["cc_ci"])
-    Vcr = _eval_V(Db["cr_ri"], Db["cr_ci"])
-    return Vrr, Vcc, Vcr
+def _ad_xt_bs(call: Call) -> str:
+    """The ad smooth's basis, ``object$xt$bs`` (smooth.r:2437-2443): its
+    first element when it is one of cc, cr, ps and cp, else ps."""
+    xt = call.kwargs.get("xt")
+    bs = None
+    if isinstance(xt, Call) and xt.fn == "list" and "bs" in xt.kwargs:
+        vals = _te_arg_vec(xt.kwargs["bs"])
+        bs = vals[0] if vals else None
+    if bs is None:
+        return "ps"
+    return bs if bs in ("cc", "cr", "ps", "cp") else "ps"
+
+
+def _ad_te_call(term: list[str], bs: str, k: list, m: list, **extra) -> Call:
+    """``te(term..., bs=bs, k=k, m=m, ...)`` as the ad constructor builds it."""
+    kwargs: dict = {
+        "bs": Literal(value=bs, kind="str"),
+        "k": Call(fn="c", args=[Literal(value=v, kind="num") for v in k], kwargs={}),
+        "m": Call(fn="c", args=[Literal(value=v, kind="num") for v in m], kwargs={}),
+    }
+    kwargs.update(extra)
+    return Call(fn="te", args=[Name(ident=t) for t in term], kwargs=kwargs)
 
 
 def _ad_raw_build(
     call: Call,
     data: pl.DataFrame,
-) -> tuple[np.ndarray, list[np.ndarray], _ADRawBasis]:
-    """Raw (pre-by/absorb) construction for ``bs="ad"`` (1D/2D): returns
-    ``(X, S_list, raw)``. Shared by :func:`_build_ad_smooth` and the te-margin
-    path, so an ``ad`` margin builds identically to a standalone ad smooth."""
+    knots: dict | None = None,
+) -> tuple[np.ndarray, list[np.ndarray], _RawBasis, dict | None]:
+    """``smooth.construct.ad.smooth.spec`` (smooth.r:2434-2558), pre-by and
+    pre-constraint: returns ``(X, S_list, raw, tensor)``.
+
+    One covariate: the base smooth is the ``xt$bs`` basis (ps, cr, cc or
+    cp) with ``bs.dim`` (default 40) and ``p.order = c(2, 2)``. The penalty
+    basis size ``k = m[1]`` (default 5) selects the penalties: none for
+    ``k <= 0``, the base smooth's own for ``k = 1``, else ``t(Db) %*%
+    (V[, i] * Db)`` for each column of ``V``, with ``Db`` the second
+    differences of the identity and ``V`` evaluated at ``1:(nk-2)/nk`` --
+    ``cbind(1, x)`` for ``k = 2``, an unpenalized ``bsp`` basis (cp for a
+    cyclic base, else ps) with ``m = 1`` for ``k = 3`` and ``m = 2`` above.
+
+    Two covariates: the base smooth is ``te(x, z, bs=bs, k=k, m=2)``
+    without reparameterization (``k`` default 15 per margin), so the result
+    is a tensor smooth labelled ``te(x,z)``, returned with its margins in
+    ``tensor``. ``kp = m`` (default 3 per margin) gives none for
+    ``prod(kp) <= 0``, one penalty from the three difference matrices of
+    ``D2`` for ``prod(kp) = 1``, else ``prod(kp)`` penalties weighted by the
+    first ``prod(kp)`` columns of a ``te(i, j, bs=bsp, k=kp, m=min(min(kp)-2,
+    1))`` basis at the difference rows' grid positions."""
     term = _smooth_term_vars(call)
     d = len(term)
     if d > 2:
-        raise ValueError("ad smooth supports only 1 or 2 covariates")
+        raise ValueError("the adaptive smooth class is limited to 1 or 2 covariates.")
+    bs = _ad_xt_bs(call)
+    bsp = "cp" if bs in ("cc", "cp") else "ps"
+    k_vals = _te_arg_vec(call.kwargs.get("k")) or [-1]
+    p_order = _te_arg_vec(call.kwargs.get("m")) or [None]
 
     if d == 1:
-        x = data[term[0]].to_numpy().astype(float)
-        m = _ad_order_m(call, 1)
-        k = _ad_default_k(call, 1)[0]
-        knots = _ps_knots(x, m0=2, k=k)
-        X = _ps_basis(x, knots, m0=2)
-        nk = X.shape[1]
-        k_pen = m[0]
-        if k_pen >= nk - 2:
-            raise ValueError("ad penalty basis too large for smoothing basis")
-        Db = _ad_Db_1d(nk)
-        V = _ad_penalty_basis_1d(nk, k_pen)
-        S_list = [Db.T @ (V[:, i : i + 1] * Db) for i in range(k_pen)]
-        raw = _ADRawBasis(
-            term=list(term),
-            knots_per_term=[knots],
-            m0=2,
-            k_per_term=[X.shape[1]],
+        bs_dim = -1 if k_vals[0] is None else round(float(k_vals[0]))
+        if bs_dim < 0:
+            bs_dim = 40
+        k_pen = 5 if p_order[0] is None else round(float(p_order[0]))
+        base = {
+            "term": [term[0]],
+            "bs": bs,
+            "k": bs_dim,
+            "m": Call(
+                fn="c",
+                args=[Literal(value=2, kind="num"), Literal(value=2, kind="num")],
+                kwargs={},
+            ),
+            "fx": False,
+        }
+        X, S_base, _predict, _noterp, raw = _te_build_margin_raw(
+            base, data, knots=knots
         )
-        return X, S_list, raw
+        nk = X.shape[1]
+        if k_pen >= nk - 2:
+            raise ValueError("penalty basis too large for smoothing basis")
+        if k_pen <= 0:
+            return X, [], raw, None
+        if k_pen == 1:
+            return X, S_base, raw, None
+        x = np.arange(1, nk - 1, dtype=float) / nk
+        if k_pen == 2:
+            V = np.column_stack([np.ones(nk - 2), x])
+        else:
+            pen = {
+                "term": ["x"],
+                "bs": bsp,
+                "k": k_pen,
+                "m": Literal(value=1 if k_pen == 3 else 2, kind="num"),
+                "fx": True,
+            }
+            V = _te_build_margin_raw(pen, pl.DataFrame({"x": x}))[0]
+        Db = _ad_Db_1d(nk)
+        # t(Db) %*% (V[, i] * Db), R's matprod (smooth.r:2484)
+        S_pen = [r_matprod(Db.T, V[:, i : i + 1] * Db) for i in range(k_pen)]
+        return X, S_pen, raw, None
 
-    k_vec = _ad_default_k(call, 2)
-    ki, kj = int(k_vec[0]), int(k_vec[1])
-    kp = _ad_order_m(call, 2)
-    xi = data[term[0]].to_numpy().astype(float)
-    xj = data[term[1]].to_numpy().astype(float)
-    knots_i = _ps_knots(xi, m0=2, k=ki)
-    knots_j = _ps_knots(xj, m0=2, k=kj)
-    Xi = _ps_basis(xi, knots_i, m0=2)
-    Xj = _ps_basis(xj, knots_j, m0=2)
-    n = Xi.shape[0]
-    X = (Xi[:, :, None] * Xj[:, None, :]).reshape(n, ki * kj)
-    Db = _ad_D2(ki, kj)
-    kp_tot = kp[0] * kp[1]
-    if kp_tot == 1:
-        Drr, Dcc, Dcr = Db["Drr"], Db["Dcc"], Db["Dcr"]
-        S = Drr.T @ Drr + Dcc.T @ Dcc + Dcr.T @ Dcr
-        S_list = [S]
-    else:
-        Vrr, Vcc, Vcr = _ad_inner_2d_basis(kp, Db)
-        Drr, Dcc, Dcr = Db["Drr"], Db["Dcc"], Db["Dcr"]
-        S_list = []
-        for i in range(kp_tot):
-            S = (
-                Drr.T @ (Vrr[:, i : i + 1] * Drr)
-                + Dcc.T @ (Vcc[:, i : i + 1] * Dcc)
-                + Dcr.T @ (Vcr[:, i : i + 1] * Dcr)
-            )
-            S_list.append(S)
-    raw = _ADRawBasis(
-        term=list(term),
-        knots_per_term=[knots_i, knots_j],
-        m0=2,
-        k_per_term=[Xi.shape[1], Xj.shape[1]],
+    k = [15 if (v is None or v < 0) else round(float(v)) for v in k_vals]
+    if len(k) == 1:
+        k = [k[0], k[0]]
+    specs = _te_parse_margins(_ad_te_call(term, bs, k, [2]), data)
+    X, _S_te, raw, Xm, _no_con, _plot_me, _decl = _te_construct(
+        specs, data, mc_list=[False] * len(specs), do_np=False, knots=knots
     )
-    return X, S_list, raw
+    kp = p_order if len(p_order) == 2 else [p_order[0], p_order[0]]
+    kp = [3 if v is None else round(float(v)) for v in kp]
+    kp_tot = kp[0] * kp[1]
+    k_tot = (k[0] - 2) * (k[1] - 2)
+    if kp_tot > k_tot:
+        raise ValueError("penalty basis too large for smoothing basis")
+    S_list: list[np.ndarray] = []
+    if kp_tot > 0:
+        Db = _ad_D2(k[0], k[1])
+        Drr, Dcc, Dcr = Db["Drr"], Db["Dcc"], Db["Dcr"]
+        if kp_tot == 1:
+            # D2's list is (Dcc, Drr, Dcr) (smooth.r:2431, 2523-2524)
+            S_list = [
+                r_matprod(Dcc.T, Dcc) + r_matprod(Drr.T, Drr) + r_matprod(Dcr.T, Dcr)
+            ]
+        else:
+            if kp_tot == 3:
+                # mgcv's planar branch builds V but not Vrr/Vcc/Vcr
+                raise ValueError("object 'Vrr' not found")
+            if min(kp) < 2:
+                raise ValueError("penalty basis too small")
+            m = min(min(kp) - 2, 1)
+            inner = _ad_te_call(
+                ["i", "j"],
+                bsp,
+                kp,
+                [m, m],
+                fx=Literal(value=True, kind="bool"),
+                np=Literal(value=False, kind="bool"),
+            )
+            grid = pl.DataFrame(
+                {"i": Db["rmt"].astype(float), "j": Db["cmt"].astype(float)}
+            )
+            ispecs = _te_parse_margins(inner, grid)
+            _X2, _S2, raw2, _Xm2, _nc2, _pm2, _decl2 = _te_construct(
+                ispecs, grid, mc_list=[False] * len(ispecs), do_np=False
+            )
+
+            def _v(ri, ci):
+                return raw2.eval(
+                    pl.DataFrame({"i": ri.astype(float), "j": ci.astype(float)})
+                )
+
+            Vrr = _v(Db["rr_ri"], Db["rr_ci"])
+            Vcc = _v(Db["cc_ri"], Db["cc_ci"])
+            Vcr = _v(Db["cr_ri"], Db["cr_ci"])
+            S_list = [
+                r_matprod(Drr.T, Vrr[:, i : i + 1] * Drr)
+                + r_matprod(Dcc.T, Vcc[:, i : i + 1] * Dcc)
+                + r_matprod(Dcr.T, Vcr[:, i : i + 1] * Dcr)
+                for i in range(kp_tot)
+            ]
+    if S_list and S_list[0].shape[0] != X.shape[1]:
+        raise ValueError("'qr' and 'y' must have the same number of rows")
+    tensor = {"label": f"te({','.join(term)})", "margin_X": Xm}
+    return X, S_list, raw, tensor
 
 
-def _build_ad_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
-    """`bs="ad"` — adaptive P-spline (1D or 2D)."""
+def _build_ad_smooth(
+    call: Call, data: pl.DataFrame, knots: dict | None = None
+) -> list[SmoothBlock]:
+    """`bs="ad"` — adaptive smooth (1D or 2D); a 2-D one is mgcv's tensor
+    smooth, labelled ``te(x,z)``."""
     term = _smooth_term_vars(call)
-    X, S_list, raw = _ad_raw_build(call, data)
+    X, S_list, raw, tensor = _ad_raw_build(call, data, knots=knots)
+    if tensor is None:
+        return _apply_by_and_absorb(
+            call, data, X, S_list, _AD_BASE_CLS[_ad_xt_bs(call)], term, raw_basis=raw
+        )
     return _apply_by_and_absorb(
         call,
         data,
         X,
         S_list,
-        "pspline.smooth",
+        "tensor.smooth",
         term,
         raw_basis=raw,
+        label=tensor["label"],
+        attrs={"margin_X": tensor["margin_X"]},
     )
 
 
@@ -7364,36 +9279,6 @@ def _build_ad_smooth(call: Call, data: pl.DataFrame) -> list[SmoothBlock]:
 #      block-structured X and list of block-ridge penalties.
 
 
-def _te_parse_vec(val, n: int, default, cast) -> list:
-    """Parse a te-style kwarg that may be scalar or c(...). Returns a
-    length-n list. `default` is the scalar fallback; `cast` converts each
-    value."""
-    if val is None:
-        return [default] * n
-    if isinstance(val, Call) and val.fn == "c":
-        vals = [cast(a) for a in val.args]
-        if len(vals) == 1:
-            return vals * n
-        if len(vals) == n:
-            return vals
-        raise ValueError(f"c(...) length {len(vals)} doesn't match margin count {n}")
-    return [cast(val)] * n
-
-
-def _te_cast_int(node) -> int:
-    if isinstance(node, Literal) and node.kind == "num":
-        return int(node.value)
-    if isinstance(node, UnaryOp) and node.op == "-":
-        return -_te_cast_int(node.operand)
-    raise ValueError(f"expected integer literal, got {node!r}")
-
-
-def _te_cast_str(node) -> str:
-    if isinstance(node, Literal) and node.kind == "str":
-        return str(node.value)
-    raise ValueError(f"expected string literal, got {node!r}")
-
-
 def _te_cast_bool(node) -> bool:
     if isinstance(node, Name) and node.ident in ("TRUE", "T", "FALSE", "F"):
         return node.ident in ("TRUE", "T")
@@ -7405,53 +9290,120 @@ def _te_cast_bool(node) -> bool:
     raise ValueError(f"expected boolean, got {node!r}")
 
 
+def _te_arg_scalar(node):
+    """One element of a literal ``te()`` argument: a number, string or
+    logical, ``None`` for ``NA``."""
+    if isinstance(node, Literal):
+        return None if node.kind == "NA" else node.value
+    if isinstance(node, UnaryOp) and node.op == "-":
+        v = _te_arg_scalar(node.operand)
+        return None if v is None else -v
+    if isinstance(node, Name) and node.ident in ("TRUE", "T", "FALSE", "F"):
+        return node.ident in ("TRUE", "T")
+    if isinstance(node, Name) and node.ident == "NA":
+        return None
+    raise ValueError(f"te() argument element {node!r} is not a literal")
+
+
+def _r_as_logical1(v) -> bool | None:
+    """R's ``as.logical`` of one element from :func:`_te_arg_scalar`: a
+    number is TRUE unless 0 (NaN is NA); a string is TRUE for "T", "TRUE",
+    "true" and "True", FALSE for "F", "FALSE", "false" and "False", NA
+    otherwise; None (NA) stays NA."""
+    if v is None or isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        if v in ("T", "TRUE", "true", "True"):
+            return True
+        if v in ("F", "FALSE", "false", "False"):
+            return False
+        return None
+    return None if math.isnan(v) else v != 0
+
+
+def _te_arg_vec(node) -> list | None:
+    """The elements of a literal or ``c(...)`` ``te()`` argument, ``None``
+    when the argument is absent."""
+    if node is None:
+        return None
+    items = node.args if isinstance(node, Call) and node.fn == "c" else [node]
+    return [_te_arg_scalar(a) for a in items]
+
+
 def _te_parse_margins(call: Call, data: pl.DataFrame) -> list[dict]:
-    """Parse a te/ti/t2 call into a list of margin specs."""
+    """Parse a te/ti/t2 call into a list of margin specs, by ``te()``'s
+    argument checks (smooth.r:398-447; ``t2()``'s are the same): a bad
+    ``d``, ``k``, ``fx``, ``bs`` or ``m`` is replaced by its default, with
+    mgcv's warning where mgcv gives one."""
     term = _smooth_term_vars(call)
     dim = len(term)
-    d_src = call.kwargs.get("d")
-    if d_src is None:
+    d_vals = _te_arg_vec(call.kwargs.get("d"))
+    if d_vals is None or any(v is None for v in d_vals):
         d_list = [1] * dim
     else:
-        # d='s LENGTH defines the number of margins (n.bases) and it must SUM to
-        # the covariate count (mgcv smooth.r:399-410) — so parse it directly, NOT
-        # via _te_parse_vec, whose "length must equal n" rule is for per-margin
-        # vectors (k=/bs=). This is what lets a 2-D margin exist, e.g.
-        # te(Lag, X, Y, d=c(1,2)) → margin 1 = s(Lag), margin 2 = s(X, Y).
-        d_list = _eval_c_vec_ints(d_src) or [1] * dim
+        d_list = [round(float(v)) for v in d_vals]
         if any(v <= 0 for v in d_list) or sum(d_list) != dim:
-            raise ValueError(
-                f"te d= must be positive and sum to the covariate count "
-                f"({sum(d_list)} != {dim})"
-            )
+            warnings.warn("something wrong with argument d.", stacklevel=3)
+            d_list = [1] * dim
     n_bases = len(d_list)
 
-    # Default k is 5^d per margin (mgcv smooth.r:414) — a 2-D margin gets 25, not 5.
-    k_src = call.kwargs.get("k")
-    if k_src is None:
-        k_list = [5 ** d_list[i] for i in range(n_bases)]
+    k_default = [5**di for di in d_list]
+    k_vals = _te_arg_vec(call.kwargs.get("k"))
+    if k_vals is None or any(v is None for v in k_vals):
+        k_list = k_default
     else:
-        k_list = _te_parse_vec(k_src, n_bases, 5, _te_cast_int)
-    bs_list = _te_parse_vec(call.kwargs.get("bs"), n_bases, "cr", _te_cast_str)
-    fx_list = _te_parse_vec(call.kwargs.get("fx"), n_bases, False, _te_cast_bool)
-    m_src = call.kwargs.get("m")
-    if m_src is None:
-        m_list: list = [None] * n_bases
-    elif isinstance(m_src, Call) and m_src.fn == "c":
-        if len(m_src.args) == 1:
-            m_list = [m_src.args[0]] * n_bases
-        elif len(m_src.args) == n_bases:
-            m_list = list(m_src.args)
-        else:
-            raise ValueError(
-                f"m= length {len(m_src.args)} doesn't match margin count {n_bases}"
+        k_vals = [round(float(v)) for v in k_vals]
+        ok = True
+        if any(v < 3 for v in k_vals):
+            ok = False
+            warnings.warn(
+                "one or more supplied k too small - reset to default", stacklevel=3
             )
-    else:
-        m_list = [m_src] * n_bases
+        if len(k_vals) == 1 and ok:
+            k_list = k_vals * n_bases
+        else:
+            if len(k_vals) != n_bases:
+                ok = False
+            k_list = k_vals if ok else k_default
 
+    fx_vals = _te_arg_vec(call.kwargs.get("fx"))
+    if fx_vals is None or any(v is None for v in fx_vals):
+        fx_list = [False] * n_bases
+    elif len(fx_vals) == 1:
+        fx_list = [bool(fx_vals[0])] * n_bases
+    elif len(fx_vals) != n_bases:
+        warnings.warn("dimension of fx is wrong", stacklevel=3)
+        fx_list = [False] * n_bases
+    else:
+        fx_list = [bool(v) for v in fx_vals]
+
+    bs_list = _te_arg_vec(call.kwargs.get("bs")) or ["cr"]
+    if len(bs_list) == 1:
+        bs_list = bs_list * n_bases
+    if len(bs_list) != n_bases:
+        warnings.warn("bs wrong length and ignored.", stacklevel=3)
+        bs_list = ["cr"] * n_bases
+    bs_list = [str(b) for b in bs_list]
     for i in range(n_bases):
         if d_list[i] > 1 and bs_list[i] in ("cr", "cs", "ps", "cp"):
             bs_list[i] = "tp"
+
+    m_src = call.kwargs.get("m")
+    if isinstance(m_src, Call) and m_src.fn == "list":
+        m_list: list = list(m_src.args)
+        if len(m_list) != n_bases:
+            warnings.warn("m wrong length and ignored.", stacklevel=3)
+            m_list = [Literal(value=0, kind="num")] * n_bases
+    else:
+        m_vals = _te_arg_vec(m_src) or [None]
+        if len(m_vals) == 1:
+            m_vals = m_vals * n_bases
+        if len(m_vals) != n_bases:
+            warnings.warn("m wrong length and ignored.", stacklevel=3)
+            m_vals = [0] * n_bases
+        m_list = [
+            None if v is None else Literal(value=max(v, 0), kind="num") for v in m_vals
+        ]
 
     specs = []
     j = 0
@@ -7493,10 +9445,10 @@ def _apply_tero(specs: list[dict]) -> list[dict]:
 
 def _te_make_margin_call(spec: dict) -> Call:
     """Build a synthetic `s(term..., k=..., bs=..., m=...)` Call for a single
-    margin so we can reuse the existing bs-specific raw helpers.
-    ("NOTE: fx and by not dealt with here!", smooth.r:462) and instead drops
-    formed (smooth.r:830). Forwarding fx here would leave the margin with no
-    """
+    margin so we can reuse the existing bs-specific raw helpers. ``fx`` is
+    not passed, as ``te()`` does not pass it to its margins (smooth.r:462);
+    the tensor constructor drops an ``fx`` margin's penalties once the
+    tensor penalties are formed (smooth.r:830)."""
     args: list = [Name(ident=t) for t in spec["term"]]
     kwargs: dict = {}
     kwargs["k"] = Literal(value=spec["k"], kind="num")
@@ -7509,18 +9461,20 @@ def _te_make_margin_call(spec: dict) -> Call:
 def _te_build_margin_raw(
     spec: dict,
     data: pl.DataFrame,
-    knots_vec: np.ndarray | None = None,
+    knots: Mapping | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], object, bool, _RawBasis]:
     """Build the bare margin (no absorb.cons) — returns
     `(X, S_list, predict, noterp, raw)`. `noterp=True` signals that this
     basis is already "nicely parameterised" and the tensor constructor
     should skip the np=TRUE SVD reparameterization (matches mgcv's
     `noterp` attribute on cr / cc / cs). ``raw`` is the corresponding
-    `_RawBasis` for predict-time replay.
+    `_RawBasis` for predict-time replay. ``knots`` is ``gam(knots=)``,
+    keyed by covariate, which te gives each margin (smooth.r:758-766).
     """
     mcall = _te_make_margin_call(spec)
     bs = spec["bs"]
     term = spec["term"]
+    knots_vec = knots.get(term[0]) if knots and len(term) == 1 else None
     if bs == "cr":
         X, S_list, kn = _cr_raw(mcall, data, term, knots_vec=knots_vec)
         raw = _CRRawBasis(term=term[0], knots=kn)
@@ -7562,7 +9516,7 @@ def _te_build_margin_raw(
 
         return X, S_list, _predict, False, raw
     if bs == "tp":
-        X, S_list, M, k, _rank, state = _tp_raw(mcall, data, term)
+        X, S_list, M, k, _rank, state = _tp_raw(mcall, data, term, knots=knots)
         raw = _TPRawBasis(
             term=list(term),
             shift=state["shift"],
@@ -7584,9 +9538,8 @@ def _te_build_margin_raw(
         # Adaptive (multi-penalty) margin — a hea extension beyond mgcv, which
         # refuses multi-penalty te margins (smooth.r:773). The raw construction
         # returns several penalties; the tensor builder lifts each one and skips
-        # np-reparam (multi-penalty has no mgcv reparam analog). Predict replays
-        # the ps basis via _ADRawBasis (so noterp=False is moot — np is skipped).
-        X, S_list, raw = _ad_raw_build(mcall, data)
+        # np-reparam (multi-penalty has no mgcv reparam analog).
+        X, S_list, raw, _tensor = _ad_raw_build(mcall, data)
 
         def _predict(x_new: np.ndarray, _raw=raw, _term=term) -> np.ndarray:
             xn = np.asarray(x_new, dtype=float)
@@ -7601,29 +9554,143 @@ def _te_build_margin_raw(
     raise NotImplementedError(f"te/ti margin with bs={bs!r} not yet supported")
 
 
-def _te_build_margin_centered(
+# a margin's ``te.ok`` where its constructor sets one (fs, sz: 0; re, mrf: 2;
+# smooth.r:2117, 2302, 2635, 2862), and the classes whose constructor sets
+# ``noterp`` (cr and cs, cc, re, mrf; smooth.r:1512, 1638, 2640, 2863), by
+# the class labels hea's constructors give
+_MARGIN_TE_OK = {
+    "fs.interaction": 0,
+    "sz.interaction": 0,
+    "re.smooth.spec": 2,
+    "mrf.smooth": 2,
+}
+_MARGIN_NOTERP = frozenset(
+    ("cr.smooth.spec", "cs.smooth", "cc.smooth.spec", "re.smooth.spec", "mrf.smooth")
+)
+
+
+@dataclass(slots=True)
+class _TeMargin:
+    """A tensor product's margin as its class's constructor leaves it
+    (``smooth.construct(object$margin[[i]], dat, knt)``, smooth.r:765 and
+    1050): the model matrix, the penalties, the basis prediction replays,
+    ``predict`` evaluating that basis at values of a one-covariate margin,
+    and the constructor's ``noterp``, ``te.ok`` (1 for NULL), penalty
+    ``rank`` (None for the classes :func:`_te_build_margin_raw` builds),
+    whether its constraint ``C`` has no rows, and its ``null.space.dim``
+    where it declares one apart from its penalty (re: 0)."""
+
+    X: np.ndarray
+    S: list[np.ndarray]
+    raw: _RawBasis
+    predict: Callable[[np.ndarray], np.ndarray]
+    noterp: bool
+    te_ok: int
+    rank: int | None
+    no_con: bool
+    null_space_dim: int | None = None
+
+
+def _r_penalty_rank(S: np.ndarray) -> int:
+    """A constructor's penalty rank for the classes that declare the rank
+    of their own penalty: the eigenvalues of ``S`` above ``eps^0.8`` times
+    the largest."""
+    w = r_eigen_sym(S, only_values=True)
+    return int(np.sum(w > float(np.finfo(float).eps) ** 0.8 * float(w[0])))
+
+
+def _te_margin_built_here(spec: dict) -> bool:
+    """Whether :func:`_te_build_margin_raw` builds the margin: cr, cc, cp,
+    ps, bs, ad, and a tp that keeps its null space."""
+    bs = spec["bs"]
+    if bs == "tp":
+        return not _tp_drop_null(_te_make_margin_call(spec))
+    return bs in ("cr", "cc", "cp", "ps", "bs", "ad")
+
+
+def _te_margin(
     spec: dict,
     data: pl.DataFrame,
-    knots_vec: np.ndarray | None = None,
-) -> tuple[np.ndarray, list[np.ndarray], object, bool, _RawBasis]:
-    """Centered margin = bare margin (:func:`_te_build_margin_raw`) + sum-to-zero
-    absorb, returning `(X, S_list, predict, noterp, raw)`: mgcv's
-    `smoothCon(..., absorb.cons=TRUE)[[1]]` (scale.penalty, then the
-    `qr(t(C))` absorption of :func:`_absorb_sumzero`), keeping the transform
-    so `predict(x_new)` replays it on the raw basis.
-    """
-    X_raw, S_raw, predict_bare, noterp, bare = _te_build_margin_raw(
-        spec, data, knots_vec=knots_vec
+    knots: dict | None = None,
+    xt: Mapping | None = None,
+) -> _TeMargin:
+    """``smooth.construct`` on a te/ti/t2 margin. A class
+    :func:`_te_build_margin_raw` builds comes from there; any other from its
+    own constructor (:func:`_construct_smooth`), taken before smoothCon."""
+    term = spec["term"]
+    if _te_margin_built_here(spec):
+        X, S, predict, noterp, raw = _te_build_margin_raw(spec, data, knots=knots)
+        te_ok = 0 if spec["bs"] == "ad" else 1
+        return _TeMargin(X, S, raw, predict, noterp, te_ok, None, False)
+    cap: dict = {}
+    margin_call = _te_make_margin_call(spec)
+    token = _ID_RAW_CAPTURE.set(cap)
+    try:
+        _construct_smooth(margin_call, data, knots=knots, xt=xt)
+    finally:
+        _ID_RAW_CAPTURE.reset(token)
+    raw = cap["raw"]
+
+    def _predict(x_new: np.ndarray, _raw=raw, _t=term[0]) -> np.ndarray:
+        return _raw.eval(pl.DataFrame({_t: np.asarray(x_new, dtype=float)}))
+
+    con = cap["con"]
+    return _TeMargin(
+        X=np.asarray(cap["X"], dtype=float),
+        S=list(cap["S"]),
+        raw=raw,
+        predict=_predict,
+        noterp=cap["cls"] in _MARGIN_NOTERP,
+        te_ok=_MARGIN_TE_OK.get(cap["cls"], 1),
+        rank=cap["rank"],
+        no_con=con is not None and con.kind == "none",
+        # the re constructor declares no null space whatever its penalty
+        # (smooth.r:2626)
+        null_space_dim=0 if cap["cls"] == "re.smooth.spec" else None,
     )
-    S_sym = [(S + S.T) / 2.0 for S in S_raw]
-    S_scaled, _ = _scale_penalty(X_raw, S_sym)
-    X, S_list, absorb = _absorb_sumzero(X_raw, S_scaled)
-    raw = _AbsorbedRawBasis(inner=bare, absorb=absorb)
+
+
+def _te_margin_centred(mg: _TeMargin, *, built_here: bool) -> _TeMargin:
+    """A ti margin through ``smoothCon(..., absorb.cons = TRUE)``
+    (smooth.r:761-763): scale.penalty, then the sum-to-zero absorption of
+    :func:`_absorb_sumzero`, none when the constructor's ``C`` has no rows
+    (smooth.r:4076-4080). ``built_here``: the margin comes from
+    :func:`_te_build_margin_raw`, whose penalties are symmetrized here as
+    their constructors do; any other constructor already left them as
+    smoothCon takes them."""
+    S_sym = [(S + S.T) / 2.0 for S in mg.S] if built_here else list(mg.S)
+    S_scaled, _ = _scale_penalty(mg.X, S_sym)
+    if mg.no_con:
+        return replace(mg, S=S_scaled)
+    X, S_list, absorb = _absorb_sumzero(mg.X, S_scaled)
+    inner = mg.predict
 
     def _predict(x_new: np.ndarray) -> np.ndarray:
-        return absorb.apply(np.asarray(predict_bare(x_new)))
+        return absorb.apply(np.asarray(inner(x_new)))
 
-    return X, S_list, _predict, noterp, raw
+    return replace(
+        mg,
+        X=X,
+        S=S_list,
+        raw=_AbsorbedRawBasis(inner=mg.raw, absorb=absorb),
+        predict=_predict,
+    )
+
+
+def _te_margin_check(mg: _TeMargin, spec: dict, *, ad_margin: bool = False) -> None:
+    """The tensor constructors' checks on a margin (smooth.r:768-774,
+    1053-1058): a class unusable as a margin, and more than one penalty.
+    ``ad_margin`` admits an ad margin, which mgcv refuses on both counts and
+    hea's te and ti build."""
+    if ad_margin and spec["bs"] == "ad":
+        return
+    if mg.te_ok == 0:
+        raise ValueError("attempt to use unsuitable marginal smooth class")
+    if len(mg.S) > 1:
+        raise ValueError(
+            "Sorry, tensor products of smooths with multiple penalties are "
+            "not supported."
+        )
 
 
 def _te_reparam_margin(
@@ -7642,6 +9709,7 @@ def _te_reparam_margin(
     sv = r_svd(P)
     d = sv["d"]
     if d[-1] / d[0] < float(np.finfo(float).eps) ** 0.66:
+        warnings.warn("reparameterization unstable for margin: not done", stacklevel=2)
         return X, S_list, None
     # sv$v %*% (t(sv$u)/sv$d), then Xm %*% XP and t(XP) %*% Sm %*% XP
     XP = r_matprod(sv["v"], np.ascontiguousarray(sv["u"].T) / d[:, None])
@@ -7652,15 +9720,15 @@ def _te_reparam_margin(
 
 
 def _tensor_prod_X(Xm: list[np.ndarray]) -> np.ndarray:
-    """Row-wise Kronecker / Khatri-Rao product of margin X matrices.
-    Matches mgcv's `tensor.prod.model.matrix`: ith row = X[0][i,] %x% X[1][i,] %x% ...
-    (margin 0 outermost)."""
+    """Row-wise Kronecker / Khatri-Rao product of margin X matrices, mgcv's
+    `tensor.prod.model.matrix`: ith row = X[0][i,] %x% X[1][i,] %x% ...
+    (margin 0 outermost). Formed from the last margin back, as
+    ``mgcv_tensor_mm`` (mat.c:299-334) does, so with three or more margins
+    each entry is ``X[0] * (X[1] * (... * X[m-1]))``."""
     n = Xm[0].shape[0]
-    out = Xm[0]
-    for Xk in Xm[1:]:
-        p_out = out.shape[1]
-        p_k = Xk.shape[1]
-        out = (out[:, :, None] * Xk[:, None, :]).reshape(n, p_out * p_k)
+    out = Xm[-1]
+    for Xk in reversed(Xm[:-1]):
+        out = (Xk[:, :, None] * out[:, None, :]).reshape(n, Xk.shape[1] * out.shape[1])
     return out
 
 
@@ -7691,6 +9759,87 @@ def _tensor_prod_S(
     return out, pen_margin
 
 
+def _te_construct(
+    specs: list[dict],
+    data: pl.DataFrame,
+    *,
+    mc_list: list[bool],
+    do_np: bool,
+    knots: dict | None = None,
+    xt: Mapping | None = None,
+) -> tuple[np.ndarray, list[np.ndarray], _TensorRawBasis, list[np.ndarray], bool, bool]:
+    """``smooth.construct.tensor.smooth.spec`` (smooth.r:741-887) on margin
+    specs: each margin built (centred when its ``mc`` is set) and checked,
+    reparameterized when ``np``, its penalty scaled by its largest
+    eigenvalue; returns the row tensor product ``X``, the tensor penalties
+    less those of ``fx`` margins, the predict-time raw basis, the margin
+    designs, whether a margin's constraint has no rows (so a te needs none,
+    smooth.r:778), ``plot.me``, and the tensor's declared ``(rank,
+    null.space.dim)`` when a margin declares its own, else None (the fit
+    counts them from the penalties, which gives the same numbers)."""
+    Xm: list[np.ndarray] = []
+    Sm_lists: list[list[np.ndarray]] = []  # per-margin penalty lists (≥1)
+    margin_raws: list[_RawBasis] = []
+    no_con = False
+    plot_me = True
+    d: list[int] = []
+    r: list[float] = []
+    declares = False
+    for i, spec in enumerate(specs):
+        mg = _te_margin(spec, data, knots=knots, xt=xt)
+        if mc_list[i]:
+            mg = _te_margin_centred(mg, built_here=_te_margin_built_here(spec))
+        _te_margin_check(mg, spec, ad_margin=True)
+        # d[i], r[i], nr[i] (smooth.r:775-777): only a margin that declares
+        # its null space apart from its penalty (re) moves the tensor's
+        # from the count
+        declares = declares or mg.null_space_dim is not None
+        if len(mg.S) == 1:
+            d.append(mg.S[0].shape[0])
+            r.append(mg.rank if mg.rank is not None else _r_penalty_rank(mg.S[0]))
+        if mg.te_ok == 2:
+            plot_me = False
+        no_con = no_con or mg.no_con
+        Xi, Si_list, raw_i = mg.X, mg.S, mg.raw
+
+        # np=TRUE SVD reparam — 1-D, single-penalty, non-noterp margins only
+        # (ad is multi-penalty and has no mgcv reparam analog, mgcv stopping
+        # on it at smooth.r:773, so it keeps the parameterisation as built)
+        if do_np and len(spec["term"]) == 1 and not mg.noterp and len(Si_list) == 1:
+            x_vals = data[spec["term"][0]].to_numpy().astype(float)
+            Xi, Si_list, XP = _te_reparam_margin(Xi, Si_list, x_vals, mg.predict)
+            if XP is not None:
+                raw_i = _LinearTransformRawBasis(inner=raw_i, M=XP)
+
+        scaled = []
+        for S in Si_list:
+            # Sm[[i]]/eigen(Sm[[i]], symmetric=TRUE, only.values=TRUE)$values[1]
+            top = float(r_eigen_sym(S, only_values=True)[0])
+            scaled.append(S / top if top > 0 else S)
+
+        Xm.append(Xi)
+        Sm_lists.append(scaled)
+        margin_raws.append(raw_i)
+
+    X = _tensor_prod_X(Xm)
+    S_list, pen_margin = _tensor_prod_S(Sm_lists)
+
+    declared = None
+    if declares and len(d) == len(specs):
+        # r <- max.rank*r/d (smooth.r:826-827), less the fx margins', and
+        # null.space.dim <- prod(nr) (smooth.r:882), 0 with an re margin
+        max_rank = math.prod(d)
+        declared = (
+            [int(max_rank * r[i] / d[i]) for i in range(len(d)) if not specs[i]["fx"]],
+            0,
+        )
+    for idx in reversed(range(len(S_list))):
+        if specs[pen_margin[idx]]["fx"]:
+            del S_list[idx]
+    raw = _TensorRawBasis(margins=margin_raws)
+    return X, S_list, raw, Xm, no_con, plot_me, declared
+
+
 def _build_te_smooth(
     call: Call,
     data: pl.DataFrame,
@@ -7699,23 +9848,22 @@ def _build_te_smooth(
     mc: list[bool] | None = None,
     matrix_arg: bool = False,
     knots: dict | None = None,
+    xt: Mapping | None = None,
 ) -> list[SmoothBlock]:
     """`te(...)` / `ti(...)` constructor."""
     specs = _te_parse_margins(call, data)
     n_bases = len(specs)
 
     if inter:
-        if mc is None:
-            mc_list = [True] * n_bases
-        else:
-            if len(mc) == 1:
-                mc_list = [bool(mc[0])] * n_bases
-            elif len(mc) == n_bases:
-                mc_list = [bool(v) for v in mc]
-            else:
-                raise ValueError(
-                    f"mc= length {len(mc)} doesn't match margin count {n_bases}"
-                )
+        # ``object$mc[i]`` for each margin (smooth.r:746-764): no recycling,
+        # entries past the last margin unused, a missing or NA one an error
+        mc_list = (
+            [True] * n_bases
+            if mc is None
+            else [mc[i] if i < len(mc) else None for i in range(n_bases)]
+        )
+        if any(v is None for v in mc_list):
+            raise ValueError("missing value where TRUE/FALSE needed")
     else:
         mc_list = [False] * n_bases
     # tero (bam.r:2037-2054, applied to every tensor.smooth.spec - te and ti
@@ -7738,79 +9886,24 @@ def _build_te_smooth(
     if np_flag is not None:
         do_np = _te_cast_bool(np_flag)
 
-    Xm: list[np.ndarray] = []
-    Sm_lists: list[list[np.ndarray]] = []  # per-margin penalty lists (≥1)
-    margin_raws: list[_RawBasis] = []
-    for i, spec in enumerate(specs):
-        kv = knots.get(spec["term"][0]) if knots and len(spec["term"]) == 1 else None
-        if mc_list[i]:
-            Xi, Si_list, predict_i, noterp_i, raw_i = _te_build_margin_centered(
-                spec, data, knots_vec=kv
-            )
-        else:
-            Xi, Si_list, predict_i, noterp_i, raw_i = _te_build_margin_raw(
-                spec, data, knots_vec=kv
-            )
-
-        # np=TRUE SVD reparam — 1-D, single-penalty, non-noterp margins only
-        # (cr/cc/cs opt out via noterp; ad is multi-penalty and has no mgcv
-        # reparam analog — mgcv stops on them, smooth.r:773 — so keep their
-        # parameterisation as built).
-        if do_np and len(spec["term"]) == 1 and not noterp_i and len(Si_list) == 1:
-            x_vals = data[spec["term"][0]].to_numpy().astype(float)
-            Xi, Si_list, XP = _te_reparam_margin(Xi, Si_list, x_vals, predict_i)
-            if XP is not None:
-                raw_i = _LinearTransformRawBasis(inner=raw_i, M=XP)
-
-        scaled = []
-        for S in Si_list:
-            # Sm[[i]]/eigen(Sm[[i]], symmetric=TRUE, only.values=TRUE)$values[1]
-            top = float(r_eigen_sym(S, only_values=True)[0])
-            scaled.append(S / top if top > 0 else S)
-
-        Xm.append(Xi)
-        Sm_lists.append(scaled)
-        margin_raws.append(raw_i)
-
-    X = _tensor_prod_X(Xm)
-    S_list, pen_margin = _tensor_prod_S(Sm_lists)
-
-    for idx in reversed(range(len(S_list))):
-        if specs[pen_margin[idx]]["fx"]:
-            del S_list[idx]
-
+    X, S_list, tensor_raw, Xm, no_con, plot_me, declared = _te_construct(
+        specs, data, mc_list=mc_list, do_np=do_np, knots=knots, xt=xt
+    )
     cls = "tensor.smooth"
-    tensor_raw = _TensorRawBasis(margins=margin_raws)
 
-    if matrix_arg:
-        S_list = [(S + S.T) / 2.0 for S in S_list]
-        return _defer_matrix_block(
-            call,
-            data,
-            X,
-            S_list,
-            cls,
-            term_all,
-            tensor_raw,
-            label=label,
-        )
-
-    if inter:
-        S_list, S_scale = _scale_penalty(X, S_list)
-        return [
-            SmoothBlock(
-                label=label,
-                term=term_all,
-                cls=cls,
-                X=X,
-                S=S_list,
-                spec=BasisSpec(raw=tensor_raw, by=None, absorb=None),
-                S_scale=S_scale,
-                margin_X=Xm,
-            )
-        ]
-
-    blocks = _apply_by_and_absorb(
+    # an interaction's margins carry the constraints, the term none
+    # (smooth.r:879), and a te needs none when a margin's constraint has
+    # no rows (smooth.r:778)
+    con = _NO_CON if inter or no_con else None
+    attrs: dict[str, object] = {
+        "plot_me": plot_me,
+        "fixed": all(sp["fx"] for sp in specs),
+    }
+    if not matrix_arg:
+        attrs["margin_X"] = Xm
+    if declared is not None:
+        attrs["rank"], attrs["null_space_dim"] = list(declared[0]), declared[1]
+    return _apply_by_and_absorb(
         call,
         data,
         X,
@@ -7819,10 +9912,9 @@ def _build_te_smooth(
         term_all,
         raw_basis=tensor_raw,
         label=label,
+        con=con,
+        attrs=attrs,
     )
-    for b in blocks:
-        b.margin_X = Xm
-    return blocks
 
 
 def _build_ti_smooth(
@@ -7830,17 +9922,16 @@ def _build_ti_smooth(
     data: pl.DataFrame,
     knots: dict | None = None,
     matrix_arg: bool = False,
+    xt: Mapping | None = None,
 ) -> list[SmoothBlock]:
     """`ti(...)` — like te but each margin is centered (absorb.cons
     applied) before the tensor, and the outer absorb.cons is skipped.
     """
     mc_src = call.kwargs.get("mc")
-    if mc_src is None:
+    if mc_src is None or (isinstance(mc_src, Name) and mc_src.ident == "NULL"):
         mc_vals = None
-    elif isinstance(mc_src, Call) and mc_src.fn == "c":
-        mc_vals = [_te_cast_int(a) != 0 for a in mc_src.args]
     else:
-        mc_vals = [_te_cast_int(mc_src) != 0]
+        mc_vals = [_r_as_logical1(v) for v in _te_arg_vec(mc_src)]
     return _build_te_smooth(
         call,
         data,
@@ -7848,22 +9939,25 @@ def _build_ti_smooth(
         mc=mc_vals,
         matrix_arg=matrix_arg,
         knots=knots,
+        xt=xt,
     )
 
 
 def _t2_margin_raw_and_rank(
     spec: dict,
     data: pl.DataFrame,
-    knots_vec: np.ndarray | None = None,
+    knots: Mapping | None = None,
 ) -> tuple[np.ndarray, np.ndarray, int, _RawBasis]:
     """Build a t2 margin (no absorb.cons) and return `(X, S, rank, raw)`.
     The marginal penalty rank determines the range/null split used by
     `t2.model.matrix`. ``raw`` is the corresponding `_RawBasis` for the
-    bare margin (predict-time replay).
+    bare margin (predict-time replay). ``knots`` is ``gam(knots=)``, keyed
+    by covariate, which t2 gives each margin (smooth.r:1045-1051).
     """
     mcall = _te_make_margin_call(spec)
     bs = spec["bs"]
     term = spec["term"]
+    knots_vec = knots.get(term[0]) if knots and len(term) == 1 else None
     if bs == "cr":
         X, S_list, kn = _cr_raw(mcall, data, term, knots_vec=knots_vec)
         S = 0.5 * (S_list[0] + S_list[0].T)
@@ -7895,7 +9989,7 @@ def _t2_margin_raw_and_rank(
         raw = _BSRawBasis(term=term[0], knots=kn, m0=m0)
         return X, S, rank, raw
     if bs == "tp":
-        X, S_list, M, k, rank, state = _tp_raw(mcall, data, term)
+        X, S_list, M, k, rank, state = _tp_raw(mcall, data, term, knots=knots)
         S = 0.5 * (S_list[0] + S_list[0].T)
         raw = _TPRawBasis(
             term=list(term),
@@ -7957,31 +10051,29 @@ def _build_t2_smooth(
     call: Call,
     data: pl.DataFrame,
     knots: dict | None = None,
+    xt: Mapping | None = None,
 ) -> list[SmoothBlock]:
-    """`t2(...)` — Wood's alternative tensor product.
-    (smooth.r:1117-1120) before scaling and constraint absorption.
-    """
-    if _smooth_pc_value(call) is not None:
-        raise NotImplementedError("pc= point constraint with t2() is not yet supported")
+    """`t2(...)` — Wood's alternative tensor product
+    (``smooth.construct.t2.smooth.spec``, smooth.r:1033-1135)."""
     specs = _te_parse_margins(call, data)
-
-    # t2 has no fx: mgcv's t2() hardcodes `fx <- FALSE` (smooth.r:539) — there
-    # is no fixed/unpenalized t2 (use te(..., fx=TRUE) for that). Reject it
-    # cleanly rather than mis-fitting a penalized t2 under a fx= the user
-    # expected to take effect.
-    if any(spec["fx"] for spec in specs):
-        raise NotImplementedError(
-            "t2() does not support fx= (mgcv hardcodes fx=FALSE for t2; use "
-            "te(..., fx=TRUE) for a fixed/unpenalized tensor smooth)"
-        )
 
     Xm: list[np.ndarray] = []
     ranks: list[int] = []
     margin_raws: list[_RawBasis] = []
     P_per_margin: list[np.ndarray] = []
+    no_con = False
+    plot_me = True
     for spec in specs:
-        kv = knots.get(spec["term"][0]) if knots and len(spec["term"]) == 1 else None
-        Xi_raw, Si, ri, raw_i = _t2_margin_raw_and_rank(spec, data, knots_vec=kv)
+        if _te_margin_built_here(spec) and spec["bs"] != "ad":
+            Xi_raw, Si, ri, raw_i = _t2_margin_raw_and_rank(spec, data, knots=knots)
+        else:
+            mg = _te_margin(spec, data, knots=knots, xt=xt)
+            _te_margin_check(mg, spec)
+            if mg.te_ok == 2:
+                plot_me = False
+            no_con = no_con or mg.no_con
+            assert mg.rank is not None
+            Xi_raw, Si, ri, raw_i = mg.X, mg.S[0], mg.rank, mg.raw
         Xi_np, _D, P_i = _nat_param(Xi_raw, Si, rank=ri, type_=3, unit_fnorm=True)
         Xm.append(Xi_np)
         ranks.append(ri)
@@ -8001,95 +10093,42 @@ def _build_t2_smooth(
         D[cx[j] : cx[j + 1]] = 1.0
         S_list.append(np.diag(D))
 
-    # Tensor null-space constraint (smooth.r:1117-1120). Rank of the null is
-    # p - sum(sub_cols). Build C = [0_{nup}, colSums(X[:, nup:])] as 1×p.
+    # the penalties' null space: the columns after the penalized ones
     nup = sum(sub_cols)
     null_dim = p - nup
     cls = "t2.smooth"
     label = _smooth_label(call)
     term_all = _smooth_term_vars(call)
 
-    if null_dim == 0:
-        S_list, S_scale = _scale_penalty(X_raw_full, S_list)
-        t2_raw = _T2RawBasis(
-            margins=margin_raws,
-            P_per_margin=P_per_margin,
-            ranks=ranks,
-            null_dim=0,
-            absorb=None,
-        )
-        return [
-            SmoothBlock(
-                label=label,
-                term=term_all,
-                cls=cls,
-                X=X_raw_full,
-                S=S_list,
-                spec=BasisSpec(raw=t2_raw, by=None, absorb=None),
-                S_scale=S_scale,
-            )
-        ]
-
-    # smoothCon (smooth.r:3870-4120) scales the penalties on the unconstrained
-    # X, absorbs t2's prediction constraint Cp = colSums(X) (smooth.r:1129) by
-    # the full qr(t(Cp)) route, then its fit constraint: set-to-zero on the
-    # last column when the null space has dimension 1, else colSums over the
-    # null columns (smooth.r:1112-1116), absorbed by the partial (indi) route.
-    S_scaled, S_scale = _scale_penalty(X_raw_full, S_list)
-    _, _, absorb_p = _absorb_sumzero(X_raw_full, [], C=r_colsums(X_raw_full))
-    t2_predict = _T2PredictRawBasis(
-        margins=margin_raws,
-        P_per_margin=P_per_margin,
-        ranks=ranks,
-        absorb=absorb_p,
-    )
-    if _MOD_CON_CV.get() == 2:
-        # gam.setup(modCon = 2), bam's call: smoothCon replaces the fit
-        # constraint by the prediction one (smooth.r:3856), so the smooth is
-        # fitted in its prediction basis.
-        X, S_new, _ = _absorb_sumzero(X_raw_full, S_scaled, C=r_colsums(X_raw_full))
-        return [
-            SmoothBlock(
-                label=label,
-                term=term_all,
-                cls=cls,
-                X=X,
-                S=S_new,
-                spec=BasisSpec(raw=t2_predict, by=None, absorb=None),
-                S_scale=S_scale,
-            )
-        ]
-    if null_dim == 1:
-        X = X_raw_full[:, :-1]
-        S_new = [S[:-1, :-1] for S in S_scaled]
-        absorb_f = None
+    t2_raw = _T2RawBasis(margins=margin_raws, P_per_margin=P_per_margin, ranks=ranks)
+    # The constraint acts on the null space only (smooth.r:1112-1116):
+    # none without one or when a margin's constraint has no rows
+    # (smooth.r:1072-1073), the last coefficient set to zero when it has
+    # dimension 1, else the sum to zero over the null columns, absorbed by
+    # the partial (indi) route. Prediction uses the sum to zero over all
+    # columns, ``Cp = colSums(X)`` (smooth.r:1127-1128).
+    if no_con or null_dim == 0:
+        con, Cp = _NO_CON, None
     else:
-        C = np.concatenate([np.zeros(nup), r_colsums(X_raw_full[:, nup:])])
-        X, S_new, absorb_f = _absorb_sumzero(X_raw_full, S_scaled, C=C)
-    t2_raw = _T2RawBasis(
-        margins=margin_raws,
-        P_per_margin=P_per_margin,
-        ranks=ranks,
-        null_dim=null_dim,
-        absorb=absorb_f,
+        Cp = r_colsums(X_raw_full).reshape(1, -1)
+        if null_dim == 1:
+            con = _SmoothCon("zero", col=p - 1)
+        else:
+            C = np.concatenate([np.zeros(nup), r_colsums(X_raw_full[:, nup:])])
+            con = _SmoothCon("matrix", C=C.reshape(1, -1))
+    return _apply_by_and_absorb(
+        call,
+        data,
+        X_raw_full,
+        S_list,
+        cls,
+        term_all,
+        raw_basis=t2_raw,
+        label=label,
+        con=con,
+        Cp=Cp,
+        attrs={"plot_me": plot_me},
     )
-    return [
-        SmoothBlock(
-            label=label,
-            term=term_all,
-            cls=cls,
-            X=X,
-            S=S_new,
-            spec=BasisSpec(
-                raw=t2_raw,
-                by=None,
-                absorb=None,
-                predict_raw=t2_predict,
-                Xp=absorb_p.apply(X_raw_full),
-            ),
-            S_scale=S_scale,
-        )
-    ]
 
 
 def _smooth_matrix_vars(call: Call, data: pl.DataFrame) -> list[str]:
@@ -8105,33 +10144,34 @@ def _smooth_matrix_vars(call: Call, data: pl.DataFrame) -> list[str]:
 def _check_rank(
     X: np.ndarray,
     S_list: list[np.ndarray],
-) -> tuple[np.ndarray, list[np.ndarray], np.ndarray | None]:
-    """Mgcv `smoothCon`'s ``check.rank`` block (lines 485-518)."""
-    from scipy.linalg import lapack
-
-    p = X.shape[1]
-    if p == 0:
-        return X, S_list, None
-    XX = X.T @ X
-    norm_XX = float(np.abs(XX).sum(axis=0).max())
-    if norm_XX == 0:
-        return X, S_list, None
-    M = XX / norm_XX
-    for S in S_list:
-        normS = float(np.abs(S).sum(axis=0).max())
-        if normS > 0:
-            M = M + S / normS
-    M_sym = 0.5 * (M + M.T)
-    _c, _piv, rank_c, info = lapack.dpstrf(M_sym, lower=0, tol=-1.0)
-    if info < 0:
-        raise RuntimeError(f"dpstrf reported invalid arg {info}")
-    if rank_c >= p:
-        return X, S_list, None
-    keep_mask = np.zeros(p, dtype=bool)
-    keep_mask[:rank_c] = True
-    X_new = X[:, keep_mask]
-    S_new = [S[np.ix_(keep_mask, keep_mask)] for S in S_list]
-    return X_new, S_new, keep_mask
+) -> tuple[
+    np.ndarray, list[np.ndarray], np.ndarray | None, list[int] | None, int | None
+]:
+    """smoothCon's ``check.rank`` after the summation convention
+    (smooth.r:4275-4297): R's pivoted Cholesky of ``crossprod(X)`` plus the
+    penalties, each over its one norm, gives the rank ``r``; the columns
+    past ``r`` are dropped from X and every penalty, whose ranks are then
+    their own pivoted Choleskys' and the smooth's null space that of the
+    reduced penalty sum. Returns ``(X, S_list, keep_mask, ranks,
+    null_space_dim)``, the last three None when nothing is dropped. A term
+    without penalties (``fx = TRUE``) fails at ``sml[[1]]$S[[1]]``."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        XX = r_crossprod(X)
+        XX = XX / r_norm(XX)
+        if not S_list:
+            raise ValueError("subscript out of bounds")
+        St = S_list[0] / r_norm(S_list[0])
+        for S in S_list[1:]:
+            St = St + S / r_norm(S)
+    _R, _piv, r = r_chol(XX + St, pivot=True)
+    p = XX.shape[1]
+    if r >= p:
+        return X, S_list, None, None, None
+    keep = np.arange(p) < r
+    S_new = [S[np.ix_(keep, keep)] for S in S_list]
+    ranks = [r_chol(S, pivot=True)[2] for S in S_new]
+    null_space_dim = r - r_chol(St[np.ix_(keep, keep)], pivot=True)[2]
+    return X[:, keep], S_new, keep, ranks, null_space_dim
 
 
 def _extract_data_pack(
@@ -8146,24 +10186,43 @@ def _extract_data_pack(
     covariate rows - R's column-major long form, row ``l*n + i`` - are
     reduced by ``uniquecombs`` (smooth.r:156-235) to their unique
     combinations in first-occurrence order, compared by value for a single
-    variable and by their ``as.character`` text for several. The packing is
-    kept only if it leaves fewer than ``0.9*n*m`` rows.
+    variable and by their ``as.character`` text for several, a factor by its
+    level codes. A vector term is recycled over the matrix columns, as
+    ``data.frame`` does. The packing is kept only if it leaves fewer than
+    ``0.9*n*m`` rows.
 
-    Returns ``(rows, ind)`` in hea's row-major long form (row ``i*m + l``):
+    Returns ``(rows, ind)`` in that long form (:func:`long_form_view`):
     ``rows[u]`` is the row holding unique combination ``u`` and ``ind[r]``
     the combination of row ``r``; ``None`` when nothing is packed.
     """
-    from ._rformat import r_as_character
-
     if not term or term[0] not in matrix_vars:
         return None
     cols = []
     for v in term:
         if v in matrix_vars:
             cols.append(matrix_to_2d(data[v]).astype(float).T.reshape(-1))
+            continue
+        col = data[v]
+        if _is_factor_like(col):
+            # uniquecombs compares a factor by its level codes (smooth.r:173)
+            code = {lv: i + 1.0 for i, lv in enumerate(_factor_levels(col))}
+            vals = np.array([code.get(x, math.nan) for x in col.to_list()])
         else:
-            cols.append(np.tile(data[v].to_numpy().astype(float), m))
-    N = n * m
+            vals = col.to_numpy().astype(float)
+        cols.append(np.tile(vals, m))
+    return _pack_unique_rows(cols)
+
+
+def _pack_unique_rows(cols: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | None:
+    """ExtractData's packing of the covariate columns ``cols``, all of one
+    length ``N`` (smooth.r:3726-3735): ``uniquecombs`` (smooth.r:156-235)
+    gives their unique rows in order of first occurrence, compared by value
+    for one column and by their ``as.character`` text for several, and the
+    packing is kept only if fewer than ``0.9*N`` rows are unique. Returns
+    ``(rows, ind)`` as :func:`_extract_data_pack` does."""
+    from ._rformat import r_as_character
+
+    N = len(cols[0])
     if len(cols) == 1:
         _u, first, inv = np.unique(cols[0], return_index=True, return_inverse=True)
     else:
@@ -8181,11 +10240,7 @@ def _extract_data_pack(
         return None
     rank = np.empty_like(order)
     rank[order] = np.arange(len(order))
-    ind_r = rank[np.asarray(inv).reshape(-1)]
-    rows_r = first[order]
-    rows = (rows_r % n) * m + rows_r // n
-    ind = ind_r.reshape(m, n).T.reshape(-1)
-    return rows, ind
+    return first[order], rank[np.asarray(inv).reshape(-1)]
 
 
 def _summation_apply_blocks(
@@ -8196,23 +10251,31 @@ def _summation_apply_blocks(
     long_data: pl.DataFrame,
     no_outer_cons: bool = False,
     pack_ind: np.ndarray | None = None,
+    X_basis: np.ndarray | None = None,
 ) -> list[SmoothBlock]:
     """mgcv ``smoothCon`` for a matrix-argument (summation convention) smooth
     (smooth.r:3770-4051), on each raw block. ``b.X`` is the constructor's
     ``sm$X``: one row per unique covariate combination when the data were
     packed (``pack_ind`` maps every long-form row to its combination), else
-    one row per long-form row. In smoothCon's order:
+    one row per long-form row. ``X_basis`` is the constructor's ``sm$X``
+    when ``b.X`` is its prediction matrix on other data (smoothCon's
+    ``dataX``, a smooth with an ``id``): the constraint, the column a
+    sweep-and-drop removes and the penalty scaling come from it, as they
+    are fixed before ``dataX`` replaces ``sm$X`` (smooth.r:3822-3893). In
+    smoothCon's order:
 
     * ``C = colMeans(sm$X)`` (smooth.r:3829) and, for ``sparse.cons = -1``,
-      the least-variable column to drop (smooth.r:3836-3837);
+      the least-variable column to drop (smooth.r:3836-3837), unless the
+      block carries a constraint of its own (``sum_con``);
     * scale.penalty from ``sm$X`` (smooth.r:3879-3886);
     * the constraint is dropped when the row sums ``L1`` of the by matrix
-      vary (smooth.r:3923-3931);
+      vary, unless it is always applied (a point constraint), in which case
+      ``meanL1`` is not kept either (smooth.r:3923-3943);
     * sweep-and-drop, if used, is applied to ``sm$X`` before the by and the
       summation (smooth.r:3942-3962);
     * by-multiply and summation over the ``m`` columns, accumulated in order
       as ``colSums`` does (smooth.r:3997-4024);
-    * the QR constraint on ``C`` is absorbed into the summed design
+    * the constraint is absorbed into the summed design
       (smooth.r:4076-4120), and ``check.rank`` (smooth.r:4035) follows.
     """
     out: list[SmoothBlock] = []
@@ -8233,29 +10296,45 @@ def _summation_apply_blocks(
                 "unique covariate combinations"
             )
         p0 = X0.shape[1]
-        C0 = r_colsums(X0, mean=True) if p0 else np.zeros(0)
+        Xb = X0 if X_basis is None else X_basis
+        C0 = r_colsums(Xb, mean=True) if p0 else np.zeros(0)
         S_list = list(b.S)
-        S_list, S_scale = _scale_penalty(X0, S_list)
+        S_list, S_scale = _scale_penalty(Xb, S_list)
         drop_cons = False
         by_mask = b.spec.by if b.spec is not None else None
         by_arr = None
         if by_mask is not None:
-            by_col = _eval_by_col(by_mask.expr, long_data)
+            by_col = _eval_by(by_mask.expr, long_data, matrix_arg=by_mask.matrix_arg)[0]
             by_arr = (
                 by_col.to_numpy()
                 if isinstance(by_col, pl.Series)
                 else np.asarray(by_col)
             )
             by_arr = by_arr.astype(float)
-            L1 = r_matprod(by_arr.reshape(n, m), np.ones((m, 1)))[:, 0]
+        # smooth.r:3917-3933: L1 the row sums of the by matrix, all ones
+        # without a by
+        con = b.sum_con
+        supplied = con is not None and con.kind != "none"
+        mean_l1 = None
+        if supplied and con.always:
+            drop_cons = False
+        else:
+            by_mat = np.ones((n, m)) if by_arr is None else by_arr.reshape(m, n).T
+            L1 = r_matprod(by_mat, np.ones((m, 1)))[:, 0]
             sd_L1 = math.sqrt(r_var(L1)) if n > 1 else 0.0
             drop_cons = sd_L1 > r_mean(L1) * eps * 1000.0
+            mean_l1 = None if drop_cons else r_mean(L1)
         abs_T = None
-        use_cons = not no_outer_cons and not drop_cons and p0 > 0
-        if use_cons and sparse_cons == -1:
+        use_cons = (
+            not no_outer_cons
+            and not (con is not None and con.kind == "none")
+            and not drop_cons
+            and p0 > 0
+        )
+        if use_cons and sparse_cons == -1 and not supplied:
             vcol = (
-                np.array([r_var(X0[:, j]) for j in range(p0)])
-                if X0.shape[0] > 1
+                np.array([r_var(Xb[:, j]) for j in range(p0)])
+                if Xb.shape[0] > 1
                 else np.zeros(p0)
             )
             drop = int(np.argmin(vcol))
@@ -8267,17 +10346,33 @@ def _summation_apply_blocks(
         X_long = X0[pack_ind] if pack_ind is not None else X0
         if by_arr is not None:
             X_long = X_long * by_arr[:, None]
-        X3 = X_long.reshape(n, m, X_long.shape[1])
-        X_summed = 0.0 + X3[:, 0, :] if pack_ind is not None else X3[:, 0, :].copy()
+        X3 = X_long.reshape(m, n, X_long.shape[1])
+        X_summed = 0.0 + X3[0] if pack_ind is not None else X3[0].copy()
         for col in range(1, m):
-            X_summed = X_summed + X3[:, col, :]
-        if use_cons and sparse_cons != -1:
+            X_summed = X_summed + X3[col]
+        # the prediction constraint, absent when the fit's is dropped
+        # (smooth.r:3932), first and on the summed design (smooth.r:4060-4073)
+        Xp = Sp = abs_Tp = None
+        if b.sum_cp is not None and not drop_cons:
+            Xp, Sp, abs_Tp = _absorb_sumzero(X_summed, S_list, C=b.sum_cp, full=True)
+        if use_cons and supplied:
+            X_summed, S_list, abs_T = _absorb_con(X_summed, S_list, con)
+        elif use_cons and sparse_cons != -1:
             X_summed, S_list, abs_T = _absorb_sumzero(X_summed, S_list, C=C0)
-        X_summed, S_list, keep_mask = _check_rank(X_summed, S_list)
+        if abs_Tp is not None:
+            abs_T = abs_Tp
+        X_summed, S_list, keep_mask, ranks, nsd = _check_rank(X_summed, S_list)
+        if keep_mask is not None and Xp is not None:
+            # check.rank drops the same columns of Xp and Sp (smooth.r:4289-4290)
+            Xp = Xp[:, keep_mask]
+            Sp = [S[np.ix_(keep_mask, keep_mask)] for S in Sp]
         if b.spec is not None:
             b.spec.summation_dim = m
             b.spec.matrix_vars = mvars
+            b.spec.summation_term = tuple(b.term)
             b.spec.absorb = abs_T
+            b.spec.mean_l1 = mean_l1
+            b.spec.Xp, b.spec.Sp = Xp, Sp
             if keep_mask is not None:
                 if b.spec.keep_cols is not None:
                     composed = np.zeros_like(b.spec.keep_cols)
@@ -8285,45 +10380,79 @@ def _summation_apply_blocks(
                     b.spec.keep_cols = composed
                 else:
                     b.spec.keep_cols = keep_mask
-        out.append(
-            SmoothBlock(
-                label=b.label,
-                term=b.term,
-                cls=b.cls,
-                X=X_summed,
-                S=S_list,
-                spec=b.spec,
-                S_scale=S_scale,
+        # smoothCon changes only the smooth's X, penalties and their scale,
+        # and after a check.rank drop its ranks and null space
+        # (smooth.r:3897-3941, 4031-4047, 4275-4297); its other fields stay
+        if ranks is None:
+            out.append(replace(b, X=X_summed, S=S_list, S_scale=S_scale))
+        else:
+            out.append(
+                replace(
+                    b,
+                    X=X_summed,
+                    S=S_list,
+                    S_scale=S_scale,
+                    rank=ranks,
+                    null_space_dim=nsd,
+                )
             )
-        )
     return out
 
 
-def reject_unsupported_smooth_id(expanded: ExpandedFormula) -> None:
-    """Fit-time guard for mgcv's ``id=`` smoothing-parameter sharing.
-
-    mgcv links the smooths carrying the same ``id`` to ONE smoothing
-    parameter (a single λ multiplies several S_k, via the ``L`` matrix
-    mapping log sp); hea's penalty slots have no L-matrix layer, so a fit
-    would silently estimate independent λ's — a different model than the
-    formula asks for. Basis construction (X, S) is id-agnostic, so this
-    is enforced by the *fitters* (``gam``, ``bam``) right after formula
-    expansion, not by :func:`materialize_smooths` — mgcv-fixture parity
-    tests legitimately build bases for id-carrying smooths.
-
-    ``bs="sz"`` is exempt: its builder consumes ``id=`` for within-term
-    penalty merging (a documented sz-local meaning).
-    """
-    for call in expanded.smooths:
-        if call.kwargs.get("id") is None:
-            continue
-        if call.fn not in ("te", "ti", "t2") and _smooth_bs(call) == "sz":
-            continue
-        raise NotImplementedError(
-            f"{_smooth_label(call)}: id= (sharing one smoothing "
-            "parameter across smooths) is not implemented; each penalty "
-            "would silently get its own λ. Remove id=."
-        )
+def _construct_smooth(
+    call: Call,
+    d: pl.DataFrame,
+    *,
+    knots: dict | None = None,
+    xt: Mapping | None = None,
+    matrix_arg: bool = False,
+) -> list[SmoothBlock]:
+    """``smooth.construct``'s dispatch on the smooth's class, each
+    constructor then run through smoothCon (:func:`_apply_by_and_absorb`).
+    ``knots`` and ``xt`` are :func:`materialize_smooths`'s."""
+    if call.fn in ("te", "ti", "t2"):
+        if call.fn == "te":
+            return _build_te_smooth(call, d, matrix_arg=matrix_arg, knots=knots, xt=xt)
+        if call.fn == "ti":
+            return _build_ti_smooth(call, d, knots=knots, matrix_arg=matrix_arg, xt=xt)
+        return _build_t2_smooth(call, d, knots=knots, xt=xt)
+    bs = _smooth_bs(call)
+    if bs == "re":
+        return _build_re_smooth(call, d, xt=xt)
+    if bs == "cr":
+        return _build_cr_smooth(call, d, knots=knots)
+    if bs == "cs":
+        return _build_cs_smooth(call, d, knots=knots)
+    if bs == "cc":
+        return _build_cc_smooth(call, d, knots=knots)
+    if bs == "tp":
+        return _build_tp_smooth(call, d, knots=knots)
+    if bs == "ts":
+        return _build_ts_smooth(call, d, knots=knots)
+    if bs == "ds":
+        return _build_ds_smooth(call, d, knots=knots)
+    if bs == "sos":
+        return _build_sos_smooth(call, d, knots=knots)
+    if bs == "ps":
+        return _build_ps_smooth(call, d, knots=knots)
+    if bs == "cp":
+        return _build_cp_smooth(call, d, knots=knots)
+    if bs == "bs":
+        return _build_bs_smooth(call, d, knots=knots)
+    if bs == "gp":
+        return _build_gp_smooth(call, d, knots=knots)
+    if bs == "fs":
+        return _build_fs_smooth(call, d, xt=xt, knots=knots)
+    if bs == "sz":
+        return _build_sz_smooth(call, d, xt=xt, knots=knots)
+    if bs == "ad":
+        return _build_ad_smooth(call, d, knots=knots)
+    if bs == "mrf":
+        return _build_mrf_smooth(call, d, xt=xt, knots=knots)
+    raise NotImplementedError(
+        f"smooth bs={bs!r} (class dispatch for {_smooth_label(call)}) "
+        "not yet implemented"
+    )
 
 
 def materialize_smooths(
@@ -8335,6 +10464,7 @@ def materialize_smooths(
     knots: dict | None = None,
     xt: Mapping | None = None,
     mod_con: int = 0,
+    id_links_bases: bool = True,
 ) -> list[list[SmoothBlock]]:
     """Materialize each smooth in `expanded.smooths` to one or more blocks.
 
@@ -8365,11 +10495,17 @@ def materialize_smooths(
     ``mod_con`` is gam.setup's ``modCon``: 2 (bam) fits a smooth with a
     separate prediction constraint (t2) in its prediction basis.
 
+    ``id_links_bases`` is gam.setup's ``idLinksBases``: when False a smooth
+    with an ``id`` is set up on its own data like any other, and only its
+    smoothing parameters are linked (gam.control's ``idLinksBases``, and
+    ``bam(discrete = TRUE)``, bam.r:2402).
+
     ``knots`` (mgcv's ``gam(..., knots=list(...))``): a dict keyed by covariate
-    name; each entry overrides that smooth's default knot placement. Threaded
-    to the per-basis builders (cr/cc/ps/cp/bs), each of which consumes it the
-    mgcv way (length-2 range vs verbatim, per ``smooth.construct.*``). Bases
-    that ignore ``knots`` in mgcv (re/tp/gp/fs/sz/ad/te/ti/t2) ignore it here.
+    name, handed to every constructor, which reads its covariates' entries
+    the mgcv way (``smooth.construct.*``): cr/cc/ps/cp/bs/ad a knot vector or
+    a length-2 range, tp/ds/sos/gp the basis's knot locations, mrf its
+    regions. te/ti/t2 hand it to their margins and fs/sz to their base
+    smooth; re ignores it.
     """
     referenced: set[str] = set()
     for c in expanded.smooths:
@@ -8395,64 +10531,23 @@ def materialize_smooths(
         *,
         matrix_arg: bool = False,
     ) -> list[SmoothBlock]:
-        if call.fn in ("te", "ti", "t2"):
-            if call.fn == "te":
-                return _build_te_smooth(call, d, matrix_arg=matrix_arg, knots=knots)
-            if call.fn == "ti":
-                return _build_ti_smooth(call, d, knots=knots, matrix_arg=matrix_arg)
-            return _build_t2_smooth(call, d, knots=knots)
-        bs = _smooth_bs(call)
-        if bs == "re":
-            return _build_re_smooth(call, d)
-        if bs == "cr":
-            return _build_cr_smooth(call, d, knots=knots)
-        if bs == "cs":
-            return _build_cs_smooth(call, d, knots=knots)
-        if bs == "cc":
-            return _build_cc_smooth(call, d, knots=knots)
-        if bs == "tp":
-            return _build_tp_smooth(call, d)
-        if bs == "ts":
-            return _build_ts_smooth(call, d)
-        if bs == "ds":
-            return _build_ds_smooth(call, d, knots=knots)
-        if bs == "sos":
-            return _build_sos_smooth(call, d, knots=knots)
-        if bs == "ps":
-            return _build_ps_smooth(call, d, knots=knots)
-        if bs == "cp":
-            return _build_cp_smooth(call, d, knots=knots)
-        if bs == "bs":
-            return _build_bs_smooth(call, d, knots=knots)
-        if bs == "gp":
-            return _build_gp_smooth(call, d)
-        if bs == "fs":
-            return _build_fs_smooth(call, d)
-        if bs == "sz":
-            return _build_sz_smooth(call, d)
-        if bs == "ad":
-            return _build_ad_smooth(call, d)
-        if bs == "mrf":
-            return _build_mrf_smooth(call, d, xt=xt)
-        raise NotImplementedError(
-            f"smooth bs={bs!r} (class dispatch for {_smooth_label(call)}) "
-            "not yet implemented"
-        )
+        return _construct_smooth(call, d, knots=knots, xt=xt, matrix_arg=matrix_arg)
 
     # ---- id pre-pass (mgcv gam.setup, mgcv.r:1199-1229) -------------------
-    # Repeat-id smooths are cloned from the first smooth with that id
-    # (same bs/k/m/xt; own term/by), and every smooth in a ≥2-member group
-    # builds its basis from the POOLED covariate values (idLinksBases=TRUE
-    # — smoothCon's n=/dataX= path), so linked terms share knots AND
-    # penalty scaling. The sp linkage itself (one λ per group, mgcv's L
-    # matrix) lives in the fitters.
+    # Under idLinksBases, repeat-id smooths are cloned from the first smooth
+    # with that id (same bs/k/m/xt; own term/by), and every smooth with an
+    # id builds its basis from the POOLED covariate values of its group and
+    # evaluates its model matrix on its own data by the prediction path
+    # (smoothCon's n=/dataX= path, smooth.r:3888-3894), a group of one
+    # included, so linked terms share knots AND penalty scaling. The sp
+    # linkage itself (one λ per group, mgcv's L matrix) lives in the
+    # fitters.
     calls = list(expanded.smooths)
     id_groups: dict[str, list[int]] = {}
     for i, c in enumerate(calls):
-        idv = _smooth_id_value(c)
+        idv = _smooth_id_value(c) if id_links_bases else None
         if idv is not None:
             id_groups.setdefault(idv, []).append(i)
-    id_groups = {k: v for k, v in id_groups.items() if len(v) >= 2}
     call_group: dict[int, str] = {}
     for idv, members in id_groups.items():
         base_call = calls[members[0]]
@@ -8462,39 +10557,65 @@ def materialize_smooths(
             calls[i] = _clone_smooth_spec(base_call, calls[i])
     id_shared: dict[str, dict] = {}
 
+    def _summation_vars(call: Call) -> list[str]:
+        mvars = _smooth_matrix_vars(call, data)
+        if mvars and not _smooth_sum_conv(call, xt) and _smooth_bs(call) == "re":
+            # the re constructor's model.matrix gives one column per
+            # matrix column and n rows, so smoothCon sums nothing
+            # (smooth.r:3897)
+            return []
+        return mvars
+
+    def _dispatch_matrix(call: Call, mvars: list[str]) -> list[SmoothBlock]:
+        long_data, n_orig, m = long_form_view(data, mvars)
+        whole = not _smooth_sum_conv(call, xt)
+        # under xt$sumConv = FALSE ExtractData leaves the matrices whole and
+        # unpacked, and the constructor reads them as matrices
+        pack = (
+            None
+            if whole
+            else _extract_data_pack(data, _smooth_term_vars(call), mvars, n_orig, m)
+        )
+        build_data = long_data if pack is None else long_data[pack[0]]
+        ma_token = _MATRIX_ARG_CV.set(True)
+        wm_token = _WHOLE_MATRIX_CV.set((n_orig, m) if whole else None)
+        try:
+            blocks = _dispatch(call, build_data, matrix_arg=True)
+        finally:
+            _WHOLE_MATRIX_CV.reset(wm_token)
+            _MATRIX_ARG_CV.reset(ma_token)
+        return _summation_apply_blocks(
+            blocks,
+            n_orig,
+            m,
+            mvars,
+            long_data,
+            no_outer_cons=(call.fn == "ti"),
+            pack_ind=None if pack is None else pack[1],
+        )
+
     def _dispatch_id_linked(idv: str, i: int) -> list[SmoothBlock]:
         group = id_groups[idv]
         base_call = calls[group[0]]
         call_i = calls[i]
-        bs = None if base_call.fn in ("te", "ti", "t2") else _smooth_bs(base_call)
-        if base_call.fn == "t2" or bs in ("fs", "sz"):
-            what = "t2" if base_call.fn == "t2" else f"bs={bs!r}"
-            raise NotImplementedError(
-                f"{_smooth_label(call_i)}: id= linkage across {what} "
-                "smooths is not implemented (basis sharing for this "
-                "class is not ported)."
-            )
-        if bs == "re":
-            base_levels = [
-                _factor_levels(data[v]) for v in _smooth_term_vars(base_call)
-            ]
-            my_levels = [_factor_levels(data[v]) for v in _smooth_term_vars(call_i)]
-            if my_levels != base_levels:
-                raise NotImplementedError(
-                    f"{_smooth_label(call_i)}: id-linked bs='re' smooths "
-                    "must have identical factor levels (pooled-level "
-                    "bases are not ported)."
-                )
-            return _dispatch(call_i, data)
+        mvars_i = _summation_vars(call_i)
         rec = id_shared.get(idv)
         if rec is None:
             basis_frame = _id_basis_frame([calls[j] for j in group], data)
             cap: dict = {}
             cap_token = _ID_RAW_CAPTURE.set(cap)
             try:
-                _dispatch(base_call, basis_frame)
+                _dispatch(
+                    base_call,
+                    basis_frame,
+                    matrix_arg=bool(_summation_vars(base_call)),
+                )
             finally:
                 _ID_RAW_CAPTURE.reset(cap_token)
+            if ("X" not in cap or cap.get("raw") is None) and len(group) == 1:
+                if mvars_i:
+                    return _dispatch_matrix(call_i, mvars_i)
+                return _dispatch(call_i, data)
             if "X" not in cap or cap.get("raw") is None:
                 raise NotImplementedError(
                     f"{_smooth_label(base_call)}: id= linkage is not "
@@ -8509,10 +10630,6 @@ def materialize_smooths(
             rec = id_shared[idv] = cap
         base_vars = _smooth_term_vars(base_call)
         my_vars = _smooth_term_vars(call_i)
-        eval_frame = pl.DataFrame(
-            [data[mv].rename(bv) for mv, bv in zip(my_vars, base_vars)]
-        )
-        X_i = np.asarray(rec["raw"].eval(eval_frame), dtype=float)
         raw_i = (
             rec["raw"]
             if my_vars == base_vars
@@ -8521,6 +10638,44 @@ def materialize_smooths(
                 rename=dict(zip(my_vars, base_vars)),
             )
         )
+        if mvars_i:
+            # Predict.matrix3 on the smooth's own data, which ExtractData
+            # reads in long form and packs as at construction; smoothCon
+            # then applies the by variable and the summation
+            # (smooth.r:3888-3894, 3895-3904)
+            long_i, n_i, m_i = long_form_view(data, mvars_i)
+            pack_i = _extract_data_pack(data, my_vars, mvars_i, n_i, m_i)
+            build_i = long_i if pack_i is None else long_i[pack_i[0]]
+            X_i = np.asarray(raw_i.eval(build_i), dtype=float)
+            ma_token = _MATRIX_ARG_CV.set(True)
+            try:
+                raw_blocks = _apply_by_and_absorb(
+                    call_i,
+                    data,
+                    X_i,
+                    list(rec["S"]),
+                    rec["cls"],
+                    my_vars,
+                    raw_basis=raw_i,
+                    con=rec.get("con"),
+                    attrs=rec.get("attrs"),
+                )
+            finally:
+                _MATRIX_ARG_CV.reset(ma_token)
+            return _summation_apply_blocks(
+                raw_blocks,
+                n_i,
+                m_i,
+                mvars_i,
+                long_i,
+                no_outer_cons=(call_i.fn == "ti"),
+                pack_ind=None if pack_i is None else pack_i[1],
+                X_basis=rec["X"],
+            )
+        eval_frame = pl.DataFrame(
+            [data[mv].rename(bv) for mv, bv in zip(my_vars, base_vars)]
+        )
+        X_i = np.asarray(rec["raw"].eval(eval_frame), dtype=float)
         S_i = [np.array(S, dtype=float, copy=True) for S in rec["S_scaled"]]
         # ``C_source=rec["X"]``: mgcv fixes the sum-to-zero constraint from
         # the pooled-construction X (smooth.r:3848) before the dataX
@@ -8539,53 +10694,28 @@ def materialize_smooths(
             pre_scaled=True,
             C_source=rec["X"],
             S_scale=list(rec["S_scale"]),
+            con=rec.get("con"),
+            Cp=rec.get("Cp"),
+            attrs=rec.get("attrs"),
         )
 
     token = _SPARSE_CONS_CV.set(int(sparse_cons))
     tero_token = _TERO_CV.set(bool(tero))
     mod_con_token = _MOD_CON_CV.set(int(mod_con))
+    xt_token = _GAM_XT_CV.set(xt)
     try:
         out: list[list[SmoothBlock]] = []
         for i, call in enumerate(calls):
-            mvars = _smooth_matrix_vars(call, data)
             if i in call_group:
-                if mvars:
-                    raise NotImplementedError(
-                        f"{_smooth_label(call)}: id= linkage with "
-                        "matrix-argument (summation convention) smooths "
-                        "is not implemented."
-                    )
                 blocks = _dispatch_id_linked(call_group[i], i)
-            elif mvars:
-                if call.fn == "t2":
-                    raise NotImplementedError(
-                        f"{_smooth_label(call)}: t2() with matrix arguments "
-                        "(summation convention) is not supported; use te()."
-                    )
-                long_data, n_orig, m = long_form_view(data, mvars)
-                pack = _extract_data_pack(
-                    data, _smooth_term_vars(call), mvars, n_orig, m
-                )
-                build_data = long_data if pack is None else long_data[pack[0]]
-                ma_token = _MATRIX_ARG_CV.set(True)
-                try:
-                    blocks = _dispatch(call, build_data, matrix_arg=True)
-                finally:
-                    _MATRIX_ARG_CV.reset(ma_token)
-                blocks = _summation_apply_blocks(
-                    blocks,
-                    n_orig,
-                    m,
-                    mvars,
-                    long_data,
-                    no_outer_cons=(call.fn == "ti"),
-                    pack_ind=None if pack is None else pack[1],
-                )
+            elif mvars := _summation_vars(call):
+                blocks = _dispatch_matrix(call, mvars)
             else:
                 blocks = _dispatch(call, data)
             out.append(blocks)
         return out
     finally:
+        _GAM_XT_CV.reset(xt_token)
         _TERO_CV.reset(tero_token)
         _MOD_CON_CV.reset(mod_con_token)
         _SPARSE_CONS_CV.reset(token)
@@ -8680,14 +10810,15 @@ def long_form_view(
     data: pl.DataFrame,
     matrix_vars: list[str],
 ) -> tuple[pl.DataFrame, int, int]:
-    """Expand a DataFrame to long form for matrix-arg evaluation.
+    """Expand a DataFrame to long form for matrix-arg evaluation, in R's
+    order: a matrix argument is read as the vector ``c(X)``, column after
+    column, so for each row i of the original (n rows) and each k in
+    0..m-1 the long-form position is ``k*n + i``:
 
-    For each row i of the original (n rows) and each k in 0..m-1:
-
-      * matrix variables: the long-form column at position ``i*m + k``
-        carries ``data[var][i, k]``.
-      * scalar variables: repeated m times — long-form position ``i*m + k``
-        carries ``data[var][i]``.
+      * matrix variables: position ``k*n + i`` carries ``data[var][i, k]``.
+      * scalar variables: recycled m times, as R recycles a length-n vector
+        against ``n*m`` values — position ``k*n + i`` carries
+        ``data[var][i]``.
 
     Returns ``(long_df, n, m)``. All ``matrix_vars`` must be matrix
     columns of identical width m; the function raises otherwise.
@@ -8709,7 +10840,7 @@ def long_form_view(
     m = widths.pop()
     long_cols: dict[str, np.ndarray] = {}
     for v, a in zip(matrix_vars, arrs):
-        long_cols[v] = a.reshape(n * m).astype(float)
+        long_cols[v] = a.T.reshape(n * m).astype(float)
     matrix_set = set(matrix_vars)
     for col in data.columns:
         if col in matrix_set:
@@ -8718,11 +10849,11 @@ def long_form_view(
         if is_matrix_col(s):
             a = matrix_to_2d(s)
             if a.shape != (n, m):
-                long_cols[col] = np.repeat(a[:, 0], m)
+                long_cols[col] = np.tile(a[:, 0], m)
             else:
-                long_cols[col] = a.reshape(n * m)
+                long_cols[col] = a.T.reshape(n * m)
         else:
-            long_cols[col] = np.repeat(s.to_numpy(), m)
+            long_cols[col] = np.tile(s.to_numpy(), m)
     return pl.DataFrame(long_cols), n, m
 
 
@@ -8749,6 +10880,9 @@ class Design:
     response : str
         Response label — bare column name for ``y ~ ...`` formulas,
         deparsed LHS source (e.g. ``"medFPQ^0.25"``) otherwise.
+    keep : numpy.ndarray or None
+        Boolean mask over the input rows of those kept by the NA policy,
+        ``None`` when every row is kept.
     """
 
     expanded: ExpandedFormula
@@ -8759,6 +10893,7 @@ class Design:
     param_assign: list[int] = None
     X_values: np.ndarray | None = None
     X_names: list[str] | None = None
+    keep: np.ndarray | None = None
 
 
 _LHS_FUNCS: dict[str, callable] = {
@@ -8769,20 +10904,6 @@ _LHS_FUNCS: dict[str, callable] = {
     "sqrt": np.sqrt,
     "abs": np.abs,
 }
-
-
-def _r_pow_vec(x, y) -> np.ndarray:
-    """R's ``x ^ y`` elementwise (``R_pow``), the exponent recycled."""
-    x = np.asarray(x, dtype=float)
-    y = np.asarray(y, dtype=float)
-    if y.size == 1:
-        return _rpow(x, float(y.reshape(-1)[0]))
-    xb, yb = np.broadcast_arrays(x, y)
-    out = np.empty(xb.shape)
-    of = out.reshape(-1)
-    for i, (u, v) in enumerate(zip(xb.reshape(-1), yb.reshape(-1))):
-        of[i] = _r_pow_scalar(float(u), float(v))
-    return out
 
 
 def _lhs_referenced_cols(node, columns: set[str]) -> set[str]:
@@ -8849,7 +10970,7 @@ def _eval_lhs_values(node, data: pl.DataFrame):
         if node.op == "/":
             return L / R
         if node.op == "^":
-            return _r_pow_vec(L, R)
+            return _rpow_ew(L, R)
         raise NotImplementedError(f"LHS binary op {node.op!r} not supported")
     if isinstance(node, Call):
         if node.kwargs:
@@ -9007,12 +11128,14 @@ def prepare_design(
             f"/ 'pass'; got {na_action!r}"
         )
     na_cols = (referenced_columns(expanded) | lhs_cols) & columns
+    row_keep = None
     if na_cols and _na != "pass":
         keep = _na_mask_with_matrix_cols(data, na_cols)
         if not keep.all():
             if _na == "fail":
                 raise ValueError("missing values in object")  # R: na.fail
             data_clean = data.filter(pl.Series(keep))
+            row_keep = keep
         else:
             data_clean = data
     else:
@@ -9041,4 +11164,5 @@ def prepare_design(
         param_assign=param_assign,
         X_values=X_values,
         X_names=X_names,
+        keep=row_keep,
     )

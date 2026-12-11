@@ -1,38 +1,34 @@
 """Patchwork-style plot composition — `p1 + p2`, `p1 | p2`, `p1 / p2`,
 ``wrap_plots()``.
 
-A :class:`PlotGrid` is a tree of plots laid out via
-:class:`matplotlib.gridspec.GridSpec`. Operator semantics mirror R's
-``library(patchwork)``:
+A :class:`PlotGrid` is patchwork's patches: its plots, each a ggplot, a
+:class:`GuideArea` or a nested :class:`PlotGrid`, with their layout and
+annotation. The operators are patchwork's arithmetic:
 
-* ``p1 + p2`` — auto-layout (square-ish grid, ``ceil(sqrt(n))`` columns).
-  ``+`` is also the ggplot2 layer-add operator; we resolve by rhs type
-  (ggplot/PlotGrid → composition, everything else → layer add).
-* ``p1 | p2`` — explicit side-by-side (horizontal direction).
-* ``p1 / p2`` — explicit stacked (vertical direction).
-* Same-direction extension: ``p1 | p2 | p3`` produces a single 1×3 grid,
-  not nested — operators flatten when consecutive operators agree.
-  ``p1 + p2 + p3`` similarly flattens into one 4-cell auto-layout grid.
-* Direction switch nests: ``(p1 | p2) / p3`` is a 2-row grid where
-  row 0 is itself a 1×2 sub-grid containing ``p1`` and ``p2``.
+* ``a + b`` — ``ggplot_add.ggplot``: ``a``'s plots (a composition's own,
+  under its layout and annotation) and then ``b`` whole, so a
+  composition added nests. ``+`` is also the ggplot2 layer-add operator;
+  we resolve by rhs type (ggplot/PlotGrid → composition, everything else
+  → the last plot).
+* ``a | b`` — ``a + b + plot_layout(nrow = 1)``; ``a + b`` when ``a`` is
+  already a composition of one row; otherwise ``a`` and ``b`` each whole
+  in a new row.
+* ``a / b`` — likewise stacked, with ``ncol = 1``.
 * ``wrap_plots([p1, p2, p3, p4], nrow=2, ncol=2)`` for explicit grids.
 
-Faceted ggplots compose correctly — :func:`render` accepts a
-``subplotspec=`` argument and lays its facet sub-grid inside the parent
-spec (see ``hea/ggplot/render.py``). ``PlotGrid + Theme`` (or other
-non-plot rhs) raises — themes/layers/scales must be applied to
-individual plots before composition, not to a composition wrapper.
+So ``p1 | p2 | p3`` is one row of three, while ``p1 | (p2 | p3)`` is a
+row of ``p1`` and the nested ``p2 | p3``. The grid's dimensions are
+``wrap_dims``' of its layout's ``nrow`` and ``ncol`` (``widths`` and
+``heights`` of more than one give them when unset).
 """
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
-from math import ceil
 from typing import Any
 
-_DIRECTION_H = "h"
-_DIRECTION_V = "v"
-_DIRECTION_GRID = "grid"
+from ._util import _WAIVER, is_waiver
 
 
 @dataclass(eq=False)
@@ -48,6 +44,11 @@ class GuideArea:
     Without ``guides="collect"`` the slot stays empty (matches patchwork:
     the cell exists in the layout but renders no content).
     """
+
+    # the side ``attach_guides`` puts collected guides on when the
+    # patchwork has no guide area: they take their own width (height)
+    # and ``legend.box.spacing`` there; None for a ``guide_area()``
+    attached: str | None = None
 
     def __or__(self, other):
         from .core import ggplot
@@ -79,7 +80,6 @@ def guide_area() -> GuideArea:
 @dataclass
 class PlotGrid:
     children: list = field(default_factory=list)
-    direction: str = _DIRECTION_H
     nrow: int | None = None
     ncol: int | None = None
     byrow: bool = True
@@ -139,9 +139,17 @@ class PlotGrid:
 
         Used for theme/scale/coord overrides that should apply uniformly
         across all subplots, e.g. ``(p1 / p2) & theme(legend_position="top")``.
-        ``GuideArea`` placeholders skip the broadcast.
+        ``GuideArea`` placeholders skip the broadcast. A theme is added to
+        the patchwork's annotation theme as well.
         """
         from .core import ggplot
+        from .theme import Theme
+
+        annotation = self.annotation
+        if isinstance(other, Theme):
+            annotation = self._with_annotation(
+                _waived_annotation(theme=other)
+            ).annotation
 
         new_children = []
         for child in self.children:
@@ -155,24 +163,13 @@ class PlotGrid:
                 raise TypeError(
                     f"unexpected child type {type(child).__name__} in PlotGrid"
                 )
-        return PlotGrid(
-            children=new_children,
-            direction=self.direction,
-            nrow=self.nrow,
-            ncol=self.ncol,
-            byrow=self.byrow,
-            widths=self.widths,
-            heights=self.heights,
-            annotation=self.annotation,
-            guides=self.guides,
-        )
+        return dataclasses.replace(self, children=new_children, annotation=annotation)
 
     def _with_layout(self, layout: PlotLayout) -> PlotGrid:
         """Return a copy with layout fields overridden by ``layout`` (only
         non-None fields take effect)."""
         return PlotGrid(
             children=list(self.children),
-            direction=self.direction,
             nrow=layout.nrow if layout.nrow is not None else self.nrow,
             ncol=layout.ncol if layout.ncol is not None else self.ncol,
             byrow=layout.byrow if layout.byrow is not None else self.byrow,
@@ -183,20 +180,20 @@ class PlotGrid:
         )
 
     def _with_annotation(self, annotation: PlotAnnotation) -> PlotGrid:
-        """Return a copy with the annotation slot replaced. patchwork's
-        last-`plot_annotation()`-wins semantics fall out of replacing rather
-        than merging."""
-        return PlotGrid(
-            children=list(self.children),
-            direction=self.direction,
-            nrow=self.nrow,
-            ncol=self.ncol,
-            byrow=self.byrow,
-            widths=self.widths,
-            heights=self.heights,
-            annotation=annotation,
-            guides=self.guides,
-        )
+        """``ggplot_add.plot_annotation``: a copy whose annotation takes
+        each of ``annotation``'s fields that is not a waiver, its theme
+        added to the annotation's."""
+        old = self.annotation if self.annotation is not None else PlotAnnotation()
+        changes = {}
+        for f in dataclasses.fields(PlotAnnotation):
+            value = getattr(annotation, f.name)
+            if is_waiver(value):
+                continue
+            if f.name == "theme" and old.theme is not None:
+                value = old.theme + value
+            changes[f.name] = value
+        annotation = dataclasses.replace(old, **changes)
+        return dataclasses.replace(self, annotation=annotation)
 
     def _apply_to_last_plot(self, thing) -> PlotGrid:
         """Apply ``thing`` (a Theme/Layer/Scale/Labels/...) to the rightmost
@@ -224,42 +221,27 @@ class PlotGrid:
             raise TypeError(f"unexpected child type {type(last).__name__} in PlotGrid")
         new_children = list(self.children)
         new_children[idx] = new_last
-        return PlotGrid(
-            children=new_children,
-            direction=self.direction,
-            nrow=self.nrow,
-            ncol=self.ncol,
-            byrow=self.byrow,
-            widths=self.widths,
-            heights=self.heights,
-            annotation=self.annotation,
-            guides=self.guides,
-        )
+        return dataclasses.replace(self, children=new_children)
 
     def _dims(self) -> tuple[int, int]:
-        n = len(self.children)
-        if n == 0:
-            return (1, 1)
-        if self.direction == _DIRECTION_H:
-            return (1, n)
-        if self.direction == _DIRECTION_V:
-            return (n, 1)
+        """``build_patchwork``'s dimensions: ``wrap_dims`` of the plots
+        under the layout's ``nrow`` and ``ncol``, each taken from the
+        length of ``heights`` and ``widths`` when unset and those hold more
+        than one."""
+        from .facets.wrap import wrap_dims
+
         nrow, ncol = self.nrow, self.ncol
-        if nrow is not None and ncol is not None:
-            return (nrow, ncol)
-        if nrow is None and ncol is None:
-            return _wrap_dims(n)
-        if ncol is None:
-            return (nrow, ceil(n / nrow))
-        return (ceil(n / ncol), ncol)
+        if ncol is None and self.widths is not None and len(self.widths) > 1:
+            ncol = len(self.widths)
+        if nrow is None and self.heights is not None and len(self.heights) > 1:
+            nrow = len(self.heights)
+        return wrap_dims(len(self.children), nrow, ncol)
 
     def _cell_for(self, idx: int) -> tuple[int, int]:
+        """``create_design``: the ``idx``-th plot's cell, filling the rows
+        first unless ``byrow`` is False."""
         nrow, ncol = self._dims()
-        if self.direction == _DIRECTION_H:
-            return (0, idx)
-        if self.direction == _DIRECTION_V:
-            return (idx, 0)
-        if self.byrow:
+        if self.byrow is not False:
             return (idx // ncol, idx % ncol)
         return (idx % nrow, idx // nrow)
 
@@ -285,10 +267,16 @@ class PlotGrid:
         fig_w = target[0] if target is not None else sb.total_w_in
         fig_h = target[1] if target is not None else sb.total_h_in
         fig = plt.figure(figsize=(fig_w, fig_h))
-        fig = plt.figure(figsize=(fig_w, fig_h))
 
         tag_iter = self._make_tag_iter()
         render_super_block(sb, fig, parent_subspec=None, tag_iter=tag_iter)
+        from .render import _apply_plot_background
+        from .theme import plot_theme
+
+        # ``annotate_table``'s "background" under the whole patchwork: the
+        # annotation theme's, completed with the current theme
+        a = self.annotation
+        _apply_plot_background(plot_theme(a.theme if a is not None else None), fig)
         return fig
 
     def _make_tag_iter(self):
@@ -354,11 +342,21 @@ class PlotGrid:
         units="in",
         figsize=None,
     ) -> None:
-        from .core import _resize_figure
+        """The composition drawn at ``width`` by ``height`` in ``units`` (a
+        pixel ``1 / dpi`` inches) or at ``figsize`` inches, its natural
+        size without either, and written to ``filename`` at ``dpi``."""
+        import matplotlib.pyplot as plt
 
-        fig = self.draw()
-        _resize_figure(fig, width=width, height=height, units=units, figsize=figsize)
-        fig.savefig(filename, dpi=dpi, bbox_inches="tight")
+        from .core import _resolve_figsize
+
+        target = _resolve_figsize(
+            width=width, height=height, units=units, figsize=figsize, dpi=dpi
+        )
+        fig = self.draw() if target is None else self.draw(figsize=target)
+        try:
+            fig.savefig(filename, dpi=dpi)
+        finally:
+            plt.close(fig)
 
     def _repr_png_(self):
         import io
@@ -373,62 +371,33 @@ class PlotGrid:
         return buf.read()
 
 
-def _as_children(thing) -> tuple[list, str]:
-    """Return ``(children_list, direction_or_None)`` for combining."""
-    if isinstance(thing, PlotGrid):
-        return list(thing.children), thing.direction
-    return [thing], None
+def _grid_combine(a, b):
+    """``ggplot_add.ggplot``: ``b`` added to ``a``'s patches — ``a``'s
+    plots, a composition's own under its layout and annotation, then
+    ``b`` whole."""
+    if isinstance(a, PlotGrid):
+        return dataclasses.replace(a, children=[*a.children, b])
+    return PlotGrid(children=[a, b])
 
 
 def _h_combine(a, b):
-    a_children, a_dir = _as_children(a)
-    b_children, b_dir = _as_children(b)
-
-    out_children: list = []
-    if a_dir == _DIRECTION_H:
-        out_children.extend(a_children)
-    else:
-        out_children.append(a)
-    if b_dir == _DIRECTION_H:
-        out_children.extend(b_children)
-    else:
-        out_children.append(b)
-    return PlotGrid(children=out_children, direction=_DIRECTION_H)
+    """``|.ggplot``: ``a + b + plot_layout(nrow = 1)``, ``a + b`` when
+    ``a`` is a composition of one row, else ``a - b`` (each whole) in one
+    row."""
+    if not isinstance(a, PlotGrid):
+        return _grid_combine(a, b)._with_layout(PlotLayout(nrow=1))
+    if a.nrow == 1:
+        return _grid_combine(a, b)
+    return PlotGrid(children=[a, b], nrow=1)
 
 
 def _v_combine(a, b):
-    a_children, a_dir = _as_children(a)
-    b_children, b_dir = _as_children(b)
-
-    out_children: list = []
-    if a_dir == _DIRECTION_V:
-        out_children.extend(a_children)
-    else:
-        out_children.append(a)
-    if b_dir == _DIRECTION_V:
-        out_children.extend(b_children)
-    else:
-        out_children.append(b)
-    return PlotGrid(children=out_children, direction=_DIRECTION_V)
-
-
-def _grid_combine(a, b):
-    """``+`` composition — auto-layout (R patchwork semantics). Square-ish
-    grid via ``ceil(sqrt(n))`` columns. Flattens consecutive ``+`` chains:
-    ``p1 + p2 + p3`` produces one 3-element grid, not nested."""
-    a_children, a_dir = _as_children(a)
-    b_children, b_dir = _as_children(b)
-
-    out_children: list = []
-    if a_dir == _DIRECTION_GRID:
-        out_children.extend(a_children)
-    else:
-        out_children.append(a)
-    if b_dir == _DIRECTION_GRID:
-        out_children.extend(b_children)
-    else:
-        out_children.append(b)
-    return PlotGrid(children=out_children, direction=_DIRECTION_GRID)
+    """``/.ggplot``: as :func:`_h_combine` with ``ncol = 1``."""
+    if not isinstance(a, PlotGrid):
+        return _grid_combine(a, b)._with_layout(PlotLayout(ncol=1))
+    if a.ncol == 1:
+        return _grid_combine(a, b)
+    return PlotGrid(children=[a, b], ncol=1)
 
 
 def wrap_plots(
@@ -440,9 +409,10 @@ def wrap_plots(
     widths: list | None = None,
     heights: list | None = None,
 ) -> PlotGrid:
-    """Programmatic grid layout. ``nrow``/``ncol`` default to ``ceil(sqrt(n))``;
-    pass either or both to constrain the shape. ``byrow=True`` (default)
-    fills row-major; ``byrow=False`` fills column-major.
+    """Programmatic grid layout. Without ``nrow`` and ``ncol`` the grid is
+    ``wrap_dims``', as ``facet_wrap()``'s; pass either or both to
+    constrain the shape. ``byrow=True`` (default) fills row-major;
+    ``byrow=False`` fills column-major.
 
     ``widths`` / ``heights`` are length-``ncol`` / length-``nrow`` lists of
     relative cell sizes (e.g. ``widths=[1, 2]`` makes column 1 twice as wide
@@ -450,7 +420,6 @@ def wrap_plots(
     """
     return PlotGrid(
         children=list(plots),
-        direction=_DIRECTION_GRID,
         nrow=nrow,
         ncol=ncol,
         byrow=byrow,
@@ -518,24 +487,33 @@ class PlotAnnotation:
     tag_prefix: str | None = None
     tag_suffix: str | None = None
     tag_sep: str | None = None
+    # the patchwork's theme, to which ``&`` adds a theme too: completed
+    # with the current theme, it places and lays out the guides
+    # ``guides = "collect"`` gathers (None: an empty theme)
+    theme: Any = None
 
 
 def plot_annotation(
     *,
-    title=None,
-    subtitle=None,
-    caption=None,
-    tag_levels=None,
-    tag_prefix=None,
-    tag_suffix=None,
-    tag_sep=None,
+    title=_WAIVER,
+    subtitle=_WAIVER,
+    caption=_WAIVER,
+    tag_levels=_WAIVER,
+    tag_prefix=_WAIVER,
+    tag_suffix=_WAIVER,
+    tag_sep=_WAIVER,
+    theme=_WAIVER,
 ) -> PlotAnnotation:
-    """Patchwork-style figure annotation. Combine with a :class:`PlotGrid`
-    via ``+``::
+    """patchwork's ``plot_annotation``, added to a :class:`PlotGrid` with
+    ``+``::
 
         (p1 | p2 | p3) + plot_annotation(title="Overview")
         (p1 + p2 + p3) + plot_annotation(tag_levels="A")  # → A, B, C
-    """
+
+    Each argument given replaces the patchwork's (None removes it), one
+    left out keeps it; ``theme`` is added to the patchwork's theme."""
+    from .theme import theme as theme_fn
+
     return PlotAnnotation(
         title=title,
         subtitle=subtitle,
@@ -544,24 +522,14 @@ def plot_annotation(
         tag_prefix=tag_prefix,
         tag_suffix=tag_suffix,
         tag_sep=tag_sep,
+        theme=theme_fn() if theme is None else theme,
     )
 
 
-def _wrap_dims(n: int) -> tuple[int, int]:
-    """Port of ggplot2's ``wrap_dims(n)`` default — which calls R's
-    ``grDevices::n2mfrow`` and transposes so the result is ``(nrow, ncol)``.
-    """
-    if n <= 3:
-        return (1, n)
-    if n <= 6:
-        return (2, (n + 1) // 2)
-    if n <= 12:
-        return (3, (n + 2) // 3)
-    from math import ceil as _ceil
-    from math import sqrt as _sqrt
-
-    side = _ceil(_sqrt(n))
-    return (side, side)
+def _waived_annotation(**given) -> PlotAnnotation:
+    """A :class:`PlotAnnotation` of waivers but for ``given``."""
+    fields = {f.name: _WAIVER for f in dataclasses.fields(PlotAnnotation)}
+    return PlotAnnotation(**{**fields, **given})
 
 
 def _attach_tag_to_axes(ax, tag: str) -> None:
@@ -618,3 +586,21 @@ def _generate_tags(spec, n: int) -> list[str]:
     raise ValueError(
         f"unknown tag_levels {spec!r}; expected 'a'/'A'/'1'/'i'/'I' or a list"
     )
+
+
+def _register_ggplot_add() -> None:
+    """``ggplot_add.plot_annotation`` and ``ggplot_add.plot_layout``: a
+    plot they are added to becomes a patchwork of itself (``as_patchwork``)
+    which takes them."""
+    from .core import ggplot_add
+
+    @ggplot_add.register
+    def _(thing: PlotAnnotation, plot):
+        return PlotGrid(children=[plot]) + thing
+
+    @ggplot_add.register
+    def _(thing: PlotLayout, plot):
+        return PlotGrid(children=[plot]) + thing
+
+
+_register_ggplot_add()

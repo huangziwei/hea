@@ -11,11 +11,39 @@ Every test function returns an :class:`HTest`; :func:`aov` returns an
 from __future__ import annotations
 
 import math
+import sys
+import warnings
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
 import polars as pl
 
+from .._rformat import (
+    NA_REAL,
+    r_as_character_double,
+    r_cat,
+    r_deparse_scalar,
+    r_format_num,
+    r_format_pval,
+    r_print_named_vector,
+    r_print_string_matrix,
+    r_strwrap,
+)
+from .._rlinalg import r_crossprod
+from .._rpow import _r_pow_di, _r_pow_scalar, _rpow_int
+from .._rsum import (
+    _clamp,
+    _r_sqrt,
+    r_all_equal_msg,
+    r_colsums,
+    r_corcov,
+    r_mean,
+    r_rowsums,
+    r_sum,
+    r_var,
+    r_var_complete,
+)
 from . import _fexact
 from . import distributions as _dist
 from . import nmath as _nm
@@ -30,16 +58,11 @@ def _avg_rank(a) -> np.ndarray:
     n = a.size
     order = np.argsort(a, kind="mergesort")
     sa = a[order]
-    r = np.empty(n, dtype=float)
-    i = 0
-    while i < n:
-        j = i
-        while j + 1 < n and sa[j + 1] == sa[i]:
-            j += 1
-        r[i : j + 1] = (i + j) / 2.0 + 1.0  # 1-based average rank of the tie run
-        i = j + 1
+    # tie runs i..j of the sorted values share the 1-based rank (i + j)/2 + 1
+    start = np.flatnonzero(np.concatenate([[True], sa[1:] != sa[:-1]]))
+    end = np.append(start[1:], n) - 1
     out = np.empty(n, dtype=float)
-    out[order] = r
+    out[order] = np.repeat((start + end) / 2.0 + 1.0, end - start + 1)
     return out
 
 
@@ -47,10 +70,13 @@ def _avg_rank(a) -> np.ndarray:
 class HTest:
     """R's ``htest`` class as a Python dataclass.
 
-    Mirrors ``stats:::print.htest``: ``method`` is the title, ``statistic``
-    the named scalar, ``parameter`` the df line, plus optional p-value,
-    CI, point ``estimate``, and ``alternative``. ``data_name`` is the
-    "data:" label R prints before the stats.
+    The fields are the list elements of R's object: ``method``,
+    ``statistic``, ``parameter`` and ``estimate`` as ``{name: value}``
+    (R's named vectors), ``p_value``, ``conf_int`` with its
+    ``conf_level`` attribute, ``null_value`` as ``{name: value}``,
+    ``alternative`` (``None`` where R's test has none), ``data_name`` and,
+    for a t-test, ``stderr``. ``None`` or an empty dict is R's ``NULL``. :meth:`print` and ``repr``
+    write ``stats:::print.htest``.
     """
 
     method: str
@@ -59,49 +85,71 @@ class HTest:
     p_value: float | None = None
     conf_int: tuple | None = None
     estimate: dict = field(default_factory=dict)
-    null_value: float | dict | None = None
-    alternative: str = "two.sided"
+    null_value: dict | None = None
+    alternative: str | None = "two.sided"
     data_name: str = ""
     conf_level: float = 0.95
+    stderr: float | None = None
+
+    def _print_text(self, digits: int = 7, prefix: str = "\t") -> str:
+        """``print.htest(x, digits, prefix)``."""
+        width = int(0.9 * 80)  # strwrap's default, 0.9 * getOption("width")
+        out = "\n"
+        out += r_cat([prefix + ln for ln in r_strwrap(self.method, width)], sep="\n")
+        out += "\n"
+        out += f"data:  {self.data_name}\n"
+        items = []
+        for part in (self.statistic, self.parameter):
+            if part:
+                vals = r_format_num(list(part.values()), digits=max(1, digits - 2))
+                items += [f"{k} = {v}" for k, v in zip(part, vals)]
+        if self.p_value is not None:
+            fp = r_format_pval([self.p_value], digits=max(1, digits - 3))[0]
+            items.append("p-value " + (fp if fp.startswith("<") else "= " + fp))
+        out += r_cat(r_strwrap(", ".join(items), width), sep="\n")
+        if self.alternative is not None:
+            out += "alternative hypothesis: "
+            nv = self.null_value
+            if nv is not None:
+                if len(nv) == 1:
+                    alt_char = {
+                        "two.sided": "not equal to",
+                        "less": "less than",
+                        "greater": "greater than",
+                    }.get(self.alternative)
+                    ((name, value),) = nv.items()
+                    out += r_cat(
+                        "true ", name, " is ", alt_char, " ", value, "\n", sep=""
+                    )
+                else:
+                    out += f"{self.alternative}\nnull values:\n"
+                    out += r_print_named_vector(
+                        list(nv.values()), list(nv), digits=digits
+                    )
+            else:
+                out += f"{self.alternative}\n"
+        if self.conf_int is not None:
+            lvl = r_format_num(
+                [100 * self.conf_level],
+                digits=max(2, digits - 4),
+                trim=True,
+                scipen=100,
+            )[0]
+            ci = r_format_num(list(self.conf_int[:2]), digits=digits)
+            out += f"{lvl} percent confidence interval:\n {' '.join(ci)}\n"
+        if self.estimate:
+            out += "sample estimates:\n"
+            out += r_print_named_vector(
+                list(self.estimate.values()), list(self.estimate), digits=digits
+            )
+        return out + "\n"
+
+    def print(self, digits: int = 7) -> None:
+        """``print(x, digits)``."""
+        sys.stdout.write(self._print_text(digits))
 
     def __repr__(self) -> str:
-        out = ["", f"\t{self.method}", ""]
-        if self.data_name:
-            out.append(f"data:  {self.data_name}")
-        bits = []
-        for k, v in self.statistic.items():
-            bits.append(f"{k} = {_fmt(v)}")
-        for k, v in self.parameter.items():
-            bits.append(f"{k} = {_fmt(v)}")
-        if self.p_value is not None:
-            bits.append(f"p-value = {_fmt_pval(self.p_value)}")
-        if bits:
-            out.append(", ".join(bits))
-        if self.alternative:
-            null = self.null_value
-            tail = "not equal to"
-            if self.alternative == "greater":
-                tail = "greater than"
-            elif self.alternative == "less":
-                tail = "less than"
-            if isinstance(null, dict):
-                null_str = ", ".join(f"{k} = {_fmt(v)}" for k, v in null.items())
-                out.append(
-                    f"alternative hypothesis: true {null_str.split(' = ')[0]} is {tail} {null_str.split(' = ')[1]}"
-                )
-            elif null is not None:
-                nm = next(iter(self.estimate.keys()), "value")
-                out.append(f"alternative hypothesis: true {nm} is {tail} {_fmt(null)}")
-        if self.conf_int is not None:
-            out.append(f"{int(self.conf_level * 100)} percent confidence interval:")
-            out.append(f" {_fmt(self.conf_int[0])} {_fmt(self.conf_int[1])}")
-        if self.estimate:
-            out.append("sample estimates:")
-            keys = "  ".join(f"{k}" for k in self.estimate)
-            vals = "  ".join(f"{_fmt(v)}" for v in self.estimate.values())
-            out.append(keys)
-            out.append(vals)
-        return "\n".join(out) + "\n"
+        return self._print_text().removesuffix("\n")
 
 
 @dataclass
@@ -244,7 +292,7 @@ def p_adjust(p, method: str = "holm", n: int | None = None):
         i = np.arange(lp, 0, -1)
         o = np.argsort(-pv, kind="stable")
         ro = np.argsort(o)
-        qsum = _rsum_ld(1.0 / np.arange(1, n + 1))  # R's sum() is LDOUBLE
+        qsum = r_sum(1.0 / np.arange(1, n + 1))  # R's sum() is LDOUBLE
         out = np.minimum(1.0, np.minimum.accumulate(qsum * n / i * pv[o]))[ro]
     else:  # "none"
         out = pv
@@ -270,60 +318,79 @@ def t_test(
     - ``y`` given, ``var_equal=False`` → Welch two-sample (**R's default**).
     - ``y`` given, ``var_equal=True``  → Student's pooled two-sample.
 
-    Statistic, df, the one-/two-sided p-value and the Student-t CI all route
-    through nmath (``pt`` / ``qt``) — 0-ulp to R, no scipy. NAs are dropped
-    per R (``complete.cases`` for the paired branch).
+    Means and variances are R's ``mean`` and ``var``; the p-value and CI go
+    through nmath's ``pt`` / ``qt``. NA and NaN are dropped (``!is.na``,
+    both for the paired test), infinities kept, as in R.
     """
     if alternative not in ("two.sided", "less", "greater"):
         raise ValueError(f"t_test(): unknown alternative {alternative!r}")
+    if np.ndim(mu) != 0 or math.isnan(float(mu)):
+        raise ValueError("'mu' must be a single number")
+    if not (math.isfinite(conf_level) and 0.0 <= conf_level <= 1.0):
+        raise ValueError("'conf.level' must be a single number between 0 and 1")
+    mu = float(mu)
     x = _as_array(x)
     has_y = y is not None
     if has_y:
         y = _as_array(y)
         if paired:
-            ok = np.isfinite(x) & np.isfinite(y)
-            x, y = x[ok], y[ok]
+            xok = yok = ~np.isnan(x) & ~np.isnan(y)
         else:
-            x = x[np.isfinite(x)]
-            y = y[np.isfinite(y)]
+            yok = ~np.isnan(y)
+            xok = ~np.isnan(x)
+        y = y[yok]
     else:
         if paired:
             raise ValueError("'y' is missing for paired test")
-        x = x[np.isfinite(x)]
+        xok = ~np.isnan(x)
+    x = x[xok]
     if paired:
         x = x - y
         y = None
-
     nx = len(x)
-    mx = float(np.mean(x))
-    vx = float(np.var(x, ddof=1))
+    mx = r_mean(x)
+    vx = r_var(x)
     if y is None:
         if nx < 2:
             raise ValueError("not enough 'x' observations")
         df = float(nx - 1)
         stderr = math.sqrt(vx / nx)
+        if not math.isnan(stderr) and stderr < 10 * _DBL_EPS * abs(mx):
+            raise ValueError("data are essentially constant")
         tstat = (mx - mu) / stderr
         method = "Paired t-test" if paired else "One Sample t-test"
         estimate = {"mean difference" if paired else "mean of x": mx}
     else:
         ny = len(y)
-        my = float(np.mean(y))
-        vy = float(np.var(y, ddof=1))
+        if nx < 1 or (not var_equal and nx < 2):
+            raise ValueError("not enough 'x' observations")
+        if ny < 1 or (not var_equal and ny < 2):
+            raise ValueError("not enough 'y' observations")
+        if var_equal and nx + ny < 3:
+            raise ValueError("not enough observations")
+        my = r_mean(y)
+        vy = r_var(y)
         method = ("Welch " if not var_equal else "") + "Two Sample t-test"
         estimate = {"mean of x": mx, "mean of y": my}
         if var_equal:
             df = float(nx + ny - 2)
             v = 0.0
             if nx > 1:
-                v += (nx - 1) * vx
+                v = v + (nx - 1) * vx
             if ny > 1:
-                v += (ny - 1) * vy
-            v /= df
-            stderr = math.sqrt(v * (1.0 / nx + 1.0 / ny))
+                v = v + (ny - 1) * vy
+            v = v / df
+            stderr = math.sqrt(v * (1 / nx + 1 / ny))
         else:
-            sx2, sy2 = vx / nx, vy / ny
-            stderr = math.sqrt(sx2 + sy2)
-            df = stderr**4 / (sx2**2 / (nx - 1) + sy2**2 / (ny - 1))
+            stderrx = math.sqrt(vx / nx)
+            stderry = math.sqrt(vy / ny)
+            stderr = math.sqrt(stderrx * stderrx + stderry * stderry)
+            df = _r_pow_scalar(stderr, 4.0) / (
+                _r_pow_scalar(stderrx, 4.0) / (nx - 1)
+                + _r_pow_scalar(stderry, 4.0) / (ny - 1)
+            )
+        if not math.isnan(stderr) and stderr < 10 * _DBL_EPS * max(abs(mx), abs(my)):
+            raise ValueError("data are essentially constant")
         tstat = (mx - my - mu) / stderr
 
     if alternative == "less":
@@ -333,10 +400,13 @@ def t_test(
         pval = float(_dist.pt(tstat, df, lower_tail=False))
         cint = (tstat - float(_dist.qt(conf_level, df)), math.inf)
     else:
-        pval = float(2.0 * _dist.pt(-abs(tstat), df))
-        c = float(_dist.qt(1.0 - (1.0 - conf_level) / 2.0, df))
-        cint = (tstat - c, tstat + c)
-
+        pval = float(2 * _dist.pt(-abs(tstat), df))
+        alpha = 1 - conf_level
+        c = float(_dist.qt(1 - alpha / 2, df))
+        cint = (tstat + -c, tstat + c)
+    null_name = (
+        "mean difference" if paired else "difference in means" if has_y else "mean"
+    )
     return HTest(
         method=method,
         statistic={"t": float(tstat)},
@@ -344,50 +414,12 @@ def t_test(
         p_value=pval,
         conf_int=(mu + cint[0] * stderr, mu + cint[1] * stderr),
         estimate=estimate,
-        null_value=mu,
+        null_value={null_name: mu},
         alternative=alternative,
         conf_level=conf_level,
         data_name="x and y" if has_y else "x",
+        stderr=float(stderr),
     )
-
-
-def _rsum_ld(arr) -> float:
-    """R's ``sum()`` over a double vector: strict left-to-right accumulation in
-    ``LDOUBLE`` (80-bit x87 on x86-64), which ``np.sum`` (pairwise) does not
-    reproduce. Needed so the summed permutation-density tail is 0-ulp to R."""
-    acc = np.longdouble(0.0)
-    for v in np.asarray(arr, dtype=float):
-        acc += v
-    return float(acc)
-
-
-def _rmean(arr) -> float:
-    """R's ``mean.default`` / cov.c ``MEAN``: two-pass LDOUBLE mean."""
-    a = np.asarray(arr, dtype=float)
-    n = a.size
-    s = np.longdouble(0.0)
-    for v in a:
-        s += v
-    tmp = s / n
-    if np.isfinite(np.float64(tmp)):
-        s = np.longdouble(0.0)
-        for v in a:
-            s += v - tmp
-        tmp = tmp + s / n
-    return float(tmp)
-
-
-def _rvar(arr) -> float:
-    """R's ``var`` (cov.c self-covariance): ``Σ(x − x̄)² / (n − 1)`` accumulated
-    in LDOUBLE, with ``x̄`` the ``double``-truncated two-pass :func:`_rmean`."""
-    a = np.asarray(arr, dtype=float)
-    n = a.size
-    xbar = np.longdouble(_rmean(a))
-    s = np.longdouble(0.0)
-    for v in a:
-        d = np.longdouble(v) - xbar
-        s += d * d
-    return float(s / (n - 1))
 
 
 def _dpermdist1(scores) -> list:
@@ -467,7 +499,7 @@ def _psignrank_z(q, n, z, lower_tail=True) -> float:
     else:
         s = np.arange(0, int(n * (n + 1)) + 1, dtype=float) / 2.0
     d = _dsignrank_z(s, z)
-    y = _rsum_ld(d[s < q + 1e-8])
+    y = r_sum(d[s < q + 1e-8])
     return y if lower_tail else 1.0 - y
 
 
@@ -495,7 +527,7 @@ def _pwilcox_z(q, m, n, z, lower_tail=True) -> float:
     else:
         s = np.arange(0, int(2 * m * n) + 1, dtype=float) / 2.0
     d = _dwilcox_z(s, m, n, z)
-    y = _rsum_ld(d[s < q + 1e-8])
+    y = r_sum(d[s < q + 1e-8])
     return y if lower_tail else 1.0 - y
 
 
@@ -541,6 +573,7 @@ def wilcox_test(
     icorrect = _wilcox_correct_level(correct)
     x = _as_array(x)
 
+    null_name = "location shift" if (paired or y is not None) else "location"
     if y is not None:
         y = _as_array(y)
         data_name = "x and y"
@@ -595,7 +628,8 @@ def wilcox_test(
             mean = n * (n + 1) / 4.0
             nties = np.unique(r, return_counts=True)[1].astype(float)
             sigma = math.sqrt(
-                n * (n + 1) * (2 * n + 1) / 24.0 - np.sum(nties**3 - nties) / 48.0
+                n * (n + 1) * (2 * n + 1) / 24.0
+                - r_sum(_rpow_int(nties, 3) - nties) / 48.0
             )
             ic = 0 if (icorrect > 0 and (ties or zero)) else icorrect
             pval = _wilcox_pval_asymp(V - mean, sigma, alternative, ic, n=n)
@@ -605,7 +639,7 @@ def wilcox_test(
             method=method,
             statistic={"V": V},
             p_value=float(pval),
-            null_value=float(mu),
+            null_value={null_name: float(mu)},
             alternative=alternative,
             data_name=data_name,
         )
@@ -639,7 +673,7 @@ def wilcox_test(
             (n_x * n_y / 12.0)
             * (
                 (n_x + n_y + 1)
-                - np.sum(nties**3 - nties) / ((n_x + n_y) * (n_x + n_y - 1))
+                - r_sum(_rpow_int(nties, 3) - nties) / ((n_x + n_y) * (n_x + n_y - 1))
             )
         )
         ic = 0 if (icorrect > 0 and ties) else icorrect
@@ -650,7 +684,7 @@ def wilcox_test(
         method=method,
         statistic={"W": W},
         p_value=float(pval),
-        null_value=float(mu),
+        null_value={null_name: float(mu)},
         alternative=alternative,
         data_name=data_name,
     )
@@ -674,34 +708,47 @@ def _wilcox_pval_asymp(zdiff, sigma, alternative, icorrect, *, n, m=None):
         y = float(_nm.pnorm5(zz, 0.0, 1.0, lower_tail, False))
         if icorrect < 1:
             return y
+        # R's n, n.x and n.y are doubles and its ^ is R_pow: x*x at 2, the
+        # sequential products at 3 and 4 for |x| <= 11, libm pow otherwise
         if m is None:  # one-sample signed-rank Edgeworth
-            n4 = 12 * (3 * n**2 + 3 * n - 1)
-            d4 = 5 * n * (n + 1) * (2 * n + 1)
+            nf = float(n)
+            n4 = 12 * (3 * (nf * nf) + 3 * nf - 1)
+            d4 = 5 * nf * (nf + 1) * (2 * nf + 1)
             l4 = -n4 / d4
-            n6 = 576 * (3 * n**4 + 6 * n**2 - 3 * n + 1)
-            d6 = 7 * (n * (n + 1) * (2 * n + 1)) ** 2
+            n6 = 576 * (3 * _r_pow_scalar(nf, 4.0) + 6 * (nf * nf) - 3 * nf + 1)
+            v = nf * (nf + 1) * (2 * nf + 1)
+            d6 = 7 * (v * v)
             l6 = n6 / d6
         else:  # two-sample rank-sum Edgeworth
-            n4 = m**2 + n**2 + m * n + m + n
-            d4 = 20 * m * n * (m + n + 1)
+            mf, nf = float(m), float(n)
+            n4 = mf * mf + nf * nf + mf * nf + mf + nf
+            d4 = 20 * mf * nf * (mf + nf + 1)
             l4 = -n4 / d4
             n6 = (
-                2 * (m**4 + n**4)
-                + 4 * m * n * (m**2 + n**2)
-                + 6 * m**2 * n**2
-                + 4 * (m**3 + n**3)
-                + 7 * m * n * (m + n)
-                + (m**2 + n**2)
-                + 2 * m * n
-                - (m + n)
+                2 * (_r_pow_scalar(mf, 4.0) + _r_pow_scalar(nf, 4.0))
+                + 4 * mf * nf * (mf * mf + nf * nf)
+                + 6 * (mf * mf) * (nf * nf)
+                + 4 * (_r_pow_scalar(mf, 3.0) + _r_pow_scalar(nf, 3.0))
+                + 7 * mf * nf * (mf + nf)
+                + (mf * mf + nf * nf)
+                + 2 * mf * nf
+                - (mf + nf)
             )
-            d6 = 210 * m**2 * n**2 * (m + n + 1) ** 2
+            w = mf + nf + 1
+            d6 = 210 * (mf * mf) * (nf * nf) * (w * w)
             l6 = n6 / d6
-        e = l4 / 24 * zz * (zz**2 - 3)
+        z2, z4 = zz * zz, _r_pow_scalar(zz, 4.0)
+        e = l4 / 24 * zz * (z2 - 3)
         if icorrect > 1:
-            e += l6 / 720 * zz * (zz**4 - 10 * zz**2 + 15)
+            e += l6 / 720 * zz * (z4 - 10 * z2 + 15)
         if icorrect > 2:
-            e += 35 * l4**2 / 40320 * zz * (zz**6 - 21 * zz**4 + 105 * zz**2 - 105)
+            e += (
+                35
+                * (l4 * l4)
+                / 40320
+                * zz
+                * (_r_pow_scalar(zz, 6.0) - 21 * z4 + 105 * z2 - 105)
+            )
         return (y - e) if lower_tail else (y + e)
 
     if alternative == "less":
@@ -710,11 +757,6 @@ def _wilcox_pval_asymp(zdiff, sigma, alternative, icorrect, *, n, m=None):
         return F(z, lower_tail=False)
     p = F(z)
     return 2.0 * min(p, 1.0 - p)
-
-
-def _two_sided_min(lo, hi) -> float:
-    """R's ``2 * min(p_lower, p_upper)`` two-sided rule, capped at 1."""
-    return float(min(2.0 * min(lo, hi), 1.0))
 
 
 _PRHO_C = (
@@ -827,6 +869,32 @@ def _pkendall(q, n):
     return p / _nm.gammafn(n + 1)
 
 
+def _r_cor_kendall(x: np.ndarray, y: np.ndarray) -> float:
+    """``cor(x, y, method = "kendall")`` for two vectors without NA:
+    ``cor``'s ``rank`` of each, then cov.c's ``cov_na_2`` Kendall branch.
+    The sum over all ordered pairs of ``sign(dx) * sign(dy)`` is divided by
+    the product of the ``SQRTL`` of each vector's count of unequal ordered
+    pairs and clamped to [-1, 1]. A vector with no unequal pair gives NA
+    with R's warning. The sums are integers, exact in any order."""
+    rx = _avg_rank(x)
+    ry = _avg_rank(y)
+    n = rx.size
+    s = cx = cy = 0
+    step = max(1, (1 << 22) // max(n, 1))
+    for a in range(0, n, step):
+        dx = np.sign(rx[a : a + step, None] - rx[None, :])
+        dy = np.sign(ry[a : a + step, None] - ry[None, :])
+        s += int((dx * dy).sum())
+        cx += int(np.count_nonzero(dx))
+        cy += int(np.count_nonzero(dy))
+    xm = _r_sqrt(cx)
+    ym = _r_sqrt(cy)
+    if xm == 0.0 or ym == 0.0:
+        warnings.warn("the standard deviation is zero", RuntimeWarning, stacklevel=3)
+        return NA_REAL
+    return _clamp(float(s) / (xm * ym))
+
+
 def cor_test(
     x,
     y,
@@ -837,175 +905,249 @@ def cor_test(
     continuity: bool = False,
     exact: bool | None = None,
 ) -> HTest:
-    """R's ``cor.test`` with ``method`` in {pearson, spearman, kendall}.
+    """R's ``cor.test`` (``cor.test.default``) with ``method`` in
+    {pearson, kendall, spearman}, on the complete cases of ``x`` and ``y``.
 
-    - **pearson**: ``t``, df = n-2, Fisher-z CI (``pt`` / ``qnorm``).
-    - **spearman**: statistic ``S``; R's default **exact** p-value (AS 89
-      ``src/prho.c``) for n <= 1290 with no ties, else the asymptotic
-      t-approximation via nmath ``pt``.
-    - **kendall**: R's default **exact** p-value (``src/kendall.c``) for n < 50
-      with no ties — statistic ``T`` (# concordant pairs); else the asymptotic
-      normal (tie-corrected variance) with statistic ``z`` via nmath ``pnorm``.
+    - **pearson**: ``t`` on ``n - 2`` df from ``cor(x, y)``, and for
+      ``n > 3`` the Fisher-z interval.
+    - **kendall**: the exact ``T`` (``pKendall``) when ``exact`` (default
+      ``n < 50``) and there are no ties, else the normal ``z`` with the
+      tie-corrected variance and, with ``continuity``, the correction.
+    - **spearman**: ``S = (n^3 - n)(1 - rho)/6`` with AS 89 (``pRho``) when
+      ``exact`` (default) and ``n <= 1290`` without ties, else the ``t``
+      approximation.
 
-    ``exact`` overrides R's default exact/asymptotic selection.
-
-    The **exact-path p-values are bit-exact** to R (the ``round(S)`` / ``round(T)``
-    feeding the exact kernels absorbs any last-ulp noise). The reported
-    ``rho``/``S``/``tau`` estimate — and, in rare cases, the *asymptotic*
-    p-value — may differ from R by <=1 ulp: R's ``cor`` (``src/cov.c``) centers
-    with the system ``sqrtl``, which numpy's long-double sqrt does not reproduce.
+    The estimates are stats' C ``cor``: Pearson's two-pass covariance, the
+    same on ranks for Spearman, and cov.c's sign sums for Kendall.
     """
     if alternative not in ("two.sided", "less", "greater"):
         raise ValueError(f"cor_test(): unknown alternative {alternative!r}")
+    if method not in ("pearson", "kendall", "spearman"):
+        raise ValueError(f"unknown method: {method}")
     x = _as_array(x)
     y = _as_array(y)
     if len(x) != len(y):
         raise ValueError("'x' and 'y' must have the same length")
+    ok = ~(np.isnan(x) | np.isnan(y))
+    x = x[ok]
+    y = y[ok]
     n = len(x)
-    ties = min(len(np.unique(x)), len(np.unique(y))) < n
 
     if method == "pearson":
-        r = float(np.corrcoef(x, y)[0, 1])
+        if n < 3:
+            raise ValueError("not enough finite observations")
+        r = float(r_corcov(x, y, cor=True)[0])
         df = n - 2
-        t = math.sqrt(df) * r / math.sqrt(1.0 - r * r)
-        if alternative == "less":
-            pval = float(_dist.pt(t, df))
-        elif alternative == "greater":
-            pval = float(_dist.pt(t, df, lower_tail=False))
-        else:
-            pval = _two_sided_min(
-                float(_dist.pt(t, df)), float(_dist.pt(t, df, lower_tail=False))
-            )
+        stat = math.sqrt(df) * r / math.sqrt(1 - r * r)
         conf_int = None
         if n > 3:
+            if not (math.isfinite(conf_level) and 0 <= conf_level <= 1):
+                raise ValueError("'conf.level' must be a single number between 0 and 1")
             z = math.atanh(r)
-            sigma = 1.0 / math.sqrt(n - 3)
+            sigma = 1 / math.sqrt(n - 3)
             if alternative == "less":
                 cint = (-math.inf, z + sigma * float(_dist.qnorm(conf_level)))
             elif alternative == "greater":
                 cint = (z - sigma * float(_dist.qnorm(conf_level)), math.inf)
             else:
-                d = sigma * float(_dist.qnorm((1.0 + conf_level) / 2.0))
-                cint = (z - d, z + d)
+                q = float(_dist.qnorm((1 + conf_level) / 2))
+                cint = (z + -sigma * q, z + sigma * q)
             conf_int = (math.tanh(cint[0]), math.tanh(cint[1]))
+        if alternative == "less":
+            pval = float(_dist.pt(stat, df))
+        elif alternative == "greater":
+            pval = float(_dist.pt(stat, df, lower_tail=False))
+        else:
+            pval = 2 * min(
+                float(_dist.pt(stat, df)), float(_dist.pt(stat, df, lower_tail=False))
+            )
         return HTest(
             method="Pearson's product-moment correlation",
-            statistic={"t": t},
+            statistic={"t": stat},
             parameter={"df": df},
             p_value=pval,
             conf_int=conf_int,
             estimate={"cor": r},
-            null_value=0.0,
+            null_value={"correlation": 0.0},
             alternative=alternative,
             conf_level=conf_level,
             data_name="x and y",
         )
 
-    if method == "spearman":
-        rho = float(np.corrcoef(_avg_rank(x), _avg_rank(y))[0, 1])
-        S = (n**3 - n) * (1.0 - rho) / 6.0
-        use_exact = True if exact is None else exact
-        if ties and use_exact:
-            use_exact = False  # cannot compute exact p-value with ties
-
-        def pspearman(q, lower_tail):
-            if n <= 1290 and use_exact:
-                return float(_prho(n, round(q) + 2 * int(lower_tail), lower_tail))
-            den = (n**3 - n) / 6.0
-            if continuity:
-                den += 1.0
-            rr = 1.0 - q / den
-            return float(
-                _dist.pt(
-                    rr / math.sqrt((1.0 - rr * rr) / (n - 2)),
-                    df=n - 2,
-                    lower_tail=not lower_tail,
-                )
-            )
-
-        if alternative == "greater":
-            pval = pspearman(S, lower_tail=True)
-        elif alternative == "less":
-            pval = pspearman(S, lower_tail=False)
-        else:
-            p = (
-                pspearman(S, lower_tail=False)
-                if S > (n**3 - n) / 6.0
-                else pspearman(S, lower_tail=True)
-            )
-            pval = float(min(2.0 * p, 1.0))
-        return HTest(
-            method="Spearman's rank correlation rho",
-            statistic={"S": float(S)},
-            p_value=pval,
-            estimate={"rho": rho},
-            null_value=0.0,
-            alternative=alternative,
-            data_name="x and y",
-        )
-
+    if n < 2:
+        raise ValueError("not enough finite observations")
+    ties = min(len(np.unique(x)), len(np.unique(y))) < n
     if method == "kendall":
-        sx = np.sign(np.subtract.outer(x, x))
-        sy = np.sign(np.subtract.outer(y, y))
-        S = float(np.sum(np.triu(sx * sy, 1)))
-        _, cx = np.unique(x, return_counts=True)
-        _, cy = np.unique(y, return_counts=True)
-        T0 = n * (n - 1) / 2.0
-        T1 = float(np.sum(cx * (cx - 1)) / 2.0)
-        T2 = float(np.sum(cy * (cy - 1)) / 2.0)
-        tau = S / math.sqrt((T0 - T1) * (T0 - T2))
-        use_exact = (n < 50) if exact is None else exact
-        if use_exact and not ties:
-            q = round((tau + 1) * n * (n - 1) / 4)
+        r = _r_cor_kendall(x, y)
+        if not math.isfinite(r):
+            return HTest(
+                method="Kendall's rank correlation tau",
+                statistic={"T": NA_REAL},
+                p_value=NA_REAL,
+                estimate={"tau": NA_REAL},
+                null_value={"tau": 0.0},
+                alternative=alternative,
+                data_name="x and y",
+            )
+        if exact is None:
+            exact = n < 50
+        if exact and not ties:
+            q = float(round((r + 1) * n * (n - 1) / 4))
             if alternative == "two.sided":
                 if q > n * (n - 1) / 4:
                     p = 1 - _pkendall(q - 1, n)
                 else:
                     p = _pkendall(q, n)
-                pval = float(min(2.0 * p, 1.0))
+                pval = min(2 * p, 1)
             elif alternative == "greater":
-                pval = float(1 - _pkendall(q - 1, n))
-            else:  # less
-                pval = float(_pkendall(q, n))
+                pval = 1 - _pkendall(q - 1, n)
+            else:
+                pval = _pkendall(q, n)
             return HTest(
                 method="Kendall's rank correlation tau",
-                statistic={"T": float(q)},
-                p_value=pval,
-                estimate={"tau": tau},
-                null_value=0.0,
+                statistic={"T": q},
+                p_value=float(pval),
+                estimate={"tau": r},
+                null_value={"tau": 0.0},
                 alternative=alternative,
                 data_name="x and y",
             )
-        v0 = n * (n - 1) * (2 * n + 5)
-        vt = float(np.sum(cx * (cx - 1) * (2 * cx + 5)))
-        vu = float(np.sum(cy * (cy - 1) * (2 * cy + 5)))
-        v1 = float(np.sum(cx * (cx - 1)) * np.sum(cy * (cy - 1)))
-        v2 = float(np.sum(cx * (cx - 1) * (cx - 2)) * np.sum(cy * (cy - 1) * (cy - 2)))
-        var_S = (
-            (v0 - vt - vu) / 18.0
-            + v1 / (2.0 * n * (n - 1))
-            + v2 / (9.0 * n * (n - 1) * (n - 2))
+        xties = _tie_counts(x)
+        yties = _tie_counts(y)
+        T0 = n * (n - 1.0) / 2
+        T1 = r_sum(xties * (xties - 1)) / 2
+        T2 = r_sum(yties * (yties - 1)) / 2
+        S = r * math.sqrt((T0 - T1) * (T0 - T2))
+        v0 = n * (n - 1.0) * (2 * n + 5.0)
+        vt = r_sum(xties * (xties - 1) * (2 * xties + 5))
+        vu = r_sum(yties * (yties - 1) * (2 * yties + 5))
+        v1 = r_sum(xties * (xties - 1)) * r_sum(yties * (yties - 1))
+        v2 = r_sum(xties * (xties - 1) * (xties - 2)) * r_sum(
+            yties * (yties - 1) * (yties - 2)
         )
-        Sc = math.copysign(abs(S) - 1.0, S) if continuity else S
-        z = Sc / math.sqrt(var_S)
+        var_S = (
+            (v0 - vt - vu) / 18
+            + v1 / (2.0 * n * (n - 1.0))
+            + v2 / (9.0 * n * (n - 1.0) * (n - 2.0))
+        )
+        if exact and ties:
+            warnings.warn("cannot compute exact p-value with ties")
+        if continuity:
+            S = float(np.sign(S)) * (abs(S) - 1)
+        stat = S / math.sqrt(var_S)
         if alternative == "less":
-            pval = float(_dist.pnorm(z))
+            pval = float(_dist.pnorm(stat))
         elif alternative == "greater":
-            pval = float(_dist.pnorm(z, lower_tail=False))
+            pval = float(_dist.pnorm(stat, lower_tail=False))
         else:
-            pval = _two_sided_min(
-                float(_dist.pnorm(z)), float(_dist.pnorm(z, lower_tail=False))
+            pval = 2 * min(
+                float(_dist.pnorm(stat)), float(_dist.pnorm(stat, lower_tail=False))
             )
         return HTest(
             method="Kendall's rank correlation tau",
-            statistic={"z": z},
+            statistic={"z": stat},
             p_value=pval,
-            estimate={"tau": tau},
-            null_value=0.0,
+            estimate={"tau": r},
+            null_value={"tau": 0.0},
             alternative=alternative,
             data_name="x and y",
         )
-    raise ValueError(f"unknown method: {method}")
+
+    if exact is None:
+        exact = True
+    r = float(r_corcov(_avg_rank(x), _avg_rank(y), cor=True)[0])
+    if not math.isfinite(r):
+        return HTest(
+            method="Spearman's rank correlation rho",
+            statistic={"S": NA_REAL},
+            p_value=NA_REAL,
+            estimate={"rho": NA_REAL},
+            null_value={"rho": 0.0},
+            alternative=alternative,
+            data_name="x and y",
+        )
+    n3 = _r_pow_scalar(float(n), 3.0)
+
+    def pspearman(q, lower_tail):
+        if n <= 1290 and exact:
+            return float(_prho(n, round(q) + 2 * int(lower_tail), lower_tail))
+        den = (n * (float(n) * n - 1)) / 6
+        if continuity:
+            den = den + 1
+        rr = 1 - q / den
+        return float(
+            _dist.pt(
+                rr / math.sqrt((1 - rr * rr) / (n - 2)),
+                df=n - 2,
+                lower_tail=not lower_tail,
+            )
+        )
+
+    q = (n3 - n) * (1 - r) / 6
+    if ties and exact:
+        exact = False
+        warnings.warn("Cannot compute exact p-value with ties")
+    if alternative == "two.sided":
+        p = pspearman(q, False) if q > (n3 - n) / 6 else pspearman(q, True)
+        pval = min(2 * p, 1)
+    elif alternative == "greater":
+        pval = pspearman(q, True)
+    else:
+        pval = pspearman(q, False)
+    return HTest(
+        method="Spearman's rank correlation rho",
+        statistic={"S": q},
+        p_value=float(pval),
+        estimate={"rho": r},
+        null_value={"rho": 0.0},
+        alternative=alternative,
+        data_name="x and y",
+    )
+
+
+def _r_vec(v) -> np.ndarray:
+    """A copy of ``v`` laid out as R lays out a double vector of its
+    length, the address the vendor BLAS rounds by."""
+    from .linalg import r_vector_like
+
+    out = r_vector_like(np.size(v))
+    out[:] = np.ravel(v)
+    return out
+
+
+def _r_qr_solve(a: np.ndarray, b, tol: float = 1e-7) -> np.ndarray:
+    """``qr.solve(a, b, tol)`` for a vector ``b``: LINPACK ``dqrdc2`` and
+    R's full-rank test, then ``qr.coef``'s ``dqrcf``, which is ``dqrsl``
+    with job 100 overwriting a copy of ``b`` with ``Q'b`` and writing the
+    coefficients. The copies are laid out as R's ``.Fortran`` copies."""
+    from .linalg import dqrdc2, dqrsl, r_vector_like
+
+    a = np.asarray(a, dtype=float)
+    nr, nc = a.shape
+    qr, qraux, _, rank = dqrdc2(a, tol)
+    if rank != min(nr, nc):
+        raise ValueError("singular matrix 'a' in solve")
+    y = _r_vec(b)
+    coef = r_vector_like(rank)
+    *_, info = dqrsl(qr, nr, rank, qraux, y, 100, qty=y, b=coef)
+    if info:
+        raise ValueError("exact singularity in 'qr.coef'")
+    return coef
+
+
+def _tie_counts(v: np.ndarray) -> np.ndarray:
+    """``table(v[duplicated(v)]) + 1``: ``duplicated`` compares the values
+    exactly; ``table``'s factor then has the sorted values as
+    ``as.character`` writes them for levels (15 significant digits, so two
+    values that print alike are counted together)."""
+    v = np.asarray(v, dtype=float)
+    _, first = np.unique(v, return_index=True)
+    dup = np.ones(v.size, dtype=bool)
+    dup[first] = False
+    vals = v[dup]
+    levels = dict.fromkeys(r_as_character_double(float(t)) for t in np.unique(vals))
+    cnt = Counter(r_as_character_double(float(t)) for t in vals)
+    return np.array([cnt[lab] + 1 for lab in levels], dtype=float)
 
 
 def kruskal_test(formula: str, data: pl.DataFrame) -> HTest:
@@ -1019,19 +1161,21 @@ def kruskal_test(formula: str, data: pl.DataFrame) -> HTest:
     if "~" not in formula:
         raise ValueError("formula must look like 'y ~ group'")
     lhs, rhs = [s.strip() for s in formula.split("~", 1)]
-    x = data[lhs].to_numpy().astype(float)
-    g = np.asarray(data[rhs].to_list())
-    ok = np.isfinite(x)
-    x, g = x[ok], g[ok]
+    x, gc, k = _complete_groups(
+        data[lhs], data[rhs], "all observations are in the same group"
+    )
     n = len(x)
+    if n < 2:
+        raise ValueError("not enough observations")
     r = _avg_rank(x)
-    glabels = np.unique(g)
-    k = len(glabels)
-    stat = float(sum(r[g == gl].sum() ** 2 / (g == gl).sum() for gl in glabels))
-    _, ties = np.unique(x, return_counts=True)
-    ties = ties.astype(float)
+    # TIES <- table(x): x's levels as factor() writes them
+    tc, nt = _r_factor_codes(pl.Series(x), keep_unused=False)
+    ties = np.bincount(tc, minlength=nt).astype(float)
+    rs = np.array([r_sum(rg) for rg in _split_groups(r, gc, k)])
+    stat = r_sum(rs * rs / np.bincount(gc, minlength=k))
+    nf = float(n)
     H = (12.0 * stat / (n * (n + 1)) - 3.0 * (n + 1)) / (
-        1.0 - np.sum(ties**3 - ties) / (n**3 - n)
+        1.0 - r_sum(_rpow_int(ties, 3) - ties) / (_r_pow_scalar(nf, 3.0) - n)
     )
     pval = float(_dist.pchisq(H, k - 1, lower_tail=False))
     return HTest(
@@ -1039,9 +1183,146 @@ def kruskal_test(formula: str, data: pl.DataFrame) -> HTest:
         statistic={"Kruskal-Wallis chi-squared": float(H)},
         parameter={"df": int(k - 1)},
         p_value=pval,
-        alternative="",
+        alternative=None,
         data_name=f"{lhs} by {rhs}",
     )
+
+
+def _complete_groups(x, g, few_groups: str) -> tuple[np.ndarray, np.ndarray, int]:
+    """``OK <- complete.cases(x, g); x <- x[OK]; g <- factor(g[OK])``, the
+    head kruskal.test, fligner.test and (through model.frame's ``na.omit``)
+    oneway.test share: the values as doubles (an infinite one stays), each
+    one's 0-based level, and the level count, with R's stop ``few_groups``
+    below two levels."""
+    sx = _as_series(x)
+    sg = _as_series(g)
+    if len(sx) != len(sg):
+        raise ValueError("'x' and 'g' must have the same length")
+    ok = pl.Series(~(_is_na(sx) | _is_na(sg)))
+    xv = sx.filter(ok).cast(pl.Float64).to_numpy()
+    codes, k = _r_factor_codes(sg.filter(ok), keep_unused=False)
+    if k < 2:
+        raise ValueError(few_groups)
+    return xv, codes, k
+
+
+def _block_design(y, groups, blocks) -> np.ndarray:
+    """The blocks x groups matrix friedman.test and quade.test rank within
+    rows, its rows with an NA dropped (``y[complete.cases(y), ]``): ``y``
+    itself when it is a matrix, else ``y`` placed by the levels of
+    ``factor(blocks)`` and ``factor(groups)``, after R's stops for an NA
+    label, unequal lengths and a design that is not unreplicated and
+    complete (``table(groups, blocks) != 1``)."""
+    if groups is None and blocks is None and np.ndim(y) == 2:
+        mat = np.array(y, dtype=float)
+    else:
+        sy, sg, sb = _as_series(y), _as_series(groups), _as_series(blocks)
+        if _is_na(sg).any() or _is_na(sb).any():
+            raise ValueError("NAs are not allowed in 'groups' or 'blocks'")
+        if not len(sy) == len(sg) == len(sb):
+            raise ValueError("'y', 'groups' and 'blocks' must have the same length")
+        gc, ng = _r_factor_codes(sg, keep_unused=True)
+        bc, nb = _r_factor_codes(sb, keep_unused=True)
+        tab = np.zeros((ng, nb), dtype=np.int64)
+        np.add.at(tab, (gc, bc), 1)
+        if np.any(tab != 1):
+            raise ValueError("not an unreplicated complete block design")
+        mat = np.empty((nb, ng))
+        mat[bc, gc] = sy.cast(pl.Float64).to_numpy()
+    return mat[~np.isnan(mat).any(axis=1)]
+
+
+def _as_series(v) -> pl.Series:
+    """A vector argument as a Series (nulls and NaN kept). A numpy string
+    array goes through a list, which polars reads twice as fast."""
+    if isinstance(v, pl.Series):
+        return v
+    if isinstance(v, np.ndarray):
+        return pl.Series(v.tolist()) if v.dtype.kind == "U" else pl.Series(v)
+    return pl.Series(list(v), strict=False)
+
+
+def _split_groups(x: np.ndarray, codes: np.ndarray, k: int) -> list[np.ndarray]:
+    """``split(x, g)`` for ``g``'s 0-based level ``codes`` (none NA): the
+    elements of each level, in level order, each in the order they come in;
+    one stable (radix, for fewer than 2^15 levels) sort."""
+    o = np.argsort(codes.astype(np.int16 if k < 1 << 15 else np.int64), kind="stable")
+    return np.split(x[o], np.cumsum(np.bincount(codes, minlength=k))[:-1])
+
+
+def _is_na(s: pl.Series) -> np.ndarray:
+    """``is.na``: null, and NaN in a float column."""
+    na = s.is_null()
+    if s.dtype.is_float():
+        na = na | s.is_nan().fill_null(True)
+    return na.to_numpy()
+
+
+def _r_factor_parts(s: pl.Series, keep_unused: bool):
+    """``as.factor(s)`` (``keep_unused``: an Enum keeps every category) or
+    ``factor(s)`` (only the levels present): each element's 0-based level,
+    -1 where ``s`` is NA, the level count, and a function giving the
+    levels. A column that is not a factor has its sorted distinct values for
+    levels, a double written as ``as.character`` writes it, so two doubles
+    that agree to 15 significant digits share a level."""
+    from .._polars_compat import cat_pool
+    from .._uniquecombs import _r_text_classes
+    from ..formula import _factor_levels
+
+    na = _is_na(s)
+    codes = np.full(len(s), -1, dtype=np.int64)
+    if s.dtype == pl.Enum and keep_unused:
+        codes[~na] = s.to_physical().to_numpy()[~na].astype(np.int64)
+        levels = cat_pool(s).to_list()
+        return codes, len(levels), lambda: levels
+    present = s.filter(pl.Series(~na))
+    if s.dtype.is_float():
+        u, inv = np.unique(present.to_numpy(), return_inverse=True)
+        cls = _r_text_classes(u)
+        codes[~na] = cls[inv.reshape(-1)]
+        nlev = int(cls[-1]) + 1 if cls.size else 0
+
+        def float_levels():
+            first = np.zeros(nlev, dtype=np.int64)
+            first[cls[::-1]] = np.arange(cls.size - 1, -1, -1)
+            return [r_as_character_double(float(u[i])) for i in first]
+
+        return codes, nlev, float_levels
+    levels = _factor_levels(present)
+    if present.dtype in (pl.Categorical, pl.Enum):
+        keys, lk = present.cast(pl.String), [str(v) for v in levels]
+    else:
+        keys, lk = present, levels
+    idx = keys.replace_strict(lk, list(range(len(levels))), return_dtype=pl.Int64)
+    codes[~na] = idx.to_numpy()
+    return codes, len(levels), lambda: levels
+
+
+def _r_factor(s: pl.Series, keep_unused: bool = False) -> tuple[np.ndarray, list]:
+    """The codes and the levels of :func:`_r_factor_parts`."""
+    codes, _, levels = _r_factor_parts(s, keep_unused)
+    return codes, levels()
+
+
+def _r_factor_codes(s: pl.Series, keep_unused: bool) -> tuple[np.ndarray, int]:
+    """The codes and the level count of :func:`_r_factor_parts`, without
+    writing the levels."""
+    codes, nlev, _ = _r_factor_parts(s, keep_unused)
+    return codes, nlev
+
+
+def _r_xtab(x, y, *, keep_unused: bool) -> tuple[np.ndarray, int, int]:
+    """``OK <- complete.cases(x, y)`` then ``table(f(x[OK]), f(y[OK]))``
+    with ``f`` as in :func:`_r_factor_codes`: the counts over every pair of
+    levels, and the two level counts."""
+    sx = _as_series(x)
+    sy = _as_series(y)
+    ok = pl.Series(~(_is_na(sx) | _is_na(sy)))
+    cx, nx = _r_factor_codes(sx.filter(ok), keep_unused)
+    cy, ny = _r_factor_codes(sy.filter(ok), keep_unused)
+    tbl = np.zeros((nx, ny))
+    np.add.at(tbl, (cx, cy), 1.0)
+    return tbl, nx, ny
 
 
 def chisq_test(
@@ -1056,142 +1337,116 @@ def chisq_test(
 ) -> HTest:
     """R's ``chisq.test``.
 
-    - 1-D ``x`` (and no ``y``)         → goodness-of-fit against ``p`` (uniform if None).
-    - 2-D ``x`` (matrix or 2-D array)  → contingency-table test.
-    - 1-D ``x`` and 1-D ``y``          → contingency on ``crosstab(x, y)``.
-
-    ``simulate_p_value=True`` gives a Monte-Carlo p-value (``B`` replicates): for
-    a table, random tables with fixed margins (rcont2); for goodness-of-fit,
-    weighted ``sample.int``. Both draw from R's MT stream — bit-exact to
-    ``set.seed(); chisq.test(..., simulate.p.value=TRUE)``.
+    A matrix (a data frame is taken as one) is a contingency table, unless
+    one of its dimensions is 1; two vectors are cross-tabulated
+    (``factor`` of each on their complete cases); one vector is tested
+    against the probabilities ``p`` (uniform by default, rescaled to sum
+    to 1 with ``rescale_p``). Yates' correction applies to a 2x2 table
+    when ``correct``. ``simulate_p_value`` gives the Monte Carlo p-value
+    from ``B`` tables with the margins fixed (``r2dtable``) or ``B``
+    multinomial samples, drawn from R's random stream, with ``df = NA``.
+    R's warning that the approximation may be incorrect is raised when an
+    expected count is below 5.
     """
-    arr = np.asarray(x)
-    if y is not None:
-        tbl = _crosstab(x, y)
-        return _chisq_table(
-            tbl, correct=correct, name="x and y", simulate_p_value=simulate_p_value, B=B
-        )
-    if arr.ndim == 2:
-        return _chisq_table(
-            arr, correct=correct, name="x", simulate_p_value=simulate_p_value, B=B
-        )
-    counts = arr.astype(float)
-    if p is None:
-        p = np.full_like(counts, 1.0 / len(counts))
-    p = np.asarray(p, dtype=float)
-    if abs(p.sum() - 1.0) > math.sqrt(_nm._DBL_EPSILON):
-        if rescale_p:
-            p = p / p.sum()
+    dname = "x"
+    if isinstance(x, pl.DataFrame):
+        x = x.to_numpy()
+    is_matrix = isinstance(x, np.ndarray) and x.ndim == 2
+    if is_matrix and min(x.shape) == 1:
+        x = x.ravel(order="F")
+        is_matrix = False
+    if not is_matrix and y is not None:
+        if len(x) != len(y):
+            raise ValueError("'x' and 'y' must have the same length")
+        x, nlx, nly = _r_xtab(x, y, keep_unused=False)
+        if nlx < 2 or nly < 2:
+            raise ValueError("'x' and 'y' must have at least 2 levels")
+        is_matrix = True
+        dname = "x and y"
+    xa = np.asarray(x, dtype=float)
+    if np.any(xa < 0) or np.any(np.isnan(xa)):
+        raise ValueError("all entries of 'x' must be nonnegative and finite")
+    n = r_sum(xa)
+    if n == 0:
+        raise ValueError("at least one entry of 'x' must be positive")
+    almost_1 = 1 - 64 * _nm._DBL_EPSILON
+    sim_meth = (
+        f" with simulated p-value\n\t (based on {r_as_character_double(float(B))}"
+        " replicates)"
+    )
+    if is_matrix:
+        method = "Pearson's Chi-squared test"
+        nr, nc = xa.shape
+        sr = r_rowsums(xa)
+        sc = r_colsums(xa)
+        E = np.outer(sr, sc) / n
+        if simulate_p_value and np.all(sr > 0) and np.all(sc > 0):
+            method += sim_meth
+            tmp = _chisq_sim(sr, sc, int(B), E, _dist._r_rng())
+            d = xa - E
+            stat = r_sum(np.sort((d * d / E).ravel(order="F"))[::-1])
+            parameter = NA_REAL
+            pval = (1 + r_sum(tmp >= almost_1 * stat)) / (B + 1)
         else:
-            raise ValueError("probabilities must sum to 1.")
-    total = counts.sum()
-    expected = total * p
-    stat = float(np.sum((counts - expected) ** 2 / expected))
-    if simulate_p_value:
-        nx = len(counts)
-        nn = int(total)
-        idx = _dist._r_rng().sample_prob(p, B * nn, replace=True)
-        sm = np.asarray(idx).reshape((B, nn))  # each row = one replicate
-        almost_1 = 1.0 - 64.0 * _nm._DBL_EPSILON
-        ss = np.empty(B, dtype=float)
-        for b in range(B):
-            tab = np.bincount(sm[b], minlength=nx).astype(float)
-            ss[b] = float(np.sum((tab - expected) ** 2 / expected))
-        pval = (1.0 + float(np.count_nonzero(ss >= almost_1 * stat))) / (B + 1)
-        return HTest(
-            method="Chi-squared test for given probabilities with simulated "
-            f"p-value\n\t (based on {B} replicates)",
-            statistic={"X-squared": stat},
-            parameter={},
-            p_value=pval,
-            alternative="",
-            data_name="x",
+            if simulate_p_value:
+                warnings.warn("cannot compute simulated p-value with zero marginals")
+            yates = 0.0
+            if correct and nr == 2 and nc == 2:
+                yates = min(0.5, float(np.min(np.abs(xa - E))))
+                if yates > 0:
+                    method += " with Yates' continuity correction"
+            d = np.abs(xa - E) - yates
+            stat = r_sum(d * d / E)
+            parameter = (nr - 1) * (nc - 1)
+            pval = float(_dist.pchisq(stat, parameter, lower_tail=False))
+    else:
+        if xa.ndim > 1:
+            raise ValueError("invalid 'x'")
+        if len(xa) == 1:
+            raise ValueError("'x' must at least have 2 elements")
+        pv = (
+            np.full(len(xa), 1 / len(xa))
+            if p is None
+            else np.atleast_1d(np.asarray(p, dtype=float))
         )
-    df = len(counts) - 1
-    pval = float(_dist.pchisq(stat, df, lower_tail=False))
+        if len(xa) != len(pv):
+            raise ValueError("'x' and 'p' must have the same number of elements")
+        if np.any(pv < 0):
+            raise ValueError("probabilities must be non-negative.")
+        if abs(r_sum(pv) - 1) > math.sqrt(_nm._DBL_EPSILON):
+            if rescale_p:
+                pv = pv / r_sum(pv)
+            else:
+                raise ValueError("probabilities must sum to 1.")
+        method = "Chi-squared test for given probabilities"
+        E = n * pv
+        d = xa - E
+        stat = r_sum(d * d / E)
+        if simulate_p_value:
+            method += sim_meth
+            nx = len(xa)
+            nn = int(n)
+            idx = _dist._r_rng().sample_prob(pv, int(B) * nn, replace=True)
+            sm = np.asarray(idx).reshape((int(B), nn))
+            ss = np.empty(int(B))
+            for b in range(int(B)):
+                tab = np.bincount(sm[b], minlength=nx).astype(float)
+                db = tab - E
+                ss[b] = r_sum(db * db / E)
+            parameter = NA_REAL
+            pval = (1 + r_sum(ss >= almost_1 * stat)) / (B + 1)
+        else:
+            parameter = len(xa) - 1
+            pval = float(_dist.pchisq(stat, parameter, lower_tail=False))
+    if np.any(E < 5) and math.isfinite(parameter):
+        warnings.warn("Chi-squared approximation may be incorrect")
     return HTest(
-        method="Chi-squared test for given probabilities",
+        method=method,
         statistic={"X-squared": stat},
-        parameter={"df": df},
-        p_value=pval,
-        alternative="",
-        data_name="x",
-    )
-
-
-def _chisq_stat(tbl: np.ndarray, *, correct: bool) -> tuple[float, int, bool]:
-    """Faithful ``chisq.test`` table kernel (nmath, no scipy). Returns
-    ``(X-squared, df, yates_applied)``. Yates' correction applies only to a
-    2×2 table when ``correct`` is set: ``YATES = min(0.5, min|O - E|)`` and
-    ``X² = sum((|O - E| - YATES)² / E)`` — exactly ``stats:::chisq.test``."""
-    tbl = np.asarray(tbl, dtype=float)
-    nr, nc = tbl.shape
-    n = tbl.sum()
-    sr = tbl.sum(axis=1, keepdims=True)
-    sc = tbl.sum(axis=0, keepdims=True)
-    E = sr @ sc / n
-    yates = 0.0
-    is_2x2 = correct and nr == 2 and nc == 2
-    if is_2x2:
-        yates = min(0.5, float(np.min(np.abs(tbl - E))))
-    stat = float(np.sum((np.abs(tbl - E) - yates) ** 2 / E))
-    df = (nr - 1) * (nc - 1)
-    return stat, df, is_2x2 and yates > 0
-
-
-def _chisq_table(
-    tbl: np.ndarray,
-    *,
-    correct: bool,
-    name: str,
-    simulate_p_value: bool = False,
-    B: int = 2000,
-) -> HTest:
-    tbl = np.asarray(tbl, dtype=float)
-    _nr, _nc = tbl.shape
-    n = tbl.sum()
-    sr = tbl.sum(axis=1)
-    sc = tbl.sum(axis=0)
-    if simulate_p_value and np.all(sr > 0) and np.all(sc > 0):
-        e = np.outer(sr, sc) / n
-        resid2 = ((tbl - e) ** 2 / e).ravel()
-        stat = _rsum_ld(np.sort(resid2)[::-1])
-        tmp = _chisq_sim(sr, sc, int(B), e, _dist._r_rng())
-        almost_1 = 1.0 - 64.0 * _nm._DBL_EPSILON
-        pval = (1.0 + float(np.count_nonzero(tmp >= almost_1 * stat))) / (B + 1)
-        return HTest(
-            method="Pearson's Chi-squared test with simulated p-value\n\t "
-            f"(based on {B} replicates)",
-            statistic={"X-squared": float(stat)},
-            parameter={},  # df = NA for the MC test
-            p_value=pval,
-            alternative="",
-            data_name=name,
-        )
-    stat, df, yates = _chisq_stat(tbl, correct=correct)
-    return HTest(
-        method="Pearson's Chi-squared test"
-        + (" with Yates' continuity correction" if yates else ""),
-        statistic={"X-squared": stat},
-        parameter={"df": df},
-        p_value=float(_dist.pchisq(stat, df, lower_tail=False)),
-        alternative="",
-        data_name=name,
-    )
-
-
-def _crosstab(x, y) -> np.ndarray:
-    """Build a 2-way contingency table from two 1-D vectors (utf8-cast)."""
-    x_ser = pl.Series("__x__", x).cast(pl.Utf8)
-    y_ser = pl.Series("__y__", y).cast(pl.Utf8)
-    return (
-        pl.DataFrame({"__x__": x_ser, "__y__": y_ser})
-        .group_by(["__x__", "__y__"])
-        .len()
-        .pivot(values="len", index="__x__", on="__y__")
-        .fill_null(0)
-        .drop("__x__")
-        .to_numpy()
+        parameter={"df": parameter},
+        p_value=float(pval),
+        alternative=None,
+        data_name=dname,
     )
 
 
@@ -1261,18 +1516,20 @@ def _fisher_test_simulate(tbl, name, B):
         raise ValueError("need 2 or more non-zero row marginals")
     if nc <= 1:
         raise ValueError("need 2 or more non-zero column marginals")
-    stat = -_rsum_ld(np.array([_nm._lgammafn(float(v) + 1.0) for v in x2.ravel()]))
+    stat = -r_sum(
+        np.array([_nm._lgammafn(float(v) + 1.0) for v in x2.ravel(order="F")])
+    )
     tmp = _fisher_sim(x2.sum(axis=1), x2.sum(axis=0), B, _dist._r_rng())
     almost_1 = 1.0 + 64.0 * _nm._DBL_EPSILON  # PR#10558: STATISTIC < 0
     pval = (1.0 + float(np.count_nonzero(tmp <= stat / almost_1))) / (B + 1)
     pval = max(0.0, min(1.0, pval))
     return HTest(
         method="Fisher's Exact Test for Count Data with simulated p-value"
-        f"\n\t (based on {B} replicates)",
+        f"\n\t (based on {r_as_character_double(float(B))} replicates)",
         statistic={},
         parameter={},
         p_value=pval,
-        alternative="",
+        alternative="two.sided",
         data_name=name,
     )
 
@@ -1314,7 +1571,7 @@ def _fisher_test_exact(tbl, name, *, workspace, hybrid, hybrid_pars, mult):
         statistic={},
         parameter={},
         p_value=pval,
-        alternative="",
+        alternative="two.sided",
         data_name=name,
     )
 
@@ -1353,26 +1610,68 @@ def fisher_test(
     ``Fisher_sim``/rcont2), bit-exact to ``set.seed(); fisher.test(...,``
     ``simulate.p.value=TRUE)`` — cheaper for large, dense tables.
     """
-    if alternative not in ("two.sided", "less", "greater"):
-        raise ValueError(f"fisher_test(): unknown alternative {alternative!r}")
-    if y is not None:
-        tbl = np.asarray(_crosstab(x, y), dtype=float)
-        name = "x and y"
+    name = "x"
+    if isinstance(x, pl.DataFrame):
+        x = x.to_numpy()
+    if isinstance(x, np.ndarray) and x.ndim == 2:
+        if min(x.shape) < 2:
+            raise ValueError("'x' must have at least 2 rows and columns")
+        if not (
+            np.issubdtype(x.dtype, np.integer) or np.issubdtype(x.dtype, np.floating)
+        ):
+            raise ValueError("all entries of 'x' must be nonnegative and finite")
+        tbl = x.astype(float)
+        if np.any(tbl < 0) or np.any(np.isnan(tbl)):
+            raise ValueError("all entries of 'x' must be nonnegative and finite")
+        if not np.issubdtype(x.dtype, np.integer):
+            xo = tbl
+            tbl = np.round(tbl)
+            if np.any(tbl > _fexact._INT_MAX):
+                raise ValueError("'x' has entries too large to be integer")
+            ax = r_all_equal_msg(xo, tbl)
+            if ax is not None:
+                warnings.warn(f"'x' has been rounded to integer: {ax}")
     else:
-        tbl = np.asarray(x, dtype=float)
-        name = "x"
+        if y is None:
+            raise ValueError("if 'x' is not a matrix, 'y' must be given")
+        if len(x) != len(y):
+            raise ValueError("'x' and 'y' must have the same length")
+        name = "x and y"
+        tbl, nlx, nly = _r_xtab(x, y, keep_unused=True)
+        if nlx < 2 or nly < 2:
+            raise ValueError("'x' and 'y' must have at least 2 levels")
+    if int(mult) < 2:
+        raise ValueError("'mult' must be integer >= 2, typically = 30")
+    if tbl.shape == (2, 2):
+        hits = [
+            a for a in ("two.sided", "less", "greater") if a.startswith(alternative)
+        ]
+        if not hits:
+            raise ValueError("no match")
+        if len(hits) != 1:
+            raise ValueError('alternative must be "two.sided", "less" or "greater"')
+        alternative = hits[0]
+        if not (math.isfinite(conf_level) and 0 < conf_level < 1):
+            raise ValueError("'conf.level' must be a single number between 0 and 1")
+        if math.isnan(or_) or or_ < 0:
+            raise ValueError("'or' must be a single number between 0 and Inf")
     if tbl.shape != (2, 2):
         if simulate_p_value:
-            return _fisher_test_simulate(tbl, name, int(B))
-        return _fisher_test_exact(
-            tbl,
-            name,
-            workspace=int(workspace),
-            hybrid=hybrid,
-            hybrid_pars=hybrid_pars,
-            mult=int(mult),
-        )
+            res = _fisher_test_simulate(tbl, name, int(B))
+        else:
+            res = _fisher_test_exact(
+                tbl,
+                name,
+                workspace=int(workspace),
+                hybrid=hybrid,
+                hybrid_pars=hybrid_pars,
+                mult=int(mult),
+            )
+        res.alternative = alternative
+        return res
 
+    if hybrid:
+        warnings.warn("'hybrid' is ignored for a 2 x 2 table")
     m = tbl[0, 0] + tbl[1, 0]  # sum(x[, 1])
     n = tbl[0, 1] + tbl[1, 1]  # sum(x[, 2])
     k = tbl[0, 0] + tbl[0, 1]  # sum(x[1, ])
@@ -1385,14 +1684,14 @@ def fisher_test(
     def dnhyper(ncp):
         d = logdc + math.log(ncp) * support
         d = np.exp(d - np.max(d))
-        return d / _rsum_ld(d)
+        return d / r_sum(d)
 
     def mnhyper(ncp):
         if ncp == 0:
             return lo
         if ncp == math.inf:
             return hi
-        return _rsum_ld(support * dnhyper(ncp))
+        return r_sum(support * dnhyper(ncp))
 
     def pnhyper(q, ncp=1.0, upper_tail=False):
         if ncp == 1.0:
@@ -1405,7 +1704,7 @@ def fisher_test(
             return float(q <= hi) if upper_tail else float(q >= hi)
         d = dnhyper(ncp)
         mask = support >= q if upper_tail else support <= q
-        return _rsum_ld(d[mask])
+        return r_sum(d[mask])
 
     eps = _nm._DBL_EPSILON
     if alternative == "less":
@@ -1419,7 +1718,7 @@ def fisher_test(
     else:
         rel_err = 1 + 1e-7  # a little fuzz
         d = dnhyper(or_)
-        pval = _rsum_ld(d[d <= d[int(xx - lo)] * rel_err])
+        pval = r_sum(d[d <= d[int(xx - lo)] * rel_err])
 
     def mle(val):
         if val == lo:
@@ -1477,11 +1776,19 @@ def fisher_test(
         p_value=float(pval),
         conf_int=conf,
         estimate={"odds ratio": float(or_est)},
-        null_value=float(or_),
+        null_value={"odds ratio": float(or_)},
         alternative=alternative,
         conf_level=conf_level,
         data_name=name,
     )
+
+
+def _deparse_values(v) -> str:
+    """``deparse1`` of a double vector: the scalar as R reads it back, a
+    longer vector as ``c(...)``."""
+    a = np.atleast_1d(np.asarray(v, dtype=float))
+    items = [r_deparse_scalar(float(t)) for t in a]
+    return items[0] if a.size == 1 else "c(" + ", ".join(items) + ")"
 
 
 def prop_test(
@@ -1493,69 +1800,154 @@ def prop_test(
     conf_level: float = 0.95,
     correct: bool = True,
 ) -> HTest:
-    """R's ``prop.test`` — chi-squared test on proportions.
+    """R's ``prop.test`` (stats' ``prop.test.R``): the chi-squared test that
+    proportions are equal (``p=None``) or equal to ``p``.
 
-    Supports 1-sample (``length(x)==1``, requires ``n``; ``p`` defaults
-    to 0.5) and 2-sample equality (``length(x)==2``, ``p=None``). The
-    k-sample (k > 2) and ``p`` vectors with ``length>1`` are not yet
-    wired.
+    ``x`` is a vector of successes with ``n`` the trials, or a two-column
+    matrix of successes and failures. One proportion gets Wilson's score
+    interval with continuity correction, two (with ``p=None``) the
+    interval for their difference; more than two, or two with ``p``, are
+    tested two-sided only. ``data_name`` is ``"x out of n"`` (``"x"`` for a
+    matrix) with R's ``", null probability ..."`` suffix, the value
+    deparsed.
     """
-    x_arr = np.atleast_1d(np.asarray(x, dtype=int))
-    if n is None:
-        raise ValueError("prop_test(): n must be provided")
-    n_arr = np.atleast_1d(np.asarray(n, dtype=int))
-    if x_arr.shape != n_arr.shape:
-        raise ValueError("prop_test(): x and n must have the same length")
-    k = len(x_arr)
-    estimates = {f"prop {i + 1}": float(x_arr[i] / n_arr[i]) for i in range(k)}
+    xa = np.asarray(x, dtype=float)
+    if xa.ndim == 2:
+        if xa.shape[1] != 2:
+            raise ValueError("'x' must have 2 columns")
+        dname = "x"
+        ln = xa.shape[0]
+        na = xa[:, 0] + xa[:, 1]
+        xa = xa[:, 0].copy()
+    else:
+        if n is None:
+            raise ValueError('argument "n" is missing, with no default')
+        dname = "x out of n"
+        xa = np.atleast_1d(xa)
+        na = np.atleast_1d(np.asarray(n, dtype=float))
+        ln = len(xa)
+        if len(na) != ln:
+            raise ValueError("'x' and 'n' must have the same length")
+    ok = ~np.isnan(xa) & ~np.isnan(na)
+    xa = xa[ok]
+    na = na[ok]
+    k = len(xa)
+    if k < 1:
+        raise ValueError("not enough data")
+    if np.any(na <= 0):
+        raise ValueError("elements of 'n' must be positive")
+    if np.any(xa < 0):
+        raise ValueError("elements of 'x' must be nonnegative")
+    if np.any(xa > na):
+        raise ValueError("elements of 'x' must not be greater than those of 'n'")
+    if p is None and k == 1:
+        p = 0.5
+    if p is not None:
+        dname += ", null " + ("probability " if k == 1 else "probabilities ")
+        dname += _deparse_values(p)
+        p = np.atleast_1d(np.asarray(p, dtype=float))
+        if len(p) != ln:
+            raise ValueError("'p' must have the same length as 'x' and 'n'")
+        p = p[ok]
+        if np.any((p <= 0) | (p >= 1)):
+            raise ValueError("elements of 'p' must be in (0,1)")
+    if alternative not in ("two.sided", "less", "greater"):
+        raise ValueError(f"prop_test(): unknown alternative {alternative!r}")
+    if k > 2 or (k == 2 and p is not None):
+        alternative = "two.sided"
+    if not (0 < conf_level < 1):
+        raise ValueError("'conf.level' must be a single number between 0 and 1")
 
+    est = xa / na
+    est_names = (
+        ["p"] if k == 1 else [f"prop {i}" for i in range(1, ln + 1) if ok[i - 1]]
+    )
+    cint = None
+    yates = 0.5 if (correct and k <= 2) else 0.0
     if k == 1:
-        p_null = 0.5 if p is None else float(np.asarray(p))
-        x0, n0 = int(x_arr[0]), int(n_arr[0])
-        diff = abs(x0 / n0 - p_null)
-        if correct:
-            diff = max(diff - 0.5 / n0, 0.0)
-        if p_null in (0.0, 1.0):
-            stat = float("inf") if diff > 0 else 0.0
-        else:
-            stat = (diff**2) / (p_null * (1 - p_null) / n0)
-        df = 1
-        pval = float(_dist.pchisq(stat, df, lower_tail=False))
-        return HTest(
-            method="1-sample test for given proportion"
-            + (" with continuity correction" if correct else ""),
-            statistic={"X-squared": stat},
-            parameter={"df": df},
-            p_value=pval,
-            estimate={"p": x0 / n0},
-            null_value=p_null,
-            alternative=alternative,
-            conf_level=conf_level,
-            data_name="x and n",
+        x1, n1, e1, p1 = float(xa[0]), float(na[0]), float(est[0]), float(p[0])
+        z = float(
+            _nm.qnorm5(
+                (1 + conf_level) / 2 if alternative == "two.sided" else conf_level,
+                0.0,
+                1.0,
+                True,
+                False,
+            )
         )
-    if k >= 2 and p is None:
-        tbl = np.array(
-            [[int(x_arr[i]), int(n_arr[i] - x_arr[i])] for i in range(k)], dtype=float
+        yates = min(yates, abs(x1 - n1 * p1))
+        z22n = z * z / (2 * n1)
+        pc = e1 + yates / n1
+        pu = (
+            1.0
+            if pc >= 1
+            else (pc + z22n + z * math.sqrt(pc * (1 - pc) / n1 + z22n / (2 * n1)))
+            / (1 + 2 * z22n)
         )
-        use_correction = correct and k == 2
-        stat, df, _ = _chisq_stat(tbl, correct=use_correction)
-        suffix = " with continuity correction" if use_correction else ""
-        if k == 2:
-            method = f"2-sample test for equality of proportions{suffix}"
-        else:
-            method = f"{k}-sample test for equality of proportions{suffix}"
-        return HTest(
-            method=method,
-            statistic={"X-squared": stat},
-            parameter={"df": df},
-            p_value=float(_dist.pchisq(stat, df, lower_tail=False)),
-            estimate=estimates,
-            alternative=alternative,
-            conf_level=conf_level,
-            data_name="x out of n",
+        pc = e1 - yates / n1
+        pl = (
+            0.0
+            if pc <= 0
+            else (pc + z22n - z * math.sqrt(pc * (1 - pc) / n1 + z22n / (2 * n1)))
+            / (1 + 2 * z22n)
         )
-    raise NotImplementedError(
-        "prop_test(): k > 1 with explicit ``p`` (vector hypothesis) not yet wired"
+        cint = {
+            "two.sided": (max(pl, 0.0), min(pu, 1.0)),
+            "greater": (max(pl, 0.0), 1.0),
+            "less": (0.0, min(pu, 1.0)),
+        }[alternative]
+    elif k == 2 and p is None:
+        delta = float(est[0] - est[1])
+        s1n = r_sum(1 / na)
+        yates = min(yates, abs(delta) / s1n)
+        q = (1 + conf_level) / 2 if alternative == "two.sided" else conf_level
+        width = (
+            float(_nm.qnorm5(q, 0.0, 1.0, True, False))
+            * math.sqrt(r_sum(est * (1 - est) / na))
+            + yates * s1n
+        )
+        cint = {
+            "two.sided": (max(delta - width, -1.0), min(delta + width, 1.0)),
+            "greater": (max(delta - width, -1.0), 1.0),
+            "less": (-1.0, min(delta + width, 1.0)),
+        }[alternative]
+    if k == 1:
+        method = "1-sample proportions test"
+    else:
+        method = f"{k}-sample test for " + ("equality of" if p is None else "given")
+        method += " proportions"
+    method += " " + ("with" if yates else "without") + " continuity correction"
+    if p is None:
+        nval = None
+        pp = np.full(k, r_sum(xa) / r_sum(na))
+        parameter = k - 1
+    else:
+        nval = dict(zip(est_names, p.tolist()))
+        pp = p
+        parameter = k
+    xm = np.column_stack([xa, na - xa])
+    em = np.column_stack([na * pp, na * (1 - pp)])
+    if np.any(em < 5):
+        warnings.warn("Chi-squared approximation may be incorrect")
+    dev = np.abs(xm - em) - yates
+    stat = r_sum(dev * dev / em)
+    if alternative == "two.sided":
+        pval = float(_dist.pchisq(stat, parameter, lower_tail=False))
+    else:
+        d = float(est[0] - pp[0]) if k == 1 else delta
+        z = float(np.sign(d)) * math.sqrt(stat)
+        pval = float(_dist.pnorm(z, lower_tail=(alternative == "less")))
+    return HTest(
+        method=method,
+        statistic={"X-squared": stat},
+        parameter={"df": parameter},
+        p_value=pval,
+        conf_int=cint,
+        estimate=dict(zip(est_names, est.tolist())),
+        null_value=nval,
+        alternative=alternative,
+        conf_level=conf_level,
+        data_name=dname,
     )
 
 
@@ -1636,7 +2028,7 @@ def binom_test(
         p_value=float(pval),
         conf_int=conf_int,
         estimate={"probability of success": x_succ / n},
-        null_value=p,
+        null_value={"probability of success": p},
         alternative=alternative,
         conf_level=conf_level,
         data_name="x and n",
@@ -1651,49 +2043,50 @@ def var_test(
     alternative: str = "two.sided",
     conf_level: float = 0.95,
 ) -> HTest:
-    """R's ``var.test`` — F-test for equal variances of two samples.
-
-    ``F = (var(x) / var(y)) / ratio``; df = ``(n_x - 1, n_y - 1)``.
-    CI is for the variance ratio at the requested confidence level.
-    """
-    x_arr = _as_array(x)
-    y_arr = _as_array(y)
-    n1, n2 = len(x_arr), len(y_arr)
-    df1, df2 = n1 - 1, n2 - 1
-    var_x = float(np.var(x_arr, ddof=1))
-    var_y = float(np.var(y_arr, ddof=1))
-    if var_y <= 0:
-        raise ValueError("var_test(): var(y) must be positive")
-    F = (var_x / var_y) / float(ratio)
-
-    if alternative == "two.sided":
-        p = 2 * min(_dist.pf(F, df1, df2), _dist.pf(F, df1, df2, lower_tail=False))
-    elif alternative == "less":
-        p = float(_dist.pf(F, df1, df2))
-    elif alternative == "greater":
-        p = float(_dist.pf(F, df1, df2, lower_tail=False))
-    else:
+    """R's ``var.test`` (``var.test.default``): the F test that
+    ``var(x) / var(y)`` equals ``ratio``, on the finite values of each
+    sample, with the interval for the ratio of variances."""
+    if not (math.isfinite(ratio) and ratio > 0):
+        raise ValueError("'ratio' must be a single positive number")
+    if alternative not in ("two.sided", "less", "greater"):
         raise ValueError(f"var_test(): unknown alternative {alternative!r}")
-
-    alpha = 1 - conf_level
+    if not (math.isfinite(conf_level) and 0 < conf_level < 1):
+        raise ValueError("'conf.level' must be a single number between 0 and 1")
+    x = _as_array(x)
+    x = x[np.isfinite(x)]
+    df_x = len(x) - 1
+    if df_x < 1:
+        raise ValueError("not enough 'x' observations")
+    y = _as_array(y)
+    y = y[np.isfinite(y)]
+    df_y = len(y) - 1
+    if df_y < 1:
+        raise ValueError("not enough 'y' observations")
+    v_x = r_var(x)
+    v_y = r_var(y)
+    est = v_x / v_y
+    stat = est / ratio
+    pval = float(_dist.pf(stat, df_x, df_y))
     if alternative == "two.sided":
-        lo = F / _dist.qf(1 - alpha / 2, df1, df2)
-        hi = F / _dist.qf(alpha / 2, df1, df2)
-    elif alternative == "less":
-        lo = 0.0
-        hi = F / _dist.qf(alpha, df1, df2)
-    else:  # greater
-        lo = F / _dist.qf(1 - alpha, df1, df2)
-        hi = float("inf")
-
+        pval = 2 * min(pval, 1 - pval)
+        beta = (1 - conf_level) / 2
+        cint = (
+            est / float(_dist.qf(1 - beta, df_x, df_y)),
+            est / float(_dist.qf(beta, df_x, df_y)),
+        )
+    elif alternative == "greater":
+        pval = 1 - pval
+        cint = (est / float(_dist.qf(conf_level, df_x, df_y)), math.inf)
+    else:
+        cint = (0.0, est / float(_dist.qf(1 - conf_level, df_x, df_y)))
     return HTest(
         method="F test to compare two variances",
-        statistic={"F": F},
-        parameter={"num df": df1, "denom df": df2},
-        p_value=float(p),
-        conf_int=(float(lo), float(hi)),
-        estimate={"ratio of variances": var_x / var_y},
-        null_value=float(ratio),
+        statistic={"F": stat},
+        parameter={"num df": df_x, "denom df": df_y},
+        p_value=pval,
+        conf_int=cint,
+        estimate={"ratio of variances": est},
+        null_value={"ratio of variances": float(ratio)},
         alternative=alternative,
         conf_level=conf_level,
         data_name="x and y",
@@ -1706,30 +2099,25 @@ def bartlett_test(x, g) -> HTest:
     ``x`` is the values vector; ``g`` is the parallel group label vector.
     Returns the K² statistic with ``k - 1`` degrees of freedom.
     """
-    x_arr = _as_array(x)
-    g_arr = np.asarray(g)
-    if x_arr.shape != g_arr.shape:
-        raise ValueError("bartlett_test(): x and g must have the same length")
-    groups = [x_arr[g_arr == val] for val in np.unique(g_arr)]
-    k = len(groups)
-    if k < 2:
-        raise ValueError("bartlett_test(): need at least 2 groups")
+    x_arr, gc, k = _complete_groups(x, g, "all observations are in the same group")
+    groups = _split_groups(x_arr, gc, k)
     ni = np.array([len(gr) - 1 for gr in groups], dtype=float)  # n_i - 1
     if np.any(ni <= 0):
         raise ValueError("there must be at least 2 observations in each group")
-    vi = np.array([np.var(gr, ddof=1) for gr in groups], dtype=float)
-    n_total = float(ni.sum())
-    v_total = float(np.sum(ni * vi) / n_total)
-    stat = (n_total * math.log(v_total) - np.sum(ni * np.log(vi))) / (
-        1.0 + (np.sum(1.0 / ni) - 1.0 / n_total) / (3.0 * (k - 1))
-    )
+    vi = np.array([r_var(gr) for gr in groups])
+    n_total = r_sum(ni)
+    v_total = r_sum(ni * vi) / n_total
+    with np.errstate(divide="ignore", invalid="ignore"):
+        stat = (n_total * float(np.log(v_total)) - r_sum(ni * np.log(vi))) / (
+            1.0 + (r_sum(1.0 / ni) - 1.0 / n_total) / (3.0 * (k - 1))
+        )
     return HTest(
         method="Bartlett test of homogeneity of variances",
         statistic={"Bartlett's K-squared": float(stat)},
         parameter={"df": int(k - 1)},
         p_value=float(_dist.pchisq(stat, k - 1, lower_tail=False)),
-        alternative="",
-        data_name="x by g",
+        alternative=None,
+        data_name="x and g",
     )
 
 
@@ -1746,7 +2134,9 @@ def _swilk_poly(cc, nord: int, x: float) -> float:
 
 
 def _swilk(x: np.ndarray):
-    """Royston (1995) AS R94 — Shapiro-Wilk W and its p-value."""
+    """Royston (1995) AS R94 (``swilk.c``): Shapiro-Wilk W and its p-value.
+    The sums ``acc += a * b`` are one fused multiply-add each where R's
+    build contracts them (arm64)."""
     n = int(x.size)
     nn2 = n // 2
     a = [0.0] * (nn2 + 1)  # 1-based, as in the Fortran/C original
@@ -1773,7 +2163,7 @@ def _swilk(x: np.ndarray):
         summ2 = 0.0
         for i in range(1, nn2 + 1):
             a[i] = _nm.qnorm5((i - 0.375) / an25, 0.0, 1.0, True, False)
-            summ2 += a[i] * a[i]
+            summ2 = _rfma(a[i], a[i], summ2)
         summ2 *= 2.0
         ssumm2 = math.sqrt(summ2)
         rsn = 1.0 / math.sqrt(an)
@@ -1827,9 +2217,9 @@ def _swilk(x: np.ndarray):
         else:
             asa = -sa
         xsx = x[i] / rng - sx
-        ssa += asa * asa
-        ssx += xsx * xsx
-        sax += asa * xsx
+        ssa = _rfma(asa, asa, ssa)
+        ssx = _rfma(xsx, xsx, ssx)
+        sax = _rfma(asa, xsx, sax)
 
     ssassx = math.sqrt(ssa * ssx)
     w1 = (ssassx - sax) * (ssassx + sax) / (ssa * ssx)
@@ -1881,37 +2271,13 @@ def shapiro_test(x) -> HTest:
         method="Shapiro-Wilk normality test",
         statistic={"W": float(w)},
         p_value=float(pw),
-        alternative="",
+        alternative=None,
         data_name="x",
     )
 
 
 _KS_M_PI_2 = math.pi / 2.0
 _KS_M_PI_4 = math.pi / 4.0
-
-
-def _R_pow_di(x, n: int) -> float:
-    """R's ``R_pow_di(x, n)`` — x**n for integer n by repeated squaring."""
-    p = 1.0
-    if math.isnan(x):
-        return x
-    if n != 0:
-        if not math.isfinite(x):
-            return math.pow(x, float(n))
-        is_neg = n < 0
-        if is_neg:
-            n = -n
-        while True:
-            if n & 1:
-                p *= x
-            n >>= 1
-            if n:
-                x *= x
-            else:
-                break
-        if is_neg:
-            p = 1.0 / p
-    return p
 
 
 def _ks_K2l(x, lower, tol):
@@ -1991,9 +2357,9 @@ def _ks_K2x(n: int, d: float) -> float:
         for j in range(m):
             H[i * m + j] = 0.0 if (i - j + 1 < 0) else 1.0
     for i in range(m):
-        H[i * m] -= _R_pow_di(h, i + 1)
-        H[(m - 1) * m + i] -= _R_pow_di(h, m - i)
-    H[(m - 1) * m] += _R_pow_di(2 * h - 1, m) if (2 * h - 1 > 0) else 0.0
+        H[i * m] -= _r_pow_di(h, i + 1)
+        H[(m - 1) * m + i] -= _r_pow_di(h, m - i)
+    H[(m - 1) * m] += _r_pow_di(2 * h - 1, m) if (2 * h - 1 > 0) else 0.0
     for i in range(m):
         for j in range(m):
             if i - j + 1 > 0:
@@ -2006,7 +2372,7 @@ def _ks_K2x(n: int, d: float) -> float:
         if s < 1e-140:
             s *= 1e140
             eQ -= 140
-    s *= _R_pow_di(10.0, eQ)
+    s *= _r_pow_di(10.0, eQ)
     return s
 
 
@@ -2021,7 +2387,7 @@ def _pkolmogorov_one_exact(q, n, lower_tail=True):
         )
         for j in range(jmax + 1)
     ]
-    p = q * _rsum_ld(terms)
+    p = q * r_sum(terms)
     return (1 - p) if lower_tail else p
 
 
@@ -2497,93 +2863,98 @@ def ks_test(
 
 
 def mcnemar_test(x, y=None, *, correct: bool = True) -> HTest:
-    """R's ``mcnemar.test`` — McNemar's chi-squared test on a 2×2 table.
-
-    ``x`` is the 2×2 table or a 1-D vector paired with ``y``. With
-    ``correct=True`` (R's default), uses the Yates continuity correction
-    ``(|b - c| - 1)² / (b + c)``.
-    """
-    if y is not None:
-        tbl = _crosstab(x, y)
+    """R's ``mcnemar.test``: McNemar's chi-squared test of symmetry for a
+    square table, or for the table of two vectors (``as.factor`` of each on
+    their complete cases), on ``r(r - 1)/2`` df. A 2x2 table that is not
+    symmetric gets the continuity correction when ``correct``."""
+    if isinstance(x, pl.DataFrame):
+        x = x.to_numpy()
+    if isinstance(x, np.ndarray) and x.ndim == 2:
+        r = x.shape[0]
+        if r < 2 or x.shape[1] != r:
+            raise ValueError("'x' must be square with at least two rows and columns")
+        xa = x.astype(float)
+        if np.any(xa < 0) or np.any(np.isnan(xa)):
+            raise ValueError("all entries of 'x' must be nonnegative and finite")
+        dname = "x"
     else:
-        tbl = np.asarray(x)
-    if tbl.shape != (2, 2):
-        raise ValueError(f"mcnemar_test(): table must be 2x2 (got {tbl.shape})")
-    b = float(tbl[0, 1])
-    c = float(tbl[1, 0])
-    if b + c == 0:
-        stat = 0.0
-    elif correct:
-        diff = max(abs(b - c) - 1, 0.0)
-        stat = diff**2 / (b + c)
+        if y is None:
+            raise ValueError("if 'x' is not a matrix, 'y' must be given")
+        if len(x) != len(y):
+            raise ValueError("'x' and 'y' must have the same length")
+        dname = "x and y"
+        xa, r, ry = _r_xtab(x, y, keep_unused=True)
+        if r < 2 or ry != r:
+            raise ValueError(
+                "'x' and 'y' must have the same number of levels (minimum 2)"
+            )
+    parameter = r * (r - 1.0) / 2
+    method = "McNemar's Chi-squared test"
+    d = xa - xa.T
+    if correct and r == 2 and np.any(d != 0):
+        yv = np.abs(d) - 1
+        method += " with continuity correction"
     else:
-        stat = (b - c) ** 2 / (b + c)
-    pval = float(_dist.pchisq(stat, 1, lower_tail=False))
+        yv = d
+    xs = xa + xa.T
+    iu = (
+        np.array([i for j in range(r) for i in range(j)], dtype=np.int64),
+        np.array([j for j in range(r) for _ in range(j)], dtype=np.int64),
+    )
+    num = yv[iu]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        stat = r_sum(num * num / xs[iu])
     return HTest(
-        method="McNemar's Chi-squared test"
-        + (" with continuity correction" if correct else ""),
+        method=method,
         statistic={"McNemar's chi-squared": stat},
-        parameter={"df": 1},
-        p_value=pval,
-        alternative="",
-        data_name="x" if y is None else "x and y",
+        parameter={"df": parameter},
+        p_value=float(_dist.pchisq(stat, parameter, lower_tail=False)),
+        alternative=None,
+        data_name=dname,
     )
 
 
-def friedman_test(y, groups, blocks) -> HTest:
+def friedman_test(y, groups=None, blocks=None) -> HTest:
     """R's ``friedman.test(y, groups, blocks)`` — Friedman rank-sum test.
 
-    ``y`` is the value vector, ``groups`` and ``blocks`` are parallel
-    label vectors. The data is reshaped into ``(blocks × groups)`` wide form;
-    the tie-corrected Friedman statistic and its p-value (nmath ``pchisq``)
-    are computed as in ``friedman.test.R`` — bit-exact to R, no scipy.
+    ``y`` is a ``(blocks × groups)`` matrix, or a value vector with
+    parallel ``groups`` and ``blocks`` labels, placed in that matrix by
+    their levels. The tie-corrected Friedman statistic and its p-value
+    (nmath ``pchisq``) are computed as in ``friedman.test.R``.
     """
-    y_arr = _as_array(y)
-    g_arr = np.asarray(groups)
-    b_arr = np.asarray(blocks)
-    if not (y_arr.shape == g_arr.shape == b_arr.shape):
-        raise ValueError("friedman_test(): y, groups, blocks must have the same length")
-    df = pl.DataFrame(
-        {
-            "__y__": y_arr,
-            "__g__": pl.Series(g_arr).cast(pl.Utf8),
-            "__b__": pl.Series(b_arr).cast(pl.Utf8),
-        }
-    )
-    wide = df.pivot(values="__y__", index="__b__", on="__g__")
-    cols = [c for c in wide.columns if c != "__b__"]
-    mat = np.column_stack([wide[c].to_numpy().astype(float) for c in cols])
+    matrix_form = groups is None and blocks is None and np.ndim(y) == 2
+    mat = _block_design(y, groups, blocks)
     n, k = mat.shape
     r = np.vstack([_avg_rank(row) for row in mat])
-    tie_sum = 0.0
-    for row in mat:
-        _, cnt = np.unique(row, return_counts=True)
-        cnt = cnt.astype(float)
-        tie_sum += float(np.sum(cnt**3 - cnt))
+    # TIES <- tapply(c(r), row(r), table): each row's tied ranks, in order
+    ties = np.concatenate([np.unique(row, return_counts=True)[1] for row in r]).astype(
+        float
+    )
+    d = r_colsums(r) - n * (k + 1) / 2
     stat = (
-        12.0
-        * np.sum((r.sum(axis=0) - n * (k + 1) / 2.0) ** 2)
-        / (n * k * (k + 1) - tie_sum / (k - 1))
+        12
+        * r_sum(d * d)
+        / (n * k * (k + 1) - r_sum(_rpow_int(ties, 3) - ties) / (k - 1))
     )
     return HTest(
         method="Friedman rank sum test",
         statistic={"Friedman chi-squared": float(stat)},
         parameter={"df": int(k - 1)},
         p_value=float(_dist.pchisq(stat, k - 1, lower_tail=False)),
-        alternative="",
-        data_name="y, groups and blocks",
+        alternative=None,
+        data_name="y" if matrix_form else "y, groups and blocks",
     )
 
 
 def _rmedian(arr) -> float:
     """R's ``median.default``: middle order statistic for odd ``n``, else the
-    :func:`_rmean` (two-pass) of the two middle values."""
+    :func:`hea._rsum.r_mean` of the two middle values."""
     a = np.sort(np.asarray(arr, dtype=float))
     n = a.size
     half = (n + 1) // 2  # 1-based
     if n % 2 == 1:
         return float(a[half - 1])
-    return _rmean([a[half - 1], a[half]])
+    return r_mean([a[half - 1], a[half]])
 
 
 def oneway_test(formula: str, data: pl.DataFrame, *, var_equal: bool = False) -> HTest:
@@ -2597,34 +2968,27 @@ def oneway_test(formula: str, data: pl.DataFrame, *, var_equal: bool = False) ->
     if "~" not in formula:
         raise ValueError("formula must look like 'y ~ group'")
     lhs, rhs = (s.strip() for s in formula.split("~", 1))
-    y = data[lhs].to_numpy().astype(float)
-    g = np.asarray(data[rhs].to_list())
-    ok = np.isfinite(y) & np.array([gi is not None for gi in g])
-    y, g = y[ok], g[ok]
-    glabels = np.unique(g)
-    k = len(glabels)
-    if k < 2:
-        raise ValueError("not enough groups")
-    groups = [y[g == gl] for gl in glabels]
+    y, gc, k = _complete_groups(data[lhs], data[rhs], "not enough groups")
+    groups = _split_groups(y, gc, k)
     n_i = np.array([len(gr) for gr in groups], dtype=float)
     if np.any(n_i < 2):
         raise ValueError("not enough observations")
-    m_i = np.array([_rmean(gr) for gr in groups])
-    v_i = np.array([_rvar(gr) for gr in groups])
+    m_i = np.array([r_mean(gr) for gr in groups])
+    v_i = np.array([r_var(gr) for gr in groups])
     w_i = n_i / v_i
-    sum_w = _rsum_ld(w_i)
-    tmp = _rsum_ld((1 - w_i / sum_w) ** 2 / (n_i - 1)) / (k**2 - 1)
+    sum_w = r_sum(w_i)
+    tmp = r_sum((1 - w_i / sum_w) ** 2 / (n_i - 1)) / (k * k - 1)
     if var_equal:
-        n = _rsum_ld(n_i)
-        grand = _rmean(y)
-        stat = (_rsum_ld(n_i * (m_i - grand) ** 2) / (k - 1)) / (
-            _rsum_ld((n_i - 1) * v_i) / (n - k)
+        n = r_sum(n_i)
+        grand = r_mean(y)
+        stat = (r_sum(n_i * (m_i - grand) ** 2) / (k - 1)) / (
+            r_sum((n_i - 1) * v_i) / (n - k)
         )
         df1, df2 = float(k - 1), float(n - k)
         method = "One-way analysis of means"
     else:
-        m = _rsum_ld(w_i * m_i) / sum_w
-        stat = _rsum_ld(w_i * (m_i - m) ** 2) / ((k - 1) * (1 + 2 * (k - 2) * tmp))
+        m = r_sum(w_i * m_i) / sum_w
+        stat = r_sum(w_i * (m_i - m) ** 2) / ((k - 1) * (1 + 2 * (k - 2) * tmp))
         df1, df2 = float(k - 1), 1.0 / (3 * tmp)
         method = "One-way analysis of means (not assuming equal variances)"
     pval = float(_dist.pf(stat, df1, df2, lower_tail=False))
@@ -2633,7 +2997,7 @@ def oneway_test(formula: str, data: pl.DataFrame, *, var_equal: bool = False) ->
         statistic={"F": float(stat)},
         parameter={"num df": df1, "denom df": df2},
         p_value=pval,
-        alternative="",
+        alternative=None,
         data_name=f"{lhs} and {rhs}",
     )
 
@@ -2646,32 +3010,24 @@ def fligner_test(x, g) -> HTest:
     statistic (nmath ``pchisq``) is returned. Faithful port of
     ``fligner.test.R`` — bit-exact to R.
     """
-    x = _as_array(x).astype(float)
-    g = np.asarray(g)
-    if x.shape != g.shape:
-        raise ValueError("fligner_test(): x and g must have the same length")
-    ok = np.isfinite(x) & np.array([gi is not None for gi in g])
-    x, g = x[ok], g[ok]
-    glabels = np.unique(g)
-    k = len(glabels)
-    if k < 2:
-        raise ValueError("all observations are in the same group")
+    x, gc, k = _complete_groups(x, g, "all observations are in the same group")
     n = len(x)
     if n < 2:
         raise ValueError("not enough observations")
-    med = {gl: _rmedian(x[g == gl]) for gl in glabels}
-    xc = x - np.array([med[gi] for gi in g])
+    med = np.array([_rmedian(xg) for xg in _split_groups(x, gc, k)])
+    xc = x - med[gc]
     a = _dist.qnorm((1 + _avg_rank(np.abs(xc)) / (n + 1)) / 2)
-    a = a - _rmean(a)
-    v = _rsum_ld(a**2) / (n - 1)
-    stat = _rsum_ld([len(a[g == gl]) * _rmean(a[g == gl]) ** 2 for gl in glabels]) / v
+    a = a - r_mean(a)
+    v = r_sum(a * a) / (n - 1)
+    am = np.array([r_mean(ag) for ag in _split_groups(a, gc, k)])
+    stat = r_sum(np.bincount(gc, minlength=k) * (am * am)) / v
     df = k - 1
     return HTest(
         method="Fligner-Killeen test of homogeneity of variances",
         statistic={"Fligner-Killeen:med chi-squared": float(stat)},
         parameter={"df": int(df)},
         p_value=float(_dist.pchisq(stat, df, lower_tail=False)),
-        alternative="",
+        alternative=None,
         data_name="x and g",
     )
 
@@ -2699,19 +3055,19 @@ def mood_test(x, y, alternative: str = "two.sided") -> HTest:
     z = np.concatenate([x, y])
     if len(np.unique(z)) == len(z):
         r = _avg_rank(z)
-        T = _rsum_ld((r[:m] - (N + 1) / 2) ** 2)
+        T = r_sum((r[:m] - (N + 1) / 2) ** 2)
     else:
         u = np.unique(z)  # sort(unique(z))
         a = np.bincount(np.searchsorted(u, x), minlength=len(u)).astype(float)
         t = np.bincount(np.searchsorted(u, z), minlength=len(u)).astype(float)
         p = np.cumsum((np.arange(1, N + 1) - (N + 1) / 2) ** 2)
         ct = np.cumsum(t)
-        v = v - (m * n) / (180 * N * (N - 1)) * _rsum_ld(
+        v = v - (m * n) / (180 * N * (N - 1)) * r_sum(
             t * (t**2 - 1) * (t**2 - 4 + 15 * (N - 2 * ct + t) ** 2)
         )
         pcum = p[(ct).astype(int) - 1]
         dp = np.diff(np.concatenate([[0.0], pcum]))
-        T = _rsum_ld(a * dp / t)
+        T = r_sum(a * dp / t)
     zstat = (T - E) / math.sqrt(v)
     p = float(_dist.pnorm(zstat))
     if alternative == "less":
@@ -2739,40 +3095,21 @@ def quade_test(y, groups=None, blocks=None) -> HTest:
     p-value (nmath ``pf``) are bit-exact to R; the degenerate ``A == B``
     case returns ``NaN`` with ``PVAL = gamma(k+1)^(1-b)``.
     """
-    y_arr = (
-        np.asarray(y, dtype=float) if not isinstance(y, np.ndarray) else y.astype(float)
-    )
-    if y_arr.ndim == 2 and groups is None and blocks is None:
-        mat = y_arr
-        dname = "y"
-    else:
-        yv = _as_array(y).astype(float)
-        gv = np.asarray(groups)
-        bv = np.asarray(blocks)
-        if not (yv.shape == gv.shape == bv.shape):
-            raise ValueError(
-                "quade_test(): y, groups, blocks must have the same length"
-            )
-        glabels = np.unique(gv)
-        blabels = np.unique(bv)
-        mat = np.full((len(blabels), len(glabels)), np.nan)
-        bpos = {bl: i for i, bl in enumerate(blabels)}
-        gpos = {gl: j for j, gl in enumerate(glabels)}
-        for yi, gi, bi in zip(yv, gv, bv):
-            mat[bpos[bi], gpos[gi]] = yi
-        dname = "y, groups and blocks"
-    mat = mat[np.all(np.isfinite(mat), axis=1)]
+    matrix_form = groups is None and blocks is None and np.ndim(y) == 2
+    dname = "y" if matrix_form else "y, groups and blocks"
+    mat = _block_design(y, groups, blocks)
     b, k = mat.shape
     r = np.vstack([_avg_rank(row) for row in mat])
     ranges = np.array([row.max() - row.min() for row in mat])
     q = _avg_rank(ranges)
     s = q[:, None] * (r - (k + 1) / 2)
-    A = _rsum_ld(s.ravel() ** 2)
-    B = _rsum_ld(s.sum(axis=0) ** 2) / b
+    A = r_sum(s * s)
+    cs = r_colsums(s)
+    B = r_sum(cs * cs) / b
     if A == B:
         stat = float("nan")
         df1 = df2 = float("nan")
-        pval = float(_nm.gammafn(k + 1) ** (1 - b))
+        pval = _r_pow_scalar(float(_nm.gammafn(k + 1)), float(1 - b))
     else:
         stat = (b - 1) * B / (A - B)
         df1, df2 = float(k - 1), float((b - 1) * (k - 1))
@@ -2782,7 +3119,7 @@ def quade_test(y, groups=None, blocks=None) -> HTest:
         statistic={"Quade F": float(stat)},
         parameter={"num df": df1, "denom df": df2},
         p_value=pval,
-        alternative="",
+        alternative=None,
         data_name=dname,
     )
 
@@ -2910,12 +3247,10 @@ def prop_trend_test(x, n, score=None) -> HTest:
     """R's ``prop.trend.test`` — chi-squared test for trend in proportions.
 
     ``x`` successes out of ``n`` trials at ordinal ``score`` (default
-    ``1..length(x)``). Faithful port of ``prop.trend.test.R``: the statistic
-    is the weighted-regression sum of squares for ``score`` — computed here
-    via hea's ``lm`` exactly as R computes ``anova(lm(freq ~ score,
-    weights = n/p/(1-p)))["score", "Sum Sq"]``. It therefore inherits the
-    documented lm QR ≤1-ulp residual (gfortran ``dqrdc2`` FMA contraction),
-    otherwise bit-exact; the p-value is nmath ``pchisq``.
+    ``1..length(x)``), as ``prop.trend.test.R`` computes it: the statistic
+    is the weighted-regression sum of squares for ``score``, ``anova(lm(freq
+    ~ score, weights = n/p/(1-p)))["score", "Sum Sq"]`` through hea's
+    ``lm``; the p-value is nmath ``pchisq``.
     """
     x = np.asarray(x, dtype=float).ravel()
     n = np.asarray(n, dtype=float).ravel()
@@ -2923,23 +3258,22 @@ def prop_trend_test(x, n, score=None) -> HTest:
         score = np.arange(1, len(x) + 1, dtype=float)
     else:
         score = np.asarray(score, dtype=float).ravel()
-    p = _rsum_ld(x) / _rsum_ld(n)
+    p = r_sum(x) / r_sum(n)
     w = n / p / (1 - p)
     freq = x / n
     from ..models.lm import lm
 
     fit = lm("freq ~ score", pl.DataFrame({"freq": freq, "score": score}), weights=w)
-    chisq = float(np.asarray(fit.effects)[1]) ** 2
-    score_str = " ".join(
-        str(int(s)) if float(s).is_integer() else repr(float(s)) for s in score
-    )
+    eff = float(np.asarray(fit.effects)[1])
+    chisq = eff * eff
+    score_str = " ".join(r_as_character_double(float(v)) for v in score)
     return HTest(
         method="Chi-squared Test for Trend in Proportions",
         statistic={"X-squared": chisq},
         parameter={"df": 1},
         p_value=float(_dist.pchisq(chisq, 1, lower_tail=False)),
-        alternative="",
-        data_name=f"x out of n,\n using scores: {score_str}",
+        alternative=None,
+        data_name=f"x out of n ,\n using scores: {score_str}",
     )
 
 
@@ -2998,8 +3332,8 @@ def ansari_test(
         raise ValueError(f"ansari_test(): unknown alternative {alternative!r}")
     x = _as_array(x).astype(float)
     y = _as_array(y).astype(float)
-    x = x[np.isfinite(x)]
-    y = y[np.isfinite(y)]
+    x = x[~np.isnan(x)]  # complete.cases
+    y = y[~np.isnan(y)]
     m = len(x)
     n = len(y)
     if m < 1:
@@ -3009,7 +3343,7 @@ def ansari_test(
     N = m + n
     r = _avg_rank(np.concatenate([x, y]))
     ab = np.minimum(r, N - r + 1)
-    stat = _rsum_ld(ab[:m])
+    stat = r_sum(ab[:m])
     ties = len(np.unique(r)) != len(r)
     if exact is None:
         exact = (m < 50) and (n < 50)
@@ -3037,8 +3371,8 @@ def ansari_test(
                 else math.sqrt((m * n * (N + 1) * (3 + N**2)) / (48 * N**2))
             )
         else:
-            z = stat - m * _rmean(ab)
-            sigma = math.sqrt(m * n * _rvar(ab) / N)
+            z = stat - m * r_mean(ab)
+            sigma = math.sqrt(m * n * r_var(ab) / N)
         p = float(_dist.pnorm(z / sigma))
         if alternative == "two.sided":
             pval = 2 * min(p, 1 - p)
@@ -3047,8 +3381,6 @@ def ansari_test(
         else:
             pval = p
         if exact and ties:
-            import warnings
-
             warnings.warn("cannot compute exact p-value with ties")
 
     return HTest(
@@ -3111,9 +3443,9 @@ def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
     m_ = mn[0, :]
     n_ = mn[1, :]
     t_ = arr.sum(axis=1)[0, :]  # row-1 totals per stratum
-    s = _rsum_ld(arr[0, 0, :])
-    lo = _rsum_ld(np.maximum(0.0, t_ - n_))
-    hi = _rsum_ld(np.minimum(m_, t_))
+    s = r_sum(arr[0, 0, :])
+    lo = r_sum(np.maximum(0.0, t_ - n_))
+    hi = r_sum(np.minimum(m_, t_))
     support = np.arange(lo, hi + 1)
     dc = _d2x2xk(ns, m_, n_, t_)
     logdc = np.log(dc)
@@ -3124,14 +3456,14 @@ def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
             return dc
         d = logdc + math.log(ncp) * support
         d = np.exp(d - np.max(d))
-        return d / _rsum_ld(d)
+        return d / r_sum(d)
 
     def mn_(ncp):
         if ncp == 0:
             return lo
         if ncp == math.inf:
             return hi
-        return _rsum_ld(support * dn(ncp))
+        return r_sum(support * dn(ncp))
 
     def pn(q, ncp=1.0, upper_tail=False):
         if ncp == 0:
@@ -3140,7 +3472,7 @@ def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
             return float(q <= hi) if upper_tail else float(q >= hi)
         d = dn(ncp)
         mask = support >= q if upper_tail else support <= q
-        return _rsum_ld(d[mask])
+        return r_sum(d[mask])
 
     if alternative == "less":
         pval = pn(s, 1.0)
@@ -3148,7 +3480,7 @@ def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
         pval = pn(s, 1.0, upper_tail=True)
     else:
         rel_err = 1 + 1e-7
-        pval = _rsum_ld(dc[dc <= dc[int(s - lo)] * rel_err])
+        pval = r_sum(dc[dc <= dc[int(s - lo)] * rel_err])
 
     def mle(val):
         if val == lo:
@@ -3248,12 +3580,11 @@ def mantelhaen_test(
         s_x = arr.sum(axis=1)  # (2, K): row totals per stratum
         s_y = arr.sum(axis=0)  # (2, K): col totals per stratum
         n = arr.sum(axis=(0, 1))  # (K,): stratum totals
-        DELTA = _rsum_ld(arr[0, 0, :] - s_x[0, :] * s_y[0, :] / n)
+        DELTA = r_sum(arr[0, 0, :] - s_x[0, :] * s_y[0, :] / n)
         YATES = 0.5 if (correct and abs(DELTA) >= 0.5) else 0.0
-        denom = _rsum_ld(
-            s_x[0, :] * s_x[1, :] * s_y[0, :] * s_y[1, :] / (n**2 * (n - 1))
-        )
-        stat = (abs(DELTA) - YATES) ** 2 / denom
+        denom = r_sum(s_x[0, :] * s_x[1, :] * s_y[0, :] * s_y[1, :] / (n**2 * (n - 1)))
+        dy = abs(DELTA) - YATES
+        stat = dy * dy / denom
         if alternative == "two.sided":
             pval = float(_dist.pchisq(stat, 1, lower_tail=False))
         else:
@@ -3266,14 +3597,14 @@ def mantelhaen_test(
         )
         x11, x12 = arr[0, 0, :], arr[0, 1, :]
         x21, x22 = arr[1, 0, :], arr[1, 1, :]
-        s_diag = _rsum_ld(x11 * x22 / n)
-        s_offd = _rsum_ld(x12 * x21 / n)
+        s_diag = r_sum(x11 * x22 / n)
+        s_offd = r_sum(x12 * x21 / n)
         estimate = s_diag / s_offd
         sd = math.sqrt(
-            _rsum_ld((x11 + x22) * x11 * x22 / n**2) / (2 * s_diag**2)
-            + _rsum_ld(((x11 + x22) * x12 * x21 + (x12 + x21) * x11 * x22) / n**2)
+            r_sum((x11 + x22) * x11 * x22 / n**2) / (2 * (s_diag * s_diag))
+            + r_sum(((x11 + x22) * x12 * x21 + (x12 + x21) * x11 * x22) / n**2)
             / (2 * s_diag * s_offd)
-            + _rsum_ld((x12 + x21) * x12 * x21 / n**2) / (2 * s_offd**2)
+            + r_sum((x12 + x21) * x12 * x21 / n**2) / (2 * (s_offd * s_offd))
         )
         qn = _dist.qnorm
         if alternative == "less":
@@ -3305,23 +3636,23 @@ def mantelhaen_test(
     V = np.zeros((df, df))
     for k in range(ns):
         f = arr[:, :, k]
-        ntot = f.sum()
-        rowsums = f.sum(axis=1)[: nr - 1]
-        colsums = f.sum(axis=0)[: nc - 1]
+        ntot = r_sum(f)
+        rowsums = r_rowsums(f)[: nr - 1]
+        colsums = r_colsums(f)[: nc - 1]
         nvec = nvec + f[: nr - 1, : nc - 1].flatten(order="F")
         mvec = mvec + np.outer(rowsums, colsums).flatten(order="F") / ntot
         A_J = np.diag(ntot * colsums) - np.outer(colsums, colsums)
         A_I = np.diag(ntot * rowsums) - np.outer(rowsums, rowsums)
-        V = V + np.kron(A_J, A_I) / (ntot**2 * (ntot - 1))
+        V = V + np.kron(A_J, A_I) / (ntot * ntot * (ntot - 1))
     nvec = nvec - mvec
-    stat = float(nvec @ np.linalg.solve(V, nvec))
+    stat = float(r_crossprod(_r_vec(nvec), _r_qr_solve(V, nvec))[0, 0])
     pval = float(_dist.pchisq(stat, df, lower_tail=False))
     return HTest(
         method="Cochran-Mantel-Haenszel test",
         statistic={"Cochran-Mantel-Haenszel M^2": stat},
         parameter={"df": int(df)},
         p_value=pval,
-        alternative="",
+        alternative=None,
         data_name="x",
     )
 
@@ -3341,23 +3672,28 @@ class PairwiseHTest:
     p_adjust_method: str
     data_name: str = ""
 
+    def _print_text(self, digits: int = 2) -> str:
+        """``print.pairwise.htest(x, digits)``: ``format.pval`` over the
+        whole matrix (``na.form = "-"``), printed unquoted and left-justified
+        with R's dimnames."""
+        pv = np.asarray(self.p_value, dtype=float)
+        flat = r_format_pval(pv.ravel(order="F"), digits=digits, na_form="-")
+        nr, nc = pv.shape
+        cells = [[flat[i + j * nr] for j in range(nc)] for i in range(nr)]
+        out = r_cat("\n\tPairwise comparisons using", self.method, "\n\n")
+        out += r_cat("data: ", self.data_name, "\n\n")
+        out += r_print_string_matrix(
+            cells, [str(r) for r in self.row_names], [str(c) for c in self.col_names]
+        )
+        out += r_cat("\nP value adjustment method:", self.p_adjust_method, "\n")
+        return out
+
+    def print(self, digits: int = 2) -> None:
+        """``print(x, digits)``."""
+        sys.stdout.write(self._print_text(digits))
+
     def __repr__(self) -> str:
-        out = ["", f"\tPairwise comparisons using {self.method} ", ""]
-        if self.data_name:
-            out.append(f"data:  {self.data_name} ")
-        out.append("")
-        cw = max(8, max((len(str(c)) for c in self.col_names), default=1) + 1)
-        rw = max((len(str(r)) for r in self.row_names), default=1)
-        out.append(" " * rw + "".join(f"{c!s:>{cw}}" for c in self.col_names))
-        for i, rn in enumerate(self.row_names):
-            cells = []
-            for j in range(len(self.col_names)):
-                v = self.p_value[i, j]
-                cells.append("-" if (v is None or math.isnan(v)) else _fmt_pval(v))
-            out.append(f"{rn!s:<{rw}}" + "".join(f"{c:>{cw}}" for c in cells))
-        out.append("")
-        out.append(f"P value adjustment method: {self.p_adjust_method} ")
-        return "\n".join(out)
+        return self._print_text().removesuffix("\n")
 
 
 def _pairwise_table(compare_levels, level_names, method):
@@ -3397,24 +3733,25 @@ def pairwise_t_test(
     if paired and pool_sd:
         raise ValueError("pooling of SD is incompatible with paired tests")
     x = _as_array(x).astype(float)
-    g = np.asarray(g)
-    glabels = np.unique(g)
+    gc, glabels = _r_factor(_as_series(g))
     if pool_sd:
         method_str = "t tests with pooled SD"
         xbar, s, nn = [], [], []
-        for gl in glabels:
-            xi = x[g == gl]
-            xi = xi[np.isfinite(xi)]
-            xbar.append(_rmean(xi))
-            s.append(math.sqrt(_rvar(xi)) if len(xi) > 1 else float("nan"))
+        for j in range(len(glabels)):
+            # tapply(x, g, mean / sd, na.rm = TRUE), tapply(!is.na(x), g, sum)
+            xi = x[gc == j]
+            xi = xi[~np.isnan(xi)]
+            xbar.append(r_mean(xi))
+            s.append(math.sqrt(r_var_complete(xi)) if len(xi) > 1 else float("nan"))
             nn.append(len(xi))
         xbar = np.array(xbar)
         s = np.array(s)
         nn = np.array(nn, dtype=float)
         degf = nn - 1
-        total_degf = _rsum_ld(degf)
+        total_degf = r_sum(degf)
+        # sum(ifelse(degf, s^2, 0) * degf): a group of one adds nothing
         pooled_sd = math.sqrt(
-            _rsum_ld(np.where(degf != 0, s**2, 0.0) * degf) / total_degf
+            r_sum(np.where(degf != 0, s * s, 0.0) * degf) / total_degf
         )
 
         def compare(i, j):
@@ -3428,8 +3765,8 @@ def pairwise_t_test(
         method_str = "paired t tests" if paired else "t tests with non-pooled SD"
 
         def compare(i, j):
-            xi = x[g == glabels[i - 1]]
-            xj = x[g == glabels[j - 1]]
+            xi = x[gc == i - 1]
+            xj = x[gc == j - 1]
             return t_test(xi, xj, paired=paired, alternative=alternative).p_value
 
     pp = _pairwise_table(compare, glabels, p_adjust_method)
@@ -3453,13 +3790,12 @@ def pairwise_wilcox_test(
     port of ``pairwise.wilcox.test`` — bit-exact to R.
     """
     x = _as_array(x).astype(float)
-    g = np.asarray(g)
-    glabels = np.unique(g)
+    gc, glabels = _r_factor(_as_series(g))
     holder = [None]
 
     def compare(i, j):
-        xi = x[g == glabels[i - 1]]
-        xj = x[g == glabels[j - 1]]
+        xi = x[gc == i - 1]
+        xj = x[gc == j - 1]
         wt = wilcox_test(xi, xj, paired=paired, **kwargs)
         if holder[0] is None:
             holder[0] = wt.method
@@ -3478,22 +3814,24 @@ def pairwise_prop_test(
 
     ``x`` is a length-``k`` success vector with trial counts ``n`` (or a
     ``k×2`` matrix of successes/failures). Each pair is a 2-sample
-    :func:`prop_test`; the table is :func:`p_adjust`-ed jointly. Faithful port
-    of ``pairwise.prop.test`` — inherits ``prop_test``'s ≤2-ulp X²/``pchisq``
-    residual, otherwise matches R.
+    :func:`prop_test`; the table is :func:`p_adjust`-ed jointly, as in
+    ``pairwise.prop.test``. ``data_name`` is R's ``"x out of n"`` (``"x"``
+    for a matrix).
     """
     x = np.asarray(x)
+    dname = "x"
     if x.ndim == 2:
         if x.shape[1] != 2:
             raise ValueError("'x' must have 2 columns")
         n = x.sum(axis=1).astype(float)
         x = x[:, 0].astype(float)
     else:
+        dname = "x out of n"
         x = x.astype(float)
         n = np.asarray(n, dtype=float)
         if len(x) != len(n):
             raise ValueError("'x' and 'n' must have the same length")
-    ok = np.isfinite(x) & np.isfinite(n)
+    ok = ~np.isnan(x) & ~np.isnan(n)
     x, n = x[ok], n[ok]
     if len(x) < 2:
         raise ValueError("too few groups")
@@ -3509,89 +3847,13 @@ def pairwise_prop_test(
         level_names[1:],
         level_names[:-1],
         p_adjust_method,
-        "x",
+        dname,
     )
-
-
-_DBL_XMAX = float(np.finfo(float).max)
-
-
-def _sign(x: float) -> float:
-    return (x > 0) - (x < 0)
 
 
 def _uniroot_ext(f, lower, upper, extend_int="no", tol=None, maxiter=1000):
-    """R's ``uniroot`` including ``extendInt`` (``nlm.R``): extend
-    ``[lower, upper]`` until ``f`` changes sign, then Brent-solve via the ported
-    ``zeroin2``. ``extend_int`` ∈ {"no","yes","downX","upX"}."""
-    if tol is None:
-        tol = _nm._DBL_EPSILON**0.25
-    if not (lower < upper):
-        raise ValueError("lower < upper is not fulfilled")
-    f_lower = f(lower)
-    f_upper = f(upper)
-    if math.isnan(f_lower) or math.isnan(f_upper):
-        raise ValueError("f() value at an endpoint is NA")
-    sig = {"yes": None, "downX": -1, "no": 0, "upX": 1}[extend_int]
-
-    def truncate(x):
-        return max(min(x, _DBL_XMAX), -_DBL_XMAX)
-
-    f_low = truncate(f_lower)
-    f_upp = truncate(f_upper)
-    do_x = (sig is None and f_low * f_upp > 0) or (
-        sig is not None and (sig * f_low > 0 or sig * f_upp < 0)
-    )
-    it = 0
-    if do_x:
-
-        def delta_of(u):
-            return 0.01 * max(1e-4, abs(u))
-
-        if sig is None:
-            dl, du = delta_of(lower), delta_of(upper)
-            while f_lower * f_upper > 0 and (
-                math.isfinite(lower) or math.isfinite(upper)
-            ):
-                it += 1
-                if it > maxiter:
-                    raise ValueError(f"no sign change found in {it - 1} iterations")
-                if math.isfinite(lower):
-                    ol, of = lower, f_lower
-                    lower = lower - dl
-                    f_lower = f(lower)
-                    if math.isnan(f_lower):
-                        lower, f_lower, dl = ol, of, dl / 4
-                if math.isfinite(upper):
-                    ou, ofu = upper, f_upper
-                    upper = upper + du
-                    f_upper = f(upper)
-                    if math.isnan(f_upper):
-                        upper, f_upper, du = ou, ofu, du / 4
-                dl, du = 2 * dl, 2 * du
-        else:
-            d = delta_of(lower)
-            while sig * f_lower > 0:
-                it += 1
-                if it > maxiter:
-                    raise ValueError(f"no sign change found in {it - 1} iterations")
-                lower = lower - d
-                f_lower = f(lower)
-                d *= 2
-            d = delta_of(upper)
-            while sig * f_upper < 0:
-                it += 1
-                if it > maxiter:
-                    raise ValueError(f"no sign change found in {it - 1} iterations")
-                upper = upper + d
-                f_upper = f(upper)
-                d *= 2
-    if not (_sign(f_lower) * _sign(f_upper) <= 0):
-        raise ValueError("f() values at end points not of opposite sign")
-    if do_x and it:
-        f_low = truncate(f_lower)
-        f_upp = truncate(f_upper)
-    return _nm._zeroin2(lower, upper, f_low, f_upp, f, tol, maxiter)
+    """R's ``uniroot`` including ``extendInt``: :func:`hea.R.nmath.uniroot`."""
+    return _nm.uniroot(f, lower, upper, tol=tol, maxiter=maxiter, extend_int=extend_int)
 
 
 @dataclass
@@ -3605,12 +3867,38 @@ class PowerHTest:
     params: dict
     note: str | None = None
 
+    def _print_text(self, digits: int = 7) -> str:
+        """``print.power.htest(x, digits)``: each element formatted on its
+        own, the names right-justified to 15 columns, the note last."""
+        names = list(self.params)
+        w = max([15, *(len(k) for k in names)])
+        vals = [_format_power_value(v, digits) for v in self.params.values()]
+        out = r_cat("\n    ", self.method, "\n\n")
+        out += r_cat([f"{k:>{w}} = {v}" for k, v in zip(names, vals)], sep="\n")
+        if self.note is not None:
+            out += f"\nNOTE: {self.note}\n\n"
+        else:
+            out += "\n"
+        return out
+
+    def print(self, digits: int = 7) -> None:
+        """``print(x, digits)``."""
+        sys.stdout.write(self._print_text(digits))
+
     def __repr__(self) -> str:
-        out = ["", f"     {self.method}", ""]
-        for k, v in self.params.items():
-            out.append(f"{k:>15} = {_fmt(v) if isinstance(v, float) else v}")
-        out.append(f"\nNOTE: {self.note}\n" if self.note else "")
-        return "\n".join(out)
+        return self._print_text().removesuffix("\n")
+
+
+def _format_power_value(v, digits: int) -> str:
+    """``format()`` of one element of a power result (``format.default`` of
+    a list: each element on its own, trimmed): a number or numeric vector at
+    ``digits``, a vector's values joined by ``", "``, a string as is."""
+    if isinstance(v, str):
+        return v
+    vals = r_format_num(
+        np.atleast_1d(np.asarray(v, dtype=float)), digits=digits, trim=True
+    )
+    return ", ".join(vals)
 
 
 def _assert_prob(x, name):

@@ -1,60 +1,165 @@
-"""``geom_segment``, ``geom_curve`` — line segments / curves between
+"""``geom_segment``, ``geom_curve`` — line segments and curves between
 ``(x, y)`` and ``(xend, yend)``.
 
-* :class:`GeomSegment` draws a straight line per row via
-  :class:`matplotlib.collections.LineCollection` (efficient for many).
-  When an ``arrow=`` spec is set it switches to per-row
-  :class:`matplotlib.patches.FancyArrowPatch` so an arrowhead can render.
-* :class:`GeomCurve` draws an arc per row via
-  :class:`matplotlib.patches.FancyArrowPatch` with ``arc3,rad=curvature``;
-  also accepts ``arrow=``.
+* :class:`GeomSegment` draws grid's ``segmentsGrob`` (:func:`draw_segments`),
+  with ``arrow``'s heads (grid's ``calcArrow``) when it has one.
+* :class:`GeomCurve` draws grid's ``curveGrob``: X-splines through control
+  points computed in inches of the panel when drawn.
 
-The :func:`arrow` factory mirrors R's ``grid::arrow()`` — pass its
-result as ``geom_segment(..., arrow=arrow(...))``.
+:func:`arrow` is grid's ``arrow()``.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import numpy as np
+import polars as pl
 from matplotlib.collections import LineCollection
-from matplotlib.patches import FancyArrowPatch
 
-from ..aes import split_layer_kwargs
+from ...plot._util import CAPSTYLE, JOINSTYLE
+from .._util import (
+    border_gp,
+    column_list,
+    fill_rgba,
+    polar_arc_interp,
+)
 from .geom import Geom
 
-_PT_PER_MM = 72.27 / 25.4
+
+def draw_segments(ax, data, lineend="butt", linejoin="round") -> None:
+    """``segmentsGrob`` as GeomSegment draws it on a linear coord: each
+    row's segment from ``(x, y)`` to ``(xend, yend)`` in ``alpha(colour,
+    alpha)`` (an NA colour draws nothing), its ``linewidth`` and
+    ``linetype``, the layer's ``lineend`` and ``linejoin``. On polar axes
+    the segment is interpolated in data space, as ``coord_munch`` draws
+    it on a non-linear coord."""
+    if len(data) == 0:
+        return
+    ends = [data[c].cast(pl.Float64).to_numpy() for c in ("x", "y", "xend", "yend")]
+    segments = np.stack([np.column_stack(ends[:2]), np.column_stack(ends[2:])], axis=1)
+    _, widths, styles = border_gp(
+        column_list(data, "colour", None),
+        column_list(data, "linewidth", 0.5),
+        column_list(data, "linetype", 1),
+        lineend,
+    )
+    coll = LineCollection(
+        segments,
+        colors=fill_rgba(
+            column_list(data, "colour", None), column_list(data, "alpha", None)
+        ),
+        linewidths=widths,
+        linestyles=styles,
+        capstyle=CAPSTYLE[lineend],
+        joinstyle=JOINSTYLE[linejoin],
+    )
+    ax.add_collection(coll)
+    polar_arc_interp(ax, coll)
 
 
-def _scalar(df, col, *, default):
-    if col not in df.columns or len(df) == 0:
-        return default
-    val = df[col][0]
-    return default if val is None else val
+def line_gp(data, *, arrow_fill=None, lineend="butt", linejoin="round"):
+    """``gg_par(col = alpha(colour, alpha), fill = alpha(arrow.fill %||%
+    colour, alpha), lwd = linewidth, lty = linetype)`` of each row, with
+    the line end and join."""
+    from ._curvegrob import LineGp
+
+    colours = column_list(data, "colour", None)
+    alphas = column_list(data, "alpha", None)
+    fills = colours if arrow_fill is None else [arrow_fill] * len(data)
+    _, widths, styles = border_gp(
+        colours,
+        column_list(data, "linewidth", 0.5),
+        column_list(data, "linetype", 1),
+        lineend,
+    )
+    return LineGp(
+        fill_rgba(colours, alphas),
+        fill_rgba(fills, alphas),
+        widths,
+        styles,
+        lineend,
+        linejoin,
+    )
 
 
-def _per_row_color(df, col, default):
-    """Per-row colour values; returns scalar when uniform, else list."""
-    from .._util import r_color
+def add_arrows(ax, lines, arrow, gp) -> None:
+    """grid's heads of ``arrow`` on ``lines`` (index, points in data
+    coordinates, whether a head may be at the start and at the end),
+    computed when drawn."""
+    from ._curvegrob import GridArrows
 
-    if col not in df.columns or len(df) == 0:
-        return r_color(default)
-    vals = df[col].to_list()
-    vals = [default if v is None else v for v in vals]
-    distinct = set(vals)
-    if len(distinct) <= 1:
-        return r_color(next(iter(distinct)))
-    return [r_color(v) for v in vals]
+    if arrow is not None and lines:
+        ax.add_artist(GridArrows(lines, arrow, gp))
 
 
-def _per_row_widths(df, col, default):
-    if col not in df.columns or len(df) == 0:
-        return float(default) * _PT_PER_MM
-    arr = df[col].to_numpy()
-    if np.all(arr == arr[0]):
-        return float(arr[0]) * _PT_PER_MM
-    return arr.astype(float) * _PT_PER_MM
+def segment_draw_panel(
+    data,
+    ax,
+    *,
+    arrow=None,
+    arrow_fill=None,
+    lineend="butt",
+    linejoin="round",
+    na_rm=False,
+) -> None:
+    """``GeomSegment$draw_panel``: ``xend`` and ``yend`` default to ``x``
+    and ``y``; a ``size`` stands for a missing ``linewidth``
+    (``fix_linewidth``, deprecated); rows missing a position, ``linetype``
+    or ``linewidth`` are dropped (``remove_missing``, named
+    "geom_segment"); then each row's segment, and ``arrow``'s heads on
+    those with finite ends (grid.c ``L_segments``)."""
+    from .._util import deprecate_warn, remove_missing
+
+    if "xend" not in data.columns and "x" in data.columns:
+        data = data.with_columns(xend=pl.col("x"))
+    if "yend" not in data.columns and "y" in data.columns:
+        data = data.with_columns(yend=pl.col("y"))
+    if "linewidth" not in data.columns and "size" in data.columns:
+        deprecate_warn(
+            "Using the `size` aesthetic with geom_segment was deprecated in "
+            "ggplot2 3.4.0.\nℹ Please use the `linewidth` aesthetic instead.",
+            stacklevel=4,
+        )
+        data = data.with_columns(linewidth=pl.col("size"))
+    data = remove_missing(
+        data,
+        na_rm,
+        ["x", "y", "xend", "yend", "linetype", "linewidth"],
+        name="geom_segment",
+    )
+    if len(data) == 0:
+        return
+    x = _to_numeric_axis(data["x"].to_numpy())
+    y = _to_numeric_axis(data["y"].to_numpy())
+    xend = _to_numeric_axis(data["xend"].to_numpy())
+    yend = _to_numeric_axis(data["yend"].to_numpy())
+    draw_segments(
+        ax,
+        data.with_columns(
+            x=pl.Series(x, dtype=pl.Float64),
+            y=pl.Series(y, dtype=pl.Float64),
+            xend=pl.Series(xend, dtype=pl.Float64),
+            yend=pl.Series(yend, dtype=pl.Float64),
+        ),
+        lineend,
+        linejoin,
+    )
+    if arrow is not None:
+        ends = np.column_stack([x, y, xend, yend]).astype(float)
+        add_arrows(
+            ax,
+            [
+                (i, ends[i].reshape(2, 2), True, True)
+                for i in range(len(data))
+                if np.isfinite(ends[i]).all()
+            ],
+            arrow,
+            line_gp(data, arrow_fill=arrow_fill, lineend=lineend, linejoin=linejoin),
+        )
+    _update_lims(ax, np.concatenate([x, xend]), np.concatenate([y, yend]))
 
 
 def _to_numeric_axis(arr):
@@ -80,221 +185,164 @@ def _update_lims(ax, xs, ys):
     ax.autoscale_view()
 
 
-@dataclass
+@dataclass(frozen=True)
 class Arrow:
-    """Specification for an arrowhead on a line geom — port of R's
-    ``grid::arrow()``. Construct via :func:`arrow`."""
+    """grid's ``arrow()``: for line ``i`` (each recycled), the angle in
+    degrees between the line and each side of the head, the length of the
+    sides, the ends that get a head (1 first, 2 last, 3 both) and the
+    head's type (1 open, 2 closed)."""
 
-    angle: float = 30.0  # half-angle at the tip, degrees
-    length: float = 0.25  # head length, inches (matches grid default)
-    ends: str = "last"  # "first" | "last" | "both"
-    type: str = "open"  # "open" (outline) | "closed" (filled triangle)
-
-
-def arrow(angle=30.0, length=0.25, ends="last", type="open"):
-    """Arrow-head spec for line-drawing geoms (port of ``grid::arrow()``).
-
-    Pass to ``geom_segment(arrow=...)``, ``geom_curve(arrow=...)``, or
-    ``annotate("segment", arrow=...)``.
-
-    Parameters
-    ----------
-    angle : float, default 30
-        Half-angle of the arrowhead at the tip, in degrees.
-    length : float, default 0.25
-        Length of the arrowhead in inches (matches R's default
-        ``unit(0.25, "inches")``).
-    ends : {"last", "first", "both"}, default "last"
-        Which end gets the arrowhead.
-    type : {"open", "closed"}, default "open"
-        ``"open"`` = outline-only ``>`` head, ``"closed"`` = filled
-        triangle ``|>`` head.
-    """
-    return Arrow(
-        angle=float(angle), length=float(length), ends=str(ends), type=str(type)
-    )
+    angle: tuple
+    length: object
+    ends: tuple
+    type: tuple
 
 
-def _arrow_to_style(arrow_spec):
-    """Convert :class:`Arrow` (or matplotlib-style string, or ``None``)
-    to ``(arrowstyle, mutation_scale)`` for :class:`FancyArrowPatch`."""
-    if arrow_spec is None:
-        return ("-", 1.0)
-    if isinstance(arrow_spec, str):
-        return (arrow_spec, 10.0)
-    head = "|>" if arrow_spec.type == "closed" else ">"
-    tail = "<|" if arrow_spec.type == "closed" else "<"
-    if arrow_spec.ends == "first":
-        style = f"{tail}-"
-    elif arrow_spec.ends == "both":
-        style = f"{tail}-{head}"
-    else:
-        style = f"-{head}"
-    mutation_scale = arrow_spec.length * 72.0
-    return (style, mutation_scale)
+def arrow(angle=30, length=None, ends="last", type="open"):
+    """grid's ``arrow()``: a head on a line geom's ends. ``length`` is a
+    :func:`~hea.ggplot.unit` (default ``unit(0.25, "inches")``); ``ends``
+    "first", "last" or "both" and ``type`` "open" or "closed", each a
+    value or a sequence recycled over the lines."""
+    from .._unit import Unit, unit
+
+    def seq(v):
+        return [v] if np.ndim(v) == 0 else list(v)
+
+    angles = tuple(float(a) for a in seq(angle))
+    if length is None:
+        length = unit(0.25, "inches")
+    if not isinstance(length, Unit):
+        raise TypeError("'length' must be a 'unit' object")
+    end_codes = tuple({"first": 1, "last": 2, "both": 3}.get(e) for e in seq(ends))
+    type_codes = tuple({"open": 1, "closed": 2}.get(t) for t in seq(type))
+    if None in end_codes or None in type_codes or not end_codes or not type_codes:
+        raise ValueError("invalid 'ends' or 'type' argument")
+    return Arrow(angles, length, end_codes, type_codes)
 
 
 @dataclass
 class GeomSegment(Geom):
+    rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
             "colour": "black",
-            "size": 0.5,
-            "linetype": "solid",
-            "alpha": 1.0,
+            "linewidth": 0.5,
+            "linetype": 1,
+            "alpha": None,
         }
     )
-    required_aes: tuple = ("x", "y", "xend", "yend")
+    required_aes: tuple = ("x", "y", "xend|yend")
+    non_missing_aes: ClassVar[tuple[str, ...]] = ("linetype", "linewidth")
     key_glyph: str = "path"
     arrow: object = None
+    arrow_fill: object = None
+    lineend: str = "butt"
+    linejoin: str = "round"
 
-    def draw_panel(self, data, ax) -> None:
-        from ...plot._util import r_lty
-        from .._util import r_color
+    def draw_layer(self, data, ax, params) -> None:
+        self.draw_panel(data, ax, na_rm=bool(params.get("na_rm", False)))
 
-        if len(data) == 0:
-            return
-        x = _to_numeric_axis(data["x"].to_numpy())
-        y = _to_numeric_axis(data["y"].to_numpy())
-        xend = _to_numeric_axis(data["xend"].to_numpy())
-        yend = _to_numeric_axis(data["yend"].to_numpy())
+    def draw_panel(self, data, ax, na_rm=False) -> None:
+        segment_draw_panel(
+            data,
+            ax,
+            arrow=self.arrow,
+            arrow_fill=self.arrow_fill,
+            lineend=self.lineend,
+            linejoin=self.linejoin,
+            na_rm=na_rm,
+        )
 
-        if self.arrow is None:
-            segments = np.stack(
-                [np.column_stack([x, y]), np.column_stack([xend, yend])],
-                axis=1,
-            )
-            coll = LineCollection(
-                segments,
-                colors=_per_row_color(data, "colour", "black"),
-                linewidths=_per_row_widths(data, "size", 0.5),
-                linestyles=r_lty(_scalar(data, "linetype", default="solid")),
-                alpha=float(_scalar(data, "alpha", default=1.0)),
-            )
-            ax.add_collection(coll)
-        else:
-            n = len(data)
-            colours = (
-                data["colour"].to_list() if "colour" in data.columns else ["black"] * n
-            )
-            sizes = (
-                data["size"].to_numpy() if "size" in data.columns else np.full(n, 0.5)
-            )
-            linetypes = (
-                data["linetype"].to_list()
-                if "linetype" in data.columns
-                else ["solid"] * n
-            )
-            alphas = (
-                data["alpha"].to_numpy() if "alpha" in data.columns else np.full(n, 1.0)
-            )
-            arrowstyle, mutation_scale = _arrow_to_style(self.arrow)
 
-            for i in range(n):
-                patch = FancyArrowPatch(
-                    (float(x[i]), float(y[i])),
-                    (float(xend[i]), float(yend[i])),
-                    color=r_color(colours[i] if colours[i] is not None else "black"),
-                    linewidth=float(sizes[i]) * _PT_PER_MM,
-                    linestyle=r_lty(
-                        linetypes[i] if linetypes[i] is not None else "solid"
-                    ),
-                    alpha=float(alphas[i]) if alphas[i] is not None else 1.0,
-                    arrowstyle=arrowstyle,
-                    mutation_scale=mutation_scale,
-                    shrinkA=0,
-                    shrinkB=0,
-                )
-                ax.add_patch(patch)
+def flip_curve(ax) -> bool:
+    """ggplot2's ``flip_curve``: whether the coord or the scales mirror
+    the panel once (coord_flip, a coord_trans or scale ``reverse``
+    transformation, a coord's ``reverse`` of one axis), so that a curve's
+    ends are swapped to keep its side."""
+    from ..coords.trans import CoordTransform, _resolve_trans
 
-        _update_lims(ax, np.concatenate([x, xend]), np.concatenate([y, yend]))
+    coord = getattr(ax, "_hea_coord", None)
+    flip = False
+    if getattr(ax, "_hea_coord_flipped", False):
+        flip = not flip
+    elif isinstance(coord, CoordTransform):
+        for spec in (coord.x, coord.y):
+            t = _resolve_trans(spec)
+            if t is not None and t.name == "reverse":
+                flip = not flip
+    if (getattr(coord, "reverse", None) or "none") in ("x", "y"):
+        flip = not flip
+    for scale in (getattr(ax, "_hea_panel_scales", None) or {}).values():
+        trans = getattr(scale, "transform", None)
+        if trans is not None and getattr(trans, "name", None) == "reverse":
+            flip = not flip
+    return flip
 
 
 @dataclass
-class GeomCurve(Geom):
-    """Curved segment from ``(x, y)`` to ``(xend, yend)``.
+class GeomCurve(GeomSegment):
+    """ggplot2's ``GeomCurve``: grid's ``curveGrob`` from ``(x, y)`` to
+    ``(xend, yend)``, bending to the right for a positive ``curvature``
+    (0 straight), ``ncp`` control points in a region whose corner makes
+    ``angle`` degrees, open X-splines of shape 0.5."""
 
-    ``curvature`` controls the bend: 0 = straight, ±0.5 (default) = a
-    moderate arc, sign flips the side. Implementation: one
-    :class:`matplotlib.patches.FancyArrowPatch` per row with
-    ``connectionstyle='arc3,rad=<curvature>'``.
-    """
+    curvature: float = 0.5
+    angle: float = 90.0
+    ncp: int = 5
 
-    default_aes: dict = field(
-        default_factory=lambda: {
-            "colour": "black",
-            "size": 0.5,
-            "linetype": "solid",
-            "alpha": 1.0,
-            "curvature": 0.5,
-        }
-    )
-    required_aes: tuple = ("x", "y", "xend", "yend")
-    arrow: object = None
+    def draw_panel(self, data, ax, na_rm=False) -> None:
+        """``GeomCurve$draw_panel``: a warning on a non-linear coord; rows
+        missing a position, ``linetype`` or ``linewidth`` dropped
+        (``remove_missing``, "geom_curve"); the ends swapped where the
+        panel is mirrored (``flip_curve``), the arrow's ends with them;
+        ``curveGrob`` with ``square = FALSE``, ``inflect = FALSE``."""
+        import warnings
 
-    def draw_panel(self, data, ax) -> None:
-        from ...plot._util import r_lty
-        from .._util import r_color
+        from .._util import remove_missing
+        from ._curvegrob import GridCurves
 
+        if not getattr(ax, "_hea_coord_linear", True):
+            warnings.warn(
+                "`geom_curve()` is not implemented for non-linear coordinates",
+                UserWarning,
+                stacklevel=4,
+            )
+        data = remove_missing(
+            data,
+            na_rm,
+            ["x", "y", "xend", "yend", "linetype", "linewidth"],
+            name="geom_curve",
+        )
         if len(data) == 0:
             return
-
-        n = len(data)
-        x = _to_numeric_axis(data["x"].to_numpy())
-        y = _to_numeric_axis(data["y"].to_numpy())
-        xend = _to_numeric_axis(data["xend"].to_numpy())
-        yend = _to_numeric_axis(data["yend"].to_numpy())
-        colours = (
-            data["colour"].to_list() if "colour" in data.columns else ["black"] * n
-        )
-        sizes = data["size"].to_numpy() if "size" in data.columns else np.full(n, 0.5)
-        linetypes = (
-            data["linetype"].to_list() if "linetype" in data.columns else ["solid"] * n
-        )
-        alphas = (
-            data["alpha"].to_numpy() if "alpha" in data.columns else np.full(n, 1.0)
-        )
-        curv = (
-            data["curvature"].to_numpy()
-            if "curvature" in data.columns
-            else np.full(n, 0.5)
-        )
-        arrowstyle, mutation_scale = _arrow_to_style(self.arrow)
-
-        for i in range(n):
-            patch = FancyArrowPatch(
-                (float(x[i]), float(y[i])),
-                (float(xend[i]), float(yend[i])),
-                connectionstyle=f"arc3,rad={float(curv[i])}",
-                color=r_color(colours[i] if colours[i] is not None else "black"),
-                linewidth=float(sizes[i]) * _PT_PER_MM,
-                linestyle=r_lty(linetypes[i] if linetypes[i] is not None else "solid"),
-                alpha=float(alphas[i]) if alphas[i] is not None else 1.0,
-                arrowstyle=arrowstyle,
-                mutation_scale=mutation_scale,
-                shrinkA=0,
-                shrinkB=0,
+        ends = [
+            _to_numeric_axis(data[c].to_numpy()).astype(float)
+            for c in ("x", "y", "xend", "yend")
+        ]
+        arrow = self.arrow
+        if flip_curve(ax):
+            ends = [ends[2], ends[3], ends[0], ends[1]]
+            if arrow is not None:
+                arrow = dataclasses.replace(
+                    arrow, ends=tuple({2: 1, 1: 2}.get(e, e) for e in arrow.ends)
+                )
+        ax.add_artist(
+            GridCurves(
+                *ends,
+                line_gp(data, arrow_fill=self.arrow_fill, lineend=self.lineend),
+                arrow=arrow,
+                curvature=float(self.curvature),
+                angle=self.angle,
+                ncp=int(self.ncp),
+                shape=0.5,
+                square=False,
+                square_shape=1.0,
+                inflect=False,
             )
-            ax.add_patch(patch)
-
-        _update_lims(ax, np.concatenate([x, xend]), np.concatenate([y, yend]))
-
-
-def _make_layer(geom, mapping, data, stat, position, kwargs):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-    return Layer(
-        geom=geom,
-        stat=resolve_stat(stat) if isinstance(stat, str) else stat,
-        position=resolve_position(position),
-        mapping=mapping,
-        data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
-    )
+        )
+        _update_lims(
+            ax, np.concatenate([ends[0], ends[2]]), np.concatenate([ends[1], ends[3]])
+        )
 
 
 def geom_segment(
@@ -304,15 +352,35 @@ def geom_segment(
     stat="identity",
     position="identity",
     arrow=None,
+    arrow_fill=None,
+    lineend="butt",
+    linejoin="round",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    """Straight line segment from ``(x, y)`` to ``(xend, yend)``.
+    """ggplot2's ``geom_segment``: a line from ``(x, y)`` to ``(xend,
+    yend)``."""
+    from ..layer import layer
 
-    Pass ``arrow=arrow(...)`` to add an arrowhead. Without ``arrow``
-    the geom uses a single ``LineCollection`` for all rows (fast); with
-    it, one ``FancyArrowPatch`` per row.
-    """
-    return _make_layer(GeomSegment(arrow=arrow), mapping, data, stat, position, kwargs)
+    return layer(
+        mapping=mapping,
+        data=data,
+        geom=GeomSegment(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "arrow": arrow,
+            "arrow_fill": arrow_fill,
+            "lineend": lineend,
+            "linejoin": linejoin,
+            **kwargs,
+        },
+    )
 
 
 def geom_curve(
@@ -321,9 +389,38 @@ def geom_curve(
     *,
     stat="identity",
     position="identity",
+    curvature=0.5,
+    angle=90,
+    ncp=5,
     arrow=None,
+    arrow_fill=None,
+    lineend="butt",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    """Curved segment. ``curvature`` (default 0.5) controls arc magnitude;
-    sign flips the bending side. ``arrow=arrow(...)`` adds an arrowhead."""
-    return _make_layer(GeomCurve(arrow=arrow), mapping, data, stat, position, kwargs)
+    """ggplot2's ``geom_curve``: a curve from ``(x, y)`` to ``(xend,
+    yend)``, bent by ``curvature`` at ``angle`` with ``ncp`` control
+    points."""
+    from ..layer import layer
+
+    return layer(
+        mapping=mapping,
+        data=data,
+        geom=GeomCurve(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "curvature": curvature,
+            "angle": angle,
+            "ncp": ncp,
+            "arrow": arrow,
+            "arrow_fill": arrow_fill,
+            "lineend": lineend,
+            **kwargs,
+        },
+    )

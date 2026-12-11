@@ -1,72 +1,174 @@
 """``geom_rect``, ``geom_tile``, ``geom_raster`` — rectangular geoms.
 
-* :class:`GeomRect` reads ``xmin``/``xmax``/``ymin``/``ymax`` directly.
-* :class:`GeomTile` reads ``x``/``y`` plus optional ``width``/``height``
-  (default 1 each), computes the four edges, and delegates to ``GeomRect``.
-  Used for heatmap-style grids when cell sizes vary.
-* :class:`GeomRaster` is the regular-grid fast path: when ``x``/``y`` form
-  a uniformly-spaced grid (constant width and height across rows), one
-  ``ax.imshow`` call replaces N rectangles. Falls back to tile rendering
-  if irregular.
+Each geom's ``setup_data`` (ggplot2's) gives every row its extent
+``xmin``/``xmax``/``ymin``/``ymax``, which the draw reads:
 
-Edge / fill behaviour mirrors :class:`GeomBar`: missing ``colour`` →
-no edge; ``fill`` is per-row when distinct, scalar otherwise.
+* :class:`GeomRect` takes them as given, or resolves a missing pair from
+  the centre and the size (``resolve_rect``).
+* :class:`GeomTile` centres a ``width`` × ``height`` cell (the data's, the
+  layer's, else 1 resolution of each axis per panel) on ``(x, y)``.
+* :class:`GeomRaster` sizes the cells by the grid's spacing, placed by
+  ``hjust``/``vjust``, and draws them as one image.
+
+Every rectangle is filled with ``fill_alpha(fill, alpha)`` and edged in
+its own ``colour``, ``linewidth`` and ``linetype``, as ``GeomRect``'s
+``rectGrob`` draws them.
 """
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import numpy as np
+import polars as pl
 from matplotlib.collections import PatchCollection
 from matplotlib.patches import Rectangle
 
-from ..aes import split_layer_kwargs
-from .geom import Geom
+from ...plot._util import CAPSTYLE, JOINSTYLE
+from .._util import (
+    border_gp,
+    cli_collapse,
+    column_list,
+    compute_data_size,
+    fill_rgba,
+    is_mapped_discrete,
+    resolution,
+)
+from .geom import Geom, mix
 
-_PT_PER_MM = 72.27 / 25.4
+
+def resolve_rect(lo=None, hi=None, center=None, length=None, *, fun: str, type: str):
+    """ggplot2's ``resolve_rect`` (geom-rect.R): an interval's two ends
+    from any two of its ends, centre and length."""
+    absent = [lo is None, hi is None, center is None, length is None]
+    if sum(absent) > 2:
+        names = (
+            ["xmin", "xmax", "x", "width"]
+            if type == "x"
+            else ["ymin", "ymax", "y", "height"]
+        )
+        present = [n for n, a in zip(names, absent) if not a]
+        raise ValueError(
+            f"`{fun}()` requires two of the following aesthetics: "
+            f"{cli_collapse(names, last='or')}.\nℹ Currently, {cli_collapse(present)} is present."
+        )
+    if absent[0] and absent[1]:
+        return center - 0.5 * length, center + 0.5 * length
+    if absent[0]:
+        lo = hi - length if center is None else hi - 2 * (hi - center)
+    if absent[1]:
+        hi = lo + length if center is None else lo + 2 * (center - lo)
+    return lo, hi
 
 
 @dataclass
 class GeomRect(Geom):
+    rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
             "colour": None,
-            "fill": "grey35",
-            "size": 0.5,
-            "linetype": "solid",
-            "alpha": 1.0,
+            "fill": mix(0.35),
+            "linewidth": 0.5,
+            "linetype": 1,
+            "alpha": None,
         }
     )
-    required_aes: tuple = ("xmin", "xmax", "ymin", "ymax")
+    required_aes: tuple = ("x|width|xmin|xmax", "y|height|ymin|ymax")
     key_glyph: str = "polygon"
 
-    def draw_panel(self, data, ax) -> None:
+    def setup_data(self, data, params=None):
+        """``GeomRect$setup_data``: a required aesthetic missing from the
+        data taken from the layer's parameters, then each missing pair of
+        ends resolved from the centre and size (``resolve_rect``); as in
+        R, a resolved end is kept only for more than one row."""
+        params = params or {}
+        if all(c in data.columns for c in ("xmin", "xmax", "ymin", "ymax")):
+            return data
+        required = [a for r in self.required_aes for a in r.split("|")]
+        missing = [a for a in required if a not in data.columns]
+        for a in missing:
+            if a in params:
+                data = data.with_columns(pl.lit(params[a]).alias(a))
+        fun = self.snake_class()
+        for lo_n, hi_n, c_n, len_n, kind in (
+            ("xmin", "xmax", "x", "width", "x"),
+            ("ymin", "ymax", "y", "height", "y"),
+        ):
+            if lo_n in data.columns and hi_n in data.columns:
+                continue
+            cols = [
+                data[n].cast(pl.Float64) if n in data.columns else None
+                for n in (lo_n, hi_n, c_n, len_n)
+            ]
+            lo, hi = resolve_rect(*cols, fun=fun, type=kind)
+            for name, v in ((lo_n, lo), (hi_n, hi)):
+                if v is not None and len(v) > 1:
+                    data = data.with_columns(v.alias(name))
+        return data
+
+    def draw_layer(self, data, ax, params) -> None:
+        """``Geom$draw_layer``: :meth:`draw_panel` with the layer's
+        ``lineend`` and ``linejoin``."""
+        self.draw_panel(
+            data,
+            ax,
+            lineend=params.get("lineend", "butt"),
+            linejoin=params.get("linejoin", "mitre"),
+        )
+
+    def draw_panel(self, data, ax, lineend="butt", linejoin="mitre") -> None:
+        """``GeomRect$draw_panel``: a rectangle per row, filled with
+        ``fill_alpha(fill, alpha)`` (the alpha is the fill's alone) and
+        edged in its ``colour``, ``linewidth`` and ``linetype``; on a
+        non-linear coord, each row's four corners (top left, top right,
+        bottom right, bottom left) as a polygon of its own group drawn by
+        GeomPolygon."""
         if len(data) == 0:
             return
+        if not getattr(ax, "_hea_coord_linear", True):
+            from .polygon import GeomPolygon
 
-        xmin = data["xmin"].to_numpy()
-        xmax = data["xmax"].to_numpy()
-        ymin = data["ymin"].to_numpy()
-        ymax = data["ymax"].to_numpy()
-        widths = xmax - xmin
-        heights = ymax - ymin
+            corners = ("xmin", "xmax", "ymin", "ymax")
+            keep = [c for c in data.columns if c not in ("x", "y", *corners)]
+            n = len(data)
+            index = np.repeat(np.arange(n), 4)
+            xmin, xmax, ymin, ymax = (
+                data[c].cast(pl.Float64).to_numpy() for c in corners
+            )
+            new = data.select(keep)[index].with_columns(
+                x=pl.Series(np.column_stack([xmin, xmax, xmax, xmin]).ravel()),
+                y=pl.Series(np.column_stack([ymax, ymax, ymin, ymin]).ravel()),
+                group=pl.Series(index + 1),
+            )
+            GeomPolygon().draw_panel(new, ax, lineend=lineend, linejoin=linejoin)
+            return
 
-        fills = _per_row_color(data, "fill", "grey35")
-        edges = _per_row_color(data, "colour", "none", missing_value="none")
-        alpha = float(_scalar(data, "alpha", default=1.0))
-        linewidth = float(_scalar(data, "size", default=0.5)) * _PT_PER_MM
-
+        xmin, xmax, ymin, ymax = (
+            data[c].cast(pl.Float64).to_numpy()
+            for c in ("xmin", "xmax", "ymin", "ymax")
+        )
         patches = [
             Rectangle((x0, y0), w, h)
-            for x0, y0, w, h in zip(xmin, ymin, widths, heights)
+            for x0, y0, w, h in zip(xmin, ymin, xmax - xmin, ymax - ymin)
         ]
+        edge, widths, styles = border_gp(
+            column_list(data, "colour", None),
+            column_list(data, "linewidth", 0.5),
+            column_list(data, "linetype", 1),
+            lineend,
+        )
         coll = PatchCollection(
             patches,
-            facecolors=fills,
-            edgecolors=edges,
-            linewidths=linewidth,
-            alpha=alpha,
+            facecolors=fill_rgba(
+                column_list(data, "fill", None), column_list(data, "alpha", None)
+            ),
+            edgecolors=edge,
+            linewidths=widths,
+            linestyles=styles,
+            capstyle=CAPSTYLE[lineend],
+            joinstyle=JOINSTYLE[linejoin],
         )
         ax.add_collection(coll)
         ax.update_datalim(
@@ -80,195 +182,259 @@ class GeomRect(Geom):
 
 @dataclass
 class GeomTile(Geom):
+    rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
+            "fill": mix(0.2),
             "colour": None,
-            "fill": "grey20",
-            "size": 0.2,
-            "linetype": "solid",
-            "alpha": 1.0,
+            "linewidth": 0.2,
+            "linetype": 1,
+            "alpha": None,
             "width": 1.0,
             "height": 1.0,
         }
     )
     required_aes: tuple = ("x", "y")
+    non_missing_aes: ClassVar[tuple[str, ...]] = ("xmin", "xmax", "ymin", "ymax")
     key_glyph: str = "polygon"
 
-    def draw_panel(self, data, ax) -> None:
-        if len(data) == 0:
-            return
-        rect_data = _tile_to_rect(data)
-        GeomRect().draw_panel(rect_data, ax)
+    def setup_data(self, data, params=None):
+        """``GeomTile$setup_data`` (geom-tile.R): ``width`` and ``height``
+        (the data's, the layer's, else the default 1 times each panel's
+        resolution, 1 on a discrete axis), the cell's extent about (x, y),
+        and ``width``/``height`` dropped."""
+        params = params or {}
+        if "x" not in data.columns or "y" not in data.columns:
+            return data
+        for target, axis in (("width", "x"), ("height", "y")):
+            data = compute_data_size(
+                data,
+                params.get(target),
+                default=self.default_aes[target],
+                target=target,
+                panels="by",
+                zero=False,
+                discrete=True,
+                mapped=is_mapped_discrete(data, params, axis),
+            )
+        x, y = pl.col("x").cast(pl.Float64), pl.col("y").cast(pl.Float64)
+        return data.with_columns(
+            xmin=x - pl.col("width") / 2,
+            xmax=x + pl.col("width") / 2,
+            ymin=y - pl.col("height") / 2,
+            ymax=y + pl.col("height") / 2,
+        ).drop("width", "height")
+
+    draw_layer = GeomRect.draw_layer
+    draw_panel = GeomRect.draw_panel
+
+
+@dataclass
+class GeomBin2d(GeomTile):
+    """ggplot2's ``GeomBin2d``, the tiles of ``geom_bin_2d()``."""
 
 
 @dataclass
 class GeomRaster(Geom):
-    """Regular-grid heatmap via ``ax.imshow``.
-
-    Requires the ``(x, y)`` cells to form a uniformly-spaced rectangular
-    grid (constant cell width and height). When that holds, one ``imshow``
-    call replaces what would be N ``Rectangle`` patches — substantially
-    faster for big grids. If the grid isn't regular, falls back to
-    :class:`GeomTile`.
-    """
+    extra_params: ClassVar[tuple[str, ...]] = ("hjust", "vjust")
+    """``geom_raster()``: one image of equal cells over a regular grid
+    (ggplot2's ``GeomRaster``)."""
 
     default_aes: dict = field(
         default_factory=lambda: {
-            "fill": "grey20",
-            "alpha": 1.0,
+            "fill": mix(0.2),
+            "alpha": None,
         }
     )
     required_aes: tuple = ("x", "y")
+    non_missing_aes: ClassVar[tuple[str, ...]] = (
+        "fill",
+        "xmin",
+        "xmax",
+        "ymin",
+        "ymax",
+    )
     key_glyph: str = "polygon"
 
-    def draw_panel(self, data, ax) -> None:
+    def setup_data(self, data, params=None):
+        """``GeomRaster$setup_data`` (geom-raster.R): each cell the grid's
+        spacing in x and y (the smallest gap, with a warning, when the
+        gaps differ by more than √ε), its extent placed by ``hjust`` and
+        ``vjust``."""
+        params = params or {}
+        if "x" not in data.columns or "y" not in data.columns:
+            return data
+        precision = float(np.sqrt(np.finfo(float).eps))
+        hjust = float(params.get("hjust", 0.5))
+        vjust = float(params.get("vjust", 0.5))
+        size = []
+        for axis in ("x", "y"):
+            v = data[axis].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            gaps = np.diff(np.unique(v[~np.isnan(v)]))
+            if len(gaps) == 0:
+                size.append(1.0)
+            elif np.any(np.abs(np.diff(gaps)) > precision):
+                warnings.warn(
+                    "Raster pixels are placed at uneven horizontal intervals and "
+                    "will be shifted\nℹ Consider using `geom_tile()` instead.",
+                    UserWarning,
+                    stacklevel=4,
+                )
+                size.append(float(gaps.min()))
+            else:
+                size.append(float(gaps[0]))
+        w, h = size
+        x, y = pl.col("x").cast(pl.Float64), pl.col("y").cast(pl.Float64)
+        return data.with_columns(
+            xmin=x - w * (1 - hjust),
+            xmax=x + w * hjust,
+            ymin=y - h * (1 - vjust),
+            ymax=y + h * vjust,
+        )
+
+    def draw_layer(self, data, ax, params) -> None:
+        """``Geom$draw_layer``: :meth:`draw_panel` with the layer's
+        ``interpolate``."""
+        self.draw_panel(data, ax, interpolate=bool(params.get("interpolate", False)))
+
+    def draw_panel(self, data, ax, interpolate=False) -> None:
+        """``GeomRaster$draw_panel``: each row's cell at its grid index
+        ``(x - min(x)) / resolution(x)`` (truncated) in ``alpha(fill,
+        alpha)``, an empty cell or an NA fill transparent, the image
+        spanning the cells' extents, interpolated linearly when
+        ``interpolate``. On a non-linear coord, ggplot2's message and the
+        cells drawn as GeomRect, edged in their fill 0.3 wide."""
         if len(data) == 0:
             return
+        if not getattr(ax, "_hea_coord_linear", True):
+            from ..._rmessage import message
+            from .._util import snakeize
 
-        x = data["x"].to_numpy()
-        y = data["y"].to_numpy()
-        xs = np.unique(x)
-        ys = np.unique(y)
-
-        if (
-            len(x) != len(xs) * len(ys)
-            or (len(xs) > 1 and not np.allclose(np.diff(xs), np.diff(xs)[0]))
-            or (len(ys) > 1 and not np.allclose(np.diff(ys), np.diff(ys)[0]))
-        ):
-            GeomTile().draw_panel(data, ax)
+            coord = getattr(ax, "_hea_coord", None)
+            message(
+                f"`{self.snake_class()}()` only works with linear coordinate "
+                f"systems, not `{snakeize(type(coord).__name__)}()`.\n"
+                "ℹ Falling back to drawing as `geom_rect()`."
+            )
+            data = data.with_columns(linewidth=pl.lit(0.3), colour=data["fill"])
+            GeomRect().draw_panel(data, ax)
             return
-
-        fills = data["fill"].to_list()
-        rgba = np.array([_color_to_rgba(c, "grey20") for c in fills])
-        x_idx = np.searchsorted(xs, x)
-        y_idx = np.searchsorted(ys, y)
-        grid = np.zeros((len(ys), len(xs), 4))
-        grid[y_idx, x_idx] = rgba
-
-        dx = xs[1] - xs[0] if len(xs) > 1 else 1.0
-        dy = ys[1] - ys[0] if len(ys) > 1 else 1.0
-        extent = (xs[0] - dx / 2, xs[-1] + dx / 2, ys[0] - dy / 2, ys[-1] + dy / 2)
-        alpha = float(_scalar(data, "alpha", default=1.0))
+        x = data["x"].cast(pl.Float64).to_numpy()
+        y = data["y"].cast(pl.Float64).to_numpy()
+        x_pos = np.trunc((x - x.min()) / resolution(x, zero=False)).astype(int)
+        y_pos = np.trunc((y - y.min()) / resolution(y, zero=False)).astype(int)
+        nrow, ncol = int(y_pos.max()) + 1, int(x_pos.max()) + 1
+        grid = np.zeros((nrow, ncol, 4))
+        grid[nrow - 1 - y_pos, x_pos] = fill_rgba(
+            column_list(data, "fill", None), column_list(data, "alpha", None)
+        )
+        extent = (
+            float(np.nanmin(data["xmin"].cast(pl.Float64).to_numpy())),
+            float(np.nanmax(data["xmax"].cast(pl.Float64).to_numpy())),
+            float(np.nanmin(data["ymin"].cast(pl.Float64).to_numpy())),
+            float(np.nanmax(data["ymax"].cast(pl.Float64).to_numpy())),
+        )
         ax.imshow(
             grid,
             extent=extent,
-            origin="lower",
-            alpha=alpha,
+            origin="upper",
             aspect="auto",
-            interpolation="nearest",
+            interpolation="bilinear" if interpolate else "nearest",
         )
 
 
-def _tile_to_rect(data):
-    """Inflate (x, y, width, height) → (xmin, xmax, ymin, ymax) for GeomRect."""
-    import polars as pl
-
-    from ..positions.position import to_numeric_positions
-
-    x = to_numeric_positions(data["x"])
-    y = to_numeric_positions(data["y"])
-    if "width" in data.columns:
-        w = data["width"]
-    else:
-        w = pl.Series("width", [1.0] * len(data))
-    if "height" in data.columns:
-        h = data["height"]
-    else:
-        h = pl.Series("height", [1.0] * len(data))
-
-    xmin = x - w / 2
-    xmax = x + w / 2
-    ymin = y - h / 2
-    ymax = y + h / 2
-    out_cols = {
-        "xmin": xmin.alias("xmin"),
-        "xmax": xmax.alias("xmax"),
-        "ymin": ymin.alias("ymin"),
-        "ymax": ymax.alias("ymax"),
-    }
-    for aes in ("fill", "colour", "alpha", "size", "linetype"):
-        if aes in data.columns:
-            out_cols[aes] = data[aes].alias(aes)
-    return pl.DataFrame(out_cols)
-
-
-def _scalar(df, col, *, default):
-    if col not in df.columns or len(df) == 0:
-        return default
-    val = df[col][0]
-    return default if val is None else val
-
-
-def _per_row_color(df, col, default, *, missing_value=None):
-    """Return per-row colour values as a list (or scalar if uniform)."""
-    from .._util import r_color
-
-    if col not in df.columns or len(df) == 0:
-        return r_color(default)
-    vals = df[col].to_list()
-    if missing_value is not None:
-        vals = [missing_value if v is None else v for v in vals]
-    else:
-        vals = [default if v is None else v for v in vals]
-    distinct = set(vals)
-    if len(distinct) <= 1:
-        only = next(iter(distinct))
-        return only if only == "none" else r_color(only)
-    return [v if v == "none" else r_color(v) for v in vals]
-
-
-def _color_to_rgba(c, default):
-    import matplotlib.colors as mcolors
-
-    from .._util import r_color
-
-    if c is None:
-        c = default
-    return mcolors.to_rgba(r_color(c))
-
-
 def geom_rect(
-    mapping=None, data=None, *, stat="identity", position="identity", **kwargs
+    mapping=None,
+    data=None,
+    *,
+    stat="identity",
+    position="identity",
+    lineend="butt",
+    linejoin="mitre",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
 ):
-    """Filled rectangles from ``xmin``/``xmax``/``ymin``/``ymax`` aesthetics.
+    """ggplot2's ``geom_rect``: rectangles from ``xmin``, ``xmax``, ``ymin``
+    and ``ymax``."""
+    from ..layer import layer
 
-    Each row produces one rectangle. Use :func:`geom_tile` if your data
-    has center coordinates and width/height instead.
-    """
-    return _make_layer(GeomRect(), mapping, data, stat, position, kwargs)
+    return layer(
+        mapping=mapping,
+        data=data,
+        geom=GeomRect(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={"na_rm": na_rm, "lineend": lineend, "linejoin": linejoin, **kwargs},
+    )
 
 
 def geom_tile(
-    mapping=None, data=None, *, stat="identity", position="identity", **kwargs
+    mapping=None,
+    data=None,
+    *,
+    stat="identity",
+    position="identity",
+    lineend="butt",
+    linejoin="mitre",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
 ):
-    """Heatmap-style tiles centred at ``(x, y)`` with ``width``/``height``
-    (default 1 each).
-    """
-    return _make_layer(GeomTile(), mapping, data, stat, position, kwargs)
+    """ggplot2's ``geom_tile``: rectangles centred at ``(x, y)`` of
+    ``width`` and ``height``."""
+    from ..layer import layer
+
+    return layer(
+        mapping=mapping,
+        data=data,
+        geom=GeomTile(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={"na_rm": na_rm, "lineend": lineend, "linejoin": linejoin, **kwargs},
+    )
 
 
 def geom_raster(
-    mapping=None, data=None, *, stat="identity", position="identity", **kwargs
+    mapping=None,
+    data=None,
+    *,
+    stat="identity",
+    position="identity",
+    interpolate=False,
+    hjust=0.5,
+    vjust=0.5,
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
 ):
-    """Fast heatmap via :func:`matplotlib.axes.Axes.imshow`. Requires a
-    regular ``(x, y)`` grid (uniformly spaced cells); falls back to
-    :func:`geom_tile` for irregular grids.
-    """
-    return _make_layer(GeomRaster(), mapping, data, stat, position, kwargs)
+    """ggplot2's ``geom_raster``: tiles of equal size drawn as one image,
+    placed by ``hjust`` and ``vjust``."""
+    from .._util import check_number_decimal
+    from ..layer import layer
 
-
-def _make_layer(geom, mapping, data, stat, position, kwargs):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-    return Layer(
-        geom=geom,
-        stat=resolve_stat(stat) if isinstance(stat, str) else stat,
-        position=resolve_position(position),
+    check_number_decimal(hjust, "hjust")
+    check_number_decimal(vjust, "vjust")
+    return layer(
         mapping=mapping,
         data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
+        geom=GeomRaster(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "interpolate": interpolate,
+            "hjust": hjust,
+            "vjust": vjust,
+            **kwargs,
+        },
     )

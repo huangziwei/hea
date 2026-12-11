@@ -16,6 +16,7 @@ import numpy as np
 
 from .._dispatch import rs_fn
 from .._rlinalg import r_matprod, r_matprod_safe
+from .._rpow import _r_pow_scalar
 from .._rsum import r_mean, r_sum
 from . import _gdi
 
@@ -559,7 +560,11 @@ def gam_fit3(
                 REML2 = (
                     Dp2 / (2 * phi)
                     - (np.outer(Dp1, phi1) + np.outer(phi1, Dp1)) / (2 * phi * phi)
-                    + (Dp / (phi * phi * phi) - ls[2] + Mp / (2 * phi * phi) * reml_ind)
+                    + (
+                        Dp / _r_pow_scalar(phi, 3.0)
+                        - ls[2]
+                        + Mp / (2 * phi * phi) * reml_ind
+                    )
                     * np.outer(phi1, phi1)
                     - (Dp / (2 * phi * phi) + ls[1] + Mp / (2 * phi) * reml_ind) * phi2
                     + K2

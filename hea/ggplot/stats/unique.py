@@ -22,23 +22,16 @@ class StatUnique(Stat):
 def stat_unique(
     mapping=None, data=None, *, geom="point", position="identity", **kwargs
 ):
-    from ..geoms.point import GeomPoint
+    """ggplot2's ``stat_unique``: a layer of ``geom`` (a geom or a geom's
+    name) whose data are the distinct rows."""
     from ..layer import Layer
-    from ..positions import resolve_position
-
-    if isinstance(geom, str):
-        if geom != "point":
-            raise ValueError(f"stat_unique: unknown geom {geom!r}; expected 'point'")
-        geom_obj = GeomPoint()
-    else:
-        geom_obj = geom
 
     aes_params, geom_params = split_layer_kwargs(kwargs)
 
     return Layer(
-        geom=geom_obj,
+        geom=geom,
         stat=StatUnique(),
-        position=resolve_position(position),
+        position=position,
         mapping=mapping,
         data=data,
         aes_params=aes_params,

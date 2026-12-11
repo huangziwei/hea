@@ -1,31 +1,23 @@
-## bam id= smoothing-parameter sharing oracle (plan item P9). bam used to
-## REJECT id= (reject_unsupported_smooth_id) — each linked penalty would
-## silently get its own λ. Now bam ports gam's working-θ L-matrix layer:
-## ONE working smoothing parameter drives several penalties (ρ_full = L·θ),
-## bases pooled across the linked smooths (idLinksBases, already in
-## materialize_smooths). These oracles pin the *gauge-invariant* fit
-## quantities against mgcv **bam** (NOT gam — bam builds bases on the
-## mini.mf subsample, so log|S|/log|H| and hence the criterion differ from
-## gam by a basis-dependent constant; sp/edf/fitted/scale are well-
-## determined and DO pin).
+## bam with smooths sharing an id: one working smoothing parameter for
+## several penalties (m$full.sp expands m$sp), the linked smooths set up on
+## the union of their covariates (gam.setup under idLinksBases,
+## mgcv.r:1199-1265). Every case is fitted with method = "fREML".
 ##
 ## Cases (under tests/fixtures/bam_id/<case>/):
-##   gauss_cr : Gaussian, cr basis, two smooths share id=1  (different
-##              covariate ranges → pooled-knot acid test)
-##   gauss_tp : Gaussian, default tp basis, share id=1
-##   byfac    : s(x2, by=fac, id=1) — all by-level blocks share ONE λ
-##              (the canonical id idiom) + an unlinked s(x0). NOTE: bam's
-##              by-factor basis on the mini.mf subsample diverges from
-##              gam/mgcv-bam independently of id (a pre-existing by-factor
-##              subsample-parity gap), so the test pins only the id LINKAGE
-##              structure here, not the edf/sp values.
-##   pois     : Poisson-log, share id=1 (non-discrete PIRLS path)
-##   pois_disc: Poisson-log, discrete=TRUE — the discrete POI optimiser, the
-##              path whose Newton step gets the L-contraction T'g / T'HT
+##   gauss_cr : Gaussian, cr basis, two smooths share id = 1, their
+##              covariates on different ranges
+##   gauss_tp : the same with the default tp basis
+##   byfac    : s(x2, by = fac, id = 1), its three by-level smooths sharing
+##              one smoothing parameter, and an unlinked s(x0)
+##   pois     : Poisson, two smooths share id = 1
 ##
-## Each dumps: data.csv, fitted.csv, sp.csv (working m$sp), full_sp.csv
-## (m$full.sp), stable.csv (summary s.table, per-smooth edf), meta.csv
-## (scale, sp.criterion, n_work, n_slots, n).
+## Each dumps: data.csv, fitted.csv, sp.csv (m$sp), full_sp.csv
+## (m$full.sp), stable.csv (summary's s.table), meta.csv (scale,
+## sp.criterion, n_work, n_slots, n).
+##
+## bam(discrete = TRUE) sets each smooth with an id up on its own data
+## (idLinksBases = !discretize, bam.r:2402);
+## tests/test_id_linked_bases_r_parity.py compares those fits with live R.
 
 suppressMessages(library(mgcv))
 
@@ -96,15 +88,5 @@ dp  <- data.frame(x0 = x0, x1 = x1, y = yp)
 dump("pois",
      bam(y ~ s(x0, id = 1) + s(x1, id = 1), data = dp, family = poisson,
          method = "fREML"), dp)
-
-## NOTE — discrete=TRUE id parity: the discrete POI optimiser's id support
-## (the T'g / T'HT Newton-step contraction) is tested in Python against the
-## NON-discrete mgcv `pois` reference above, because for these *continuous*
-## covariates hea bins by exact unique value (discrete ≡ non-discrete) and
-## hea-discrete-id lands on the mgcv NON-discrete id fit (= the mgcv GAM id
-## fit). mgcv's OWN discrete=TRUE+id combination instead discretises the
-## *pooled* id basis and drifts to a different sp (e.g. 0.0153 → 0.2526 on a
-## 12×15 grid) — an mgcv-discrete-internal quirk hea does not (and the gam
-## reference does not) reproduce. So there is no mgcv-discrete-id fixture.
 
 cat("bam_id oracle written under", root, "\n")

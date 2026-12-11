@@ -23,45 +23,65 @@ Models Using lme4", J. Stat. Software 67(1), §5 ("Profiled Deviance").
 
 from __future__ import annotations
 
+import functools
 import math
+import sys
+import time
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 
 import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 from scipy.linalg import solve_triangular
-from scipy.optimize import minimize, minimize_scalar
-from scipy.sparse import csc_array, eye_array
-from scipy.special import digamma, polygamma, roots_hermite
+from scipy.optimize import minimize
+from scipy.sparse import csc_array, csr_array, eye_array, issparse
+from scipy.special import roots_hermite
 
 from .. import family as _family_mod
-from ..family import Family, Gaussian, _coerce_response
+from .._dispatch import rs_fn
+from .._rcall import call_arg_names as _call_arg_names
+from .._rfma import _rfma_csr_dense, _rfma_csr_spgemm, _rfma_vec
+from .._rformat import (
+    NA_REAL,
+    r_deparse_scalar,
+    r_dput_call,
+    r_format_num,
+    r_is_valid_name,
+    r_make_names,
+    r_print_matrix,
+    r_print_string_matrix,
+)
+from .._rlinalg import r_crossprod, r_matprod, r_svd
+from .._rmessage import handling_messages, message
+from .._rsum import r_colsums, r_mean, r_mean_int, r_sum, r_var
+from ..family import Family, Gaussian, _brent_fmin, _coerce_response
 from ..formula import (
     CONTRAST_FN_NAMES,
-    BinOp,
     ExpandedFormula,
+    Formula,
     ReTerms,
-    _bar_lhs_to_ef,
     _eval_atom,
     _eval_group,
-    _flatten_nested_group,
+    _factor_sort_key,
     _materialize_re_lhs,
+    _re_bar_terms,
+    _reorder_terms,
+    deparse_lines,
+    expand_double_verts,
     materialize,
     materialize_bars,
     prepare_design,
 )
+from ..formula import parse as _parse_formula
 from ..R import nmath as _nmath
+from ..R._prcomp import Prcomp, PrcompList
+from ..R._shared import match_arg
 from ..sparse import CholmodError, cho_factor
-from ..utils import (
-    format_df,
-    format_pval,
-    format_signif,
-    format_signif_jointly,
-    significance_code,
-)
+from . import _merprint
+from ._lmer import _gemm, _ldet_a, _seq_sum, make_lmer_dev
 from .lm import _apply_subset, _label_top_n, _lowess, _qq_plot
 
 __all__ = ["Profile", "gmm"]
@@ -105,6 +125,10 @@ class _FitInputs:
     weights: np.ndarray | None = None
     """Prior weights (``None`` ≡ unit weights)."""
 
+    y_integer: bool = False
+    """The response is an integer or logical column, R's integer storage
+    mode, which ``mean`` sums in one pass rather than two."""
+
     mustart: np.ndarray | None = None
     """Starting μ for GLMM PIRLS."""
 
@@ -144,6 +168,11 @@ class _FitInputs:
     Stage 1 deviance at the optimum and store on ``m.optinfo$derivs``.
     Mirrors ``glmerControl(calc.derivs=)``."""
 
+    force_calc_derivs: bool = False
+    """lmer's ``force.calc.derivs``: the ``calc.derivs`` given to
+    ``lmerControl`` (False when unset), which computes the derivatives even
+    at a singular fit. glmer passes none."""
+
     use_last_params: bool = False
     """When True, do NOT restore (β, u) to ``opt$par`` after the Hessian
     pass — leaves the model at whatever state ``deriv12`` happened to
@@ -169,13 +198,11 @@ class _FitInputs:
     LN_BOBYQA), ``"bobyqa"``, or ``"Nelder_Mead"``. A non-string here (the tuple
     default, e.g. a direct construction) is read as the lmer default."""
 
-    check_conv_grad: dict | None = None
-    """``glmerControl(check.conv.grad=)`` — ``{action, tol, relTol}`` for the
-    post-fit scaled-gradient convergence diagnostic (8.14)."""
-
-    check_conv_hess: dict | None = None
-    """``glmerControl(check.conv.hess=)`` — ``{action, tol}`` for the post-fit
-    Hessian definiteness / conditioning diagnostic (8.14)."""
+    check_conv: dict | None = None
+    """``(g)lmerControl()$checkConv``: ``check.conv.nobsmax``,
+    ``check.conv.nparmax`` and the ``check.conv.grad``, ``.singular`` and
+    ``.hess`` action lists that :func:`_check_conv` reads. ``None`` is
+    glmerControl's defaults."""
 
     expanded: ExpandedFormula | None = None
     """The parsed/expanded formula, used by ``predict`` and ``profile``."""
@@ -198,31 +225,63 @@ class _FitInputs:
     lowers the deviance — ``check.boundary`` / ``glmerControl(boundary.tol=)``
     (8.13)."""
 
+    refit: bool = False
+    """lme4's ``refit.merMod``: one ``optwrap`` from ``start`` (no
+    restart_edge, no check.boundary), then ``checkConv`` with the bounds and
+    without the ``nobs``/``npar`` bail-out."""
+
 
 def _sparse_Lt_spec(
-    template: np.ndarray,
+    template,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Precompute the CSC structure of Λᵀ from the integer template."""
-    q = template.shape[0]
-    indptr = np.empty(q + 1, dtype=np.int32)
-    indptr[0] = 0
-    indices_parts: list[np.ndarray] = []
-    theta_pos_parts: list[np.ndarray] = []
-    for j in range(q):
-        col = template[:, j]
-        nz_rows = np.nonzero(col)[0]
-        indices_parts.append(nz_rows.astype(np.int32))
-        theta_pos_parts.append((col[nz_rows] - 1).astype(np.int64))
-        indptr[j + 1] = indptr[j] + nz_rows.size
-    indices = (
-        np.concatenate(indices_parts) if indices_parts else np.zeros(0, dtype=np.int32)
+    """Precompute the CSC structure of Λᵀ from the integer template (sparse
+    or dense): 0-indexed θ positions in CSC order — lme4's ``Lind`` — with
+    the row indices and column pointers, row indices sorted within columns."""
+    t = csc_array(template)
+    if not t.has_sorted_indices:
+        t = t.sorted_indices()
+    return (
+        (t.data - 1).astype(np.int64),
+        t.indices.astype(np.int32),
+        t.indptr.astype(np.int32),
     )
-    theta_pos = (
-        np.concatenate(theta_pos_parts)
-        if theta_pos_parts
-        else np.zeros(0, dtype=np.int64)
-    )
-    return theta_pos, indices, indptr
+
+
+def _as_dense(a) -> np.ndarray:
+    """``a`` as a dense float array, whether it is held sparse or dense."""
+    return a.toarray() if issparse(a) else np.asarray(a, dtype=float)
+
+
+# Doubles in one dense block of right-hand-side columns (32 MiB).
+_SOLVE_BLOCK = 1 << 22
+
+
+def _column_blocks(n: int, q: int):
+    """``(i0, i1)`` spans of ``n`` columns, each wide enough to fill a
+    ``q``-row dense block of :data:`_SOLVE_BLOCK` doubles. CHOLMOD's
+    ``cholmod_spsolve`` likewise solves a sparse right-hand side a block of
+    columns at a time; the block width bounds the dense workspace."""
+    step = max(1, _SOLVE_BLOCK // max(q, 1))
+    for i0 in range(0, n, step):
+        yield i0, min(n, i0 + step)
+
+
+# Largest dense L, in doubles (256 MiB), that _l_solver densifies.
+_DENSE_L_MAX = 1 << 25
+
+
+def _l_solver(F):
+    """``B ↦ L⁻¹ P B`` — CHOLMOD's ``P`` then ``L`` systems — for dense
+    blocks ``B`` of many columns. While ``L`` fits :data:`_DENSE_L_MAX`
+    doubles it is densified once and every block goes through LAPACK's
+    triangular solve, which on wide blocks outruns the supernodal solve;
+    past that, the factor's own solves."""
+    q = F.n
+    if q * q <= _DENSE_L_MAX:
+        Ld = F.L.toarray()
+        perm = np.asarray(F.P, dtype=np.intp)
+        return lambda B: solve_triangular(Ld, B[perm], lower=True)
+    return lambda B: F.solve(F.solve(B, system="P"), system="L")
 
 
 def _bar_sizes(cnms: dict) -> list[int]:
@@ -312,7 +371,8 @@ def _deriv12(
         xj[j] = xsub[j]
         fsub = float(fn(xj))
         udj, ldj = udelta[j], ldelta[j]
-        H[j, j] = fadd / udj**2 - 2.0 * fx / (udj * ldj) + fsub / ldj**2
+        # R's x^2 is x * x (R_POW), not pow().
+        H[j, j] = fadd / (udj * udj) - 2.0 * fx / (udj * ldj) + fsub / (ldj * ldj)
         g[j] = (fadd - fsub) / (udj + ldj)
         for i in range(j):
             udi, ldi = udelta[i], ldelta[i]
@@ -328,14 +388,34 @@ def _deriv12(
             x_ss = x.copy()
             x_ss[i] = xsub[i]
             x_ss[j] = xsub[j]
+            aa, as_, sa, ss = udi + udj, udi + ldj, ldi + udj, ldi + ldj
             val = (
-                float(fn(x_aa)) / (udi + udj) ** 2
-                - float(fn(x_as)) / (udi + ldj) ** 2
-                - float(fn(x_sa)) / (ldi + udj) ** 2
-                + float(fn(x_ss)) / (ldi + ldj) ** 2
+                float(fn(x_aa)) / (aa * aa)
+                - float(fn(x_as)) / (as_ * as_)
+                - float(fn(x_sa)) / (sa * sa)
+                + float(fn(x_ss)) / (ss * ss)
             )
             H[i, j] = H[j, i] = val
     return g, H
+
+
+def _lambdat_adjoint_times(Lt: csc_array, u: np.ndarray) -> np.ndarray:
+    """``Lambdat.adjoint() * u`` as ``merPredD::b`` forms it: Eigen's
+    row-major sparse-times-dense product, per column of ``Lambdat`` the
+    contracted ``tmp += v * u[k]`` in stored order from zero, then
+    ``res += 1 * tmp`` into the zeroed result."""
+    indptr = np.asarray(Lt.indptr)
+    indices = np.asarray(Lt.indices)
+    data = np.asarray(Lt.data, dtype=float)
+    u = np.asarray(u, dtype=float)
+    q = Lt.shape[1]
+    lens = np.diff(indptr)
+    tmp = np.zeros(q)
+    for r in range(int(lens.max()) if q else 0):
+        cols = np.flatnonzero(lens > r)
+        pos = indptr[cols] + r
+        tmp[cols] = _rfma_vec(data[pos], u[indices[pos]], tmp[cols])
+    return _rfma_vec(1.0, tmp, np.zeros(q))
 
 
 def _per_bar_relative_cov(theta: np.ndarray, bar_sizes: list[int]) -> list[np.ndarray]:
@@ -350,6 +430,49 @@ def _per_bar_relative_cov(theta: np.ndarray, bar_sizes: list[int]) -> list[np.nd
         blocks.append(L @ L.T)
         off += c * (c + 1) // 2
     return blocks
+
+
+def _mk_varcorr(sc: float, rel_blocks: list[np.ndarray], rel_re_covs: bool = True):
+    """lme4's ``mkVarCorr`` per term: ``Si = sc * sc * Λ_i Λ_iᵀ`` (``Λ_i
+    Λ_iᵀ`` unscaled when not ``rel_re_covs``, as ``VarCorr.merMod`` asks for
+    a GLMM), its standard deviations ``sqrt(diag(Si))`` and correlation ``Si
+    / sd / rep(sd, each = nc)`` with a unit diagonal (NaN where a standard
+    deviation is zero, as R leaves it). Returns ``(S, sd, cor)`` lists."""
+    S_out, sd_out, cor_out = [], [], []
+    for rel in rel_blocks:
+        Si = np.asarray(rel, dtype=float)
+        if rel_re_covs:
+            Si = (sc * sc) * Si
+        sd = np.sqrt(np.diag(Si).copy())
+        with np.errstate(invalid="ignore", divide="ignore"):
+            cor = Si / sd[:, None] / sd[None, :]
+        np.fill_diagonal(cor, 1.0)
+        S_out.append(Si)
+        sd_out.append(sd)
+        cor_out.append(cor)
+    return S_out, sd_out, cor_out
+
+
+def _lme4_family_name(fam) -> str:
+    """The family name lme4 sees (``family$family``): glmer.nb's MASS
+    ``negative.binomial`` writes ``Negative Binomial(format(round(theta,
+    4)))``."""
+    if isinstance(fam, _family_mod.nb):
+        th = float(fam.get_theta(trans=True)[0])
+        return f"Negative Binomial({r_format_num(_nmath.fround_vec([th], 4))[0]})"
+    return fam.name
+
+
+def _has_no_scale(family) -> bool:
+    """lme4's ``hasNoScale``: a family without a dispersion parameter, told
+    by the first 12 characters of its name. A GLMM's ``useSc`` is its
+    negation."""
+    return _lme4_family_name(family)[:12] in (
+        "poisson",
+        "binomial",
+        "negative.bin",
+        "Negative Bin",
+    )
 
 
 class _GlmResponse:
@@ -444,28 +567,17 @@ class _GlmResponse:
                     f"offset shape {offset.shape} doesn't match y shape ({n},)"
                 )
 
-        # Initial μ from mustart (user-provided) or family.initialize.
-        # Mirror utilities.R:236-258: family$initialize fills mustart, and a
-        # user mustart_update overrides afterwards.
-        if mustart is None:
-            mustart = family.initialize(y, weights)
-        else:
-            mustart = np.asarray(mustart, dtype=float).copy()
+        # mkRespMod (utilities.R:236-245): family$initialize runs in the
+        # response module's environment, whose y the module keeps; a user
+        # mustart_update then replaces its mustart.
+        y = family.initialize_y(y, weights)
+        mu_init = family.initialize(y, weights)
+        mustart = (
+            mu_init if mustart is None else np.asarray(mustart, dtype=float).copy()
+        )
 
-        # Gamma stability fix (utilities.R:250-252): when no etastart is
-        # supplied, replace mustart with its mean. Reason: PIRLS on
-        # log-link Gamma diverges from a saturated mustart because
-        # E[log(y)] ≤ log(E[y]) (Jensen's inequality on the link), so
-        # initialising η = log(y) gives an over-shoot on the first step.
-        if family.name == "Gamma" and etastart is None:
-            mustart = np.full_like(mustart, float(np.mean(mustart)))
-
-        # Initial η. If etastart provided, use it; else linkfun(mustart).
-        # NB: lme4 passes this directly to updateMu (utilities.R:257),
-        # which adds the offset — so the *initial* η ends up offset-shifted
-        # relative to a clean linkfun(mustart). This is the documented lme4
-        # behaviour; PIRLS converges from any reasonable starting state, so
-        # it doesn't affect the final fit. We replicate it for parity.
+        # updateMu (utilities.R:257) takes etastart, else linkfun(mustart),
+        # as the offset-free predictor and adds the offset to it.
         if etastart is not None:
             initial_gamma = np.asarray(etastart, dtype=float).copy()
         else:
@@ -731,11 +843,11 @@ class _PredState:
         2. ``lamt_ut = Λᵀ · Ut``.
         3. ``M = lamt_ut · lamt_ut' + I``, factorize via CHOLMOD
            (re-uses symbolic factor when available).
-        4. ``ldL2 = 2 log|L|``.
+        4. ``ldL2``: Matrix's ``cholmod_factor_ldetA`` of the factor.
         5. ``RZX_unfactored = lamt_ut · V``;
            ``M_inv_RZX = M⁻¹ · RZX_unfactored``.
         6. ``VtV_schur = VtV − RZX_unfactored' · M_inv_RZX``;
-           ``RX = chol(VtV_schur)``; ``ldRX2 = 2 log|RX|``.
+           ``RX = chol(VtV_schur)``; ``ldRX2 = 2 Σ log|diag RX|``.
         """
         sqrt_x_wt = np.asarray(sqrt_x_wt, dtype=float)
         if sqrt_x_wt.shape != (self.n,):
@@ -757,7 +869,7 @@ class _PredState:
             self.chol_factor = cho_factor(M)
         else:
             self.chol_factor.factorize(M)
-        self.log_det_l_sq = 2.0 * self.chol_factor.half_log_det()
+        self.log_det_l_sq = _ldet_a(self.chol_factor)
 
         self.RZX_unfactored = np.asarray(self.lamt_ut @ self.V)
 
@@ -776,7 +888,10 @@ class _PredState:
                     "positive definite. Likely an ill-conditioned design "
                     "matrix or a θ that drove M close to singular."
                 ) from exc
-            self.log_det_rx_sq = 2.0 * float(np.log(np.diag(self.RX)).sum())
+            # predModule.cpp: ``2. * RX.diagonal().array().abs().log().sum()``,
+            # Eigen's unvectorized sum running left to right.
+            lg = [math.log(abs(x)) for x in np.diag(self.RX).tolist()]
+            self.log_det_rx_sq = 2.0 * _seq_sum(lg[0], lg[1:])
         else:
             self.M_inv_RZX = np.zeros((self.q, 0))
             self.RX = np.zeros((0, 0))
@@ -1126,6 +1241,33 @@ def _glmm_devfun_factory(
     return devfun_theta_beta
 
 
+def _min2(a, b):
+    """``MIN2`` of NLopt's ``bobyqa.c``: ``a <= b ? a : b``. The first argument
+    wins ties, as with Python's ``min``; unlike ``min``, a NaN in either
+    argument returns the second."""
+    if a <= b:
+        return a
+    return b
+
+
+def _max2(a, b):
+    """``MAX2`` of NLopt's ``bobyqa.c``: ``a >= b ? a : b``."""
+    if a >= b:
+        return a
+    return b
+
+
+# NLopt's ``nlopt_result`` codes (nlopt.h).
+_NLOPT_ROUNDOFF_LIMITED = -4
+_NLOPT_INVALID_ARGS = -2
+_NLOPT_SUCCESS = 1
+_NLOPT_MINF_MAX_REACHED = 2
+_NLOPT_FTOL_REACHED = 3
+_NLOPT_XTOL_REACHED = 4
+_NLOPT_MAXEVAL_REACHED = 5
+_NLOPT_MAXTIME_REACHED = 6
+
+
 def _bobyqa_update(n, npt, bmat, zmat, ndim, vlag, beta, denom, knew, w):
     """Update BMAT and ZMAT for the new KNEW-th interpolation point."""
     ONE = 1.0
@@ -1134,12 +1276,14 @@ def _bobyqa_update(n, npt, bmat, zmat, ndim, vlag, beta, denom, knew, w):
     ztest = ZERO
     for k in range(1, npt + 1):
         for j in range(1, nptm + 1):
-            ztest = max(ztest, abs(zmat[k, j]))
+            ztest = _max2(ztest, abs(zmat[k, j]))
     ztest = 1.0e-20 * ztest
     jl = 1  # noqa: F841 — kept for fidelity with the F77 source
     for j in range(2, nptm + 1):
         if abs(zmat[knew, j]) > ztest:
-            temp = np.sqrt(zmat[knew, 1] ** 2 + zmat[knew, j] ** 2)
+            temp = np.sqrt(
+                zmat[knew, 1] * zmat[knew, 1] + zmat[knew, j] * zmat[knew, j]
+            )
             tempa = zmat[knew, 1] / temp
             tempb = zmat[knew, j] / temp
             for i in range(1, npt + 1):
@@ -1188,8 +1332,12 @@ def _bobyqa_prelim(
     ndim,
     sl,
     su,
+    stop=None,
 ):
-    """Initialize XBASE, XPT, FVAL, GOPT, HQ, PQ, BMAT, ZMAT."""
+    """Initialize XBASE, XPT, FVAL, GOPT, HQ, PQ, BMAT, ZMAT. Port of
+    ``prelim.f``; with ``stop`` (an :class:`_NloptStopInfo`) NLopt's
+    ``prelim_``, which checks its stops after each evaluation. Returns
+    ``(nf, kopt, rc)``, ``rc`` an NLopt result code."""
     HALF = 0.5
     ONE = 1.0
     TWO = 2.0
@@ -1230,9 +1378,9 @@ def _bobyqa_prelim(
                 stepa = xpt[nf - n, nfx]
                 stepb = -rhobeg
                 if sl[nfx] == ZERO:
-                    stepb = min(TWO * rhobeg, su[nfx])
+                    stepb = _min2(TWO * rhobeg, su[nfx])
                 if su[nfx] == ZERO:
-                    stepb = max(-TWO * rhobeg, sl[nfx])
+                    stepb = _max2(-TWO * rhobeg, sl[nfx])
                 xpt[nf, nfx] = stepb
         else:
             itemp = (nfm - np_) // n
@@ -1245,7 +1393,7 @@ def _bobyqa_prelim(
             xpt[nf, ipt] = xpt[ipt + 1, ipt]
             xpt[nf, jpt] = xpt[jpt + 1, jpt]
         for j in range(1, n + 1):
-            x[j] = min(max(xl[j], xbase[j] + xpt[nf, j]), xu[j])
+            x[j] = _min2(_max2(xl[j], xbase[j] + xpt[nf, j]), xu[j])
             if xpt[nf, j] == sl[j]:
                 x[j] = xl[j]
             if xpt[nf, j] == su[j]:
@@ -1291,9 +1439,18 @@ def _bobyqa_prelim(
             zmat[jpt + 1, nfx] = -recip
             temp = xpt[nf, ipt] * xpt[nf, jpt]
             hq[ih] = (fbeg - fval[ipt + 1] - fval[jpt + 1] + f) / temp
-        if not (nf < npt and nf < maxfun):
+        if stop is not None:
+            if f < stop.minf_max:
+                return nf, kopt, _NLOPT_MINF_MAX_REACHED
+            if stop.evals(nf):
+                return nf, kopt, _NLOPT_MAXEVAL_REACHED
+            if stop.time():
+                return nf, kopt, _NLOPT_MAXTIME_REACHED
+            if nf >= npt:
+                break
+        elif not (nf < npt and nf < maxfun):
             break
-    return nf, kopt
+    return nf, kopt, _NLOPT_SUCCESS
 
 
 def _bobyqa_altmov(
@@ -1314,8 +1471,14 @@ def _bobyqa_altmov(
     glag,
     hcol,
     w,
+    nlopt,
+    xbase_n,
 ):
-    """Compute alternative geometry step. Port of ``altmov.f``."""
+    """Compute alternative geometry step. Port of ``altmov.f``; with
+    ``nlopt`` NLopt's ``altmov_``, which keeps IBDSAV for the snap of XNEW
+    onto the bound its line search stopped at. ``xbase_n`` is XBASE(N), the
+    element before XPT in ``bobyqa()``'s workspace, which the C reads when no
+    line search gives a positive PREDSQ."""
     HALF = 0.5
     ONE = 1.0
     ZERO = 0.0
@@ -1338,7 +1501,7 @@ def _bobyqa_altmov(
         for i in range(1, n + 1):
             glag[i] = glag[i] + temp * xpt[k, i]
     presav = ZERO
-    ksav = kopt  # init for safety; overwritten on first PREDSQ > PRESAV
+    ksav = 0
     stpsav = ZERO
     ibdsav = 0
     for k in range(1, npt + 1):
@@ -1354,7 +1517,7 @@ def _bobyqa_altmov(
         slbd = -subd
         ilbd = 0
         iubd = 0
-        sumin = min(ONE, subd)
+        sumin = _min2(ONE, subd)
         for i in range(1, n + 1):
             temp = xpt[k, i] - xopt[i]
             if temp > ZERO:
@@ -1362,14 +1525,14 @@ def _bobyqa_altmov(
                     slbd = (sl[i] - xopt[i]) / temp
                     ilbd = -i
                 if subd * temp > su[i] - xopt[i]:
-                    subd = max(sumin, (su[i] - xopt[i]) / temp)
+                    subd = _max2(sumin, (su[i] - xopt[i]) / temp)
                     iubd = i
             elif temp < ZERO:
                 if slbd * temp > su[i] - xopt[i]:
                     slbd = (su[i] - xopt[i]) / temp
                     ilbd = i
                 if subd * temp < sl[i] - xopt[i]:
-                    subd = max(sumin, (sl[i] - xopt[i]) / temp)
+                    subd = _max2(sumin, (sl[i] - xopt[i]) / temp)
                     iubd = -i
         if k == knew:
             diff = dderiv - ONE
@@ -1412,14 +1575,23 @@ def _bobyqa_altmov(
             stpsav = step
             ibdsav = isbd
     #
-    # Construct XNEW. The IBDSAV=0 here is verbatim from altmov.f:178 — a
-    # known quirk that makes the next two bound-snapping branches dead code.
-    # Preserved for bit-by-bit match with minqa.
+    # Construct XNEW. minqa's altmov.f:178 zeroes IBDSAV first, so its two
+    # snaps onto the bound never fire; NLopt's altmov_ keeps IBDSAV.
     #
-    ibdsav = 0
+    if not nlopt:
+        ibdsav = 0
     for i in range(1, n + 1):
-        temp = xopt[i] + stpsav * (xpt[ksav, i] - xopt[i])
-        xnew[i] = max(sl[i], min(su[i], temp))
+        # KSAV stays 0 when no line gives PREDSQ > 0, and the C then reads
+        # XPT(0, I): the element before column I of XPT in bobyqa()'s
+        # workspace, which is XBASE(N) for I = 1 and XPT(NPT, I-1) after.
+        if ksav > 0:
+            xk = xpt[ksav, i]
+        elif i == 1:
+            xk = xbase_n
+        else:
+            xk = xpt[npt, i - 1]
+        temp = xopt[i] + stpsav * (xk - xopt[i])
+        xnew[i] = _max2(sl[i], _min2(su[i], temp))
     if ibdsav < 0:
         xnew[-ibdsav] = sl[-ibdsav]
     if ibdsav > 0:
@@ -1432,13 +1604,11 @@ def _bobyqa_altmov(
         ggfree = ZERO
         for i in range(1, n + 1):
             w[i] = ZERO
-            tempa = min(xopt[i] - sl[i], glag[i])
-            tempb = max(xopt[i] - su[i], glag[i])
+            tempa = _min2(xopt[i] - sl[i], glag[i])
+            tempb = _max2(xopt[i] - su[i], glag[i])
             if tempa > ZERO or tempb < ZERO:
                 w[i] = bigstp
-                ggfree = ggfree + glag[i] ** 2
-        cauchy = 0.0
-        step = ZERO
+                ggfree = ggfree + glag[i] * glag[i]
         if ggfree == ZERO:
             cauchy = ZERO
             return alpha, cauchy
@@ -1453,12 +1623,12 @@ def _bobyqa_altmov(
                         temp = xopt[i] - step * glag[i]
                         if temp <= sl[i]:
                             w[i] = sl[i] - xopt[i]
-                            wfixsq = wfixsq + w[i] ** 2
+                            wfixsq = wfixsq + w[i] * w[i]
                         elif temp >= su[i]:
                             w[i] = su[i] - xopt[i]
-                            wfixsq = wfixsq + w[i] ** 2
+                            wfixsq = wfixsq + w[i] * w[i]
                         else:
-                            ggfree = ggfree + glag[i] ** 2
+                            ggfree = ggfree + glag[i] * glag[i]
                 if wfixsq > wsqsav and ggfree > ZERO:
                     continue
             break
@@ -1466,7 +1636,7 @@ def _bobyqa_altmov(
         for i in range(1, n + 1):
             if w[i] == bigstp:
                 w[i] = -step * glag[i]
-                xalt[i] = max(sl[i], min(su[i], xopt[i] + w[i]))
+                xalt[i] = _max2(sl[i], _min2(su[i], xopt[i] + w[i]))
             elif w[i] == ZERO:
                 xalt[i] = xopt[i]
             elif glag[i] > ZERO:
@@ -1486,10 +1656,12 @@ def _bobyqa_altmov(
             scale = -gw / curv
             for i in range(1, n + 1):
                 temp = xopt[i] + scale * w[i]
-                xalt[i] = max(sl[i], min(su[i], temp))
-            cauchy = (HALF * gw * scale) ** 2
+                xalt[i] = _max2(sl[i], _min2(su[i], temp))
+            d1 = HALF * gw * scale
+            cauchy = d1 * d1
         else:
-            cauchy = (gw + HALF * curv) ** 2
+            d1 = gw + HALF * curv
+            cauchy = d1 * d1
         if iflag == 0:
             for i in range(1, n + 1):
                 glag[i] = -glag[i]
@@ -1561,7 +1733,7 @@ def _bobyqa_trsbox(
                     s[i] = -gnew[i]
                 else:
                     s[i] = beta * s[i] - gnew[i]
-                stepsq = stepsq + s[i] ** 2
+                stepsq = stepsq + s[i] * s[i]
             if stepsq == ZERO:
                 state = "L190"
                 continue
@@ -1578,7 +1750,7 @@ def _bobyqa_trsbox(
             shs = ZERO
             for i in range(1, n + 1):
                 if xbdi[i] == ZERO:
-                    resid = resid - d[i] ** 2
+                    resid = resid - d[i] * d[i]
                     ds = ds + s[i] * d[i]
                     shs = shs + s[i] * hs[i]
             if resid <= ZERO:
@@ -1591,7 +1763,7 @@ def _bobyqa_trsbox(
                 blen = resid / (temp + ds)
             stplen = blen
             if shs > ZERO:
-                stplen = min(blen, gredsq / shs)
+                stplen = _min2(blen, gredsq / shs)
             iact = 0
             for i in range(1, n + 1):
                 if s[i] != ZERO:
@@ -1608,7 +1780,7 @@ def _bobyqa_trsbox(
                 iterc = iterc + 1
                 temp = shs / stepsq
                 if iact == 0 and temp > ZERO:
-                    crvmin = min(crvmin, temp)
+                    crvmin = _min2(crvmin, temp)
                     if crvmin == ONEMIN:
                         crvmin = temp
                 ggsav = gredsq
@@ -1616,16 +1788,16 @@ def _bobyqa_trsbox(
                 for i in range(1, n + 1):
                     gnew[i] = gnew[i] + stplen * hs[i]
                     if xbdi[i] == ZERO:
-                        gredsq = gredsq + gnew[i] ** 2
+                        gredsq = gredsq + gnew[i] * gnew[i]
                     d[i] = d[i] + stplen * s[i]
-                sdec = max(stplen * (ggsav - HALF * stplen * shs), ZERO)
+                sdec = _max2(stplen * (ggsav - HALF * stplen * shs), ZERO)
                 qred = qred + sdec
             if iact > 0:
                 nact = nact + 1
                 xbdi[iact] = ONE
                 if s[iact] < ZERO:
                     xbdi[iact] = ONEMIN
-                delsq = delsq - d[iact] ** 2
+                delsq = delsq - d[iact] * d[iact]
                 if delsq <= ZERO:
                     state = "L90"
                     continue
@@ -1654,9 +1826,9 @@ def _bobyqa_trsbox(
             gredsq = ZERO
             for i in range(1, n + 1):
                 if xbdi[i] == ZERO:
-                    dredsq = dredsq + d[i] ** 2
+                    dredsq = dredsq + d[i] * d[i]
                     dredg = dredg + d[i] * gnew[i]
-                    gredsq = gredsq + gnew[i] ** 2
+                    gredsq = gredsq + gnew[i] * gnew[i]
                     s[i] = d[i]
                 else:
                     s[i] = ZERO
@@ -1693,15 +1865,17 @@ def _bobyqa_trsbox(
                         jumped_to_100 = True
                         break
                     ratio = ONE  # noqa: F841 - kept for fidelity with the F77 source
-                    ssq = d[i] ** 2 + s[i] ** 2
-                    temp = ssq - (xopt[i] - sl[i]) ** 2
+                    ssq = d[i] * d[i] + s[i] * s[i]
+                    d1 = xopt[i] - sl[i]
+                    temp = ssq - d1 * d1
                     if temp > ZERO:
                         temp = np.sqrt(temp) - s[i]
                         if angbd * temp > tempa:
                             angbd = tempa / temp
                             iact = i
                             xsav = ONEMIN
-                    temp = ssq - (su[i] - xopt[i]) ** 2
+                    d1 = su[i] - xopt[i]
+                    temp = ssq - d1 * d1
                     if temp > ZERO:
                         temp = np.sqrt(temp) + s[i]
                         if angbd * temp > tempb:
@@ -1759,7 +1933,7 @@ def _bobyqa_trsbox(
                 if xbdi[i] == ZERO:
                     d[i] = cth * d[i] + sth * s[i]
                     dredg = dredg + d[i] * gnew[i]
-                    gredsq = gredsq + gnew[i] ** 2
+                    gredsq = gredsq + gnew[i] * gnew[i]
                 hred[i] = cth * hred[i] + sth * hs[i]
             qred = qred + sdec
             if iact > 0 and isav == iu:
@@ -1774,13 +1948,13 @@ def _bobyqa_trsbox(
         elif state == "L190":
             dsq = ZERO
             for i in range(1, n + 1):
-                xnew[i] = max(min(xopt[i] + d[i], su[i]), sl[i])
+                xnew[i] = _max2(_min2(xopt[i] + d[i], su[i]), sl[i])
                 if xbdi[i] == ONEMIN:
                     xnew[i] = sl[i]
                 if xbdi[i] == ONE:
                     xnew[i] = su[i]
                 d[i] = xnew[i] - xopt[i]
-                dsq = dsq + d[i] ** 2
+                dsq = dsq + d[i] * d[i]
             return dsq, crvmin
         elif state == "L210":
             ih = 0
@@ -1838,8 +2012,11 @@ def _bobyqa_rescue(
     ptsaux,
     ptsid,
     w,
+    stop=None,
 ):
-    """Rescue ill-conditioned interpolation set. Port of ``rescue.f``."""
+    """Rescue ill-conditioned interpolation set. Port of ``rescue.f``; with
+    ``stop`` NLopt's ``rescue_``. Returns ``(nf, kopt, rc)``, ``rc`` an NLopt
+    result code (minqa's ``NF = -1`` is ``_NLOPT_MAXEVAL_REACHED``)."""
     HALF = 0.5
     ONE = 1.0
     ZERO = 0.0
@@ -1852,10 +2029,10 @@ def _bobyqa_rescue(
         distsq = ZERO
         for j in range(1, n + 1):
             xpt[k, j] = xpt[k, j] - xopt[j]
-            distsq = distsq + xpt[k, j] ** 2
+            distsq = distsq + xpt[k, j] * xpt[k, j]
         sumpq = sumpq + pq[k]
         w[ndim + k] = distsq
-        winc = max(winc, distsq)
+        winc = _max2(winc, distsq)
         for j in range(1, nptm + 1):
             zmat[k, j] = ZERO
     ih = 0
@@ -1871,8 +2048,8 @@ def _bobyqa_rescue(
         sl[j] = sl[j] - xopt[j]
         su[j] = su[j] - xopt[j]
         xopt[j] = ZERO
-        ptsaux[1, j] = min(delta, su[j])
-        ptsaux[2, j] = max(-delta, sl[j])
+        ptsaux[1, j] = _min2(delta, su[j])
+        ptsaux[2, j] = _max2(-delta, sl[j])
         if ptsaux[1, j] + ptsaux[2, j] < ZERO:
             temp = ptsaux[1, j]
             ptsaux[1, j] = ptsaux[2, j]
@@ -1898,7 +2075,7 @@ def _bobyqa_rescue(
         else:
             bmat[1, j] = -ONE / ptsaux[1, j]
             bmat[jp, j] = ONE / ptsaux[1, j]
-            bmat[j + npt, j] = -HALF * ptsaux[1, j] ** 2
+            bmat[j + npt, j] = -HALF * (ptsaux[1, j] * ptsaux[1, j])
     if npt >= n + np_:
         for k in range(2 * np_, npt + 1):
             iw = int((float(k - np_) - HALF) / float(n))
@@ -1936,7 +2113,7 @@ def _bobyqa_rescue(
             vlag[knew] = temp
             _bobyqa_update(n, npt, bmat, zmat, ndim, vlag, beta, denom, knew, w)
             if nrem == 0:
-                return nf, kopt  # GOTO 350
+                return nf, kopt, _NLOPT_SUCCESS  # GOTO 350
             for k in range(1, npt + 1):
                 w[ndim + k] = abs(w[ndim + k])
         retry_120 = True
@@ -1970,6 +2147,7 @@ def _bobyqa_rescue(
                     ptsaux,
                     ptsid,
                     w,
+                    stop,
                 )
             for j in range(1, n + 1):
                 w[npt + j] = xpt[knew, j]
@@ -2016,7 +2194,7 @@ def _bobyqa_rescue(
                     sum_ = sum_ + bmat[ip, j] * w[ip]
                 bsum = bsum + sum_ * w[jp]
                 vlag[jp] = sum_
-                distsq = distsq + xpt[knew, j] ** 2
+                distsq = distsq + xpt[knew, j] * xpt[knew, j]
             beta = HALF * distsq * distsq + beta - bsum
             vlag[kopt] = vlag[kopt] + ONE
             denom = ZERO
@@ -2025,12 +2203,12 @@ def _bobyqa_rescue(
                 if ptsid[k] != ZERO:
                     hdiag = ZERO
                     for j in range(1, nptm + 1):
-                        hdiag = hdiag + zmat[k, j] ** 2
-                    den = beta * hdiag + vlag[k] ** 2
+                        hdiag = hdiag + zmat[k, j] * zmat[k, j]
+                    den = beta * hdiag + vlag[k] * vlag[k]
                     if den > denom:
                         kold = k
                         denom = den
-                vlmxsq = max(vlmxsq, vlag[k] ** 2)
+                vlmxsq = _max2(vlmxsq, vlag[k] * vlag[k])
             if denom <= 1.0e-2 * vlmxsq:
                 w[ndim + knew] = -w[ndim + knew] - winc
                 continue  # GOTO 120
@@ -2060,9 +2238,12 @@ def _bobyqa_rescue_finalize(
     ptsaux,
     ptsid,
     w,
+    stop=None,
 ):
     """Label-260 block of ``rescue.f``: evaluate F at remaining provisional
-    points and absorb them into the quadratic model. Returns ``(nf, kopt)``.
+    points and absorb them into the quadratic model. Returns
+    ``(nf, kopt, rc)``. With ``stop``, NLopt's stops: maxeval before each
+    evaluation; ``minf_max`` and maxeval after it, ahead of the model update.
     """
     HALF = 0.5
     ZERO = 0.0
@@ -2072,9 +2253,13 @@ def _bobyqa_rescue_finalize(
     for kpt in range(1, npt + 1):
         if ptsid[kpt] == ZERO:
             continue
-        if nf >= maxfun:
-            nf = -1
-            return nf, kopt
+        if stop is not None:
+            if stop.evals(nf):
+                return nf, kopt, _NLOPT_MAXEVAL_REACHED
+            if stop.time():
+                return nf, kopt, _NLOPT_MAXTIME_REACHED
+        elif nf >= maxfun:
+            return nf, kopt, _NLOPT_MAXEVAL_REACHED
         ih = 0
         for j in range(1, n + 1):
             w[j] = xpt[kpt, j]
@@ -2106,7 +2291,7 @@ def _bobyqa_rescue_finalize(
             ihq = (iq + iq * iq) // 2
             vquad = vquad + xq * (gopt[iq] + HALF * xq * hq[ihq])
             if ip > 0:
-                iw = max(ihp, ihq) - abs(ip - iq)
+                iw = _max2(ihp, ihq) - abs(ip - iq)
                 vquad = vquad + xp * xq * hq[iw]
         for k in range(1, npt + 1):
             temp = ZERO
@@ -2116,7 +2301,7 @@ def _bobyqa_rescue_finalize(
                 temp = temp + xq * xpt[k, iq]
             vquad = vquad + HALF * pq[k] * temp * temp
         for i in range(1, n + 1):
-            w[i] = min(max(xl[i], xbase[i] + xpt[kpt, i]), xu[i])
+            w[i] = _min2(_max2(xl[i], xbase[i] + xpt[kpt, i]), xu[i])
             if xpt[kpt, i] == sl[i]:
                 w[i] = xl[i]
             if xpt[kpt, i] == su[i]:
@@ -2126,6 +2311,13 @@ def _bobyqa_rescue_finalize(
         fval[kpt] = f
         if f < fval[kopt]:
             kopt = kpt
+        if stop is not None:
+            if f < stop.minf_max:
+                return nf, kopt, _NLOPT_MINF_MAX_REACHED
+            if stop.evals(nf):
+                return nf, kopt, _NLOPT_MAXEVAL_REACHED
+            if stop.time():
+                return nf, kopt, _NLOPT_MAXTIME_REACHED
         diff = f - vquad
         for i in range(1, n + 1):
             gopt[i] = gopt[i] + diff * bmat[kpt, i]
@@ -2141,26 +2333,79 @@ def _bobyqa_rescue_finalize(
                 iq_k = int(float(np_) * ptsid[k] - float(ip_k * np_))
                 ihq_k = (iq_k * iq_k + iq_k) // 2
                 if ip_k == 0:
-                    hq[ihq_k] = hq[ihq_k] + temp * ptsaux[2, iq_k] ** 2
+                    hq[ihq_k] = hq[ihq_k] + temp * (ptsaux[2, iq_k] * ptsaux[2, iq_k])
                 else:
                     ihp_k = (ip_k * ip_k + ip_k) // 2
-                    hq[ihp_k] = hq[ihp_k] + temp * ptsaux[1, ip_k] ** 2
+                    hq[ihp_k] = hq[ihp_k] + temp * (ptsaux[1, ip_k] * ptsaux[1, ip_k])
                     if iq_k > 0:
-                        hq[ihq_k] = hq[ihq_k] + temp * ptsaux[1, iq_k] ** 2
-                        iw = max(ihp_k, ihq_k) - abs(iq_k - ip_k)
+                        hq[ihq_k] = hq[ihq_k] + temp * (
+                            ptsaux[1, iq_k] * ptsaux[1, iq_k]
+                        )
+                        iw = _max2(ihp_k, ihq_k) - abs(iq_k - ip_k)
                         hq[iw] = hq[iw] + temp * ptsaux[1, ip_k] * ptsaux[1, iq_k]
         ptsid[kpt] = ZERO
-    return nf, kopt
+    return nf, kopt, _NLOPT_SUCCESS
+
+
+_rs_bobyqb = rs_fn("bobyqa_bobyqb")
+_lmer_cond_var_rs = rs_fn("lmer_cond_var")
 
 
 def _bobyqa_bobyqb(
     calfun, n, npt, x, xl, xu, rhobeg, rhoend, maxfun, sl, su, stop=None
 ):
-    """Main BOBYQA iteration loop. Port of ``bobyqb.f``.
-    improvement whose ``F``-reduction is below ``ftol`` (NLopt ``bobyqa.c:2818``),
-    reproducing lme4's default ``nloptwrap`` optimizer. ``None`` (glmer's
-    minqa path) runs Powell's native rho → rhoend schedule unchanged.
+    """Main BOBYQA iteration loop. ``stop=None`` is minqa's ``bobyqb.f``
+    (glmer's ``bobyqa``); an :class:`_NloptStopInfo` makes it NLopt's
+    ``bobyqb_`` (lme4's default ``nloptwrap``), whose differences are its
+    stopping tests (maxeval, ``minf_max``, the ``ftol`` test after an
+    improving step), the exit on an infinite ZMAT product, the bound snap in
+    ``altmov_``, and the final X taken from XOPT unconditionally.
+
+    Returns ``(x, f, nf, code)``: ``x`` 1-based, ``code`` minqa's IERR or
+    NLopt's result code. ``_rs_bobyqb`` (``rust/src/optimize/bobyqa.rs``)
+    computes the same; this body is its twin.
     """
+    if _rs_bobyqb is not None:
+        nlopt = stop is not None
+        xr, f, nf, code = _rs_bobyqb(
+            calfun,
+            n,
+            npt,
+            x[1:],
+            xl[1:],
+            xu[1:],
+            rhobeg,
+            rhoend,
+            maxfun,
+            sl[1:],
+            su[1:],
+            nlopt,
+            stop.ftol_rel if nlopt else 0.0,
+            stop.ftol_abs if nlopt else 0.0,
+            stop.maxeval if nlopt else 0,
+            stop.minf_max if nlopt else -math.inf,
+            max(stop.maxtime - (time.monotonic() - stop.start), 1e-300)
+            if nlopt and stop.maxtime > 0
+            else 0.0,
+        )
+        x[1:] = xr
+        return x, f, nf, code
+    outer = np.geterr()
+
+    def objective(xs):
+        with np.errstate(**outer):
+            return calfun(xs)
+
+    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
+        return _bobyqa_bobyqb_py(
+            objective, n, npt, x, xl, xu, rhobeg, rhoend, maxfun, sl, su, stop
+        )
+
+
+def _bobyqa_bobyqb_py(calfun, n, npt, x, xl, xu, rhobeg, rhoend, maxfun, sl, su, stop):
+    """The body of :func:`_bobyqa_bobyqb`, run with numpy's floating-point
+    warnings off as the Fortran and C it ports run silently; ``calfun``
+    keeps the caller's settings."""
     HALF = 0.5
     ONE = 1.0
     TEN = 10.0
@@ -2185,8 +2430,9 @@ def _bobyqa_bobyqb(
     d = np.zeros(n + 1)
     vlag = np.zeros(ndim + 1)
     w = np.zeros(3 * ndim + np_ + n + 1)  # generous; F77 W() length ≥ 3·NDIM
-    ierr = 0
-    nf, kopt = _bobyqa_prelim(
+    nlopt = stop is not None
+    ierr = _NLOPT_SUCCESS if nlopt else 0
+    nf, kopt, rc = _bobyqa_prelim(
         calfun,
         n,
         npt,
@@ -2206,16 +2452,17 @@ def _bobyqa_bobyqb(
         ndim,
         sl,
         su,
+        stop,
     )
     xoptsq = ZERO
     for i in range(1, n + 1):
         xopt[i] = xpt[kopt, i]
-        xoptsq = xoptsq + xopt[i] ** 2
+        xoptsq = xoptsq + xopt[i] * xopt[i]
     fsave = fval[1]
-    if nf < npt:
-        ierr = 390
+    if (rc != _NLOPT_SUCCESS) if nlopt else (nf < npt):
+        ierr = rc if nlopt else 390
         return _bobyqa_finalize(
-            x, xl, xu, sl, su, xbase, xopt, fval, kopt, fsave, n, nf, ierr
+            x, xl, xu, sl, su, xbase, xopt, fval, kopt, fsave, n, nf, ierr, None, nlopt
         )
     kbase = 1
     rho = rhobeg
@@ -2289,14 +2536,15 @@ def _bobyqa_bobyqb(
             )
             for jj in range(1, n + 1):
                 w[jj] = gnew[jj]
-            dnorm = min(delta, np.sqrt(dsq))
+            dnorm = _min2(delta, np.sqrt(dsq))
             if dnorm < HALF * rho:
                 ntrits = -1
-                distsq = (TEN * rho) ** 2
+                d1 = TEN * rho
+                distsq = d1 * d1
                 if nf <= nfsav + 2:
                     state = "L650"
                     continue
-                errbig = max(diffa, diffb, diffc)
+                errbig = _max2(_max2(diffa, diffb), diffc)
                 frhosq = 0.125 * rho * rho
                 if crvmin > ZERO and errbig > frhosq * crvmin:
                     state = "L650"
@@ -2312,7 +2560,7 @@ def _bobyqa_bobyqb(
                     if bdtest < bdtol:
                         curv = hq[(j + j * j) // 2]
                         for k in range(1, npt + 1):
-                            curv = curv + pq[k] * xpt[k, j] ** 2
+                            curv = curv + pq[k] * (xpt[k, j] * xpt[k, j])
                         bdtest = bdtest + HALF * curv * rho
                         if bdtest < bdtol:
                             hit_650 = True
@@ -2386,7 +2634,7 @@ def _bobyqa_bobyqb(
             kbase = kopt
             ptsaux = np.zeros((3, n + 1))  # 1..2, 1..n
             ptsid = np.zeros(npt + 1)
-            nf, kopt = _bobyqa_rescue(
+            nf, kopt, rc = _bobyqa_rescue(
                 calfun,
                 n,
                 npt,
@@ -2412,15 +2660,15 @@ def _bobyqa_bobyqb(
                 ptsaux,
                 ptsid,
                 w,
+                stop,
             )
             xoptsq = ZERO
             if kopt != kbase:
                 for i in range(1, n + 1):
                     xopt[i] = xpt[kopt, i]
-                    xoptsq = xoptsq + xopt[i] ** 2
-            if nf < 0:
-                nf = maxfun
-                ierr = 390
+                    xoptsq = xoptsq + xopt[i] * xopt[i]
+            if rc != _NLOPT_SUCCESS:
+                ierr = rc if nlopt else 390
                 state = "L720"
                 continue
             nresc = nf
@@ -2454,6 +2702,8 @@ def _bobyqa_bobyqb(
                 glag,
                 hcol,
                 w,
+                nlopt,
+                xbase[n],
             )
             for i in range(1, n + 1):
                 d[i] = xnew[i] - xopt[i]
@@ -2482,7 +2732,7 @@ def _bobyqa_bobyqb(
             bsum = ZERO
             dx = ZERO
             for j in range(1, n + 1):
-                dsq = dsq + d[j] ** 2
+                dsq = dsq + d[j] * d[j]
                 sum_ = ZERO
                 for k in range(1, npt + 1):
                     sum_ = sum_ + w[k] * bmat[k, j]
@@ -2496,7 +2746,7 @@ def _bobyqa_bobyqb(
             beta = dx * dx + dsq * (xoptsq + dx + dx + HALF * dsq) + beta - bsum
             vlag[kopt] = vlag[kopt] + ONE
             if ntrits == 0:
-                denom = vlag[knew] ** 2 + alpha * beta
+                denom = vlag[knew] * vlag[knew] + alpha * beta
                 if denom < cauchy and cauchy > ZERO:
                     for i in range(1, n + 1):
                         xnew[i] = xalt[i]
@@ -2504,11 +2754,11 @@ def _bobyqa_bobyqb(
                     cauchy = ZERO
                     state = "L230"
                     continue
-                if denom <= HALF * vlag[knew] ** 2:
+                if denom <= HALF * (vlag[knew] * vlag[knew]):
                     if nf > nresc:
                         state = "L190"
                         continue
-                    ierr = 320
+                    ierr = _NLOPT_ROUNDOFF_LIMITED if nlopt else 320
                     state = "L720"
                     continue
             else:
@@ -2521,42 +2771,54 @@ def _bobyqa_bobyqb(
                         continue
                     hdiag = ZERO
                     for jj in range(1, nptm + 1):
-                        hdiag = hdiag + zmat[k, jj] ** 2
-                    den = beta * hdiag + vlag[k] ** 2
+                        hdiag = hdiag + zmat[k, jj] * zmat[k, jj]
+                    den = beta * hdiag + vlag[k] * vlag[k]
                     distsq = ZERO
                     for j in range(1, n + 1):
-                        distsq = distsq + (xpt[k, j] - xopt[j]) ** 2
-                    temp = max(ONE, (distsq / delsq) ** 2)
+                        d1 = xpt[k, j] - xopt[j]
+                        distsq = distsq + d1 * d1
+                    d1 = distsq / delsq
+                    temp = _max2(ONE, d1 * d1)
                     if temp * den > scaden:
                         scaden = temp * den
                         knew = k
                         denom = den
-                    biglsq = max(biglsq, temp * vlag[k] ** 2)
+                    biglsq = _max2(biglsq, temp * (vlag[k] * vlag[k]))
                 if scaden <= HALF * biglsq:
                     if nf > nresc:
                         state = "L190"
                         continue
-                    ierr = 320
+                    ierr = _NLOPT_ROUNDOFF_LIMITED if nlopt else 320
                     state = "L720"
                     continue
             state = "L360"
         elif state == "L360":
             for i in range(1, n + 1):
-                x[i] = min(max(xl[i], xbase[i] + xnew[i]), xu[i])
+                x[i] = _min2(_max2(xl[i], xbase[i] + xnew[i]), xu[i])
                 if xnew[i] == sl[i]:
                     x[i] = xl[i]
                 if xnew[i] == su[i]:
                     x[i] = xu[i]
-            if nf >= maxfun:
-                ierr = 390
+            if stop.evals(nf) if nlopt else nf >= maxfun:
+                ierr = _NLOPT_MAXEVAL_REACHED if nlopt else 390
+                state = "L720"
+                continue
+            if nlopt and stop.time():
+                ierr = _NLOPT_MAXTIME_REACHED
                 state = "L720"
                 continue
             nf = nf + 1
             f = calfun(x[1 : n + 1])
             if ntrits == -1:
                 fsave = f
+                if nlopt:
+                    ierr = _NLOPT_XTOL_REACHED
+                    if fsave < fval[kopt]:
+                        return x, f, nf, ierr
                 state = "L720"
                 continue
+            if nlopt and f < stop.minf_max:
+                return x, f, nf, _NLOPT_MINF_MAX_REACHED
             fopt = fval[kopt]
             vquad = ZERO
             ih = 0
@@ -2569,7 +2831,7 @@ def _bobyqa_bobyqb(
                         temp = HALF * temp
                     vquad = vquad + hq[ih] * temp
             for k in range(1, npt + 1):
-                vquad = vquad + HALF * pq[k] * w[npt + k] ** 2
+                vquad = vquad + HALF * pq[k] * (w[npt + k] * w[npt + k])
             diff = f - fopt - vquad
             diffc = diffb
             diffb = diffa
@@ -2578,16 +2840,16 @@ def _bobyqa_bobyqb(
                 nfsav = nf
             if ntrits > 0:
                 if vquad >= ZERO:
-                    ierr = 430
+                    ierr = _NLOPT_ROUNDOFF_LIMITED if nlopt else 430
                     state = "L720"
                     continue
                 ratio = (f - fopt) / vquad
                 if ratio <= TENTH:
-                    delta = min(HALF * delta, dnorm)
+                    delta = _min2(HALF * delta, dnorm)
                 elif ratio <= 0.7:
-                    delta = max(HALF * delta, dnorm)
+                    delta = _max2(HALF * delta, dnorm)
                 else:
-                    delta = max(HALF * delta, dnorm + dnorm)
+                    delta = _max2(HALF * delta, dnorm + dnorm)
                 if delta <= 1.5 * rho:
                     delta = rho
                 if f < fopt:
@@ -2600,17 +2862,19 @@ def _bobyqa_bobyqb(
                     for k in range(1, npt + 1):
                         hdiag = ZERO
                         for jj in range(1, nptm + 1):
-                            hdiag = hdiag + zmat[k, jj] ** 2
-                        den = beta * hdiag + vlag[k] ** 2
+                            hdiag = hdiag + zmat[k, jj] * zmat[k, jj]
+                        den = beta * hdiag + vlag[k] * vlag[k]
                         distsq = ZERO
                         for j in range(1, n + 1):
-                            distsq = distsq + (xpt[k, j] - xnew[j]) ** 2
-                        temp = max(ONE, (distsq / delsq) ** 2)
+                            d1 = xpt[k, j] - xnew[j]
+                            distsq = distsq + d1 * d1
+                        d1 = distsq / delsq
+                        temp = _max2(ONE, d1 * d1)
                         if temp * den > scaden:
                             scaden = temp * den
                             knew = k
                             denom = den
-                        biglsq = max(biglsq, temp * vlag[k] ** 2)
+                        biglsq = _max2(biglsq, temp * (vlag[k] * vlag[k]))
                     if scaden <= HALF * biglsq:
                         knew = ksav
                         denom = densav
@@ -2631,16 +2895,24 @@ def _bobyqa_bobyqb(
             for i in range(1, n + 1):
                 xpt[knew, i] = xnew[i]
                 w[i] = bmat[knew, i]
+            singular = False
             for k in range(1, npt + 1):
                 suma = ZERO
                 for jj in range(1, nptm + 1):
                     suma = suma + zmat[knew, jj] * zmat[k, jj]
+                if nlopt and math.isinf(suma):
+                    singular = True
+                    break
                 sumb = ZERO
                 for j in range(1, n + 1):
                     sumb = sumb + xpt[k, j] * xopt[j]
                 temp = suma * sumb
                 for i in range(1, n + 1):
                     w[i] = w[i] + temp * xpt[k, i]
+            if singular:
+                ierr = _NLOPT_ROUNDOFF_LIMITED
+                state = "L720"
+                continue
             for i in range(1, n + 1):
                 gopt[i] = gopt[i] + diff * w[i]
             if f < fopt:
@@ -2649,7 +2921,7 @@ def _bobyqa_bobyqb(
                 ih = 0
                 for j in range(1, n + 1):
                     xopt[j] = xnew[j]
-                    xoptsq = xoptsq + xopt[j] ** 2
+                    xoptsq = xoptsq + xopt[j] * xopt[j]
                     for i in range(1, j + 1):
                         ih = ih + 1
                         if i < j:
@@ -2662,14 +2934,8 @@ def _bobyqa_bobyqb(
                     temp = pq[k] * temp
                     for i in range(1, n + 1):
                         gopt[i] = gopt[i] + temp * xpt[k, i]
-                # NLopt LN_BOBYQA terminates here when a trust-region step
-                # improves F by less than ftol (bobyqa.c:2818 — checked only
-                # inside ``f < fopt``, after KOPT/XOPT/GOPT are updated, so the
-                # returned point is the improved one). ``stop=None`` (glmer's
-                # minqa path) skips this and runs to rhoend, unchanged.
-                if stop is not None and stop.ftol(f, fopt):
-                    fsave = f
-                    ierr = 0
+                if nlopt and stop.ftol(f, fopt):
+                    ierr = _NLOPT_FTOL_REACHED
                     state = "L720"
                     continue
             if ntrits > 0:
@@ -2695,20 +2961,24 @@ def _bobyqa_bobyqb(
                     for k in range(1, npt + 1):
                         sum_ = sum_ + bmat[k, i] * vlag[k] + xpt[k, i] * w[k]
                     if xopt[i] == sl[i]:
-                        gqsq = gqsq + min(ZERO, gopt[i]) ** 2
-                        gisq = gisq + min(ZERO, sum_) ** 2
+                        d1 = _min2(ZERO, gopt[i])
+                        gqsq = gqsq + d1 * d1
+                        d1 = _min2(ZERO, sum_)
+                        gisq = gisq + d1 * d1
                     elif xopt[i] == su[i]:
-                        gqsq = gqsq + max(ZERO, gopt[i]) ** 2
-                        gisq = gisq + max(ZERO, sum_) ** 2
+                        d1 = _max2(ZERO, gopt[i])
+                        gqsq = gqsq + d1 * d1
+                        d1 = _max2(ZERO, sum_)
+                        gisq = gisq + d1 * d1
                     else:
-                        gqsq = gqsq + gopt[i] ** 2
+                        gqsq = gqsq + gopt[i] * gopt[i]
                         gisq = gisq + sum_ * sum_
                     vlag[npt + i] = sum_
                 itest = itest + 1
                 if gqsq < TEN * gisq:
                     itest = 0
                 if itest >= 3:
-                    for i in range(1, max(npt, nh) + 1):
+                    for i in range(1, _max2(npt, nh) + 1):
                         if i <= n:
                             gopt[i] = vlag[npt + i]
                         if i <= npt:
@@ -2722,27 +2992,28 @@ def _bobyqa_bobyqb(
             if f <= fopt + TENTH * vquad:
                 state = "L60"
                 continue
-            distsq = max((TWO * delta) ** 2, (TEN * rho) ** 2)
+            d1 = TWO * delta
+            d2 = TEN * rho
+            distsq = _max2(d1 * d1, d2 * d2)
             state = "L650"
         elif state == "L650":
             knew = 0
-            if "distsq" not in dir() or state == "L650":  # ensure defined
-                pass
             for k in range(1, npt + 1):
                 sum_ = ZERO
                 for j in range(1, n + 1):
-                    sum_ = sum_ + (xpt[k, j] - xopt[j]) ** 2
+                    d1 = xpt[k, j] - xopt[j]
+                    sum_ = sum_ + d1 * d1
                 if sum_ > distsq:
                     knew = k
                     distsq = sum_
             if knew > 0:
                 dist = np.sqrt(distsq)
                 if ntrits == -1:
-                    delta = min(TENTH * delta, HALF * dist)
+                    delta = _min2(TENTH * delta, HALF * dist)
                     if delta <= 1.5 * rho:
                         delta = rho
                 ntrits = 0
-                adelt = max(min(TENTH * dist, delta), rho)
+                adelt = _max2(_min2(TENTH * dist, delta), rho)
                 dsq = adelt * adelt
                 state = "L90"
                 continue
@@ -2752,7 +3023,7 @@ def _bobyqa_bobyqb(
             if ratio > ZERO:
                 state = "L60"
                 continue
-            if max(delta, dnorm) > rho:
+            if _max2(delta, dnorm) > rho:
                 state = "L60"
                 continue
             state = "L680"
@@ -2766,7 +3037,7 @@ def _bobyqa_bobyqb(
                     rho = np.sqrt(ratio) * rhoend
                 else:
                     rho = TENTH * rho
-                delta = max(delta, rho)
+                delta = _max2(delta, rho)
                 ntrits = 0
                 nfsav = nf
                 state = "L60"
@@ -2777,19 +3048,21 @@ def _bobyqa_bobyqb(
             state = "L720"
         elif state == "L720":
             return _bobyqa_finalize(
-                x, xl, xu, sl, su, xbase, xopt, fval, kopt, fsave, n, nf, ierr, f
+                x, xl, xu, sl, su, xbase, xopt, fval, kopt, fsave, n, nf, ierr, f, nlopt
             )
         else:
             raise RuntimeError(f"bobyqb: unknown state {state!r}")
 
 
 def _bobyqa_finalize(
-    x, xl, xu, sl, su, xbase, xopt, fval, kopt, fsave, n, nf, ierr, f=None
+    x, xl, xu, sl, su, xbase, xopt, fval, kopt, fsave, n, nf, ierr, f=None, nlopt=False
 ):
-    """Label 720 of ``bobyqb.f``: write final X and return ``(x, f, nf, ierr)``."""
-    if fval[kopt] <= fsave:
+    """Label 720 of ``bobyqb.f``: write final X and return ``(x, f, nf, ierr)``.
+    minqa writes X from XOPT when ``fval[kopt] <= fsave``; NLopt's ``bobyqb_``
+    always does."""
+    if nlopt or fval[kopt] <= fsave:
         for i in range(1, n + 1):
-            x[i] = min(max(xl[i], xbase[i] + xopt[i]), xu[i])
+            x[i] = _min2(_max2(xl[i], xbase[i] + xopt[i]), xu[i])
             if xopt[i] == sl[i]:
                 x[i] = xl[i]
             if xopt[i] == su[i]:
@@ -2800,66 +3073,16 @@ def _bobyqa_finalize(
     return x, f_out, nf, ierr
 
 
-def _bobyqa_driver(
-    calfun,
-    x0,
-    lower,
-    upper,
-    *,
-    npt=None,
-    rhobeg=None,
-    rhoend=None,
-    maxfun=10000,
-    stop=None,
-):
-    """Public BOBYQA entry. Port of ``bobyqa.f`` (workspace partition,
-    bound-aware initial X) plus the ``minqa`` R-wrapper defaults
-    (``rhobeg``, ``rhoend``, ``npt`` when ``None``).
-    """
-    x0 = np.asarray(x0, dtype=float).copy()
-    n = x0.size
-    lower = np.asarray(lower, dtype=float).copy()
-    upper = np.asarray(upper, dtype=float).copy()
-    if rhobeg is None:
-        rhobeg = min(0.95, 0.2 * max(np.max(np.abs(x0)), 1e-300))
-    if rhoend is None:
-        rhoend = 1.0e-6 * rhobeg
-    if npt is None:
-        npt = max(n + 2, min(n + 2, 2 * n))
-    npt = int(max(n + 2, min(int(npt), ((n + 1) * (n + 2)) // 2)))
-    rng = upper - lower
-    if np.any(rng < 2 * rhobeg):
-        rhobeg = 0.2 * np.min(rng)
-        rhoend = min(rhoend, rhobeg)
-    if not (n + 2 <= npt <= ((n + 2) * (n + 1)) // 2):
-        return (
-            x0,
-            float("inf"),
-            0,
-            10,
-            "bobyqa -- NPT is not in the required interval",
-        )
-    x = np.zeros(n + 1)
-    x[1 : n + 1] = x0
-    xl = np.zeros(n + 1)
-    xl[1 : n + 1] = lower
-    xu = np.zeros(n + 1)
-    xu[1 : n + 1] = upper
-    sl = np.zeros(n + 1)
-    su = np.zeros(n + 1)
-    #
-    # Bound check + initial X clamp (bobyqa.f:99-136).
-    #
+def _bobyqa_start(n, x, xl, xu, rhobeg, sl, su):
+    """The bound check and initial X of ``bobyqa.f`` (NLopt's ``bobyqa()`` is
+    the same): each X(J) closer than ``rhobeg`` to a bound moves onto it or
+    ``rhobeg`` inside it, and SL/SU get the bounds relative to X. Returns the
+    first J (1-based) whose range is below ``2 * rhobeg``, else 0; X, SL and
+    SU are written for the J before it."""
     for j in range(1, n + 1):
         temp = xu[j] - xl[j]
         if temp < rhobeg + rhobeg:
-            return (
-                x[1 : n + 1],
-                float("inf"),
-                0,
-                20,
-                "bobyqa -- one of the box constraint ranges is too small (< 2*RHOBEG)",
-            )
+            return j
         sl[j] = xl[j] - x[j]
         su[j] = xu[j] - x[j]
         if sl[j] >= -rhobeg:
@@ -2870,7 +3093,7 @@ def _bobyqa_driver(
             else:
                 x[j] = xl[j] + rhobeg
                 sl[j] = -rhobeg
-                su[j] = max(xu[j] - x[j], rhobeg)
+                su[j] = _max2(xu[j] - x[j], rhobeg)
         elif su[j] <= rhobeg:
             if su[j] <= 0.0:
                 x[j] = xu[j]
@@ -2878,138 +3101,347 @@ def _bobyqa_driver(
                 su[j] = 0.0
             else:
                 x[j] = xu[j] - rhobeg
-                sl[j] = min(xl[j] - x[j], -rhobeg)
+                sl[j] = _min2(xl[j] - x[j], -rhobeg)
                 su[j] = rhobeg
-    x_out, f_out, nf, ierr = _bobyqa_bobyqb(
-        calfun,
-        n,
-        npt,
-        x,
-        xl,
-        xu,
-        rhobeg,
-        rhoend,
-        maxfun,
-        sl,
-        su,
-        stop=stop,
-    )
-    msgmap = {
-        0: "Normal exit from bobyqa",
-        10: "bobyqa -- NPT is not in the required interval",
-        20: "bobyqa -- one of the box constraint ranges is too small (< 2*RHOBEG)",
-        320: "bobyqa detected too much cancellation in denominator",
-        390: "bobyqa -- maximum number of function evaluations exceeded",
-        430: "bobyqa -- a trust region step failed to reduce q",
-    }
-    return x_out[1 : n + 1].copy(), f_out, nf, ierr, msgmap.get(ierr, "")
+    return 0
+
+
+_MINQA_BOBYQA_MSG = {
+    10: (2, "bobyqa -- NPT is not in the required interval"),
+    320: (5, "bobyqa detected too much cancellation in denominator"),
+    390: (1, "bobyqa -- maximum number of function evaluations exceeded"),
+    430: (3, "bobyqa -- a trust region step failed to reduce q"),
+    20: (4, "bobyqa -- one of the box constraint ranges is too small (< 2*RHOBEG)"),
+}
+
+
+def _minqa_bobyqa(fn, par, lower=-math.inf, upper=math.inf, control=None):
+    """minqa's ``bobyqa()`` (``R/minqa.R`` with ``commonArgs``) and its C++
+    glue (``src/minqa.cpp``).
+
+    ``fn`` is evaluated at ``par`` before the Fortran starts (``checkObj``)
+    and once more, directly, at the point the Fortran returns (``rval``).
+    Every evaluation the Fortran asks for goes through ``calfun``, which
+    counts it, refuses a non-finite ``x`` and turns a non-finite value into
+    ``DBL_MAX``. ``control`` takes R's names: ``npt``, ``rhobeg``,
+    ``rhoend``, ``iprint``, ``maxfun``, ``obstop``, ``force.start``.
+    Returns R's list as a dict: ``par``, ``fval`` (``rval``'s evaluation),
+    ``feval`` (``calfun``'s count), ``ierr`` and, as the R wrapper recodes
+    them, ``ierr`` and ``msg``.
+    """
+    par = np.array(par, dtype=float).ravel()
+    n = par.size
+    if not np.all(np.isfinite(par)):
+        raise ValueError("all(is.finite(par)) is not TRUE")
+    known = ("npt", "rhobeg", "rhoend", "iprint", "maxfun", "obstop", "force.start")
+    ctrl = dict(control or {})
+    if any(k not in known for k in ctrl):
+        warnings.warn("unused control arguments ignored", stacklevel=2)
+    npt = ctrl.get("npt", min(n + 2, 2 * n))
+    rhobeg = ctrl.get("rhobeg")
+    rhoend = ctrl.get("rhoend")
+    maxfun = int(ctrl.get("maxfun", 10000))
+    obstop = bool(ctrl.get("obstop", True))
+    force_start = bool(ctrl.get("force.start", False))
+    npt = int(max(n + 2, min(int(npt), ((n + 1) * (n + 2)) // 2)))
+    if npt > 2 * n + 1:
+        warnings.warn(
+            "Setting npt > 2 * length(par) + 1 is not recommended.", stacklevel=2
+        )
+    if rhobeg is None:
+        rhobeg = min(0.95, 0.2 * float(np.max(np.abs(par))))
+    rhobeg = float(rhobeg)
+    if rhoend is None:
+        rhoend = 1.0e-6 * rhobeg
+    rhoend = float(rhoend)
+    if not 0 < rhoend:
+        raise ValueError("0 < ctrl$rhoend is not TRUE")
+    if not rhoend <= rhobeg:
+        raise ValueError("ctrl$rhoend <= ctrl$rhobeg is not TRUE")
+    if maxfun < 10 * n**2:
+        warnings.warn("maxfun < 10 * length(par)^2 is not recommended.", stacklevel=2)
+
+    check_obj = np.asarray(fn(par.copy()))
+    if check_obj.size > 1 or not np.issubdtype(check_obj.dtype, np.number):
+        raise ValueError("Objective function must return a single numeric value.")
+    lower = np.array(lower, dtype=float).ravel()
+    upper = np.array(upper, dtype=float).ravel()
+    if lower.size == 1:
+        lower = np.full(n, lower[0])
+    if upper.size == 1:
+        upper = np.full(n, upper[0])
+    if lower.size != n or upper.size != n or not np.all(lower < upper):
+        raise ValueError(
+            "length(lower) == n, length(upper) == n, all(lower < upper) is not TRUE"
+        )
+    if np.any((par < lower) | (par > upper)):
+        if obstop:
+            raise ValueError("Starting values violate bounds")
+        par = np.maximum(lower, np.maximum(par, upper))
+        warnings.warn("Some parameters adjusted to nearest bound", stacklevel=2)
+    rng = upper - lower
+    if np.any(rng < 2 * rhobeg):
+        warnings.warn(
+            "All upper - lower must be >= 2*rhobeg. Changing rhobeg", stacklevel=2
+        )
+        rhobeg = 0.2 * float(np.min(rng))
+    if (
+        np.all(np.isfinite(upper))
+        and np.all(np.isfinite(lower))
+        and np.all(par >= lower)
+        and np.all(par <= upper)
+        and not force_start
+    ):
+        i = rng < rhobeg
+        if np.any(i):
+            par[i] = lower[i] + rhobeg
+            warnings.warn(
+                "Some parameters adjusted away from lower bound", stacklevel=2
+            )
+        i = rng < rhobeg
+        if np.any(i):
+            par[i] = upper[i] - rhobeg
+            warnings.warn(
+                "Some parameters adjusted away from upper bound", stacklevel=2
+            )
+
+    feval = 0
+    dbl_max = float(np.finfo(float).max)
+
+    def calfun(x):
+        nonlocal feval
+        feval += 1
+        if not np.all(np.isfinite(x)):
+            raise ValueError("non-finite x values not allowed in calfun")
+        f = float(fn(np.array(x, dtype=float)))
+        return f if math.isfinite(f) else dbl_max
+
+    # bobyqa.f: the NPT check, then the bound check and initial X.
+    x = np.concatenate(([0.0], par))
+    xl = np.concatenate(([0.0], lower))
+    xu = np.concatenate(([0.0], upper))
+    if npt < n + 2 or npt > ((n + 2) * (n + 1)) // 2:
+        ierr = 10
+    else:
+        sl = np.zeros(n + 1)
+        su = np.zeros(n + 1)
+        if _bobyqa_start(n, x, xl, xu, rhobeg, sl, su):
+            ierr = 20
+        else:
+            x, _f, _nf, ierr = _bobyqa_bobyqb(
+                calfun, n, npt, x, xl, xu, rhobeg, rhoend, maxfun, sl, su
+            )
+    pp = x[1 : n + 1].copy()
+    fval = float(fn(pp.copy()))
+    out = {"par": pp, "fval": fval, "feval": feval, "ierr": ierr}
+    if ierr > 0:
+        if ierr in _MINQA_BOBYQA_MSG:
+            out["ierr"], out["msg"] = _MINQA_BOBYQA_MSG[ierr]
+    else:
+        out["msg"] = "Normal exit from bobyqa"
+    return out
 
 
 # ----------------------------------------------------------------------
-# NLopt LN_BOBYQA — lme4's DEFAULT lmer optimizer (``nloptwrap``).
-#
-# lme4's ``lmer`` optimizes the profiled (RE)ML deviance over θ with
-# ``nloptwrap`` = NLopt's ``NLOPT_LN_BOBYQA`` (utilities.R:836-839,
-# ``xtol_abs=ftol_abs=1e-8, maxeval=1e5``). That is Powell's BOBYQA — the SAME
-# core as the minqa port above — wrapped with three NLopt-specific pieces
-# (ported verbatim from NLopt's source): (1) a per-axis variable rescaling so
-# the initial steps are equal (rescale.c), (2) a default initial-step heuristic
-# from the bounds (options.c ``nlopt_set_default_initial_step``), and (3) an
-# ``ftol_abs`` stopping test woven into the trust-region loop (stop.c
-# ``relstop`` → injected at ``_bobyqa_bobyqb``'s ``f < fopt`` branch). Reusing
-# the minqa core + these three wrappers reproduces ``nloptwrap`` to the CHOLMOD
-# floor (~1e-9 on θ̂; the residual is CHOLMOD-vs-lme4 arithmetic, the same gap
-# that makes lme4's own optimizers disagree by ~1e-5 on flat surfaces).
+# NLopt LN_BOBYQA, lme4's default lmer optimizer (``nloptwrap``: nloptr with
+# ``xtol_abs = ftol_abs = 1e-8, maxeval = 1e5`` and nloptr's own
+# ``xtol_rel = 1e-4``). Ported from NLopt 2.10.1: ``nlopt_optimize``'s
+# preparation (api/optimize.c, the bound setters in api/options.c), the
+# default initial step (``nlopt_set_default_initial_step``), the rescaling
+# (util/rescale.c), the stopping tests (util/stop.c) and ``bobyqa()``
+# (algs/bobyqa/bobyqa.c), whose iteration is :func:`_bobyqa_bobyqb` with a
+# ``stop``. NLopt is built with ``-ffp-contract=off``: nothing is fused.
 # ----------------------------------------------------------------------
 
-_DBL_MIN = 2.2250738585072014e-308  # for nlopt_istiny
+
+def _nlopt_isinf(x):
+    """``nlopt_isinf`` (stop.c)."""
+    return math.isinf(x)
+
+
+def _nlopt_istiny(x):
+    """``nlopt_istiny`` (stop.c): zero or subnormal."""
+    return x == 0.0 or abs(x) < 2.2250738585072014e-308
+
+
+def _nlopt_isfinite(x):
+    """``nlopt_isfinite`` (stop.c)."""
+    return math.isfinite(x)
 
 
 def _nlopt_default_step(x, lb, ub):
-    """Port of NLopt's ``nlopt_set_default_initial_step`` (options.c) — the
-    crude per-axis initial-step heuristic BOBYQA uses when no explicit step is
-    given (lme4 never sets one). Returns ``dx`` of length ``n``."""
-    x = np.asarray(x, float)
-    lb = np.asarray(lb, float)
-    ub = np.asarray(ub, float)
-    n = x.size
+    """``nlopt_set_default_initial_step`` (options.c): the per-axis initial
+    step when none is given (nloptr never gives one). Returns ``dx``."""
+    n = len(x)
     dx = np.empty(n)
     for i in range(n):
-        step = np.inf
+        step = math.inf
         if (
-            np.isfinite(ub[i])
-            and np.isfinite(lb[i])
+            not _nlopt_isinf(ub[i])
+            and not _nlopt_isinf(lb[i])
             and (ub[i] - lb[i]) * 0.25 < step
             and ub[i] > lb[i]
         ):
             step = (ub[i] - lb[i]) * 0.25
-        if np.isfinite(ub[i]) and ub[i] - x[i] < step and ub[i] > x[i]:
+        if not _nlopt_isinf(ub[i]) and ub[i] - x[i] < step and ub[i] > x[i]:
             step = (ub[i] - x[i]) * 0.75
-        if np.isfinite(lb[i]) and x[i] - lb[i] < step and x[i] > lb[i]:
+        if not _nlopt_isinf(lb[i]) and x[i] - lb[i] < step and x[i] > lb[i]:
             step = (x[i] - lb[i]) * 0.75
-        if np.isinf(step):
-            if np.isfinite(ub[i]) and abs(ub[i] - x[i]) < abs(step):
+        if _nlopt_isinf(step):
+            if not _nlopt_isinf(ub[i]) and abs(ub[i] - x[i]) < abs(step):
                 step = (ub[i] - x[i]) * 1.1
-            if np.isfinite(lb[i]) and abs(x[i] - lb[i]) < abs(step):
+            if not _nlopt_isinf(lb[i]) and abs(x[i] - lb[i]) < abs(step):
                 step = (x[i] - lb[i]) * 1.1
-        if np.isinf(step) or (step != 0.0 and abs(step) < _DBL_MIN):  # istiny
+        if _nlopt_isinf(step) or _nlopt_istiny(step):
             step = x[i]
-        if np.isinf(step) or step == 0.0:
+        if _nlopt_isinf(step) or step == 0.0:
             step = 1.0
         dx[i] = step
     return dx
 
 
 def _nlopt_compute_rescaling(dx):
-    """Port of ``nlopt_compute_rescaling`` (rescale.c): ``s[i]=dx[i]/dx[0]``
-    when the initial steps differ (so ``dx[i]/s[i]`` is equal in all
-    directions), else all-ones. ``nlopt_rescale`` divides x by s; ``unscale``
-    multiplies."""
-    dx = np.asarray(dx, float)
-    n = dx.size
+    """``nlopt_compute_rescaling`` (rescale.c): ``s[i] = dx[i] / dx[0]`` when
+    the initial steps differ, so that ``dx[i] / s[i]`` is the same in every
+    direction; all ones otherwise. ``nlopt_rescale`` divides by ``s``,
+    ``nlopt_unscale`` multiplies."""
+    n = len(dx)
     s = np.ones(n)
     if n == 1:
         return s
     i = 1
     while i < n and dx[i] == dx[i - 1]:
         i += 1
-    if i < n:  # unequal steps → rescale to dx[0]
+    if i < n:
         for i in range(1, n):
             s[i] = dx[i] / dx[0]
     return s
 
 
 class _NloptStopInfo:
-    """NLopt's ``ftol`` stopping predicate (stop.c ``relstop``/``nlopt_stop_ftol``):
-    ``|f-oldf| < ftol_abs`` or ``< ftol_rel·(|f|+|oldf|)/2`` (and never when
-    ``oldf`` is non-finite). Used by :func:`_nlopt_ln_bobyqa`."""
+    """The parts of NLopt's ``nlopt_stopping`` (stop.c) BOBYQA consults:
+    ``ftol`` is ``nlopt_stop_ftol`` (``relstop``), ``evals`` is
+    ``nlopt_stop_evals``, ``time`` is ``nlopt_stop_time`` (``maxtime``
+    seconds from construction), ``minf_max`` is the ``stopval``. Forced stops
+    are not offered."""
 
-    def __init__(self, ftol_abs=1e-8, ftol_rel=0.0):
+    def __init__(
+        self,
+        ftol_abs=0.0,
+        ftol_rel=0.0,
+        xtol_rel=0.0,
+        xtol_abs=None,
+        maxeval=0,
+        minf_max=-math.inf,
+        maxtime=0.0,
+    ):
         self.ftol_abs = ftol_abs
         self.ftol_rel = ftol_rel
+        self.xtol_rel = xtol_rel
+        self.xtol_abs = xtol_abs
+        self.maxeval = maxeval
+        self.minf_max = minf_max
+        self.maxtime = maxtime
+        self.start = time.monotonic()
 
     def ftol(self, f, oldf):
-        if not np.isfinite(oldf):
+        if _nlopt_isinf(oldf):
             return False
-        d = abs(f - oldf)
         return (
-            d < self.ftol_abs
-            or d < self.ftol_rel * (abs(f) + abs(oldf)) * 0.5
+            abs(f - oldf) < self.ftol_abs
+            or abs(f - oldf) < self.ftol_rel * (abs(f) + abs(oldf)) * 0.5
             or (self.ftol_rel > 0 and f == oldf)
         )
 
+    def evals(self, nevals):
+        return self.maxeval > 0 and nevals >= self.maxeval
+
+    def time(self):
+        return self.maxtime > 0 and time.monotonic() - self.start >= self.maxtime
+
+
+# nloptr's ``message`` for each status (nloptr.c); any other status, the
+# forced stop included (its case falls through), is "Return status not
+# recognized.".
+_NLOPTR_MESSAGES = {
+    1: "NLOPT_SUCCESS: Generic success return value.",
+    2: "NLOPT_STOPVAL_REACHED: Optimization stopped because stopval (above) "
+    "was reached.",
+    3: "NLOPT_FTOL_REACHED: Optimization stopped because ftol_rel or ftol_abs "
+    "(above) was reached.",
+    4: "NLOPT_XTOL_REACHED: Optimization stopped because xtol_rel or xtol_abs "
+    "(above) was reached.",
+    5: "NLOPT_MAXEVAL_REACHED: Optimization stopped because maxeval (above) "
+    "was reached.",
+    6: "NLOPT_MAXTIME_REACHED: Optimization stopped because maxtime (above) "
+    "was reached.",
+    -1: "NLOPT_FAILURE: Generic failure code.",
+    -2: "NLOPT_INVALID_ARGS: Invalid arguments (e.g. lower bounds are bigger "
+    "than upper bounds, an unknown algorithm was specified, etcetera).",
+    -3: "NLOPT_OUT_OF_MEMORY: Ran out of memory.",
+    -4: "NLOPT_ROUNDOFF_LIMITED: Roundoff errors led to a breakdown of the "
+    "optimization algorithm. In this case, the returned minimum may still be "
+    "useful. (e.g. this error occurs in NEWUOA if one tries to achieve a "
+    "tolerance too close to machine precision.)",
+}
+
 
 class _NloptResult:
-    """scipy-``OptimizeResult``-shaped return from :func:`_nlopt_ln_bobyqa`
-    (``.x``/``.fun``/``.nfev``/``.success``) so it drops into the LMM fit path
-    in place of a ``scipy.optimize.minimize`` result."""
+    """What :func:`_nlopt_ln_bobyqa` returns, shaped like scipy's
+    ``OptimizeResult`` (``.x``, ``.fun``, ``.nfev``, ``.success``) for the LMM
+    fit path. ``status`` is NLopt's result code; ``success`` is nloptwrap's
+    ``conv == 0`` (a status that is neither negative nor 5)."""
 
-    def __init__(self, x, fun, nfev, success, message):
+    def __init__(self, x, fun, nfev, success, message, status=None):
         self.x = x
         self.fun = fun
         self.nfev = nfev
         self.success = success
         self.message = message
+        self.status = status
+
+
+def _nlopt_bobyqa(npt, x, xl, xu, dx, stop, fn):
+    """NLopt's ``bobyqa()`` (bobyqa.c): rescale so the initial steps ``dx``
+    are equal in every direction, take ``rhobeg`` from them and ``rhoend``
+    from ``xtol_rel``/``xtol_abs``, check the bounds and move X inside them,
+    run the iteration with NLopt's stops, and unscale. ``x`` is overwritten
+    with the result. Returns ``(rc, minf, nevals)``; ``minf`` is ``inf``
+    when the arguments are refused."""
+    n = len(x)
+    s = _nlopt_compute_rescaling(dx)
+    for j in range(n):
+        if s[j] == 0 or not _nlopt_isfinite(s[j]):
+            return _NLOPT_INVALID_ARGS, math.inf, 0
+    x[:] = x / s
+    sxl = xl / s
+    sxu = xu / s
+    for j in range(n):  # nlopt_reorder_bounds
+        if sxl[j] > sxu[j]:
+            sxl[j], sxu[j] = sxu[j], sxl[j]
+    rhobeg = abs(dx[0] / s[0])
+    rhoend = stop.xtol_rel * rhobeg
+    if stop.xtol_abs is not None:
+        for j in range(n):
+            rhoend = max(rhoend, stop.xtol_abs[j] / abs(s[j]))
+    rc, minf, nevals = _NLOPT_INVALID_ARGS, math.inf, 0
+    if not (npt < n + 2 or npt > (n + 2) * (n + 1) // 2):
+        x1 = np.concatenate(([0.0], x))
+        xl1 = np.concatenate(([0.0], sxl))
+        xu1 = np.concatenate(([0.0], sxu))
+        sl = np.zeros(n + 1)
+        su = np.zeros(n + 1)
+        if not _bobyqa_start(n, x1, xl1, xu1, rhobeg, sl, su):
+
+            def calfun(xs):  # rescale_fun: nlopt_unscale, then f
+                return fn(xs * s)
+
+            x1, minf, nevals, rc = _bobyqa_bobyqb(
+                calfun, n, npt, x1, xl1, xu1, rhobeg, rhoend, 0, sl, su, stop=stop
+            )
+        x[:] = x1[1:]
+    x[:] = x * s
+    return rc, minf, nevals
 
 
 def _nlopt_ln_bobyqa(
@@ -3021,49 +3453,73 @@ def _nlopt_ln_bobyqa(
     ftol_abs=1e-8,
     ftol_rel=0.0,
     xtol_abs=1e-8,
-    xtol_rel=0.0,
+    xtol_rel=1e-4,
     maxeval=100000,
+    stopval=-math.inf,
+    maxtime=0.0,
 ):
-    """NLopt ``NLOPT_LN_BOBYQA`` over box bounds — lme4's default ``lmer``
-    optimizer (``nloptwrap``). Wraps the minqa BOBYQA core (:func:`_bobyqa_driver`)
-    with NLopt's variable rescaling, default initial step, and ``ftol`` stop.
+    """NLopt's ``nlopt_optimize`` with ``NLOPT_LN_BOBYQA``, as ``nloptr()``
+    sets it up: lme4's default ``lmer`` optimizer, ``nloptwrap``.
+
+    The defaults are what ``nloptwrap`` hands NLopt: its ``xtol_abs``,
+    ``ftol_abs`` and ``maxeval``, and nloptr's for the options it leaves
+    unset (``xtol_rel = 1e-4``, ``ftol_rel = 0``, ``stopval = -Inf``,
+    ``maxtime = 0``, no limit). ``nloptr()``'s own evaluations at ``x0``
+    are :func:`_nloptwrap`'s.
     """
-    x0 = np.asarray(x0, float)
-    n = x0.size
-    lb = np.asarray(lb, float)
-    ub = np.asarray(ub, float)
-    dx = _nlopt_default_step(x0, lb, ub)
-    s = _nlopt_compute_rescaling(dx)
-    if np.any(s == 0) or not np.all(np.isfinite(s)):
-        raise ValueError("nlopt_bobyqa: invalid rescaling (over/underflow?)")
-    x0s = x0 / s
-    lbs = lb / s
-    ubs = ub / s
-    for j in range(n):  # nlopt_reorder_bounds (s could flip sign; here s>0)
-        if lbs[j] > ubs[j]:
-            lbs[j], ubs[j] = ubs[j], lbs[j]
-    rhobeg = abs(dx[0] / s[0])
-    rhoend = xtol_rel * rhobeg
-    for j in range(n):
-        rhoend = max(rhoend, xtol_abs / abs(s[j]))
-    stop = _NloptStopInfo(ftol_abs, ftol_rel)
-    npt = 2 * n + 1
+    x = np.array(x0, dtype=float).ravel()
+    lb = np.array(lb, dtype=float).ravel()
+    ub = np.array(ub, dtype=float).ravel()
+    n = x.size
+    # nlopt_set_upper_bounds: a range narrower than the smallest normal
+    # double closes (nlopt_set_lower_bounds, called first, sees ub = +Inf).
+    for i in range(n):
+        if lb[i] < ub[i] and _nlopt_istiny(ub[i] - lb[i]):
+            ub[i] = lb[i]
+    xtol = np.full(n, float(xtol_abs))
+    # elimdim (optimize.c): coordinates with lb == ub are held at lb and
+    # dropped from the problem BOBYQA sees.
+    free = np.flatnonzero(lb != ub)
+    fixed = np.flatnonzero(lb == ub)
+    if fixed.size:
+        xs = x.copy()
 
-    def calfun(xs):  # objective in scaled space (unscale before calling fn)
-        return fn(xs * s)
+        def fun(x0):
+            xs[fixed] = lb[fixed]
+            xs[free] = x0
+            return fn(xs)
 
-    par_s, fval, nf, ierr, msg = _bobyqa_driver(
-        calfun,
-        x0s,
-        lbs,
-        ubs,
-        npt=npt,
-        rhobeg=rhobeg,
-        rhoend=rhoend,
-        maxfun=int(maxeval),
-        stop=stop,
+    else:
+        fun = fn
+    xr, lbr, ubr = x[free], lb[free], ub[free]
+    n0 = free.size
+    if n0 == 0:
+        minf = fun(xr)
+        rc, nevals = _NLOPT_SUCCESS, 0
+    elif np.any((lbr > ubr) | (xr < lbr) | (xr > ubr)):
+        minf, rc, nevals = math.inf, _NLOPT_INVALID_ARGS, 0
+    else:
+        stop = _NloptStopInfo(
+            ftol_abs=ftol_abs,
+            ftol_rel=ftol_rel,
+            xtol_rel=xtol_rel,
+            xtol_abs=xtol[free],
+            maxeval=int(maxeval),
+            minf_max=stopval,
+            maxtime=float(maxtime),
+        )
+        dx = _nlopt_default_step(xr, lbr, ubr)
+        rc, minf, nevals = _nlopt_bobyqa(2 * n0 + 1, xr, lbr, ubr, dx, stop, fun)
+    x[free] = xr
+    x[fixed] = lb[fixed]
+    return _NloptResult(
+        x,
+        float(minf),
+        int(nevals),
+        rc > 0 and rc != _NLOPT_MAXEVAL_REACHED,
+        _NLOPTR_MESSAGES.get(rc, "Return status not recognized."),
+        rc,
     )
-    return _NloptResult(par_s * s, fval, nf, ierr == 0, msg)
 
 
 # ----------------------------------------------------------------------
@@ -3406,22 +3862,13 @@ class NelderMead:
 
 
 def _resolve_lme_family(family) -> Family:
-    """Resolve ``family=`` to a :class:`Family` instance — port of
-    modular.R:733-735.
-    error (modular.R:734).
-    """
+    """glmer's family intake (modular.R:725-734): a string is the family
+    function of that name (``get(family, mode = "function")``), a function
+    is called, and a quasi family stops."""
     if family is None:
         return Gaussian()
     if isinstance(family, str):
-        if family in ("quasi", "quasibinomial", "quasipoisson"):
-            raise ValueError('"quasi" families cannot be used in glmer')
-        cls = getattr(_family_mod, family, None)
-        if cls is None:
-            raise ValueError(
-                f"unknown family {family!r}; expected one of gaussian, "
-                "poisson, binomial, Gamma, inverse_gaussian"
-            )
-        family = cls
+        family = _family_mod._r_get_family(family)
     if isinstance(family, Family):
         if isinstance(family, _family_mod.Quasi):
             raise ValueError('"quasi" families cannot be used in glmer')  # noqa: TRY004 - quasi is a valid Family; this rejects a supported type
@@ -3487,6 +3934,17 @@ _GLMER_CONTROL_DEFAULTS = {
     "check.conv.hess": {"action": "warning", "tol": 1e-6},
 }
 
+
+_GLMER_CHECK_CONV = {
+    k: _GLMER_CONTROL_DEFAULTS[k]
+    for k in (
+        "check.conv.nobsmax",
+        "check.conv.nparmax",
+        "check.conv.grad",
+        "check.conv.singular",
+        "check.conv.hess",
+    )
+}
 
 _PORTED_OPTIMIZERS = ("bobyqa", "Nelder_Mead")
 
@@ -3554,281 +4012,574 @@ def _normalize_lmer_optimizer(optimizer) -> str:
     return name
 
 
-def _run_outer_stage(
-    optimizer_name, devfun, x0, lb, ub, *, xst, xtol_abs, nm_kwargs, bobyqa_kwargs=None
-):
-    """Run one outer-optimizer stage, dispatching on ``optimizer_name``."""
-    if optimizer_name == "bobyqa":
-        lb_b = np.where(np.isfinite(lb), lb, -1.0e20)
-        ub_b = np.where(np.isfinite(ub), ub, 1.0e20)
-        par, fval, nf, ierr, _msg = _bobyqa_driver(
-            devfun, x0, lb_b, ub_b, **(bobyqa_kwargs or {})
-        )
-        return np.asarray(par, dtype=float), float(fval), int(nf), int(ierr)
-    nm = NelderMead(lb, ub, xst, x0, xtol_abs=xtol_abs, **nm_kwargs)
-    status = nm.minimize(devfun)
-    return nm.xpos().copy(), float(nm.value()), int(nm.nevals), int(status)
-
-
-_NM_OPT_CTRL_KEYS = {"maxfun", "FtolAbs", "FtolRel", "XtolRel", "MinfMax", "verbose"}
-
-_BOBYQA_OPT_CTRL_KEYS = {"maxfun", "rhobeg", "rhoend", "npt"}
-
-
-def _bobyqa_kwargs_from_opt_ctrl(opt_ctrl) -> dict:
-    """Translate lme4's ``optCtrl`` dict to :func:`_bobyqa_driver` kwargs."""
-    if opt_ctrl is None or len(opt_ctrl) == 0:
-        return {}
-    out: dict = {}
-    for key, val in opt_ctrl.items():
-        if key == "maxfun":
-            out["maxfun"] = int(val)
-        elif key == "npt":
-            out["npt"] = int(val)
-        elif key in ("rhobeg", "rhoend"):
-            out[key] = float(val)
-        elif key in _NM_OPT_CTRL_KEYS:
-            pass  # consumed by the Nelder_Mead stage, not bobyqa
-        else:
-            raise ValueError(
-                f"unknown optCtrl key {key!r}; expected one of "
-                f"{sorted(_NM_OPT_CTRL_KEYS | _BOBYQA_OPT_CTRL_KEYS)}"
-            )
-    return out
-
-
-def _check_hess(H_sub, tol, hesstype=""):
-    """Port of lme4's ``checkHess`` (checkConv.R:151-202). Eigenvalue-based
-    Hessian diagnostics. Returns ``(messages, code)``."""
-    try:
-        evd = np.linalg.eigvalsh(H_sub)
-    except np.linalg.LinAlgError:
-        return (["Problem with Hessian check (infinite or missing values?)"], -6)
-    neg = int(np.sum(evd < -tol))
-    if neg:
-        t = f" {hesstype}" if hesstype else ""
-        return (
-            [
-                (
-                    f"Model failed to converge: degenerate{t} Hessian with "
-                    f"{neg} negative eigenvalues"
-                )
-            ],
-            -3,
-        )
-    chol_fail = False
-    try:
-        np.linalg.cholesky(H_sub)
-    except np.linalg.LinAlgError:
-        chol_fail = True
-    if int(np.sum(np.abs(evd) < tol)) or chol_fail:
-        t = f"{hesstype} " if hesstype else ""
-        return (
-            [
-                (
-                    f"{t}Hessian is numerically singular: parameters are not "
-                    f"uniquely determined"
-                )
-            ],
-            -4,
-        )
-    msgs: list[str] = []
-    code = 0
-    if evd.max() * tol > 1:
-        code = 2
-        msgs.append(
-            "Model is nearly unidentifiable: very large eigenvalue\n"
-            " - Rescale variables?"
-        )
-    if (evd.min() / evd.max()) < tol:
-        code = 3
-        msgs.append(
-            "Model is nearly unidentifiable: large eigenvalue ratio\n"
-            " - Rescale variables?"
-        )
-    return (msgs, code)
-
-
-def _checkconv_grad_hess(grad, hess, *, n_theta, grad_cfg, hess_cfg):
-    """Port of lme4's ``checkConv`` gradient + Hessian blocks (checkConv.R:
-    60-144). Run only for a non-singular fit with numerical derivatives
-    available. Returns ``(messages, code)``.
-    """
-    messages: list[str] = []
-    code = 0
-    grad = np.asarray(grad, dtype=float).ravel()
-    H = np.asarray(hess, dtype=float)
-    if np.isnan(grad).any():
-        return (["Gradient contains NAs"], -5)
-
-    grad_action = (grad_cfg or {}).get("action", "warning")
-    if grad_action != "ignore":
-        grad_tol = float((grad_cfg or {}).get("tol", 2e-3))
-        try:
-            L = np.linalg.cholesky(0.5 * (H + H.T))
-            scgrad = np.linalg.solve(L.T, grad)
-            ok = not np.isnan(scgrad).any()
-        except np.linalg.LinAlgError:
-            ok = False
-        if not ok:
-            messages.append("unable to evaluate scaled gradient")
-            code = -1
-        else:
-            mingrad = np.minimum(np.abs(scgrad), np.abs(grad))
-            maxmingrad = float(mingrad.max())
-            if maxmingrad > grad_tol:
-                comp = int(np.argmax(mingrad)) + 1  # 1-based component
-                code = -1
-                messages.append(
-                    f"Model failed to converge with max|grad| = "
-                    f"{maxmingrad:g} (tol = {grad_tol:g}, component {comp})"
-                )
-
-    hess_action = (hess_cfg or {}).get("action", "warning")
-    if hess_action != "ignore":
-        hess_tol = float((hess_cfg or {}).get("tol", 1e-6))
-        if H.shape[0] > n_theta:  # GLMM: β-block first
-            mb, cb = _check_hess(H[n_theta:, n_theta:], hess_tol, "fixed-effect")
-            if cb != 0:
-                messages.extend(mb)
-                code = cb
-        mh, ch = _check_hess(0.5 * (H + H.T), hess_tol)
-        if ch != 0:
-            messages.extend(mh)
-            code = ch
-    return (messages, code)
-
-
-def _build_optinfo(
-    *,
-    theta: np.ndarray,
-    theta_bounds: list,
-    optim: dict,
-    optim_stage0: dict | None,
-    ctrl: dict | None,
-    optimizer: tuple = ("bobyqa", "Nelder_Mead"),
-    grad=None,
-    hess=None,
-    n_theta: int | None = None,
-    grad_cfg: dict | None = None,
-    hess_cfg: dict | None = None,
-) -> dict:
-    """Port of lme4's ``m@optinfo`` (utilities.R:448) + ``checkConv`` runs.
-    checkConv.R:32-48) and — when not singular and numerical ``grad``/``hess``
-    """
-    SINGULAR_TOL = 1e-4
-    messages: list[str] = []
-
-    theta_arr = np.asarray(theta, dtype=float).ravel()
-    is_singular = False
-    for th, (lo, hi) in zip(theta_arr, theta_bounds):
-        lo_gap = th - lo if lo is not None else np.inf
-        hi_gap = hi - th if hi is not None else np.inf
-        if min(lo_gap, hi_gap) < SINGULAR_TOL:
-            is_singular = True
-            break
-    if is_singular:
-        messages.append("boundary (singular) fit: see help('isSingular')")
-
-    derivs = None
-    code = 0
-    if grad is not None and hess is not None:
-        derivs = {
-            "gradient": np.asarray(grad, dtype=float),
-            "Hessian": np.asarray(hess, dtype=float),
-        }
-        if not is_singular:
-            conv_msgs, code = _checkconv_grad_hess(
-                grad,
-                hess,
-                n_theta=n_theta if n_theta is not None else len(theta_arr),
-                grad_cfg=grad_cfg,
-                hess_cfg=hess_cfg,
-            )
-            messages.extend(conv_msgs)
-
-    return {
-        "optimizer": "+".join(optimizer),
-        "control": dict(ctrl) if ctrl else {},
-        "val": theta_arr.copy(),
-        "feval": int(optim.get("feval", 0))
-        + (int(optim_stage0.get("feval", 0)) if optim_stage0 else 0),
-        "is_singular": is_singular,
-        "conv": {
-            "opt": int(optim.get("status", 0)),
-            "lme4": {"code": code, "messages": messages},
-        },
-        "derivs": derivs,
-        "warnings": list(messages),
-    }
-
-
-def _nm_kwargs_from_opt_ctrl(opt_ctrl) -> dict:
-    """Translate lme4's ``optCtrl`` dict to :class:`NelderMead` kwargs."""
-    if opt_ctrl is None or len(opt_ctrl) == 0:
-        return {}
-    out: dict = {}
-    for key, val in opt_ctrl.items():
-        if key == "maxfun":
-            out["maxeval"] = int(val)
-        elif key == "FtolAbs":
-            out["ftol_abs"] = float(val)
-        elif key == "FtolRel":
-            out["ftol_rel"] = float(val)
-        elif key == "XtolRel":
-            out["xtol_rel"] = float(val)
-        elif key == "MinfMax":
-            out["minf_max"] = float(val)
-        elif key == "verbose":
-            pass
-        elif key in _BOBYQA_OPT_CTRL_KEYS:
-            pass  # consumed by the bobyqa stage, not Nelder_Mead
-        else:
-            raise ValueError(
-                f"unknown optCtrl key {key!r}; expected one of "
-                f"{sorted(_NM_OPT_CTRL_KEYS | _BOBYQA_OPT_CTRL_KEYS)}"
-            )
-    return out
-
-
-_NLOPT_OPT_CTRL_KEYS = {
-    "maxeval",
-    "ftol_abs",
-    "ftol_rel",
-    "xtol_abs",
-    "xtol_rel",
-    "algorithm",
+# lme4's R-level Nelder_Mead return code for each ``nm_status``
+# (``NelderMead_newf``, src/external.cpp).
+_NM_R_CODE = {
+    NMStatus.evals: -4,
+    NMStatus.forced: -3,
+    NMStatus.no_feasible: -2,
+    NMStatus.x0_not_feasible: -1,
+    NMStatus.active: 0,
+    NMStatus.minf_max: 1,
+    NMStatus.fcvg: 2,
+    NMStatus.xcvg: 3,
 }
 
 
-def _nlopt_kwargs_from_opt_ctrl(opt_ctrl) -> dict:
-    """Translate lme4's ``nloptwrap`` ``optCtrl`` to :func:`_nlopt_ln_bobyqa`
-    kwargs. nloptwrap's control vocabulary (lme4 utilities.R:836-839) is
-    NLopt-flavoured — ``maxeval``, ``ftol_abs`` / ``ftol_rel``, ``xtol_abs`` /
-    ``xtol_rel`` — plus ``algorithm`` (only ``NLOPT_LN_BOBYQA``, lme4's lmer
-    default, is ported). Empty ``optCtrl`` → ``{}``, i.e. the lme4 defaults,
-    so the default fit stays byte-identical. Unknown keys raise.
+def _lme4_nelder_mead(fn, par, lower=-math.inf, upper=math.inf, control=None):
+    """lme4's ``Nelder_Mead()`` (``R/optimizer.R``) over :class:`NelderMead`.
+
+    ``control`` takes R's names: ``xst`` (default 0.02 per coordinate), ``xt``
+    (default ``xst * 5e-4``), ``verbose``, ``iprint``, ``maxfun``,
+    ``FtolAbs``, ``FtolRel``, ``XtolRel``, ``MinfMax``, ``warnOnly``.
+    ``XtolRel`` is accepted and not used: the R wrapper never passes it to
+    the C++ optimizer, which keeps ``nl_stop``'s 1e-7. Returns R's list as a
+    dict: ``fval``, ``par``, ``convergence``, ``NM.result``, ``message``,
+    ``control`` and ``feval`` (the number of evaluations).
     """
-    if opt_ctrl is None or len(opt_ctrl) == 0:
-        return {}
-    out: dict = {}
-    for key, val in opt_ctrl.items():
-        if key == "maxeval":
-            out["maxeval"] = int(val)
-        elif key in ("ftol_abs", "ftol_rel", "xtol_abs", "xtol_rel"):
-            out[key] = float(val)
-        elif key == "algorithm":
-            if val != "NLOPT_LN_BOBYQA":
-                raise NotImplementedError(
-                    f"nloptwrap algorithm={val!r}: only 'NLOPT_LN_BOBYQA' "
-                    f"(lme4's lmer default) is ported"
-                )
+    par = np.array(par, dtype=float).ravel()
+    n = par.size
+    lower = np.resize(np.array(lower, dtype=float).ravel(), n)
+    upper = np.resize(np.array(upper, dtype=float).ravel(), n)
+    control = dict(control or {})
+    xst = control.pop("xst", None)
+    xst = np.full(n, 0.02) if xst is None else np.array(xst, dtype=float).ravel()
+    xt = control.pop("xt", None)
+    xt = xst * 5e-4 if xt is None else np.array(xt, dtype=float).ravel()
+    verbose = control.pop("verbose", None)
+    if verbose is None:
+        verbose = 0
+    if control.get("iprint") is None:
+        control["iprint"] = {0: 0, 1: 20, 2: 10, 3: 1}[min(int(verbose), 3)]
+    if xst.size != n or np.any(xst == 0) or xt.size != n:
+        raise ValueError("length(xst) == n, all(xst != 0), length(xt) == n is not TRUE")
+    if not (
+        n > 0
+        and np.all(lower < upper)
+        and np.all(par >= lower)
+        and np.all(par <= upper)
+        and np.all(np.isfinite(par))
+        and np.all(xt > 0)
+    ):
+        raise ValueError("NelderMead$new: the bounds, x0 or xt are not valid")
+    known = ("iprint", "maxfun", "FtolAbs", "FtolRel", "XtolRel", "MinfMax", "warnOnly")
+    if any(k not in known for k in control):
+        warnings.warn("unused control arguments ignored", stacklevel=2)
+    cc = {
+        "iprint": 0,
+        "maxfun": 10000,
+        "FtolAbs": 1e-5,
+        "FtolRel": 1e-15,
+        "XtolRel": 1e-7,
+        "MinfMax": -float(np.finfo(float).max),
+        "warnOnly": False,
+    }
+    cc.update({k: v for k, v in control.items() if k in known})
+    nm = NelderMead(
+        lower,
+        upper,
+        xst,
+        par,
+        xtol_abs=xt,
+        ftol_abs=float(cc["FtolAbs"]),
+        ftol_rel=float(cc["FtolRel"]),
+        maxeval=int(cc["maxfun"]),
+        minf_max=float(cc["MinfMax"]),
+    )
+    it = 0
+    while True:
+        it += 1
+        res = _NM_R_CODE[nm.newf(float(fn(nm.xeval().copy())))]
+        if res != 0:
+            break
+    cmsg = "reached max evaluations"
+    if res == -4:
+        cmsg = f"failure to converge in {int(cc['maxfun'])} evaluations"
+        warnings.warn(cmsg, stacklevel=2)
+        res = 4
+    msgvec = {
+        -3: "nm_forced",
+        -2: "cannot generate a feasible simplex",
+        -1: "initial x is not feasible",
+        0: "active",
+        1: "objective function went below allowed minimum",
+        2: "objective function values converged to within tolerance",
+        3: "parameter values converged to within tolerance",
+        4: cmsg,
+    }
+    if res < 0:
+        if cc["warnOnly"]:
+            warnings.warn(msgvec[res], stacklevel=2)
         else:
-            raise ValueError(
-                f"unknown optCtrl key {key!r} for nloptwrap; expected one of "
-                f"{sorted(_NLOPT_OPT_CTRL_KEYS)}"
-            )
-    return out
+            raise RuntimeError(msgvec[res])
+    return {
+        "fval": float(nm.value()),
+        "par": nm.xpos().copy(),
+        "convergence": min(0, res),
+        "NM.result": res,
+        "message": msgvec[res],
+        "control": {**cc, "xst": xst, "xt": xt},
+        "feval": it,
+    }
+
+
+def _nloptwrap(fn, par, lower=-math.inf, upper=math.inf, control=None):
+    """lme4's ``nloptwrap`` (``R/utilities.R``) over ``nloptr()``.
+
+    nloptwrap fills ``algorithm = "NLOPT_LN_BOBYQA"``, ``xtol_abs = 1e-8``,
+    ``ftol_abs = 1e-8`` and ``maxeval = 1e5`` where ``control`` leaves them
+    unset; ``nloptr()`` keeps only the option names it knows. It evaluates
+    ``fn(par)`` (its list-or-not test of ``eval_f``), warns on
+    ``check_derivatives`` (BOBYQA uses no gradient), then ``is.nloptr``
+    refuses a ``par`` outside the bounds and evaluates ``fn(par)`` again for
+    its NA check. Returns R's list as a dict: ``par``, ``fval``, ``feval``
+    (NLopt's count), ``conv`` (the status when negative or 5, else 0) and
+    ``message``.
+    """
+    par = np.array(par, dtype=float).ravel()
+    n = par.size
+    lower = np.resize(np.array(lower, dtype=float).ravel(), n)
+    upper = np.resize(np.array(upper, dtype=float).ravel(), n)
+    control = dict(control or {})
+    for k, v in (
+        ("algorithm", "NLOPT_LN_BOBYQA"),
+        ("xtol_abs", 1e-8),
+        ("ftol_abs", 1e-8),
+        ("maxeval", 1e5),
+    ):
+        if control.get(k) is None:
+            control[k] = v
+    if control["algorithm"] != "NLOPT_LN_BOBYQA":
+        raise NotImplementedError(
+            f"nloptwrap algorithm={control['algorithm']!r}: only "
+            f"'NLOPT_LN_BOBYQA' (lme4's lmer default) is ported"
+        )
+    fn(par.copy())
+    if control.get("check_derivatives"):
+        warnings.warn(
+            f"Skipping derivative checker because algorithm "
+            f"'{control['algorithm']}' does not use gradients.",
+            stacklevel=2,
+        )
+    if np.any(par < lower):
+        raise ValueError("at least one element in x0 < lb")
+    if np.any(par > upper):
+        raise ValueError("at least one element in x0 > ub")
+    if np.isnan(float(fn(par.copy()))):
+        raise ValueError("objective in x0 returns NA")
+    res = _nlopt_ln_bobyqa(
+        fn,
+        par,
+        lower,
+        upper,
+        ftol_abs=float(control["ftol_abs"]),
+        ftol_rel=float(control.get("ftol_rel", 0.0)),
+        xtol_abs=float(control["xtol_abs"]),
+        xtol_rel=float(control.get("xtol_rel", 1e-4)),
+        maxeval=int(control["maxeval"]),
+        stopval=float(control.get("stopval", -math.inf)),
+        maxtime=float(control.get("maxtime", 0.0)),
+    )
+    status = int(res.status)
+    return {
+        "par": np.asarray(res.x, dtype=float),
+        "fval": float(res.fun),
+        "feval": int(res.nfev),
+        "conv": status if (status < 0 or status == _NLOPT_MAXEVAL_REACHED) else 0,
+        "message": res.message,
+    }
+
+
+_OPTIMIZERS = {
+    "bobyqa": _minqa_bobyqa,
+    "Nelder_Mead": _lme4_nelder_mead,
+    "nloptwrap": _nloptwrap,
+}
+
+
+def _get_conv(opt):
+    """lme4's ``getConv``: ``conv`` if the optimizer returned one, else
+    ``convergence``."""
+    return opt["conv"] if opt.get("conv") is not None else opt.get("convergence")
+
+
+def _get_msg(opt):
+    """lme4's ``getMsg``: ``msg``, else ``message``, else ``""``."""
+    if opt.get("msg") is not None:
+        return opt["msg"]
+    if opt.get("message") is not None:
+        return opt["message"]
+    return ""
+
+
+def _optwrap(
+    optimizer,
+    fn,
+    par,
+    lower=-math.inf,
+    upper=math.inf,
+    control=None,
+    *,
+    adj=False,
+    calc_derivs=True,
+    force_calc_derivs=False,
+    use_last_params=False,
+    verbose=0,
+    beta_sd=None,
+    last_theta=None,
+):
+    """lme4's ``optwrap`` (``R/lmer.R``): run ``optimizer`` on ``fn`` from
+    ``par``, then the numerical derivatives and the closing evaluation.
+
+    ``adj`` (glmer's second stage) gives bobyqa ``rhobeg = 2e-4`` and
+    ``rhoend = 2e-7`` and Nelder_Mead the steps ``0.2 * c(0.1 per θ,
+    min(βSD, 10))`` where ``control`` leaves them unset; ``beta_sd()`` is
+    ``sqrt(diag(pp$unsc()))``. bobyqa starts from 0.001 everywhere when
+    every start is 0. A nonzero convergence code warns. ``deriv12`` runs
+    with no bounds and no ``fx`` (no wrapped optimizer returns ``value``),
+    when ``force_calc_derivs`` or when ``calc_derivs`` and the optimum is at
+    least ``getSingTol()`` = 1e-4 from every bound. ``fn(opt$par)`` closes,
+    or with ``use_last_params`` ``fn`` at ``opt$par`` with the θ of the last
+    evaluation before ``deriv12`` (``last_theta()``, ``pp$theta``).
+    Returns ``opt`` with ``derivs`` (``None`` or ``(gradient, Hessian)``),
+    ``warnings``, ``optimizer`` and ``control`` added.
+    """
+    if calc_derivs is None:
+        calc_derivs = True
+    control = dict(control or {})
+    par = np.array(par, dtype=float).ravel()
+    n = par.size
+    lower = np.resize(np.array(lower, dtype=float).ravel(), n)
+    upper = np.resize(np.array(upper, dtype=float).ravel(), n)
+    if adj:
+        if optimizer == "bobyqa":
+            if not isinstance(control.get("rhobeg"), (int, float)):
+                control["rhobeg"] = 0.0002
+            if not isinstance(control.get("rhoend"), (int, float)):
+                control["rhoend"] = 2e-7
+        elif optimizer == "Nelder_Mead":
+            if control.get("xst") is None:
+                bsd = np.asarray(beta_sd(), dtype=float)
+                xst0 = np.full(n - bsd.size, 0.1)
+                xst1 = np.minimum(bsd, 10.0)
+                control["xst"] = 0.2 * np.concatenate([xst0, xst1])
+            if control.get("xt") is None:
+                control["xt"] = control["xst"] * 5e-4
+    if optimizer == "bobyqa":
+        if np.all(par == 0):
+            par[:] = 0.001
+        if not isinstance(control.get("iprint"), (int, float)):
+            control["iprint"] = min(int(verbose), 3)
+    elif optimizer == "Nelder_Mead":
+        control["verbose"] = verbose
+    elif optimizer == "nloptwrap":
+        control["print_level"] = min(float(verbose), 3)
+    optfun = _OPTIMIZERS.get(optimizer)
+    if optfun is None:
+        raise NotImplementedError(
+            f"optimizer {optimizer!r}: one of {sorted(_OPTIMIZERS)} is ported"
+        )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        opt = optfun(fn, par, lower, upper, control)
+    cur_warnings = [str(w.message) for w in caught]
+    for w in caught:
+        warnings.warn_explicit(w.message, w.category, w.filename, w.lineno)
+    if optimizer == "bobyqa":
+        opt["convergence"] = opt["ierr"]
+    elif optimizer == "Nelder_Mead" and opt["NM.result"] == 4:
+        opt["convergence"] = 4
+    optconv = _get_conv(opt)
+    if optconv != 0:
+        # optwrap's `curWarnings <<- append(curWarnings, list(wmsg))` sits in
+        # optwrap's own body, so `<<-` assigns outside its frame and this
+        # message is not among the warnings optwrap returns.
+        warnings.warn(
+            f"convergence code {optconv} from {optimizer}: {_get_msg(opt)}",
+            stacklevel=2,
+        )
+    opar = opt["par"]
+    singular = (
+        min(np.min(opar - lower), np.min(upper - opar)) < 1e-4 if n > 0 else False
+    )
+    derivs = None
+    if force_calc_derivs or (calc_derivs and not singular):
+        if use_last_params:
+            orig_pars = opar.copy()
+            orig_theta = np.array(last_theta(), dtype=float)
+            orig_pars[: orig_theta.size] = orig_theta
+        derivs = _deriv12(fn, opar)
+        if use_last_params:
+            fn(orig_pars)
+    if not use_last_params:
+        fn(opar.copy())
+    opt["derivs"] = derivs
+    opt["warnings"] = cur_warnings
+    opt["optimizer"] = optimizer
+    opt["control"] = control
+    return opt
+
+
+_CHECKCONV_HELP = "\n  See ?lme4::convergence and ?lme4::troubleshooting."
+
+
+def _check_ctrl_levels(cstr, val, small_ok=False):
+    """lme4's ``checkCtrlLevels`` (``R/modular.R``): ``val`` must be one of
+    the four action levels (with ``small_ok``, also each with ``Small``
+    appended)."""
+    bvals = ["message", "warning", "stop", "ignore"]
+    if small_ok:
+        bvals = bvals + [b + "Small" for b in bvals]
+    if val is not None and val not in bvals:
+        opts = ",".join(f"\u2018{b}\u2019" for b in bvals)
+        raise ValueError(
+            f"invalid control level \u2018{val}\u2019 in {cstr}: valid options are "
+            f"{{{opts}}}"
+        )
+
+
+def _check_hess(H, tol, hesstype=""):
+    """lme4's ``checkHess`` (``R/checkConv.R``). Returns R's list as a dict:
+    ``code`` (a list, R's vector; ``[0]`` when nothing triggers),
+    ``messages`` and, for a positive definite ``H``, ``cond.H``."""
+    res = {"code": [], "messages": []}
+    H = np.asarray(H, dtype=float)
+    if not np.all(np.isfinite(H)):
+        # eigen() stops on infinite or missing values.
+        res["code"] = [-6]
+        res["messages"] = ["Problem with Hessian check (infinite or missing values?)"]
+    else:
+        evd = np.linalg.eigvalsh(H)
+        negative = int(np.sum(evd < -tol))
+        if negative:
+            res["code"] = [-3]
+            res["messages"] = [
+                f"Model failed to converge: degenerate {hesstype} Hessian with "
+                f"{negative} negative eigenvalues" + _CHECKCONV_HELP
+            ]
+        else:
+            zero = int(np.sum(np.abs(evd) < tol))
+            chol_fails = False
+            if not zero:
+                try:
+                    np.linalg.cholesky(H)
+                except np.linalg.LinAlgError:
+                    chol_fails = True
+            if zero or chol_fails:
+                res["code"] = [-4]
+                res["messages"] = [
+                    (
+                        f"{hesstype} Hessian is numerically singular: "
+                        "parameters are not uniquely determined"
+                    )
+                ]
+            else:
+                res["cond.H"] = float(evd.max() / evd.min())
+                if evd.max() * tol > 1:
+                    res["code"].append(2)
+                    res["messages"].append(
+                        "Model is nearly unidentifiable: very large eigenvalue"
+                        "\n - Rescale variables?"
+                    )
+                if evd.min() / evd.max() < tol:
+                    res["code"].append(3)
+                    if 5 not in res["code"]:
+                        res["messages"].append(
+                            "Model is nearly unidentifiable: large eigenvalue ratio"
+                            "\n - Rescale variables?"
+                        )
+    if len(res["code"]) == 0:
+        res["code"] = [0]
+    return res
+
+
+def _check_conv_act(cc, cstr, wstr, levels=("message", "warning", "stop")):
+    """The ``switch(cc, ...)`` that ends each check of ``checkConv``: the
+    ``levels`` that check offers (``message`` prints to stderr, ``warning``
+    warns, ``stop`` raises); any other level is R's ``unknown check level``
+    error."""
+    if cc == "message" and "message" in levels:
+        message(wstr)
+    elif cc == "warning":
+        warnings.warn(wstr, stacklevel=3)
+    elif cc == "stop":
+        raise RuntimeError(wstr)
+    else:
+        raise ValueError(f"unknown check level for '{cstr}'")
+
+
+def _check_conv(derivs, coefs, ctrl, lbound, ubound=None, nobs=None, ndim=None):
+    """lme4's ``checkConv`` (``R/checkConv.R``), as ``lmer()`` and
+    ``glmer()`` call it with ``opt$par``, ``rho$lower`` and ``rho$upper``.
+
+    ``derivs`` is ``(gradient, Hessian)`` or ``None``; ``ctrl`` holds the
+    ``check.conv.*`` controls. The singular check runs first and alone at a
+    singular fit; then, with derivatives, ``nobs`` and ``ndim`` within
+    ``check.conv.nobsmax``/``nparmax``, the scaled gradient (its component is
+    ``which.max`` of the scalar maximum, so always 1) and the Hessian. The
+    fixed-effect Hessian block is checked when ``coefs`` is longer than
+    ``lbound``, which glmer's ``rho$lower`` (θ and β) never is. Each message
+    is emitted at its action level. Returns R's ``res`` as a dict (``code``,
+    ``messages``, either absent when unset) or ``None`` where R bails out.
+    """
+    res = {}
+    coefs = np.asarray(coefs, dtype=float)
+    lbound = np.asarray(lbound, dtype=float)
+    ntheta = lbound.size
+    if ubound is None:
+        ubound = np.full(lbound.size, np.inf)
+    ubound = np.asarray(ubound, dtype=float)
+
+    cstr = "check.conv.singular"
+    ccl = ctrl[cstr]
+    cc = ccl["action"]
+    _check_ctrl_levels(cstr, cc)
+    is_singular = min(np.min(coefs - lbound), np.min(ubound - coefs)) < ccl["tol"]
+    if _do_check(cc) and is_singular:
+        wstr = "boundary (singular) fit: see help('isSingular')"
+        res["messages"] = [*res.get("messages", []), wstr]
+        _check_conv_act(cc, cstr, wstr)
+    if is_singular:
+        return res
+    if (
+        derivs is None
+        or (nobs is not None and nobs > ctrl["check.conv.nobsmax"])
+        or (ndim is not None and ndim > ctrl["check.conv.nparmax"])
+    ):
+        return None
+    gradient = np.asarray(derivs[0], dtype=float)
+    hessian = np.asarray(derivs[1], dtype=float)
+    if np.any(np.isnan(gradient)):
+        return {"code": -5, "messages": "Gradient contains NAs"}
+
+    cstr = "check.conv.grad"
+    ccl = ctrl[cstr]
+    cc = ccl["action"]
+    _check_ctrl_levels(cstr, cc)
+    wstr = None
+    if _do_check(cc):
+        try:
+            # solve(chol(Hessian), gradient): chol() reads the upper triangle.
+            R = np.linalg.cholesky(np.triu(hessian).T + np.triu(hessian, 1)).T
+            scgrad = np.linalg.solve(R, gradient)
+            failed = bool(np.any(np.isnan(scgrad)))
+        except np.linalg.LinAlgError:
+            failed = True
+        if failed:
+            wstr = "unable to evaluate scaled gradient"
+            res["code"] = -1
+        else:
+            maxmingrad = float(np.max(np.minimum(np.abs(scgrad), np.abs(gradient))))
+            if maxmingrad > ccl["tol"]:
+                res["code"] = -1
+                wstr = (
+                    f"Model failed to converge with max|grad| = {maxmingrad:g} "
+                    f"(tol = {ccl['tol']:g}, component 1)" + _CHECKCONV_HELP
+                )
+        if wstr is not None:
+            res["messages"] = wstr
+            _check_conv_act(cc, cstr, wstr, levels=("warning", "stop"))
+        rel_tol = ccl.get("relTol")
+        if rel_tol is not None:
+            max_rel_grad = float(np.max(np.abs(gradient / coefs)))
+            if max_rel_grad > rel_tol:
+                res["code"] = -2
+                wstr = (
+                    f"Model failed to converge with max|relative grad| = "
+                    f"{max_rel_grad:g} (tol = {rel_tol:g})" + _CHECKCONV_HELP
+                )
+                res["messages"] = wstr
+                _check_conv_act(cc, cstr, wstr, levels=("warning", "stop"))
+
+    cstr = "check.conv.hess"
+    ccl = ctrl[cstr]
+    cc = ccl["action"]
+    _check_ctrl_levels(cstr, cc)
+    if _do_check(cc):
+        blocks = []
+        if coefs.size > ntheta:
+            blocks.append((hessian[ntheta:, ntheta:], "fixed-effect"))
+        blocks.append((hessian, ""))
+        for H, hesstype in blocks:
+            res_hess = _check_hess(H, ccl["tol"], hesstype)
+            if any(c != 0 for c in res_hess["code"]):
+                res["code"] = res_hess["code"]
+                prev = res.get("messages", [])
+                prev = [prev] if isinstance(prev, str) else list(prev)
+                res["messages"] = prev + res_hess["messages"]
+                _check_conv_act(
+                    cc,
+                    cstr,
+                    ";".join(res_hess["messages"]),
+                    levels=("warning", "stop"),
+                )
+    return res
+
+
+def _optinfo(opt, lme4conv):
+    """lme4's ``.optinfo`` (``R/utilities.R``): the ``@optinfo`` slot from
+    the last ``optwrap`` result."""
+    derivs = opt.get("derivs")
+    return {
+        "optimizer": opt.get("optimizer"),
+        "control": opt.get("control"),
+        "derivs": None
+        if derivs is None
+        else {
+            "gradient": np.asarray(derivs[0], dtype=float),
+            "Hessian": np.asarray(derivs[1], dtype=float),
+        },
+        "conv": {"opt": _get_conv(opt), "lme4": lme4conv},
+        "feval": opt.get("feval"),
+        "message": _get_msg(opt),
+        "warnings": list(opt.get("warnings") or []),
+        "val": np.array(opt["par"], dtype=float),
+    }
+
+
+def _prt_warn(optinfo, summary=False):
+    """lme4's ``.prt.warn`` (``R/lmer.R``): the lines ``print`` (``summary``)
+    and ``summary`` (not ``summary``) end with when the optimizer's code is
+    positive or there are messages or warnings."""
+    if not optinfo:
+        return []
+    cc = optinfo["conv"]["opt"]
+    lme4conv = optinfo["conv"]["lme4"] or {}
+    msgs = lme4conv.get("messages", [])
+    msgs = [msgs] if isinstance(msgs, str) else list(msgs)
+    warns = list(optinfo.get("warnings") or [])
+    if not (cc > 0 or len(msgs) > 0 or len(warns) > 0):
+        return []
+    if cc == 0:
+        m = "(OK)"
+    elif optinfo.get("message") is not None:
+        m = f"({optinfo['message']})"
+    else:
+        m = ""
+    convmsg = f"optimizer ({optinfo['optimizer']}) convergence code: {int(cc)} {m}"
+    if summary:
+        return [
+            f"{convmsg} ; {len(warns)} optimizer warnings; {len(msgs)} lme4 warnings "
+        ]
+    # cat(convmsg, msgs, warnings, sep = "\n") ends every item with a newline,
+    # and cat("\n") follows: the block ends with an empty line.
+    return [*"\n".join([convmsg, *msgs, *warns]).split("\n"), ""]
+
+
+def _r_deparse_value(v) -> str:
+    """A control value as R would deparse the matching expression: a
+    scalar by ``r_deparse_scalar``, a sequence as ``c(...)``, a mapping as
+    ``list(name = value, ...)``."""
+    if isinstance(v, dict):
+        parts = [
+            f"{k if r_is_valid_name(str(k)) else '`' + str(k) + '`'} = {_r_deparse_value(x)}"
+            for k, x in v.items()
+        ]
+        return "list(" + ", ".join(parts) + ")"
+    if isinstance(v, (list, tuple, np.ndarray)):
+        items = [_r_deparse_value(x) for x in v]
+        return items[0] if len(items) == 1 else "c(" + ", ".join(items) + ")"
+    return r_deparse_scalar(v)
 
 
 def _do_check(action: object) -> bool:
@@ -3837,260 +4588,600 @@ def _do_check(action: object) -> bool:
     return isinstance(action, str) and action != "ignore"
 
 
-def _emit_check(action: str, msg: str) -> None:
-    """Dispatch a pre-fit check message at its action level — ``stop`` raises,
-    ``warning`` warns, ``message`` prints. ``ignore`` is filtered upstream by
-    :func:`_do_check`."""
-    if action == "stop":
-        raise ValueError(msg)
-    if action == "warning":
-        warnings.warn(msg, stacklevel=3)
-    elif action == "message":
-        print(msg)
+def _r_scale(x: np.ndarray):
+    """R's ``scale(x)`` (``scale.default``): ``center = colMeans(x, na.rm =
+    TRUE)`` swept off each column, then each column divided by
+    ``sqrt(sum(v^2) / max(1, length(v) - 1))`` of its centred, non-NA values
+    ``v``. Returns ``(scaled, center, scale)``."""
+    x = np.asarray(x, dtype=float)
+    center = r_colsums(x, na_rm=True, mean=True)
+    xc = x - center
+    scale = np.empty(xc.shape[1])
+    for j in range(xc.shape[1]):
+        v = xc[:, j][~np.isnan(xc[:, j])]
+        scale[j] = math.sqrt(r_sum(v * v) / max(1, v.size - 1))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return xc / scale, center, scale
 
 
-def _run_prefit_glmm_checks(re: ReTerms, y: np.ndarray, n: int, ctrl: dict) -> None:
-    """Port of lme4's pre-fit identifiability / response validation, run from
-    ``lFormula``/``glFormula`` (modular.R): ``checkNlevels`` (167-212),
-    ``checkZdims`` (63-85), ``checkZrank`` (88-117), ``checkResponse``
-    (296-307). Each fires at its ``glmerControl(check.*=)`` action level
-    (ignore/message/warning/stop). The X-side checks live elsewhere —
-    ``chkRank.drop.cols`` in :func:`_check_rank_drop_cols`, and ``checkScaleX``
-    with autoscale (8.16).
-    """
-    nlev = {g: len(levs) for g, levs in re.flist_levels.items()}
+def _ieee_div(a, b) -> np.ndarray:
+    """``a / b`` as R divides: IEEE's Inf and NaN, without numpy's warning
+    (a constant response fits with ``sigma == 0``)."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.asarray(np.asarray(a, dtype=float) / b, dtype=float)
 
-    # checkNlevels — modular.R:167-212.
-    a = ctrl["check.nlev.gtr.1"]
-    if _do_check(a) and any(v < 2 for v in nlev.values()):
-        _emit_check(a, "grouping factors must have > 1 sampled level")
-    a = ctrl["check.nobs.vs.nlev"]
-    if _do_check(a):
-        bad = [g for g, v in nlev.items() if v >= n]
-        if bad:
-            _emit_check(
-                a,
-                "number of levels of each grouping factor must be < number "
-                f"of observations (problems: {', '.join(bad)})",
+
+def _cond_var_blocks(F, Lt, terms, arrange):
+    """Per term ``(nct, nl, off)``, the ``(nct, nct, nl)`` diagonal blocks of
+    ``Lambda A⁻¹ Lambdat`` on each level's columns ``off + j*nct ...``, with
+    ``A`` the fitted factor ``F`` and ``Lt`` ``Lambdat`` in compressed
+    columns, rows sorted. The pure-Python twin of
+    ``hea._rs.lmer_cond_var``.
+
+    ``arrange=False`` is ``merPredD::condVar``: per level, ``LvT`` (the
+    level's columns of ``Lambdat``, dense) solved by CHOLMOD's ``CHOLMOD_A``
+    with all its columns at once, then Eigen's ``Lv * LvT``. ``arrange=True``
+    is ``condVar()``'s ``crossprod(Lamt, solve(L, Lamt, system = "A"))``:
+    ``cholmod_spsolve`` four columns at a time, nonzeros kept, then
+    ``cholmod_ssmult`` on the transpose."""
+    q = Lt.shape[0]
+    out = []
+    if not arrange:
+        for nct, nl, off in terms:
+            ans = np.empty((nct, nct, nl))
+            for j in range(nl):
+                c0 = off + j * nct
+                lvt = np.zeros((q, nct))
+                for c in range(nct):
+                    p0, p1 = Lt.indptr[c0 + c], Lt.indptr[c0 + c + 1]
+                    lvt[Lt.indices[p0:p1], c] = Lt.data[p0:p1]
+                x = F.solve(lvt, system="A").reshape(q, nct)
+                ans[:, :, j] = _gemm(lvt.T.copy(), x)
+            out.append(ans)
+        return out
+    data, indices, indptr = [], [], [0]
+    for jf in range(0, q, 4):
+        jl = min(q, jf + 4)
+        x4 = F.solve(Lt[:, jf:jl].toarray(), system="A").reshape(q, jl - jf)
+        for c in range(jl - jf):
+            nz = np.flatnonzero(x4[:, c] != 0)
+            indices.append(nz)
+            data.append(x4[nz, c])
+            indptr.append(indptr[-1] + nz.size)
+    LL = csc_array(
+        (np.concatenate(data), np.concatenate(indices), np.asarray(indptr)),
+        shape=(q, q),
+    )
+    cc = _rfma_csr_spgemm(LL.T, Lt).T.tocsc()
+    for nct, nl, off in terms:
+        blk = cc[off : off + nct * nl, off : off + nct * nl].toarray()
+        ans = np.empty((nct, nct, nl))
+        for j in range(nl):
+            ans[:, :, j] = blk[j * nct : (j + 1) * nct, j * nct : (j + 1) * nct]
+        out.append(ans)
+    return out
+
+
+def _cnms_list(cn) -> list[str]:
+    """One term's component names as a list (``cnms`` stores a lone name
+    bare)."""
+    return list(cn) if isinstance(cn, list) else [cn]
+
+
+def _r_make_unique(names: list[str], sep: str = ".") -> list[str]:
+    """R's ``make.unique(names, sep)``: each later duplicate gets the first
+    ``sep``-joined count, from 1 on per name, that names nothing in use."""
+    used = set(names)
+    seen: set[str] = set()
+    counts: dict[str, int] = {}
+    out = []
+    for nm in names:
+        if nm not in seen:
+            seen.add(nm)
+            out.append(nm)
+            continue
+        k = counts.get(nm, 1)
+        while f"{nm}{sep}{k}" in used:
+            k += 1
+        new = f"{nm}{sep}{k}"
+        used.add(new)
+        counts[nm] = k + 1
+        out.append(new)
+    return out
+
+
+def _r_as_character(cn) -> str:
+    """``as.character`` of one element of ``cnms``: the name itself, or the
+    deparse ``c("a", "b")`` of several."""
+    v = _cnms_list(cn)
+    if len(v) == 1:
+        return v[0]
+    quoted = ['"' + x.replace("\\", "\\\\").replace('"', '\\"') + '"' for x in v]
+    return "c(" + ", ".join(quoted) + ")"
+
+
+def _check_switch(cc: str, cstr: str, wstr: str) -> None:
+    """The ``switch`` that ends each of lme4's pre-fit checks: ``"warning"``
+    warns, ``"stop"`` stops, and any other level (``"message"`` included,
+    though ``checkCtrlLevels`` accepts it) is the error "unknown check level
+    for '<cstr>'"."""
+    if cc == "warning":
+        warnings.warn(wstr, stacklevel=4)
+    elif cc == "stop":
+        raise ValueError(wstr)
+    else:
+        raise ValueError(f"unknown check level for '{cstr}'")
+
+
+def _wmsg(n, cmp_val, allow_n, msg1="", msg2="", msg3=""):
+    """lme4's ``wmsg`` (modular.R), the identifiability test shared by
+    ``checkZdims`` and ``checkZrank``: ``(unident, wstr)``. With
+    ``allow_n`` (glmer's) ``n == cmp_val`` is allowed and the message leaves
+    out the residual variance."""
+    if allow_n:
+        unident = n < cmp_val
+        cmp = "<"
+        rstr = ""
+    else:
+        unident = n <= cmp_val
+        cmp = "<="
+        rstr = " and the residual variance (or scale parameter)"
+    wstr = (
+        f"{msg1} (={n}) {cmp} {msg2} (={cmp_val}){msg3}; the random-effects "
+        f"parameters{rstr} are probably unidentifiable"
+    )
+    return unident, wstr
+
+
+def _check_nlevels(flist_levels: dict, n: int, ctrl: dict, allow_n=False) -> list:
+    """lme4's ``checkNlevels`` (modular.R): every grouping factor needs more
+    than one level and fewer levels than observations (at most as many with
+    ``allow_n``, glmer's); ``check.nlev.gtreq.5`` asks for five. The
+    ``check.nobs.vs.nlev`` switch has no default branch, so its
+    ``"message"`` level does nothing. Returns the messages of the checks
+    that fired without stopping."""
+    nlevel = {g: len(levs) for g, levs in flist_levels.items()}
+    out = []
+    cstr = "check.nlev.gtr.1"
+    cc = ctrl.get(cstr)
+    _check_ctrl_levels(cstr, cc)
+    if _do_check(cc) and any(v < 2 for v in nlevel.values()):
+        wstr = "grouping factors must have > 1 sampled level"
+        _check_switch(cc, cstr, wstr)
+        out.append(wstr)
+    cstr = "check.nobs.vs.nlev"
+    cc = ctrl.get(cstr)
+    _check_ctrl_levels(cstr, cc)
+    bad = [g for g, v in nlevel.items() if (v > n if allow_n else v >= n)]
+    if _do_check(cc) and bad:
+        wst2 = (
+            "number of levels of each grouping factor must be "
+            f"{'<=' if allow_n else '<'} number of observations"
+            f" (problems: {', '.join(bad)})"
+        )
+        if cc == "warning":
+            warnings.warn(wst2, stacklevel=3)
+        elif cc == "stop":
+            raise ValueError(wst2)
+        out.append(wst2)
+    cstr = "check.nlev.gtreq.5"
+    cc = ctrl.get(cstr)
+    _check_ctrl_levels(cstr, cc)
+    if _do_check(cc) and any(v < 5 for v in nlevel.values()):
+        wst3 = "grouping factors with < 5 sampled levels may give unreliable estimates"
+        _check_switch(cc, cstr, wst3)
+        out.append(wst3)
+    return out
+
+
+def _check_zdims(re: ReTerms, n: int, ctrl: dict, allow_n=False) -> list:
+    """lme4's ``checkZdims`` (modular.R): per random-effects term, its
+    number of random effects against the number of observations, the term
+    named as R deparses its bar."""
+    cstr = "check.nobs.vs.nRE"
+    cc = ctrl.get(cstr)
+    _check_ctrl_levels(cstr, cc)
+    out = []
+    if _do_check(cc):
+        for k, term in enumerate(re.term_names):
+            unident, wstr = _wmsg(
+                n,
+                re.Gp[k + 1] - re.Gp[k],
+                allow_n,
+                "number of observations",
+                "number of random effects",
+                f" for term ({term})",
             )
-    a = ctrl["check.nlev.gtreq.5"]
-    if _do_check(a) and any(v < 5 for v in nlev.values()):
-        _emit_check(
-            a, "grouping factors with < 5 sampled levels may give unreliable estimates"
-        )
-
-    # checkZdims — per-term #random-effects vs #obs (modular.R:63-85).
-    a = ctrl["check.nobs.vs.nRE"]
-    if _do_check(a):
-        Gp = re.Gp
-        for k, key in enumerate(re.cnms):
-            n_re = Gp[k + 1] - Gp[k]
-            if n_re >= n:
-                _emit_check(
-                    a,
-                    f"number of observations (={n}) <= number of random "
-                    f"effects (={n_re}) for term ({key}); the random-effects "
-                    "parameters and the residual variance (or scale parameter) "
-                    "are probably unidentifiable",
-                )
-
-    # checkZrank — rank(Z) vs #obs; opt-in (default "ignore") (modular.R:88-117).
-    a = ctrl["check.nobs.vs.rankZ"]
-    if _do_check(a):
-        small = a.endswith("Small")
-        if not (small and re.Z.size > 1e6):
-            rank_z = int(np.linalg.matrix_rank(re.Z))
-            if n <= rank_z:
-                act = "warning" if a.startswith("warning") else "stop"
-                _emit_check(
-                    act,
-                    f"number of observations (={n}) <= rank(Z) (={rank_z});"
-                    " the random-effects parameters are probably unidentifiable",
-                )
-
-    # checkResponse — constant response (modular.R:296-307).
-    a = ctrl["check.response.not.const"]
-    if _do_check(a) and len(np.unique(np.asarray(y))) < 2:
-        _emit_check(a, "Response is constant")
+            if unident:
+                _check_switch(cc, cstr, wstr)
+                if wstr not in out:
+                    out.append(wstr)
+    return out
 
 
-def _check_scale_x(X: np.ndarray, col_names: list, kind: str) -> None:
-    """Port of lme4's ``checkScaleX`` (modular.R:128-158): warn/stop when
-    continuous predictor columns are on very different scales — their SDs, or
-    pairwise SD ratios, differ by more than ``tol = 1e3``. Fires at the
-    ``check.scaleX`` level (ignore/warning/stop); the ``*+rescale`` variants
-    map to their warn/message component — ``autoscale=True`` is the supported
-    rescaling path (8.16)."""
-    if not _do_check(kind) or X.shape[1] == 0:
-        return
+def _check_zrank(Z, n: int, ctrl: dict, non_small=1e6, allow_n=False) -> list:
+    """lme4's ``checkZrank`` (modular.R): rank(Z) against the number of
+    observations, opt-in (``check.nobs.vs.rankZ`` defaults to ``"ignore"``);
+    the ``*Small`` levels skip a Z with more than ``non_small`` entries.
+    The rank is numpy's SVD rank of the dense Z, where lme4 takes Matrix's
+    ``rankMatrix(method = "qr")``."""
+    cstr = "check.nobs.vs.rankZ"
+    cc = ctrl.get(cstr)
+    if not _do_check(cc):
+        return []
+    _check_ctrl_levels(cstr, cc, small_ok=True)
+    if "Small" in cc and Z.shape[0] * Z.shape[1] > non_small:
+        return []
+    rank_z = int(np.linalg.matrix_rank(_as_dense(Z)))
+    unident, wstr = _wmsg(n, rank_z, allow_n, "number of observations", "rank(Z)")
+    if not unident:
+        return []
+    if cc in ("warningSmall", "warning"):
+        warnings.warn(wstr, stacklevel=3)
+    elif cc in ("stopSmall", "stop"):
+        raise ValueError(wstr)
+    else:
+        raise ValueError(f"unknown check level for '{cstr}'")
+    return [wstr]
+
+
+def _check_response(y: np.ndarray, ctrl: dict) -> list:
+    """lme4's ``checkResponse`` (modular.R), run by ``mkGlmerDevfun`` only:
+    a GLMM's response must take at least two values."""
+    cstr = "check.response.not.const"
+    cc = ctrl.get(cstr)
+    _check_ctrl_levels(cstr, cc)
+    if _do_check(cc) and len(np.unique(np.asarray(y))) < 2:
+        wstr = "Response is constant"
+        _check_switch(cc, cstr, wstr)
+        return [wstr]
+    return []
+
+
+_CHECK_SCALEX_KINDS = (
+    "warning",
+    "stop",
+    "silent.rescale",
+    "message+rescale",
+    "warn+rescale",
+    "ignore",
+)
+_CHECK_RANKX_KINDS = (
+    "message+drop.cols",
+    "silent.drop.cols",
+    "warn+drop.cols",
+    "stop.deficient",
+    "ignore",
+)
+
+
+def _check_scale_x(X: np.ndarray, col_names: list, kind: str):
+    """lme4's ``checkScaleX`` (modular.R): the SDs of the columns that are
+    not all 0/1, against 1 and against each other, more than a factor of
+    ``1e3`` apart. ``"warning"``/``"stop"`` report it; the ``*rescale``
+    kinds divide those columns by their SDs (warning only for
+    ``"warn+rescale"``). Returns ``(X, scale, msg)``: ``scale`` maps each
+    rescaled column to its SD (R's ``scaled:scale``), ``msg`` is R's
+    ``msgScaleX``, ``""`` when the check did not fire."""
+    if kind not in _CHECK_SCALEX_KINDS:
+        raise ValueError(f"unknown check-scale option: {kind}")
+    if kind == "ignore":
+        return X, None, ""
     tol = 1e3
-    cont = np.array(
-        [not np.all(np.isin(X[:, j], (0.0, 1.0))) for j in range(X.shape[1])]
-    )
-    if not cont.any():
-        return
-    sd = X[:, cont].std(axis=0, ddof=1)
-    sd = sd[sd > 0]
-    if sd.size == 0:
-        return
-    logsd = np.abs(np.log(sd))
-    iu = np.triu_indices(sd.size, k=1)
-    logratio = (
-        np.abs(np.log(np.divide.outer(sd, sd)))[iu] if iu[0].size else np.array([0.0])
-    )
-    if max(logsd.max(), logratio.max()) > np.log(tol):
-        act = {"warn+rescale": "warning", "message+rescale": "message"}.get(kind, kind)
-        _emit_check(
-            act,
-            "Some predictor variables are on very different "
-            "scales: consider rescaling (or use autoscale=True).",
+    cont = [
+        j for j in range(X.shape[1]) if not np.all((X[:, j] == 0.0) | (X[:, j] == 1.0))
+    ]
+    col_sd = np.array([math.sqrt(r_var(X[:, j])) for j in cont])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        logsd = np.abs(np.log(col_sd))
+        il, jl = np.tril_indices(col_sd.size, k=-1)
+        logcomp = np.abs(np.log(col_sd[il] / col_sd[jl]))
+    if not np.any(np.concatenate([logcomp, logsd]) > math.log(tol)):
+        return X, None, ""
+    wmsg = "Some predictor variables are on very different scales:"
+    if kind in ("warning", "stop"):
+        msg2 = (
+            "\nYou may also use (g)lmerControl(autoscale = TRUE) to improve "
+            "numerical stability."
         )
+        wmsg = f"{wmsg} consider rescaling. {msg2}"
+        if kind == "warning":
+            warnings.warn(wmsg, stacklevel=3)
+        else:
+            raise ValueError(wmsg)
+        return X, None, wmsg
+    wmsg = f"{wmsg} auto-rescaled (results NOT adjusted)"
+    X = np.array(X, dtype=float)
+    for j, sd in zip(cont, col_sd, strict=True):
+        X[:, j] = X[:, j] / sd
+    if kind == "warn+rescale":
+        warnings.warn(wmsg, stacklevel=3)
+    return (
+        X,
+        {col_names[j]: float(sd) for j, sd in zip(cont, col_sd, strict=True)},
+        wmsg,
+    )
 
 
-def _restart_edge(devfun, par, lower, upper, refit, *, btol=1e-5, verbose=0):
-    """Port of ``optimizeLmer``'s ``restart_edge`` (modular.R:690-738): if any
-    parameter sits exactly on a bound and the inward finite-difference gradient
-    is negative, restart the outer optimizer from ``par``. ``refit(par0)``
-    re-runs the optimizer and returns the new vector. Returns ``par`` unchanged
-    when no boundary improvement is found. (Largely a no-op for hea's
-    gradient-based L-BFGS-B LMM optimizer, which won't halt at a false edge.)"""
-    par0 = np.asarray(par, dtype=float).copy()
-    wl = [i for i in range(len(par0)) if par0[i] == lower[i]]
-    wu = [i for i in range(len(par0)) if par0[i] == upper[i]]
-    if not wl and not wu:
-        return par0
-    d0 = devfun(par0)
-    grads = []
-    for i in wl:
-        p = par0.copy()
-        p[i] = lower[i] + btol
-        grads.append((devfun(p) - d0) / btol)
-    for i in wu:
-        p = par0.copy()
-        p[i] = upper[i] - btol
-        grads.append((devfun(p) - d0) / (-btol))
-    devfun(par0)  # reset internal state after probing
-    grads = np.asarray(grads)
-    if np.any(np.isnan(grads)):
-        warnings.warn(
-            "some gradient components are NA near boundaries, skipping boundary check",
-            stacklevel=2,
-        )
-        return par0
-    if np.any(grads < 0):
-        if verbose:
-            print("some theta parameters on the boundary, restarting")
-        return np.asarray(refit(par0), dtype=float)
-    return par0
+def _check_boundary(devfun, opt, lower, upper, boundary_tol, dpars=None):
+    """lme4's ``check.boundary`` (``R/modular.R``): every parameter of
+    ``dpars`` (all when ``None``) within ``boundary_tol`` of its bound, lower
+    bounds first, is set to the bound when that lowers the deviance below
+    ``opt["fval"]``; when any was within reach, ``opt["fval"]`` becomes the
+    deviance at the resulting ``par``. Returns ``opt`` with ``par`` and
+    ``fval`` updated."""
+    opt = dict(opt)
+    par0 = np.array(opt["par"], dtype=float)
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+    dl = par0 - lower
+    du = upper - par0
+    if dpars is not None:
+        dl = dl[dpars]
+        du = du[dpars]
+    wl = np.flatnonzero((0 < dl) & (dl < boundary_tol))
+    wu = np.flatnonzero((0 < du) & (du < boundary_tol))
+    if wl.size > 0 or wu.size > 0:
+        for i in wl:
+            par = par0.copy()
+            par[i] = lower[i]
+            if devfun(par) < opt["fval"]:
+                par0[i] = par[i]
+        for i in wu:
+            par = par0.copy()
+            par[i] = upper[i]
+            if devfun(par) < opt["fval"]:
+                par0[i] = par[i]
+        opt["par"] = par0
+        opt["fval"] = float(devfun(par0.copy()))
+    return opt
 
 
-def _check_boundary(devfun, par, fval, lower, upper, boundary_tol, dpars=None):
-    """Port of ``check.boundary`` (modular.R:879-907): for each covariance
-    parameter within ``boundary_tol`` of a bound, pin it to the bound if that
-    lowers the deviance. ``dpars`` restricts the check to the θ indices; ``None``
-    checks all parameters."""
-    par0 = np.asarray(par, dtype=float).copy()
-    idx = range(len(par0)) if dpars is None else dpars
-    for i in idx:
-        dl, du = par0[i] - lower[i], upper[i] - par0[i]
-        if 0 < dl < boundary_tol:
-            test = par0.copy()
-            test[i] = lower[i]
-            if devfun(test) < fval:
-                par0[i] = lower[i]
-        elif 0 < du < boundary_tol:
-            test = par0.copy()
-            test[i] = upper[i]
-            if devfun(test) < fval:
-                par0[i] = upper[i]
-    return par0
+def _optimize_lmer(
+    devfun,
+    start,
+    lower,
+    upper,
+    *,
+    optimizer,
+    restart_edge,
+    boundary_tol,
+    verbose,
+    control,
+    calc_derivs,
+    force_calc_derivs,
+    use_last_params,
+    last_theta,
+):
+    """lme4's ``optimizeLmer`` (``R/modular.R``): :func:`_optwrap`, then with
+    ``restart_edge`` a one-sided difference of 1e-5 inward from every θ of
+    ``pp$theta`` (``last_theta()``) that sits on a bound, and ``optwrap``
+    again from ``opt$par`` when one of them is negative; then
+    :func:`_check_boundary` when ``boundary_tol > 0``."""
+    lower = np.asarray(lower, dtype=float)
+    upper = np.asarray(upper, dtype=float)
+    kw = {
+        "adj": False,
+        "verbose": verbose,
+        "calc_derivs": calc_derivs,
+        "force_calc_derivs": force_calc_derivs,
+        "use_last_params": use_last_params,
+        "last_theta": last_theta,
+    }
+    opt = _optwrap(optimizer, devfun, start, lower, upper, control, **kw)
+    if restart_edge:
+        par0 = np.array(last_theta(), dtype=float)
+        wl = np.flatnonzero(par0 == lower)
+        wu = np.flatnonzero(par0 == upper)
+        if wl.size > 0 or wu.size > 0:
+            par0 = par0 + 0
+            d0 = devfun(par0.copy())
+            btol = 1e-5
+            idx = np.concatenate([wl, wu])
+            bval = np.concatenate([lower[wl], upper[wu]])
+            bt = np.concatenate([np.full(wl.size, btol), np.full(wu.size, -btol)])
+            bgrad = []
+            for i, b, t in zip(idx, bval, bt, strict=True):
+                par = par0.copy()
+                par[i] = b + t
+                bgrad.append((devfun(par) - d0) / t)
+            devfun(par0.copy())
+            bgrad = np.asarray(bgrad, dtype=float)
+            if np.any(np.isnan(bgrad)):
+                warnings.warn(
+                    "some gradient components are NA near boundaries, skipping "
+                    "boundary check",
+                    stacklevel=2,
+                )
+                return opt
+            if np.any(bgrad < 0):
+                if verbose:
+                    print("some theta parameters on the boundary, restarting")
+                opt = _optwrap(
+                    optimizer, devfun, opt["par"], lower, upper, control, **kw
+                )
+    if boundary_tol > 0:
+        return _check_boundary(devfun, opt, lower, upper, boundary_tol)
+    return opt
 
 
-def _theta_ml(y, mu, weights=None, limit=20, eps=1e-8):
-    """ML estimate of the negative-binomial dispersion θ given the response
-    ``y`` and fitted means ``μ`` — port of ``MASS::theta.ml``. Newton iteration
-    on the θ-score from a method-of-moments start ``n / Σ w(y/μ−1)²``.
-    """
+def _optimize_glmer(
+    devfun,
+    start,
+    lower,
+    upper,
+    *,
+    optimizer,
+    restart_edge,
+    boundary_tol,
+    verbose,
+    control,
+    nagq,
+    calc_derivs,
+    use_last_params,
+    beta_sd,
+    last_theta,
+    reset_offset,
+    dpars=None,
+):
+    """lme4's ``optimizeGlmer`` (``R/modular.R``): :func:`_optwrap` (``adj``
+    when ``nagq > 0``), the response offset back to the base offset
+    (``reset_offset()``, nAGQ > 0), then :func:`_check_boundary` over
+    ``dpars`` when ``boundary_tol > 0`` and the offset reset again."""
+    if restart_edge:
+        raise NotImplementedError("restart_edge not implemented for optimizeGlmer yet")
+    opt = _optwrap(
+        optimizer,
+        devfun,
+        start,
+        lower,
+        upper,
+        control,
+        adj=nagq > 0,
+        verbose=verbose,
+        calc_derivs=calc_derivs,
+        use_last_params=use_last_params,
+        beta_sd=beta_sd,
+        last_theta=last_theta,
+    )
+    if nagq > 0:
+        reset_offset()
+    if boundary_tol > 0:
+        opt = _check_boundary(devfun, opt, lower, upper, boundary_tol, dpars)
+        if nagq > 0:
+            reset_offset()
+    return opt
+
+
+_DBL_EPS = float(np.finfo(float).eps)
+
+
+def _theta_ml(y, mu, weights=None, n=None, limit=10, eps=_DBL_EPS**0.25):
+    """MASS's ``theta.ml`` (7.3-65): Newton steps ``del = score / info`` on
+    the negative-binomial log-likelihood in θ from the moment estimate
+    ``n / sum(w * (y/mu - 1)^2)`` (``n = sum(weights)``), while ``(it <- it
+    + 1) < limit`` and ``|del| > eps``; R's ``digamma``/``trigamma`` and
+    ``sum``. A negative estimate is truncated at zero, and reaching the
+    iteration limit warns, as R does."""
     y = np.asarray(y, dtype=float)
     mu = np.asarray(mu, dtype=float)
-    n = len(y)
-    w = np.ones(n) if weights is None else np.asarray(weights, dtype=float)
+    w = np.ones(y.size) if weights is None else np.asarray(weights, dtype=float)
+    if n is None:
+        n = r_sum(w)
 
     def score(th):
-        return float(
-            np.sum(
-                w
-                * (
-                    digamma(th + y)
-                    - digamma(th)
-                    + np.log(th)
-                    + 1
-                    - np.log(th + mu)
-                    - (y + th) / (mu + th)
-                )
-            )
+        t = (
+            _nmath.psigamma_vec(th + y, 0)
+            - _nmath.psigamma5(th, 0)
+            + math.log(th)
+            + 1.0
+            - np.log(th + mu)
+            - (y + th) / (mu + th)
         )
+        return r_sum(w * t)
 
     def info(th):
-        return float(
-            np.sum(
-                w
-                * (
-                    -polygamma(1, th + y)
-                    + polygamma(1, th)
-                    - 1 / th
-                    + 2 / (mu + th)
-                    - (y + th) / (mu + th) ** 2
-                )
-            )
+        mt = mu + th
+        t = (
+            -_nmath.psigamma_vec(th + y, 1)
+            + _nmath.psigamma5(th, 1)
+            - 1.0 / th
+            + 2.0 / mt
+            - (y + th) / (mt * mt)
         )
+        return r_sum(w * t)
 
-    t0 = n / np.sum(w * (y / mu - 1) ** 2)
-    it, delta = 0, 1.0
-    while it < limit and abs(delta) > eps:
-        t0 = abs(t0)
-        delta = score(t0) / info(t0)
-        t0 = t0 + delta
+    r = y / mu - 1.0
+    t0 = n / r_sum(w * (r * r))
+    it = 0
+    dl = 1.0
+    while True:
         it += 1
-    return max(float(t0), 0.0)
+        if not (it < limit and abs(dl) > eps):
+            break
+        t0 = abs(t0)
+        dl = score(t0) / info(t0)
+        t0 = t0 + dl
+    if t0 < 0:
+        t0 = 0.0
+        warnings.warn("estimate truncated at zero", stacklevel=2)
+    if it == limit:
+        warnings.warn("iteration limit reached", stacklevel=2)
+    return float(t0)
 
 
 def glmer_nb(
-    formula, data, *, interval_width=3.0, tol=5e-5, _gmm_kwargs=None, **kwargs
+    formula,
+    data,
+    *,
+    interval=None,
+    tol=5e-5,
+    init_ctrl=None,
+    _gmm_kwargs=None,
+    **kwargs,
 ):
-    """Negative-binomial GLMM with θ estimation — port of ``lme4::glmer.nb``
-    (nbinom.R:96-159).
+    """Negative-binomial GLMM with θ estimated — lme4's ``glmer.nb``
+    (``R/nbinom.R``).
 
-    Fits a Poisson GLMM, estimates the NB dispersion θ from its residuals
-    (``MASS::theta.ml`` ⇒ :func:`_theta_ml`), then 1D-optimises the NB profile
-    ``-2 log L`` over ``log θ`` (lme4's ``optTheta``: ``optimize`` over
-    ``log(th)+c(-3,3)``), refitting the GLMM at each candidate θ. Returns the
-    fit at θ̂ with ``m._nb_theta`` set and ``npar``/``AIC``/``BIC`` accounting
-    for the estimated dispersion (lmer.R:1053 adds 1 to ``npar`` for nbinom).
+    Unless ``init_ctrl["theta"]`` is given, a Poisson GLMM is fitted
+    (messages suppressed) and θ started at ``MASS::theta.ml`` of its
+    response and fitted means (:func:`_theta_ml`, ``limit`` 20 and ``eps =
+    2 * tol`` as ``initCtrl``). ``optTheta`` then runs R's ``optimize`` —
+    ``Brent_fmin`` over ``interval`` (default ``log(θ) + c(-3, 3)``) and one
+    more evaluation at the minimum — on ``-2 log L`` of the fit at
+    ``exp(t)``, each fit's warnings and messages held back and those of the
+    last re-emitted. The last fit is returned, ``m._nb_theta`` its θ and
+    ``m._nb_nevals`` the number of fits, with ``npar`` counting θ (as
+    ``npar.merMod`` does for this family).
     """
     kw = dict(_gmm_kwargs) if _gmm_kwargs is not None else dict(kwargs)
     kw.pop("family", None)
+    ctrl = {"limit": 20, "eps": 2 * tol, "theta": None}
+    if init_ctrl:
+        ctrl.update(init_ctrl)
 
-    m0 = gmm(formula, data, family=_family_mod.Poisson(), **kw)
-    th0 = _theta_ml(
-        np.asarray(m0._resp.y, dtype=float),
-        np.asarray(m0.fitted_values, dtype=float),
-        m0.prior_weights,
-    )
-    lo, hi = np.log(th0) - interval_width, np.log(th0) + interval_width
+    def quiet(fam):
+        with handling_messages(lambda _m: None):
+            return gmm(formula, data, family=fam, **kw)
 
-    def nbdev(t):
-        return gmm(
-            formula, data, family=_family_mod.nb(theta=float(np.exp(t))), **kw
-        ).deviance_laplace
+    th = ctrl["theta"]
+    if th is None:
+        g0 = quiet(_family_mod.Poisson())
+        th = _theta_ml(
+            g0._resp.y,
+            g0._resp.mu,
+            g0._resp.weights,
+            limit=ctrl["limit"],
+            eps=ctrl["eps"],
+        )
+    lastfit = [quiet(_family_mod.nb(theta=th)), [], []]
+    if interval is None:
+        lth = math.log(th)
+        interval = (lth + -3.0, lth + 3.0)
+    nevals = 0
 
-    res = minimize_scalar(
-        nbdev, bounds=(lo, hi), method="bounded", options={"xatol": tol}
-    )
-    th_hat = float(np.exp(res.x))
+    def nbfun(t):
+        nonlocal nevals
+        msgs: list[str] = []
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            handling_messages(msgs.append),
+        ):
+            warnings.simplefilter("always")
+            fit = gmm(formula, data, family=_family_mod.nb(theta=math.exp(t)), **kw)
+        lastfit[:] = [fit, [str(w.message) for w in caught], msgs]
+        nevals += 1
+        return -2.0 * fit.loglike
 
-    m = gmm(formula, data, family=_family_mod.nb(theta=th_hat), **kw)
-    m._nb_theta = th_hat
+    t_min, _ = _brent_fmin(nbfun, min(interval), max(interval), tol)
+    nbfun(t_min)
+    m, warns, msgs = lastfit
+    for w in warns:
+        warnings.warn(w, stacklevel=2)
+    for msg in msgs:
+        message(msg)
+    m._nb_theta = math.exp(t_min)
+    m._nb_nevals = nevals
     m.npar = m.npar + 1
     m.df_resid = m.n - m.npar
     m.AIC = m.deviance_laplace + 2.0 * m.npar
@@ -4098,28 +5189,47 @@ def glmer_nb(
     return m
 
 
-def _simulate_family_draw(rng, family, mu, weights, sigma):
-    """Draw one response per fitted mean in ``mu`` from ``family`` using R's
-    nmath samplers on the bit-exact :class:`RMersenneTwister` stream — byte-
-    matching lme4's per-family ``*_simfun`` (predict.R:1012-1090) draw-for-draw.
+def _simulate_family_draw(rng, family, ftd, wts, sigma, prior_weights):
+    """lme4's per-family ``*_simfun`` (predict.R) as ``simulate.merMod`` calls
+    it, ``sfun(object, nsim = 1, ftd = rep_len(musim, n*nsim), wts = weights)``:
+    one response per element of ``ftd``, ``wts`` recycled over it, on R's
+    nmath samplers. ``prior_weights`` is ``weights(object)``, which the
+    Poisson simfun reads in place of ``wts``. A binomial draw is returned as a
+    proportion of its ``wts`` trials.
     """
     name = family.name
-    m = len(mu)
-    mu = np.asarray(mu, dtype=float)
-    w = np.ones(m) if weights is None else np.asarray(weights, dtype=float)
+    ftd = np.asarray(ftd, dtype=float)
+    wts = np.asarray(wts, dtype=float)
+    w = np.resize(wts, ftd.size)
+    if name == "gaussian":
+        if np.any(wts != 1.0):
+            warnings.warn("ignoring prior weights", stacklevel=3)
+        return np.asarray(rng.rnorm(ftd.size, ftd, sigma))
+    if name == "binomial":
+        if np.any(wts - np.floor(wts) != 0.0):
+            raise RuntimeError("cannot simulate from non-integer prior.weights")
+        return rng.rbinom_n(w, ftd) / w
     if name == "poisson":
-        out = rng.rpois_n(mu)
-    elif name == "binomial":
-        out = rng.rbinom_n(w, mu) / w  # size=wts (rounded), then /wts
-    elif name == "Gamma":
-        disp = sigma**2  # Gamma_simfun: shape=1/disp
-        out = rng.rgamma_n(np.full(m, 1.0 / disp), mu * disp)
-    elif name == "negative binomial":
+        if np.any(np.asarray(prior_weights, dtype=float) != 1.0):
+            warnings.warn("ignoring prior weights", stacklevel=3)
+        return rng.rpois_n(ftd)
+    if name == "Gamma":
+        if np.any(wts != 1.0):
+            message("using weights to scale shape parameter")
+        shape = np.resize(1.0 / (sigma * sigma) * wts, ftd.size)
+        return rng.rgamma_n(shape, 1.0 / (shape / ftd))
+    if name == "inverse.gaussian":
+        from ..R.distributions import _rinvgauss
+
+        if np.any(wts != 1.0):
+            message("using weights as inverse variances")
+        return _rinvgauss(rng, ftd.size, mean=ftd, shape=wts / sigma)
+    if name == "negative binomial":
+        if np.any(wts != 1.0):
+            warnings.warn("ignoring prior weights", stacklevel=3)
         th = float(family.get_theta(trans=True)[0])
-        out = rng.rnbinom_n(np.full(m, th), mu)
-    else:
-        raise NotImplementedError(f"simulate is not implemented for family {name!r}")
-    return out
+        return rng.rnbinom_n(np.full(ftd.size, th), ftd)
+    raise NotImplementedError(f"simulation not implemented for family {name!r}")
 
 
 def _simulate_rng(seed):
@@ -4156,22 +5266,27 @@ def _check_rank_drop_cols(
     * ``"warn+drop.cols"`` → drop and emit ``UserWarning``.
     * ``"stop.deficient"`` → raise on rank deficiency.
 
-    Returns ``(X_kept, kept_names, dropped_names)``.
+    Returns ``(X_kept, kept_names, dropped_names, msg)``, ``msg`` being R's
+    ``msgRankdrop`` (``""`` when nothing was dropped).
     """
-    from ..R.linalg import dqrdc2
+    from ..R.linalg import dqrls_rank
 
+    if action not in _CHECK_RANKX_KINDS:
+        raise ValueError(f"undefined option for 'kind': {action}")
     if action == "ignore":
-        return X, list(col_names), []
+        return X, list(col_names), [], ""
     _n, p = X.shape
     if p == 0:
-        return X, list(col_names), []
-    _qr, _qraux, pivot, rank = dqrdc2(np.asarray(X, dtype=float), tol=tol)
+        return X, list(col_names), [], ""
+    if not np.isfinite(X).all():
+        raise ValueError("NA/NaN/Inf in foreign function call (arg 1)")
+    rank, pivot = dqrls_rank(np.asarray(X, dtype=float), tol=tol)
     if rank == p:
-        return X, list(col_names), []
+        return X, list(col_names), [], ""
     if action == "stop.deficient":
         raise ValueError(
             f"the fixed-effects model matrix is column rank deficient "
-            f"(rank(X) = {rank} < {p} = p); the fixed effects will be "
+            f"(rank(X) = {rank} < {p} = p);\nthe fixed effects will be "
             "jointly unidentifiable"
         )
     msg = (
@@ -4184,18 +5299,24 @@ def _check_rank_drop_cols(
     if action == "warn+drop.cols":
         warnings.warn(msg, UserWarning, stacklevel=3)
     elif action == "message+drop.cols":
-        import sys
-
-        print(msg, file=sys.stderr)
+        message(msg)
     keep = [int(j) - 1 for j in pivot[:rank]]
     dropped = [col_names[int(j) - 1] for j in pivot[rank:]]
     X_kept = X[:, keep]
-    if dqrdc2(np.asarray(X_kept, dtype=float), tol=tol)[3] < len(keep):
+    if dqrls_rank(np.asarray(X_kept, dtype=float), tol=tol)[0] < len(keep):
         raise ValueError(
             "Dropping columns failed to produce full column rank design matrix"
         )
     kept_names = [col_names[j] for j in keep]
-    return X_kept, kept_names, dropped
+    return X_kept, kept_names, dropped, msg
+
+
+def _match_check_kinds(ctrl: dict) -> None:
+    """``(g)lmerControl``'s ``match.arg`` on ``check.rankX`` and
+    ``check.scaleX``: a unique prefix names its kind (``"message"`` is
+    ``"message+rescale"``)."""
+    ctrl["check.rankX"] = match_arg(ctrl["check.rankX"], _CHECK_RANKX_KINDS)
+    ctrl["check.scaleX"] = match_arg(ctrl["check.scaleX"], _CHECK_SCALEX_KINDS)
 
 
 def _normalize_glmer_control(control) -> dict:
@@ -4216,6 +5337,7 @@ def _normalize_glmer_control(control) -> dict:
     merged["optCtrl"] = dict(merged["optCtrl"])
     merged.update(control)
     merged["optimizer"] = _normalize_optimizer_chain(merged["optimizer"])
+    _match_check_kinds(merged)
     return merged
 
 
@@ -4249,7 +5371,42 @@ def _normalize_lmer_control(control) -> dict:
     merged["optCtrl"] = dict(merged["optCtrl"])
     merged.update(control)
     merged["optimizer"] = _normalize_lmer_optimizer(merged["optimizer"])
+    _match_check_kinds(merged)
     return merged
+
+
+def _lmer_intercept_start(y, y_integer: bool, re) -> np.ndarray | None:
+    """``mkLmerDevfun``'s starting θ (modular.R) when every term is ``(1 | f)``
+    with a grouping factor of its own: ``v[j] = var(ave(y, f_j))``, the
+    variance of the group means, and ``v_e = var(y) - sum(v)``; θ is
+    ``sqrt(v / v_e)`` when ``v_e > 0``. ``None`` when lme4 keeps the default
+    start. Each group mean is R's ``mean`` of that group's responses in
+    observation order.
+    """
+    cn = list(re.cnms.values())
+    if not cn or not all(isinstance(c, str) and c == "(Intercept)" for c in cn):
+        return None
+    if len(re.flist_names) != len(re.theta):
+        return None
+    if any(g not in re.flist_codes for g in re.flist_names):
+        return None
+    y = np.asarray(y, dtype=float)
+    mean = r_mean_int if y_integer else r_mean
+    v = []
+    for g in re.flist_names:
+        codes = np.asarray(re.flist_codes[g])
+        if codes.shape != y.shape or np.any(codes < 0):
+            return None
+        a = np.empty_like(y)
+        for lev in np.unique(codes).tolist():
+            idx = np.flatnonzero(codes == lev)
+            a[idx] = mean(y[idx])
+        v.append(r_var(a))
+    v_e = r_var(y) - r_sum(np.asarray(v))
+    if not (v_e > 0):
+        return None
+    v_rel = [vj / v_e for vj in v]
+    return np.array([math.sqrt(x) for x in v_rel])
 
 
 def _lmer_start_theta(start, theta_shape) -> np.ndarray:
@@ -4433,7 +5590,12 @@ class gmm:
         control: dict | None = None,
         nAGQ0initStep: bool = True,
     ):
+        self._call = {k: v for k, v in locals().items() if k not in ("self", "formula")}
         self.formula = formula
+        self._call_args = _call_arg_names(
+            data=data, weights=weights, offset=offset, subset=subset
+        )
+        self._control_arg = None if control is None else dict(control)
 
         # family= validation. Accept None/Family/callable/str; reject
         # quasi* with lme4's exact error message (modular.R:733-735).
@@ -4471,6 +5633,10 @@ class gmm:
         nAGQ = _validate_nagq(nAGQ)
         self._nAGQ = int(nAGQ)
         self._offset_arg = None if offset is None else np.asarray(offset, dtype=float)
+        self._weights_arg = (
+            None if weights is None else np.asarray(weights, dtype=float)
+        )
+        self._contrasts_arg = contrasts
         self._control_arg = control
 
         ctrl = (
@@ -4544,63 +5710,82 @@ class gmm:
                 )
             off = off + offset_arr
 
-        _run_prefit_glmm_checks(re, y, n, ctrl)
+        # lFormula / glFormula: glmer allows as many levels (and random
+        # effects) as observations.
+        allow_n = not _is_gaussian_id
+        _check_nlevels(re.flist_levels, n, ctrl, allow_n=allow_n)
+        _check_zdims(re, n, ctrl, allow_n=allow_n)
+        _check_zrank(re.Z, n, ctrl, allow_n=allow_n)
 
         X_arr = d.X.to_numpy().astype(float)
         if X_arr.shape == (0, 0):
             X_arr = np.zeros((n, 0))
-        X_arr_kept, kept_names, dropped_names = _check_rank_drop_cols(
+        col_names = list(d.X.columns)
+        # lFormula's autoscale: scale() of the columns other than the
+        # intercept, before chkRank.drop.cols and checkScaleX. The fit runs on
+        # the scaled X; _undo_autoscale maps beta and its covariance back.
+        xs_center: dict[str, float] | None = None
+        xs_scale: dict[str, float] | None = None
+        if ctrl["autoscale"]:
+            other = [j for j, c in enumerate(col_names) if c != "(Intercept)"]
+            if other:
+                X_arr = X_arr.copy()
+                X_arr[:, other], _ce, _sc = _r_scale(X_arr[:, other])
+                xs_center = {col_names[j]: float(v) for j, v in zip(other, _ce)}
+                xs_scale = {col_names[j]: float(v) for j, v in zip(other, _sc)}
+        X_arr_kept, kept_names, dropped_names, msg_rankdrop = _check_rank_drop_cols(
             X_arr,
-            list(d.X.columns),
+            col_names,
             tol=1e-7,
             action=ctrl["check.rankX"],
         )
-        if dropped_names:
-            X_for_fit = pl.DataFrame(
-                {c: X_arr_kept[:, i] for i, c in enumerate(kept_names)}
+        X_for_fit = (
+            pl.DataFrame(
+                {c: X_arr_kept[:, i] for i, c in enumerate(kept_names)},
+                schema=kept_names,
             )
-        else:
-            X_for_fit = d.X
+            if (dropped_names or xs_scale is not None)
+            else d.X
+        )
         self._dropped_cols = dropped_names
 
-        # autoscale (lme4 modular.R:442-453): centre/scale the non-
-        # (Intercept) X columns to unit SD before fitting, for conditioning.
-        # Reversed post-fit (after _fit_from_components) so the reported β̂/vcov
-        # stay in the user's units — the fit is invariant to the reparam.
-        self._autoscale_center = None
-        self._autoscale_scale = None
-        if ctrl["autoscale"]:
-            _cols = list(X_for_fit.columns)
-            _Xa = X_for_fit.to_numpy().astype(float)
-            _center = np.zeros(_Xa.shape[1])
-            _scale = np.ones(_Xa.shape[1])
-            for _j, _c in enumerate(_cols):
-                if _c == "(Intercept)":
-                    continue
-                _m, _s = float(_Xa[:, _j].mean()), float(_Xa[:, _j].std(ddof=1))
-                if _s > 0:
-                    _Xa[:, _j] = (_Xa[:, _j] - _m) / _s
-                    _center[_j], _scale[_j] = _m, _s
-            X_for_fit = pl.DataFrame({_c: _Xa[:, _j] for _j, _c in enumerate(_cols)})
-            self._autoscale_center = _center
-            self._autoscale_scale = _scale
-
-        # checkScaleX (modular.R:128-158, run at 461): flag predictors
-        # on very different scales (post-autoscale, so quiet once scaled).
-        _check_scale_x(
-            X_for_fit.to_numpy().astype(float),
-            list(X_for_fit.columns),
-            ctrl["check.scaleX"],
+        # checkScaleX runs on the autoscaled X; its *rescale kinds divide the
+        # flagged columns by their SDs, undone after the fit with the
+        # autoscale factors.
+        _cols = list(X_for_fit.columns)
+        _Xs, _xscale, msg_scale_x = _check_scale_x(
+            X_for_fit.to_numpy().astype(float), _cols, ctrl["check.scaleX"]
         )
+        if _xscale is not None:
+            X_for_fit = pl.DataFrame({_c: _Xs[:, _j] for _j, _c in enumerate(_cols)})
+            if xs_scale is None:
+                xs_scale = dict(_xscale)
+            else:
+                for _c, _v in _xscale.items():
+                    xs_scale[_c] = xs_scale[_c] * _v
+        # The back-transform covers the columns the fit kept.
+        if xs_scale is not None:
+            xs_scale = {c: v for c, v in xs_scale.items() if c in _cols}
+            if xs_center is not None:
+                xs_center = {c: xs_center[c] for c in xs_scale}
+        self._autoscale_center = xs_center
+        self._autoscale_scale = xs_scale or None
+        # .merMod.msgs: the messages left on X by chkRank.drop.cols and
+        # checkScaleX, printed as the "fit warnings" block.
+        self._fit_msgs = [m for m in (msg_rankdrop, msg_scale_x) if m]
 
-        # calc.derivs=None is lme4's actual default (NULL); resolve it to the
-        # "smart" rule (lmer.R:51-53): compute the post-fit numerical Hessian
-        # only when the data AND the (θ, β) optimisation vector are both small
-        # enough that it's cheap. check.conv.nobsmax / nparmax are the gating
-        # knobs. An explicit True/False from the user passes through unchanged.
+        if not _is_gaussian_id:
+            _check_response(y, ctrl)
+
+        # calc.derivs=None (lme4's NULL) resolves as (g)lmer() does: the
+        # derivatives only when nobs < check.conv.nobsmax and npar <
+        # check.conv.nparmax, npar being length(rho$lower) (θ, and β too in
+        # glmer's (θ, β) stage). An explicit True/False passes through.
         calc_derivs_resolved = ctrl["calc.derivs"]
         if calc_derivs_resolved is None:
-            npar_opt = len(re.theta) + X_for_fit.width
+            npar_opt = len(re.theta) + (
+                0 if _is_gaussian_id or nAGQ == 0 else X_for_fit.width
+            )
             calc_derivs_resolved = bool(
                 n < ctrl["check.conv.nobsmax"] and npar_opt < ctrl["check.conv.nparmax"]
             )
@@ -4620,6 +5805,8 @@ class gmm:
         fit_inputs = _FitInputs(
             X_df=X_for_fit,
             y=y,
+            y_integer=isinstance(d.y, pl.Series)
+            and (d.y.dtype.is_integer() or d.y.dtype == pl.Boolean),
             re_terms=re,
             offset=off,
             family=family,
@@ -4634,14 +5821,23 @@ class gmm:
             nAGQ=nAGQ,
             tol_pwrss=ctrl["tolPwrss"],
             calc_derivs=calc_derivs_resolved,
+            force_calc_derivs=bool(_is_gaussian_id and ctrl["calc.derivs"]),
             use_last_params=ctrl["use.last.params"],
             verbose=verbose,
             opt_ctrl=ctrl["optCtrl"],
             optimizer=(
                 ctrl["optimizer"] if _is_gaussian_id else tuple(ctrl["optimizer"])
             ),
-            check_conv_grad=ctrl["check.conv.grad"],
-            check_conv_hess=ctrl["check.conv.hess"],
+            check_conv={
+                k: ctrl[k]
+                for k in (
+                    "check.conv.nobsmax",
+                    "check.conv.nparmax",
+                    "check.conv.grad",
+                    "check.conv.singular",
+                    "check.conv.hess",
+                )
+            },
             expanded=d.expanded,
             data=d.data,
             dev_fun_only=devFunOnly,
@@ -4649,41 +5845,107 @@ class gmm:
             boundary_tol=ctrl["boundary.tol"],
         )
 
+        self._fit_inputs = fit_inputs
         self._fit_from_components(fit_inputs)
         if devFunOnly:
             return
+        self._undo_autoscale()
 
-        if self._autoscale_scale is not None:
-            cols = list(self.column_names)
-            s, c = self._autoscale_scale, self._autoscale_center
-            icpt = cols.index("(Intercept)") if "(Intercept)" in cols else None
+    # The attributes gmm.__init__ sets before _fit_from_components.
+    _INIT_STATE = (
+        "formula",
+        "_call",
+        "REML",
+        "_nAGQ",
+        "_offset_arg",
+        "_weights_arg",
+        "_contrasts_arg",
+        "_control_arg",
+        "_na_exclude_mask",
+        "_dropped_cols",
+        "_autoscale_center",
+        "_autoscale_scale",
+        "_fit_msgs",
+    )
+
+    def _beta_fitted(self) -> np.ndarray:
+        """Beta on the scale of the fitted X (lme4's ``object@beta``): what
+        ``fixef`` reports, unless autoscale or ``check.scaleX``'s rescale
+        scaled X."""
+        b = getattr(self, "_beta_fit", None)
+        return np.asarray(self._beta if b is None else b, dtype=float)
+
+    def _undo_autoscale(self) -> None:
+        """``fixef.merMod`` and ``vcov.merMod``'s ``scale_vcov``: beta and
+        its covariance mapped back from the scaled X, the slopes divided by
+        their scales and the intercept shifted by ``sum(beta * center /
+        scale)``. ``_beta_fit`` keeps beta on the scale of ``self.X``, the
+        fitted X, for what the fit's own design multiplies (lme4's
+        ``object@beta``)."""
+        self._beta_fit = np.asarray(self._beta, dtype=float).copy()
+        sc = self._autoscale_scale
+        if not sc:
+            return
+        cols = list(self.column_names)
+        ce = self._autoscale_center
+        idx = [cols.index(c) for c in sc]
+        s_v = np.array([sc[c] for c in sc])
+        icpt = cols.index("(Intercept)") if "(Intercept)" in cols else None
+
+        ff = np.array(self._beta, dtype=float)
+        if icpt is not None:
+            shift = 0.0
+            if ce is not None:
+                c_v = np.array([ce[c] for c in sc])
+                shift = r_sum((ff[idx] * c_v) / s_v)
+            ff[icpt] = ff[icpt] - shift
+        ff[idx] = ff[idx] / s_v
+
+        vv = np.array(self._vcov_beta_arr, dtype=float)
+        other = [j for j in range(len(cols)) if j != icpt]
+        if icpt is not None and ce is not None and other == idx:
+            cs = c_v / s_v
+            sig_0sq = vv[icpt, icpt]
+            sig_0isq = vv[icpt, other]
+            total1 = -2.0 * r_sum(cs * sig_0isq)
+            small_vv = vv[np.ix_(other, other)]
+            m_cs = r_matprod(small_vv, cs[:, None])[:, 0]
+            total2 = float(r_crossprod(cs, m_cs[:, None])[0, 0])
+            vv[icpt, icpt] = sig_0sq + total1 + total2
+            updated_2 = sig_0isq / s_v - m_cs / s_v
+            vv[icpt, other] = updated_2
+            vv[other, icpt] = updated_2
+            inv = 1.0 / s_v
+            vv[np.ix_(other, other)] = small_vv * np.multiply.outer(inv, inv)
+        else:
             T = np.eye(len(cols))
-            for j in range(len(cols)):
-                if j == icpt:
-                    continue
-                T[j, j] = 1.0 / s[j]
-                if icpt is not None:
-                    T[icpt, j] = -c[j] / s[j]
-            self._beta = T @ self._beta
-            self._vcov_beta_arr = T @ self._vcov_beta_arr @ T.T
-            self._se_beta = np.sqrt(np.diag(self._vcov_beta_arr))
-            _b, _se = self._beta, self._se_beta
+            T[idx, idx] = 1.0 / s_v
+            if icpt is not None and ce is not None:
+                T[icpt, idx] = -c_v / s_v
+            vv = T @ vv @ T.T
 
-            def _df1(arr):
-                return pl.DataFrame({cc: [float(arr[i])] for i, cc in enumerate(cols)})
+        self._beta = ff
+        self._vcov_beta_arr = vv
+        self._se_beta = np.sqrt(np.diag(vv))
+        _b, _se = self._beta, self._se_beta
 
-            self.bhat = _df1(_b)
-            self.fixef = self.bhat
-            if hasattr(self, "se_bhat"):
-                self.se_bhat = _df1(_se)
-            if hasattr(self, "t_values"):
-                self.t_values = _df1(_b / _se)
-            if hasattr(self, "z_values"):
-                self.z_values = _df1(_b / _se)
-            if hasattr(self, "vcov_beta"):
-                self.vcov_beta = pl.DataFrame(
-                    {cc: self._vcov_beta_arr[:, i] for i, cc in enumerate(cols)}
-                )
+        def _df1(arr):
+            return pl.DataFrame({cc: [float(arr[i])] for i, cc in enumerate(cols)})
+
+        self.bhat = _df1(_b)
+        self.fixef = self.bhat
+        if hasattr(self, "se_bhat"):
+            self.se_bhat = _df1(_se)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            _tz = _b / _se
+        if hasattr(self, "t_values"):
+            self.t_values = _df1(_tz)
+        if hasattr(self, "z_values"):
+            self.z_values = _df1(_tz)
+        if hasattr(self, "vcov_beta"):
+            self.vcov_beta = pl.DataFrame(
+                {cc: self._vcov_beta_arr[:, i] for i, cc in enumerate(cols)}
+            )
 
     def _fit_from_components(self, inputs: _FitInputs) -> None:
         """Fit the model given pre-assembled design pieces."""
@@ -4763,6 +6025,21 @@ class gmm:
         self._X_solve = Xw  # √w-scaled X for the profiled deviance
         self._eye_q_sp = eye_q_sp
         self._chol_factor = None
+        # lme4's lmer_dev state (merPredD + lmerResp). Zero prior weights make
+        # lme4's log|W| infinite; those fits keep the Schur-form deviance below.
+        self._lmer = None
+        if sqrt_w is None or bool(np.all(w_arr > 0)):
+            self._lmer, self._chol_factor = make_lmer_dev(
+                X,
+                y,
+                np.zeros(n) + off,
+                None if sqrt_w is None else w_arr,
+                Z_sp.T,
+                lt_indptr,
+                lt_indices,
+                lt_theta_pos,
+                p if REML else 0,
+            )
         self._XtX = XtX
         self._Xty = Xty
         self._yty = yty
@@ -4788,81 +6065,79 @@ class gmm:
         if inputs.start is not None:
             # lmer start= warm-start (lme4 getStart, modular.R:472-533): θ only.
             theta0 = _lmer_start_theta(inputs.start, re.theta.shape)
+        else:
+            t0 = _lmer_intercept_start(y, inputs.y_integer, re)
+            if t0 is not None:
+                theta0 = t0
         _devfun_g = self._reml_deviance if REML else self._ml_deviance
         _lo = np.array([b[0] if b[0] is not None else -np.inf for b in bounds])
         _hi = np.array([b[1] if b[1] is not None else np.inf for b in bounds])
-        # Outer optimizer over the profiled deviance — honor
-        # ``lmerControl(optimizer=)`` / ``optCtrl``. lme4's DEFAULT is
-        # ``nloptwrap`` = NLopt LN_BOBYQA (utilities.R:836-839,
-        # xtol_abs=ftol_abs=1e-8, maxeval=1e5): the default (empty-optCtrl)
-        # path below is byte-identical to before, landing θ̂ on lme4's fit to
-        # the CHOLMOD floor (~1e-9). ``bobyqa`` (minqa) and ``Nelder_Mead``
-        # (lme4 bounded NM) are the other ported lmer optimizers; they run the
-        # SAME profiled deviance single-stage via _run_outer_stage (lme4's
-        # default θ step xst=0.02, xt=xst·5e-4 — optimizer.R:5).
+        # lmer(): optimizeLmer over the profiled deviance with lmerControl's
+        # optimizer (lme4's default nloptwrap), calc.derivs from the nobs and
+        # npar rule unless given, force.calc.derivs = the given calc.derivs.
         optimizer = inputs.optimizer
         if not isinstance(optimizer, str):
             optimizer = "nloptwrap"
-        if optimizer == "nloptwrap":
-            _nlopt_kw = _nlopt_kwargs_from_opt_ctrl(inputs.opt_ctrl)
+        last = {"theta": theta0.copy()}
 
-            def _run_opt(p0):
-                return _nlopt_ln_bobyqa(_devfun_g, p0, _lo, _hi, **_nlopt_kw)
+        def devfun(par):
+            last["theta"] = np.array(par, dtype=float)
+            return _devfun_g(last["theta"].copy())
+
+        if inputs.refit:
+            # refit.merMod: optwrap from the fitted θ with calc.derivs as the
+            # fit had derivatives; checkConv with the bounds only.
+            opt = _optwrap(
+                optimizer,
+                devfun,
+                theta0,
+                _lo,
+                _hi,
+                inputs.opt_ctrl,
+                calc_derivs=inputs.calc_derivs,
+                last_theta=lambda: last["theta"],
+            )
+            check_size = {}
         else:
-            _nm_kw = _nm_kwargs_from_opt_ctrl(inputs.opt_ctrl)
-            _bob_kw = _bobyqa_kwargs_from_opt_ctrl(inputs.opt_ctrl)
-
-            def _run_opt(p0):
-                xst = np.full(p0.size, 0.02)
-                par, fval, nf, status = _run_outer_stage(
-                    optimizer,
-                    _devfun_g,
-                    p0,
-                    _lo,
-                    _hi,
-                    xst=xst,
-                    xtol_abs=xst * 5e-4,
-                    nm_kwargs=_nm_kw,
-                    bobyqa_kwargs=_bob_kw,
-                )
-                return _NloptResult(
-                    np.asarray(par, float), float(fval), int(nf), status == 0, ""
-                )
-
-        res = _run_opt(theta0)
-        theta_hat = res.x
-
-        if inputs.restart_edge:
-            theta_hat = _restart_edge(
-                _devfun_g,
-                theta_hat,
+            opt = _optimize_lmer(
+                devfun,
+                theta0,
                 _lo,
                 _hi,
-                lambda p0: _run_opt(p0).x,
+                optimizer=optimizer,
+                restart_edge=inputs.restart_edge,
+                boundary_tol=inputs.boundary_tol,
                 verbose=inputs.verbose,
+                control=inputs.opt_ctrl,
+                calc_derivs=inputs.calc_derivs,
+                force_calc_derivs=inputs.force_calc_derivs,
+                use_last_params=inputs.use_last_params,
+                last_theta=lambda: last["theta"],
             )
-        if inputs.boundary_tol > 0:
-            theta_hat = _check_boundary(
-                _devfun_g,
-                theta_hat,
-                _devfun_g(theta_hat),
-                _lo,
-                _hi,
-                inputs.boundary_tol,
-            )
-        if not np.array_equal(theta_hat, res.x):
-            res.x = theta_hat
-            res.fun = _devfun_g(theta_hat)
+            # lmer(): checkConv with nobs and npar = length(rho$lower).
+            check_size = {"nobs": n, "ndim": _lo.size}
+        lme4conv = _check_conv(
+            opt["derivs"],
+            opt["par"],
+            inputs.check_conv or _GLMER_CHECK_CONV,
+            _lo,
+            _hi,
+            **check_size,
+        )
+        # mkMerMod: theta is pp$theta, the last evaluation's.
+        theta_hat = last["theta"].copy()
         self.theta = theta_hat
-        self._optim = res
+        self._optim = opt
 
         Lt = self._build_Lt_sparse(theta_hat)
-        ZL = Z_sp_w @ Lt.T
-        M = (ZL.T @ ZL + eye_q_sp).tocsc()
-        if self._chol_factor is None:
-            self._chol_factor = cho_factor(M)
-        else:
-            self._chol_factor.factorize(M)
+        K = self._lmer
+        if K is None:
+            ZL = Z_sp_w @ Lt.T
+            M = (ZL.T @ ZL + eye_q_sp).tocsc()
+            if self._chol_factor is None:
+                self._chol_factor = cho_factor(M)
+            else:
+                self._chol_factor.factorize(M)
         F = self._chol_factor
 
         # Snapshot Λ and L at the MLE. profile()/_ranef() re-factorize
@@ -4870,40 +6145,61 @@ class gmm:
         # those. L is in CHOLMOD's permuted ordering — lower triangular by
         # construction; that's also the ordering Bates' Fig 2.4 shows.
         # ``_L_perm`` is that ordering, needed by anything that solves
-        # against ``L`` directly (``L Lᵀ == M[p][:, p]``). L stays sparse,
-        # as lme4's ``getME("L")`` (a ``dCHMsimpl``) does: it is banded for
-        # scalar bars, so a dense q×q snapshot is quadratic in q for a
+        # against ``L`` directly (``L Lᵀ == M[p][:, p]``). Λ and L stay
+        # sparse, as lme4's ``Lambdat`` (a ``dgCMatrix``) and ``getME("L")``
+        # (a ``dCHMsimpl``) do: a dense q×q snapshot is quadratic in q for a
         # linear amount of data.
-        self.Lambda = Lt.T.toarray()
+        self.Lambda = csc_array(Lt.T)
         self.L = csc_array(F.L)
         self._L_perm = F.P
 
-        ZLty = np.asarray(ZL.T @ yw).ravel()
-        ZLtX = np.asarray(ZL.T @ Xw)
-        M_inv_ZLty = F.solve(ZLty)
-        M_inv_ZLtX = F.solve(ZLtX)
-        cu_sq = float(np.einsum("i,i->", ZLty, M_inv_ZLty))
-        XtX_eff = XtX - np.einsum("ij,ik->jk", ZLtX, M_inv_ZLtX)
-        Rx = np.linalg.cholesky(XtX_eff)
-        rhs = Xty - np.einsum("ij,i->j", ZLtX, M_inv_ZLty)
-        cb = solve_triangular(Rx, rhs, lower=True)
-        beta = solve_triangular(Rx.T, cb, lower=False)
-        rss = yty - cu_sq - float(np.einsum("i,i->", cb, cb))
-        self._u = F.solve(ZLty - np.einsum("ij,j->i", ZLtX, beta))
+        if K is not None:
+            # beta(1) = beta0 + delb and u(1) = u0 + delu with beta0 = u0 = 0;
+            # sigmaML = sqrt(pwrss / n), sigmaREML = sqrt(pwrss / n * (n / nmp));
+            # vcov = sigma(m)^2 * unsc(); fitted is resp$mu, the Pearson
+            # residuals resp$wtres.
+            beta = np.asarray(K.delb)
+            self._u = np.asarray(K.delu)
+            sigma_ml = (K.wrss + K.sqrl) / n
+            sigma = math.sqrt(sigma_ml * (n / (n - p)) if REML else sigma_ml)
+            self.sigma = sigma
+            self.sigma_squared = sigma * sigma
+            self.fitted = np.asarray(K.mu)
+            self.residuals = y - self.fitted
+            # A constant response fits with sigma == 0; R's division is
+            # IEEE's, NaN/Inf without a warning.
+            with np.errstate(divide="ignore", invalid="ignore"):
+                self.scaled_residuals = np.asarray(K.wtres) / sigma
+            unsc = np.asarray(K.unsc()).reshape(p, p, order="F")
+            vcov_beta = (sigma * sigma) * unsc
+        else:
+            ZLty = np.asarray(ZL.T @ yw).ravel()
+            ZLtX = np.asarray(ZL.T @ Xw)
+            M_inv_ZLty = F.solve(ZLty)
+            M_inv_ZLtX = F.solve(ZLtX)
+            cu_sq = float(np.einsum("i,i->", ZLty, M_inv_ZLty))
+            XtX_eff = XtX - np.einsum("ij,ik->jk", ZLtX, M_inv_ZLtX)
+            Rx = np.linalg.cholesky(XtX_eff)
+            rhs = Xty - np.einsum("ij,i->j", ZLtX, M_inv_ZLty)
+            cb = solve_triangular(Rx, rhs, lower=True)
+            beta = solve_triangular(Rx.T, cb, lower=False)
+            rss = yty - cu_sq - float(np.einsum("i,i->", cb, cb))
+            self._u = F.solve(ZLty - np.einsum("ij,j->i", ZLtX, beta))
 
-        sigma2 = rss / (n - p) if REML else rss / n
-        sigma = float(np.sqrt(sigma2))
-        self.sigma = sigma
-        self.sigma_squared = sigma2
+            sigma2 = rss / (n - p) if REML else rss / n
+            sigma = float(np.sqrt(sigma2))
+            self.sigma = sigma
+            self.sigma_squared = sigma2
 
-        ZL_orig = ZL if sqrt_w is None else Z_sp @ Lt.T
-        self.fitted = np.einsum("ij,j->i", X, beta) + ZL_orig @ self._u + off
-        self.residuals = y - self.fitted
-        _pearson = self.residuals if sqrt_w is None else sqrt_w * self.residuals
-        self.scaled_residuals = _pearson / sigma
+            ZL_orig = ZL if sqrt_w is None else Z_sp @ Lt.T
+            self.fitted = np.einsum("ij,j->i", X, beta) + ZL_orig @ self._u + off
+            self.residuals = y - self.fitted
+            _pearson = self.residuals if sqrt_w is None else sqrt_w * self.residuals
+            with np.errstate(divide="ignore", invalid="ignore"):
+                self.scaled_residuals = _pearson / sigma
 
-        Rx_inv = solve_triangular(Rx, np.eye(p), lower=True)
-        vcov_beta = sigma2 * np.einsum("ij,ik->jk", Rx_inv, Rx_inv)
+            Rx_inv = solve_triangular(Rx, np.eye(p), lower=True)
+            vcov_beta = sigma2 * np.einsum("ij,ik->jk", Rx_inv, Rx_inv)
         se_beta = np.sqrt(np.diag(vcov_beta))
         self._vcov_beta_arr = vcov_beta
         self.vcov_beta = pl.DataFrame(
@@ -4919,68 +6215,35 @@ class gmm:
         self.se_bhat = pl.DataFrame(
             {c: [float(se_beta[i])] for i, c in enumerate(self.column_names)}
         )
-        t_vals = beta / se_beta
+        with np.errstate(divide="ignore", invalid="ignore"):
+            t_vals = beta / se_beta
         self.t_values = pl.DataFrame(
             {c: [float(t_vals[i])] for i, c in enumerate(self.column_names)}
         )
 
-        Sigma_blocks = _per_bar_relative_cov(theta_hat, bar_sizes)
+        S_blocks, sd_blocks, cor_blocks = _mk_varcorr(
+            sigma, _per_bar_relative_cov(theta_hat, bar_sizes)
+        )
         self.sd_re: dict[str, np.ndarray] = {}
         self.corr_re: dict[str, np.ndarray | None] = {}
-        for key, Sigma in zip(re.cnms.keys(), Sigma_blocks):
-            d = np.sqrt(np.diag(Sigma))
-            self.sd_re[key] = sigma * d
-            if Sigma.shape[0] > 1:
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    corr = Sigma / np.outer(d, d)
-                corr = np.where(np.isfinite(corr), corr, 0.0)
-                np.fill_diagonal(corr, 1.0)
-                self.corr_re[key] = corr
-            else:
-                self.corr_re[key] = None
+        self._vc_S: dict[str, np.ndarray] = {}
+        for key, Si, sd, cor in zip(re.cnms.keys(), S_blocks, sd_blocks, cor_blocks):
+            self.sd_re[key] = sd
+            self.corr_re[key] = cor if Si.shape[0] > 1 else None
+            self._vc_S[key] = Si
 
         self.npar = p + len(theta_hat) + 1
-        opt = float(res.fun) - self._log_det_weights
+        fval = float(opt["fval"])
         if REML:
-            self.REML_criterion = opt
+            self.REML_criterion = fval
         else:
-            self.deviance = opt
-            self.loglike = -0.5 * opt
+            self.deviance = fval
+            self.loglike = -0.5 * fval
             self.df_resid = n - self.npar
-        self.AIC = opt + 2.0 * self.npar
-        self.BIC = opt + np.log(n) * self.npar
+        self.AIC = fval + 2.0 * self.npar
+        self.BIC = fval + np.log(n) * self.npar
 
-        d_grad = d_hess = None
-        if inputs.calc_derivs and len(theta_hat) > 0:
-            try:
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    d_grad, d_hess = _deriv12(
-                        _devfun_g, theta_hat, fx=float(res.fun), lower=_lo, upper=_hi
-                    )
-            except Exception:  # noqa: BLE001
-                d_grad = d_hess = None
-            _devfun_g(theta_hat)  # restore the factor to θ̂
-        _opt_name = (
-            (inputs.optimizer,)
-            if isinstance(inputs.optimizer, str)
-            else tuple(inputs.optimizer)
-        )
-        self.optinfo = _build_optinfo(
-            theta=self.theta,
-            theta_bounds=self._theta_bounds,
-            optim={
-                "feval": int(getattr(res, "nfev", 0)),
-                "status": 0 if getattr(res, "success", True) else 1,
-            },
-            optim_stage0=None,
-            ctrl=inputs.opt_ctrl,
-            optimizer=_opt_name,
-            grad=d_grad,
-            hess=d_hess,
-            n_theta=len(theta_hat),
-            grad_cfg=getattr(inputs, "check_conv_grad", None),
-            hess_cfg=getattr(inputs, "check_conv_hess", None),
-        )
+        self.optinfo = _optinfo(opt, lme4conv)
         self._assert_fit_contract()
 
     def _fit_glmm_from_components(self, inputs: _FitInputs) -> None:
@@ -5003,7 +6266,6 @@ class gmm:
         self.data = inputs.data
         self._expanded = inputs.expanded
         self.X = X_df
-        self.y = y
         self.Z = Z
         self.column_names = list(X_df.columns)
         self.n = n
@@ -5032,6 +6294,7 @@ class gmm:
             mustart=inputs.mustart,
             etastart=inputs.etastart,
         )
+        self.y = resp.y
 
         theta0 = re.theta.astype(float).copy()
         # User-supplied starting values override the defaults. Mirror lme4's
@@ -5077,7 +6340,6 @@ class gmm:
                     )
 
         nagq0_init_step = inputs.nagq0_init_step
-        do_stage1 = inputs.nAGQ != 0
         tol_pwrss = inputs.tol_pwrss
         maxit_pwrss = inputs.maxit_pwrss
         optimizer = inputs.optimizer
@@ -5092,94 +6354,39 @@ class gmm:
         lb_beta = np.full(p, -np.inf)
         ub_beta = np.full(p, np.inf)
 
-        nm_kwargs = _nm_kwargs_from_opt_ctrl(inputs.opt_ctrl)
-        bobyqa_kwargs = _bobyqa_kwargs_from_opt_ctrl(inputs.opt_ctrl)
+        n_agq = inputs.nAGQ
+        nagq_init = 0 if nagq0_init_step else n_agq
 
-        if nagq0_init_step or not do_stage1:
-            _pwrss_update(
-                pred,
-                resp,
-                u_only=False,
-                tol=tol_pwrss,
-                maxit=maxit_pwrss,
-                verbose=verbose_pirls,
-            )
-            devfun_stage0 = _glmm_devfun_factory(
-                pred,
-                resp,
-                nagq=0,
-                tol_pwrss=tol_pwrss,
-                maxit_pwrss=maxit_pwrss,
-                verbose=verbose_pirls,
-            )
-            # devFunOnly with nAGQ=0: return the θ-only Stage-0 closure
-            # before optimizing (lme4 lmer.R:151).
-            if inputs.dev_fun_only and not do_stage1:
-                tnames = [f"theta{i + 1}" for i in range(n_theta)]
-                self.devfun = _DevFunHandle(devfun_stage0, tnames, lb_theta, ub_theta)
-                self._dev_fun_only = True
-                return
-            # Stage 0 outer optimizer = optimizer[0]. BOBYQA self-scales via
-            # minqa's defaults (rhobeg=min(0.95,0.2·max|par|), rhoend=1e-6·
-            # rhobeg, npt=min(n+2,2n), maxfun=10000); Nelder-Mead uses lme4's
-            # default θ step xst=0.02 (optimizer.R:5). _run_outer_stage clamps
-            # ±inf bounds for BOBYQA and passes them through for Nelder-Mead.
-            xst0 = np.full(n_theta, 0.02)
-            theta_stage0_x, fval0, feval0, ierr0 = _run_outer_stage(
-                optimizer[0],
-                devfun_stage0,
-                theta0,
-                lb_theta,
-                ub_theta,
-                xst=xst0,
-                xtol_abs=xst0 * 5e-4,
-                nm_kwargs=nm_kwargs,
-                bobyqa_kwargs=bobyqa_kwargs,
-            )
-            theta_stage0 = np.asarray(theta_stage0_x, dtype=float)
-            devfun_stage0(theta_stage0)
-            # β at Stage 0 optimum (= pp.delb after the joint PIRLS).
-            # modular.R:475: ``fixef0 <- rho$pp$delb``. A user-supplied
-            # ``start["beta"]`` overrides for the Stage 1 starting β.
-            beta_start = (
-                beta_user_start
-                if beta_user_start is not None
-                else pred.beta(1.0).copy()
-            )
-            self._optim_stage0 = {
-                "par": theta_stage0,
-                "fval": float(fval0),
-                "feval": int(feval0),
-                "status": int(ierr0),
-            }
-        else:
-            _pwrss_update(
-                pred,
-                resp,
-                u_only=True,
-                tol=tol_pwrss,
-                maxit=maxit_pwrss,
-                verbose=verbose_pirls,
-            )
-            theta_stage0 = theta0
-            beta_start = beta_user_start if beta_user_start is not None else np.zeros(p)
-            self._optim_stage0 = None
+        # mkGlmerDevfun: PIRLS from mustart, over u only when nAGQinit > 0,
+        # fixes lp0, and gives the deviance over θ (mkdevfun's nAGQ = 0
+        # closure).
+        _pwrss_update(
+            pred,
+            resp,
+            u_only=nagq_init > 0,
+            tol=tol_pwrss,
+            maxit=maxit_pwrss,
+            verbose=verbose_pirls,
+        )
+        devfun_stage0 = _glmm_devfun_factory(
+            pred,
+            resp,
+            nagq=0,
+            tol_pwrss=tol_pwrss,
+            maxit_pwrss=maxit_pwrss,
+            verbose=verbose_pirls,
+        )
+        if inputs.dev_fun_only and n_agq == 0:
+            tnames = [f"theta{i + 1}" for i in range(n_theta)]
+            self.devfun = _DevFunHandle(devfun_stage0, tnames, lb_theta, ub_theta)
+            self._dev_fun_only = True
+            return
 
-        if do_stage1:
-            # Stage 1 — optimize over (θ, β) jointly. β is folded into the
-            # offset; PIRLS uses u_only=True. The factory snapshots lp0 at
-            # the current (post-Stage-0) state and base_offset = resp.offset.
-            #
-            # nAGQ=1 → Laplace; nAGQ>1 → adaptive Gauss-Hermite.
-            # AGQ requires a single scalar RE (modular.R:918-920) and feeds the
-            # factory the GH rule + per-obs grouping codes.
-            nagq_stage1 = inputs.nAGQ
+        def make_stage1():
+            # updateGlmerDevfun: lp0 again, the base offset, and for nAGQ > 1
+            # the GH rule over the single scalar random-effects term.
             agq_kwargs: dict = {}
-            if nagq_stage1 > 1:
-                # Single scalar RE term: one grouping factor, one bar, one
-                # component (modular.R:918-920). ``cnms`` values are a string
-                # for scalar bars / a list for vector bars, so count via
-                # ``_bar_sizes`` rather than ``len`` on the value.
+            if n_agq > 1:
                 if (
                     len(re.flist_levels) != 1
                     or len(re.cnms) != 1
@@ -5196,21 +6403,45 @@ class gmm:
                         "(expected one nonzero per row)"
                     )
                 agq_kwargs = {
-                    "gqmat": _gh_rule(nagq_stage1),
+                    "gqmat": _gh_rule(n_agq),
                     "fac": z_csr.indices.astype(np.intp),
                     "n_levels": q,
                 }
-            devfun_stage1 = _glmm_devfun_factory(
+            return resp.offset.copy(), _glmm_devfun_factory(
                 pred,
                 resp,
-                nagq=nagq_stage1,
+                nagq=n_agq,
                 tol_pwrss=tol_pwrss,
                 maxit_pwrss=maxit_pwrss,
                 verbose=verbose_pirls,
                 **agq_kwargs,
             )
-            # devFunOnly with nAGQ>0: return the [θ, β] Stage-1 closure
-            # (built at the Stage-0 optimum) before optimizing (lme4 lmer.R:175).
+
+        def last_theta():
+            return pred.theta.copy()
+
+        opt0 = None
+        if nagq_init == 0:
+            opt0 = _optimize_glmer(
+                devfun_stage0,
+                theta0,
+                lb_theta,
+                ub_theta,
+                optimizer=optimizer[0],
+                restart_edge=inputs.restart_edge if n_agq == 0 else False,
+                boundary_tol=inputs.boundary_tol if n_agq == 0 else 0.0,
+                verbose=inputs.verbose,
+                control=inputs.opt_ctrl,
+                nagq=0,
+                calc_derivs=False,
+                use_last_params=False,
+                beta_sd=None,
+                last_theta=last_theta,
+                reset_offset=None,
+            )
+        devfun_stage1 = None
+        if n_agq > 0:
+            base_offset, devfun_stage1 = make_stage1()
             if inputs.dev_fun_only:
                 tnames = [f"theta{i + 1}" for i in range(n_theta)]
                 bnames = list(inputs.X_df.columns)
@@ -5222,60 +6453,68 @@ class gmm:
                 )
                 self._dev_fun_only = True
                 return
-            start_par = np.concatenate([theta_stage0, beta_start])
-            lb_par = np.concatenate([lb_theta, lb_beta])
-            ub_par = np.concatenate([ub_theta, ub_beta])
-            # Stage 1 step sizes — lme4's ``adj=TRUE`` tweak at
-            # lmer.R:2533-2540: θ block uses 0.1, β block uses
-            # ``min(βSD, 10)``, all scaled by 0.2.
-            beta_sd = _beta_sd_from_RX(pred.RX) if p > 0 else np.zeros(0)
-            xst1 = 0.2 * np.concatenate(
-                [
-                    np.full(n_theta, 0.1),
-                    np.minimum(beta_sd, 10.0),
-                ]
+
+            def reset_offset():
+                resp.offset = base_offset.copy()
+
+            # getStart: pp$theta (the user's θ is pp$theta only without a
+            # first stage; updateStart replaces it with that stage's
+            # optimum otherwise) and pp$delb, or the user's β.
+            theta_start = theta0 if nagq_init > 0 else pred.theta.copy()
+            beta_start = (
+                beta_user_start if beta_user_start is not None else pred.delb.copy()
             )
-            xt1 = xst1 * 5e-4
-            theta_beta_x, fval1, feval1, status1 = _run_outer_stage(
-                optimizer[1],
+            opt = _optimize_glmer(
                 devfun_stage1,
-                start_par,
-                lb_par,
-                ub_par,
-                xst=xst1,
-                xtol_abs=xt1,
-                nm_kwargs=nm_kwargs,
-                bobyqa_kwargs=bobyqa_kwargs,
+                np.concatenate([theta_start, beta_start]),
+                np.concatenate([lb_theta, lb_beta]),
+                np.concatenate([ub_theta, ub_beta]),
+                optimizer=optimizer[1],
+                restart_edge=inputs.restart_edge,
+                boundary_tol=inputs.boundary_tol,
+                verbose=inputs.verbose,
+                control=inputs.opt_ctrl,
+                nagq=n_agq,
+                calc_derivs=inputs.calc_derivs,
+                use_last_params=inputs.use_last_params,
+                beta_sd=lambda: _beta_sd_from_RX(pred.RX) if p > 0 else np.zeros(0),
+                last_theta=last_theta,
+                reset_offset=reset_offset,
+                dpars=np.arange(n_theta),
             )
-            # check.boundary on the θ block (modular.R:871-872): pin a
-            # near-zero variance param to 0 if it lowers the deviance.
-            if inputs.boundary_tol > 0:
-                theta_beta_x = _check_boundary(
-                    devfun_stage1,
-                    theta_beta_x,
-                    fval1,
-                    lb_par,
-                    ub_par,
-                    inputs.boundary_tol,
-                    dpars=range(n_theta),
-                )
-                fval1 = devfun_stage1(theta_beta_x)
-            theta_hat = theta_beta_x[:n_theta].copy()
-            beta_hat = theta_beta_x[n_theta:].copy()
-            devfun_stage1(theta_beta_x)
-            self._optim = {
-                "par": theta_beta_x.copy(),
-                "fval": fval1,
-                "feval": feval1,
-                "status": status1,
-            }
-            self._devfun_stage1 = devfun_stage1  # convergence diagnostics reuse this
         else:
-            theta_hat = theta_stage0
-            beta_hat = pred.beta(1.0).copy() if p > 0 else np.zeros(0)
-            self._optim = dict(self._optim_stage0)
-            self._optim_stage0 = None
-            self._devfun_stage1 = None
+            opt = opt0
+        # glmer(): checkConv on opt$par with rho$lower/upper (θ and, past
+        # stage 0, β), nobs and npar = length(rho$lower), when calc.derivs.
+        if n_agq > 0:
+            rho_lower = np.concatenate([lb_theta, np.full(p, -np.inf)])
+            rho_upper = np.concatenate([ub_theta, np.full(p, np.inf)])
+        else:
+            rho_lower, rho_upper = lb_theta, ub_theta
+        lme4conv = (
+            _check_conv(
+                opt["derivs"],
+                opt["par"],
+                inputs.check_conv or _GLMER_CHECK_CONV,
+                rho_lower,
+                rho_upper,
+                nobs=n,
+                ndim=rho_lower.size,
+            )
+            if inputs.calc_derivs
+            else None
+        )
+        self._optim_stage0 = opt0 if n_agq > 0 else None
+        self._optim = opt
+        self._devfun_stage1 = devfun_stage1
+        # mkMerMod: θ and u from the last evaluation; β from opt$par when it
+        # carries one (nAGQ > 0), else pp$beta(1).
+        theta_hat = pred.theta.copy()
+        beta_hat = (
+            np.asarray(opt["par"], dtype=float)[n_theta:].copy()
+            if n_agq > 0
+            else pred.beta(1.0).copy()
+        )
 
         self.theta = theta_hat
         self._beta = beta_hat
@@ -5295,7 +6534,7 @@ class gmm:
         self._eye_q_sp = eye_array(q, format="csc")
         self._chol_factor = pred.chol_factor
 
-        self.Lambda = pred.lambdat_sp.T.toarray()
+        self.Lambda = csc_array(pred.lambdat_sp.T)
         self.L = csc_array(pred.chol_factor.L)
         self._L_perm = pred.chol_factor.P
         self._u = pred.u(1.0).copy()
@@ -5309,21 +6548,20 @@ class gmm:
         self.working_weights = resp.sqrt_x_wt**2
         self.prior_weights = resp.weights.copy()
 
-        # ----- scale (σ) / dispersion -------------------------------------
-        # For canonical-link scale-known families (Poisson, Binomial),
-        # lme4 reports σ = 1 (methods.R:236, sigma.merMod). For
-        # scale-unknown (Gamma, Inverse-Gaussian, Gaussian-noncanon),
-        # σ is the Pearson estimate: √[Σ w·(y−μ)²/V(μ) / df_resid].
-        if getattr(family, "scale_known", False):
+        # ----- scale (σ) ---------------------------------------------------
+        # sigma.merMod: 1 when the family has no scale (Poisson, binomial);
+        # otherwise mkMerMod's sigmaML, sqrt(pwrss / n) with pwrss the final
+        # state's resp$wrss() (the squared norm of the Pearson residuals
+        # sqrt(w / V(mu)) * (y - mu)) plus pp$sqrL(1), each summed in order.
+        if _has_no_scale(family):
             self.sigma = 1.0
             self.sigma_squared = 1.0
             use_sc = 0
         else:
-            df_resid = max(n - p, 1)
-            pearson = resp.weights * (y - resp.mu) ** 2 / family.variance(resp.mu)
-            phi = float(np.sum(pearson) / df_resid)
-            self.sigma = float(np.sqrt(phi))
-            self.sigma_squared = phi
+            wt_res = np.asarray(resp.wt_res, dtype=float)
+            pwrss = float(np.cumsum(wt_res * wt_res)[-1]) + pred.sqr_l_u(1.0)
+            self.sigma = math.sqrt(pwrss / n)
+            self.sigma_squared = self.sigma * self.sigma
             use_sc = 1
 
         # ----- SE(β̂) / vcov_beta ------------------------------------------
@@ -5336,32 +6574,17 @@ class gmm:
         # ``calc_derivs=False`` (or Stage 1 unavailable, e.g. nAGQ=0):
         # fall back to the Schur-complement RX, ``Var(β̂) = σ²·RX⁻ᵀ·RX⁻¹``.
         vcov_beta_hess = None
-        deriv_grad = None
-        deriv_hess = None
-        if (
-            inputs.calc_derivs
-            and p > 0
-            and do_stage1
-            and self._devfun_stage1 is not None
-        ):
+        derivs = opt.get("derivs")
+        deriv_hess = derivs[1] if derivs is not None else None
+        if deriv_hess is not None and p > 0 and deriv_hess.shape[0] > n_theta:
             try:
-                opt_par = np.concatenate([theta_hat, beta_hat])
-                deriv_grad, H = _deriv12(
-                    self._devfun_stage1, opt_par, fx=self._optim["fval"]
-                )
-                deriv_hess = H
-                H_inv = np.linalg.solve(H, np.eye(H.shape[0]))
+                H_inv = np.linalg.solve(deriv_hess, np.eye(deriv_hess.shape[0]))
                 bb = H_inv[n_theta:, n_theta:]
                 V = bb + bb.T
                 eig = np.linalg.eigvalsh(0.5 * (V + V.T))
                 if eig.min() > 0:
                     vcov_beta_hess = V
-                # After the deriv12 sweep, re-anchor pred/resp at the
-                # optimum so downstream code (predict, ranef, …) sees the
-                # converged state. Mirrors lme4 lmer.R:2614-2617.
-                if not inputs.use_last_params:
-                    self._devfun_stage1(opt_par)
-            except (np.linalg.LinAlgError, RuntimeError):
+            except np.linalg.LinAlgError:
                 vcov_beta_hess = None
         if p == 0:
             vcov_beta = np.zeros((0, 0))
@@ -5393,20 +6616,16 @@ class gmm:
             {c: [float(t_vals[i])] for i, c in enumerate(self.column_names)}
         )
 
-        Sigma_blocks = _per_bar_relative_cov(theta_hat, bar_sizes)
+        S_blocks, sd_blocks, cor_blocks = _mk_varcorr(
+            self.sigma, _per_bar_relative_cov(theta_hat, bar_sizes), rel_re_covs=False
+        )
         self.sd_re: dict[str, np.ndarray] = {}
         self.corr_re: dict[str, np.ndarray | None] = {}
-        for key, Sigma in zip(re.cnms.keys(), Sigma_blocks):
-            d = np.sqrt(np.diag(Sigma))
-            self.sd_re[key] = self.sigma * d
-            if Sigma.shape[0] > 1:
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    corr = Sigma / np.outer(d, d)
-                corr = np.where(np.isfinite(corr), corr, 0.0)
-                np.fill_diagonal(corr, 1.0)
-                self.corr_re[key] = corr
-            else:
-                self.corr_re[key] = None
+        self._vc_S: dict[str, np.ndarray] = {}
+        for key, Si, sd, cor in zip(re.cnms.keys(), S_blocks, sd_blocks, cor_blocks):
+            self.sd_re[key] = sd
+            self.corr_re[key] = cor if Si.shape[0] > 1 else None
+            self._vc_S[key] = Si
 
         # ----- summary statistics -----------------------------------------
         # npar follows ``npar.merMod`` (lmer.R:1049): length(beta) +
@@ -5420,25 +6639,7 @@ class gmm:
         self.AIC = laplace + 2.0 * self.npar
         self.BIC = laplace + np.log(n) * self.npar
 
-        # convergence diagnostics. Port of ``checkConv`` (checkConv.R)
-        # plus ``m@optinfo`` (utilities.R:448): the singular check
-        # (``check.conv.singular``) plus, when the Stage-1 (θ, β) gradient /
-        # Hessian are available (calc_derivs on), the gradient and Hessian
-        # convergence diagnostics (``check.conv.grad`` /
-        # ``check.conv.hess``). lme4 skips the latter for a singular fit.
-        self.optinfo = _build_optinfo(
-            theta=self.theta,
-            theta_bounds=self._theta_bounds,
-            optim=self._optim,
-            optim_stage0=self._optim_stage0,
-            ctrl=inputs.opt_ctrl,
-            optimizer=inputs.optimizer,
-            grad=deriv_grad,
-            hess=deriv_hess,
-            n_theta=n_theta,
-            grad_cfg=inputs.check_conv_grad,
-            hess_cfg=inputs.check_conv_hess,
-        )
+        self.optinfo = _optinfo(opt, lme4conv)
         self._assert_fit_contract()
 
     def _deviance_residuals_signed(self) -> np.ndarray:
@@ -5467,7 +6668,10 @@ class gmm:
         four collapse to ``y − μ``.
         """
         r = self._residuals_raw(type)
-        return r / self.sigma if scaled else r
+        if not scaled:
+            return r
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return r / self.sigma
 
     def _residuals_raw(self, type: str) -> np.ndarray:
         rp = getattr(self, "_resp", None)
@@ -5572,6 +6776,8 @@ class gmm:
     ) -> float:
         """ML deviance at this θ. Defaults to σ profiled out (σ̂² = rss/n);
         pass ``sigma_fix`` to hold σ at a specific value instead."""
+        if self._lmer is not None and y is None and X is None:
+            return self._lmer_deviance(theta, 0, sigma_fix)
         n = len(self.y) if y is None else len(y)
         r = self._chol_block(
             theta,
@@ -5584,13 +6790,42 @@ class gmm:
         if r is None:
             return 1e15
         rss, log_det_Lz, _ = r
+        # lmerResp::Laplace (respModule.cpp): the prior weights' Jacobian
+        # enters as -log|W| after ldL2; with sigma held fixed, devfun2's form.
+        ldw = self._log_det_weights
         if sigma_fix is None:
-            return 2.0 * log_det_Lz + n * (1.0 + self._log2pi + np.log(rss / n))
-        s2 = sigma_fix**2
-        return 2.0 * log_det_Lz + n * (self._log2pi + np.log(s2)) + rss / s2
+            return 2.0 * log_det_Lz - ldw + n * (1.0 + self._log2pi + np.log(rss / n))
+        s2 = sigma_fix * sigma_fix
+        return 2.0 * log_det_Lz - ldw + rss / s2 + n * math.log(2.0 * math.pi * s2)
+
+    def _lmer_deviance(
+        self, theta: np.ndarray, reml: int, sigma_fix: float | None = None
+    ) -> float:
+        """lme4's ``lmer_dev(theta)`` under ``reml`` (``p`` or 0). With
+        ``sigma_fix`` the scale is held there as ``devfun2`` (profile.R) does
+        for an LMM: ``lmer_Deviance`` updates the state, then
+        ``ldL2 - ldW + (wrss + sqrL) / sigsq + n * log(2 * pi * sigsq)``
+        with ``sigsq = sig^2``."""
+        K = self._lmer
+        th = np.ascontiguousarray(theta, dtype=float)
+        saved = K.reml
+        K.reml = reml
+        try:
+            dev = K.dev(th)
+            if sigma_fix is None:
+                return dev
+            sig = float(sigma_fix)
+            sigsq = sig * sig
+            return (K.ldl2 - K.ldw + (K.wrss + K.sqrl) / sigsq) + self.n * math.log(
+                2.0 * math.pi * sigsq
+            )
+        finally:
+            K.reml = saved
 
     def _reml_deviance(self, theta: np.ndarray) -> float:
         """REML ``-2 log L_REML`` at this θ. β profiles out, then σ."""
+        if self._lmer is not None:
+            return self._lmer_deviance(theta, self.p)
         n, p = self.n, self.p
         r = self._chol_block(theta)
         if r is None:
@@ -5599,6 +6834,7 @@ class gmm:
         df = n - p
         return (
             2.0 * log_det_Lz
+            - self._log_det_weights
             + 2.0 * log_det_Rx
             + df * (1.0 + self._log2pi + np.log(rss / df))
         )
@@ -5783,6 +7019,8 @@ class gmm:
         the component off the (θ, σ) state; ``fit_at_v(v, θ_warm, σ_warm)``
         minimises the deviance with it pinned."""
         varcov = prof_scale == "varcov"
+        theta_hat = np.asarray(self.theta, dtype=float)
+        sigma_hat = 1.0 if self.sigma is None else float(self.sigma)
         specs: list[tuple] = []
         sig_n = 0
         theta_off = 0
@@ -5794,72 +7032,27 @@ class gmm:
                     gname = base
             cnames = self._re.cnms[key]
             cnames = list(cnames) if isinstance(cnames, list) else [cnames]
-            sd = np.asarray(self.sd_re[key], dtype=float)
-            corr = self.corr_re.get(key)
+            mle_par = self._prof_par(theta_hat, bi, sigma_hat, varcov)
+            k = 0
             for i in range(c):  # diagonal terms
                 sig_n += 1
                 pre = "var" if varcov else "sd"
                 lbl = f".sig{sig_n:02d}" if signames else f"{pre}_{cnames[i]}|{gname}"
-                if varcov:
-
-                    def val(th, sg, _bi=bi, _i=i):
-                        return float(
-                            (sg * np.linalg.norm(self._theta_bar_block(th, _bi)[_i, :]))
-                            ** 2
-                        )
-
-                    def fit(v, th, sg, _bi=bi, _i=i):
-                        return self._dev_with_vc_fixed(
-                            (
-                                lambda t, s, __bi=_bi, __i=_i: (
-                                    (
-                                        s
-                                        * np.linalg.norm(
-                                            self._theta_bar_block(t, __bi)[__i, :]
-                                        )
-                                    )
-                                    ** 2
-                                )
-                            ),
-                            v,
-                            th,
-                            sg,
-                        )
-
-                    mle = float(sd[i]) ** 2
-                elif c == 1:
-
-                    def val(th, sg, _s=theta_off):
-                        return float(sg * np.asarray(th)[_s])
+                val = functools.partial(
+                    self._prof_par_at, bar_idx=bi, k=k, varcov=varcov
+                )
+                if c == 1 and not varcov:
 
                     def fit(v, th, sg, _s=theta_off):
                         return self._dev_with_sd_fixed(_s, v, sg, th)
 
-                    mle = float(sd[i])
                 else:
 
-                    def val(th, sg, _bi=bi, _i=i):
-                        return float(
-                            sg * np.linalg.norm(self._theta_bar_block(th, _bi)[_i, :])
-                        )
+                    def fit(v, th, sg, _val=val):
+                        return self._dev_with_vc_fixed(_val, v, th, sg)
 
-                    def fit(v, th, sg, _bi=bi, _i=i):
-                        return self._dev_with_vc_fixed(
-                            (
-                                lambda t, s, __bi=_bi, __i=_i: (
-                                    s
-                                    * np.linalg.norm(
-                                        self._theta_bar_block(t, __bi)[__i, :]
-                                    )
-                                )
-                            ),
-                            v,
-                            th,
-                            sg,
-                        )
-
-                    mle = float(sd[i])
-                specs.append((lbl, mle, fit, val, 0.0, np.inf))
+                specs.append((lbl, float(mle_par[k]), fit, val, 0.0, np.inf))
+                k += 1
             for j in range(c):  # off-diagonal terms
                 for i in range(j + 1, c):
                     sig_n += 1
@@ -5869,35 +7062,53 @@ class gmm:
                         if signames
                         else f"{pre}_{cnames[i]}.{cnames[j]}|{gname}"
                     )
-                    if varcov:
+                    vmin, vmax = (-np.inf, np.inf) if varcov else (-1.0, 1.0)
+                    val = functools.partial(
+                        self._prof_par_at, bar_idx=bi, k=k, varcov=varcov
+                    )
 
-                        def _val(th, sg, _bi=bi, _i=i, _j=j):
-                            b = self._theta_bar_block(th, _bi)
-                            return float(sg * sg * (b[_i, :] @ b[_j, :]))
+                    def fit(v, th, sg, _val=val):
+                        return self._dev_with_vc_fixed(_val, v, th, sg)
 
-                        mle = (
-                            float(corr[i, j] * sd[i] * sd[j])
-                            if corr is not None
-                            else 0.0
-                        )
-                        vmin, vmax = -np.inf, np.inf
-                    else:
-
-                        def _val(th, sg, _bi=bi, _i=i, _j=j):
-                            b = self._theta_bar_block(th, _bi)
-                            ri, rj = b[_i, :], b[_j, :]
-                            nn = np.linalg.norm(ri) * np.linalg.norm(rj)
-                            return float((ri @ rj) / nn) if nn > 0 else 0.0
-
-                        mle = float(corr[i, j]) if corr is not None else 0.0
-                        vmin, vmax = -1.0, 1.0
-
-                    def _fit(v, th, sg, _vc=_val):
-                        return self._dev_with_vc_fixed(_vc, v, th, sg)
-
-                    specs.append((lbl, mle, _fit, _val, vmin, vmax))
+                    mle = float(np.nan_to_num(mle_par[k]))
+                    specs.append((lbl, mle, fit, val, vmin, vmax))
+                    k += 1
             theta_off += c * (c + 1) // 2
         return specs
+
+    def _prof_par_at(self, theta, sc, *, bar_idx: int, k: int, varcov: bool) -> float:
+        """Entry ``k`` of :meth:`_prof_par` at ``(θ, σ)``."""
+        return float(self._prof_par(theta, bar_idx, sc, varcov)[k])
+
+    def _prof_par(self, theta, bar_idx: int, sc: float, varcov: bool) -> np.ndarray:
+        """lme4's ``getProfPar`` for an unstructured bar (``Covariance.us``):
+        ``getVC``'s standard deviations — the θ entry itself for one
+        column, else ``sqrt(diag(S))`` with ``S = tcrossprod(L)`` — times
+        the scale ``sc``, then the correlations ``(S / v / rep(v, each =
+        nc))`` of the lower triangle, column by column. On the ``varcov``
+        scale the correlations become ``cor * v[i] * v[j]`` and the standard
+        deviations ``v * v``."""
+        L = self._theta_bar_block(theta, bar_idx)
+        nc = L.shape[0]
+        if nc <= 1:
+            vcomp = np.array([L[0, 0]], dtype=float)
+            ccomp = np.empty(0)
+        else:
+            S = L @ L.T
+            vcomp = np.sqrt(np.diag(S).copy())
+            with np.errstate(invalid="ignore", divide="ignore"):
+                cor = S / vcomp[:, None] / vcomp[None, :]
+            ii, jj = np.tril_indices(nc, -1)
+            order = np.lexsort((ii, jj))
+            ccomp = cor[ii[order], jj[order]]
+        vcomp = vcomp * sc
+        if varcov:
+            if nc > 1:
+                ii, jj = np.tril_indices(nc, -1)
+                order = np.lexsort((ii, jj))
+                ccomp = ccomp * vcomp[ii[order]] * vcomp[jj[order]]
+            vcomp = vcomp * vcomp
+        return np.concatenate([vcomp, ccomp])
 
     def _dev_with_vc_fixed(self, vc_func, v_tgt, theta_start, sigma_start):
         """Min the full ML deviance with one variance component
@@ -6176,7 +7387,7 @@ class gmm:
         for lbl, key in zip(bar_labels, bar_keys):
             estimate[lbl] = float(self.sd_re[key][0])
         for j, name in enumerate(self.column_names):
-            estimate[name] = float(self._beta[j])
+            estimate[name] = float(self._beta_fitted()[j])
 
         def _state_to_row(theta_opt, sigma_opt, beta_opt) -> dict[str, float]:
             row: dict[str, float] = {}
@@ -6197,12 +7408,12 @@ class gmm:
         for lbl, slot_i in zip(bar_labels, bar_slots):
             samples = self._profile_param_adaptive(
                 fit_at_v=lambda v, th_w, sg_w, _slot=slot_i: (
-                    self._glmm_dev_with_theta_fixed(_slot, v, th_w, self._beta)
+                    self._glmm_dev_with_theta_fixed(_slot, v, th_w, self._beta_fitted())
                 ),
                 v_start=estimate[lbl],
                 theta_start=theta_hat,
                 sigma_start=1.0,
-                beta_start=self._beta,
+                beta_start=self._beta_fitted(),
                 d_hat=d_hat,
                 is_var_component=True,
                 cutoff=cutoff,
@@ -6216,12 +7427,12 @@ class gmm:
             se_j = float(self._se_beta[j])
             samples = self._profile_param_adaptive(
                 fit_at_v=lambda v, th_w, sg_w, _j=j: self._glmm_dev_with_beta_fixed(
-                    _j, v, th_w, self._beta
+                    _j, v, th_w, self._beta_fitted()
                 ),
                 v_start=estimate[name],
                 theta_start=theta_hat,
                 sigma_start=1.0,
-                beta_start=self._beta,
+                beta_start=self._beta_fitted(),
                 d_hat=d_hat,
                 is_var_component=False,
                 se_for_init=max(se_j, 1e-3),
@@ -6281,13 +7492,16 @@ class gmm:
             # unknown-scale GLMM (Gamma/IG): lme4 itself refuses to
             # profile these (profile.R:74-75); match the message verbatim so
             # confint(method="profile") raises identically.
-            if not bool(getattr(self.family, "scale_known", False)):
+            if not _has_no_scale(self.family):
                 raise NotImplementedError(
                     "can't (yet) profile GLMMs with non-fixed scale parameters"
                 )
             return self._profile_glmm(n_grid, alphamax)
         if self.REML:
-            return gmm(self.formula, self.data, REML=False).profile(
+            # lme4's devfun2 profiles refitML(fm).
+            from ..R.model_generics import refitML
+
+            return refitML(self).profile(
                 n_grid=n_grid,
                 alphamax=alphamax,
                 which=which,
@@ -6321,16 +7535,17 @@ class gmm:
         estimate: dict[str, float] = {}
         for lbl, mle, _fit, _val, _vmin, _vmax in vc_specs:
             estimate[lbl] = mle
-        estimate[".sigma"] = sigma_hat**2 if varcov else sigma_hat
+        # convParToProfPar: sc^2 on the varcov scale
+        estimate[".sigma"] = sigma_hat * sigma_hat if varcov else sigma_hat
         for j, name in enumerate(self.column_names):
-            estimate[name] = float(self._beta[j])
+            estimate[name] = float(self._beta_fitted()[j])
 
         def _state_to_row(theta_opt, sigma_opt, beta_opt) -> dict[str, float]:
             """Map (θ̂, σ̂, β̂) at a grid point into the per-parameter row."""
             row: dict[str, float] = {}
             for lbl, _mle, _fit, val, _vmin, _vmax in vc_specs:
                 row[lbl] = float(val(theta_opt, sigma_opt))
-            row[".sigma"] = float(sigma_opt**2 if varcov else sigma_opt)
+            row[".sigma"] = float(sigma_opt * sigma_opt if varcov else sigma_opt)
             for j, name in enumerate(self.column_names):
                 row[name] = float(beta_opt[j])
             return row
@@ -6351,7 +7566,7 @@ class gmm:
                 v_start=mle,
                 theta_start=theta_hat,
                 sigma_start=sigma_hat,
-                beta_start=self._beta,
+                beta_start=self._beta_fitted(),
                 d_hat=d_hat,
                 is_var_component=True,
                 cutoff=cutoff,
@@ -6368,7 +7583,7 @@ class gmm:
                 v_start=sigma_hat,
                 theta_start=theta_hat,
                 sigma_start=sigma_hat,
-                beta_start=self._beta,
+                beta_start=self._beta_fitted(),
                 d_hat=d_hat,
                 is_var_component=True,
                 cutoff=cutoff,
@@ -6390,7 +7605,7 @@ class gmm:
                 v_start=beta_j,
                 theta_start=theta_hat,
                 sigma_start=sigma_hat,
-                beta_start=self._beta,
+                beta_start=self._beta_fitted(),
                 d_hat=d_hat,
                 is_var_component=False,
                 se_for_init=max(se_j, 1e-3),
@@ -6421,7 +7636,7 @@ class gmm:
         ``(bar_keys, vc_names, use_sc, fixef_names, all_names)``."""
         bar_keys = list(self.sd_re.keys())
         vc_names = [s[0] for s in self._variance_component_specs(signames=signames)]
-        use_sc = not bool(getattr(self.family, "scale_known", False))
+        use_sc = not (self._is_glmm() and _has_no_scale(self.family))
         fixef_names = list(self.column_names)
         all_names = vc_names + ([".sigma"] if use_sc else []) + fixef_names
         return bar_keys, vc_names, use_sc, fixef_names, all_names
@@ -6595,87 +7810,62 @@ class gmm:
         newdata: pl.DataFrame,
         *,
         allow_new_levels: bool = False,
-    ) -> np.ndarray:
-        """Build a dense Z matrix on ``newdata`` aligned to the fit's RE
-        column layout. Group values in newdata are mapped to the fit's
-        level indices; unseen levels either zero that row's Z entries
-        (``allow_new_levels=True``) or raise (``False``, default — matches
-        ``lme4::predict.merMod``).
+    ) -> csc_array:
+        """Build the sparse Z on ``newdata`` aligned to the fit's RE column
+        layout — ``t(newRE$Zt)`` of lme4's ``mkNewReTrms``. Group values in
+        newdata are mapped to the fit's level indices; unseen levels either
+        zero that row's Z entries (``allow_new_levels=True``) or raise
+        (``False``, default — matches ``lme4::predict.merMod``).
         """
         n = newdata.height
         q = self.q
-        Z_new = np.zeros((n, q))
         fit_levels_by_label: dict = self._re.flist_levels
 
         simple: list[tuple] = []
-        for bar in self._expanded.bars:
-            if not (isinstance(bar, BinOp) and bar.op in ("|", "||")):
+        for lef, _, g_node in _re_bar_terms(self._expanded):
+            Z_lhs, cnames = _materialize_re_lhs(lef, newdata)
+            if Z_lhs.shape[1] == 0:
                 continue
-            lhs_node = bar.left
-            group_nodes = _flatten_nested_group(bar.right)
-            is_double = bar.op == "||"
-            lhs_ef = _bar_lhs_to_ef(lhs_node)
-            if is_double:
-                lhs_parts: list[ExpandedFormula] = []
-                if lhs_ef.intercept:
-                    lhs_parts.append(
-                        ExpandedFormula(
-                            intercept=True,
-                            terms=[],
-                            bars=[],
-                            offsets=[],
-                        )
-                    )
-                for t in lhs_ef.terms:
-                    lhs_parts.append(
-                        ExpandedFormula(
-                            intercept=False,
-                            terms=[t],
-                            bars=[],
-                            offsets=[],
-                        )
-                    )
-            else:
-                lhs_parts = [lhs_ef]
-            for g_node in group_nodes:
-                new_codes, new_levels, g_label = _eval_group(g_node, newdata)
-                fit_levels = fit_levels_by_label.get(g_label)
-                if fit_levels is None:
-                    raise ValueError(
-                        f"predict: grouping factor {g_label!r} from newdata "
-                        f"is not in the fit (fit groups: "
-                        f"{list(fit_levels_by_label)!r})"
-                    )
-                lvl_to_fit_idx = {lvl: i for i, lvl in enumerate(fit_levels)}
-                mapped = np.full(len(new_codes), -1, dtype=int)
-                for i, c in enumerate(new_codes):
-                    if c < 0:
-                        continue
-                    fit_idx = lvl_to_fit_idx.get(new_levels[c], -1)
-                    if fit_idx < 0 and not allow_new_levels:
-                        raise ValueError(
-                            f"predict: new level {new_levels[c]!r} in "
-                            f"grouping factor {g_label!r}; pass "
-                            f"allow_new_levels=True to treat as population mean."
-                        )
-                    mapped[i] = fit_idx
-                for lef in lhs_parts:
-                    Z_lhs, cnames = _materialize_re_lhs(lef, newdata)
-                    if Z_lhs.shape[1] == 0:
-                        continue
-                    simple.append((g_label, fit_levels, mapped, Z_lhs, cnames))
-
-        simple.sort(key=lambda b: -len(b[1]))
+            new_codes, new_levels, g_label = _eval_group(g_node, newdata)
+            fit_levels = fit_levels_by_label.get(g_label)
+            if fit_levels is None:
+                raise ValueError(
+                    f"predict: grouping factor {g_label!r} from newdata "
+                    f"is not in the fit (fit groups: "
+                    f"{list(fit_levels_by_label)!r})"
+                )
+            lvl_to_fit_idx = {lvl: i for i, lvl in enumerate(fit_levels)}
+            level_map = np.array(
+                [lvl_to_fit_idx.get(lvl, -1) for lvl in new_levels], dtype=int
+            )
+            coded = new_codes >= 0
+            mapped = np.full(len(new_codes), -1, dtype=int)
+            mapped[coded] = level_map[new_codes[coded]]
+            unseen = np.flatnonzero(coded & (mapped < 0))
+            if unseen.size and not allow_new_levels:
+                bad = new_levels[int(new_codes[unseen[0]])]
+                raise ValueError(
+                    f"predict: new level {bad!r} in "
+                    f"grouping factor {g_label!r}; pass "
+                    f"allow_new_levels=True to treat as population mean."
+                )
+            simple.append((g_label, fit_levels, mapped, Z_lhs, cnames))
+        # The fit's column layout: mkReTrms' order from the fit's level counts.
+        simple = [simple[i] for i in _reorder_terms([len(b[1]) for b in simple])]
 
         col_offset = 0
+        z_rows: list[np.ndarray] = []
+        z_cols: list[np.ndarray] = []
+        z_vals: list[np.ndarray] = []
         for g_label, fit_levels, mapped, Z_lhs, cnames in simple:
             k = len(fit_levels)
             c = Z_lhs.shape[1]
             valid = mapped >= 0
-            lvl = mapped[valid]
-            rows = np.where(valid)[0]
-            for comp in range(c):
-                Z_new[rows, col_offset + lvl * c + comp] = Z_lhs[rows, comp]
+            z_rows.append(np.repeat(np.flatnonzero(valid), c))
+            z_cols.append(
+                (col_offset + mapped[valid][:, None] * c + np.arange(c)).ravel()
+            )
+            z_vals.append(np.asarray(Z_lhs, dtype=float)[valid].ravel())
             col_offset += k * c
 
         if col_offset != q:
@@ -6683,7 +7873,14 @@ class gmm:
                 f"predict: rebuilt Z has {col_offset} columns, expected "
                 f"{q}. Bar structure on newdata doesn't match the fit."
             )
-        return Z_new
+        if not z_vals:
+            return csc_array((n, q), dtype=np.float64)
+        zv = np.concatenate(z_vals)
+        nz = zv != 0
+        return csc_array(
+            (zv[nz], (np.concatenate(z_rows)[nz], np.concatenate(z_cols)[nz])),
+            shape=(n, q),
+        )
 
     def _re_form_coord_mask(self, re_form) -> np.ndarray:
         """A ``q``-length 0/1 mask of the random-effect coordinates a partial
@@ -6797,7 +7994,8 @@ class gmm:
                 "predict: se_fit with newparams= is not supported (the SE is the "
                 "fitted model's posterior — supply one or the other)"
             )
-        beta_eff = np.asarray(self._beta, dtype=float).ravel()
+        # The fit's own X is the scaled one under autoscale; newdata's is not.
+        beta_eff = (self._beta_fitted() if newdata is None else self._beta).ravel()
         Lam_eff = self.Lambda
         if newparams is not None:
             if not isinstance(newparams, dict):
@@ -6815,7 +8013,7 @@ class gmm:
                     )
             _t = newparams.get("theta")
             if _t is not None:
-                Lam_eff = self._build_Lt_sparse(np.asarray(_t, dtype=float)).T.toarray()
+                Lam_eff = self._build_Lt_sparse(np.asarray(_t, dtype=float)).T
         _no_re = (
             re_form is False
             or (isinstance(re_form, float) and math.isnan(re_form))
@@ -6894,6 +8092,8 @@ class gmm:
         if not random_only:
             eta_pred = X_pred @ beta_eff + offset_pred
 
+        # lme4's predict.merMod adds b %*% Zt: b = Λu first, then Z b.
+        Z_pred = None
         if include_re:
             if newdata is None:
                 Z_pred = self.Z
@@ -6902,12 +8102,8 @@ class gmm:
                     newdata,
                     allow_new_levels=allow_new_levels,
                 )
-            ZL_pred = Z_pred @ Lam_eff
             u_eff = self._u if re_mask is None else self._u * re_mask
-            eta_pred = eta_pred + ZL_pred @ u_eff
-        else:
-            Z_pred = np.zeros((n_pred, self.q))
-            ZL_pred = Z_pred
+            eta_pred = eta_pred + Z_pred @ (Lam_eff @ u_eff)
 
         if type == "response" and is_glmm:
             pred = self.family.link.linkinv(eta_pred)
@@ -6917,53 +8113,36 @@ class gmm:
         if not se_fit:
             return _finish({"fit": pred})
 
-        # se.fit — joint (û, β̂) posterior covariance is ``σ² · M⁻¹``
-        # where M is the Henderson MME in spherical (u, β) coordinates:
-        #
-        #   M = [Λᵀ Z'WZ Λ + I,  Λᵀ Z'WX]
-        #       [    X'WZ Λ,        X'WX ]
-        #
-        # For GLMM, ``W`` is the working-weight diagonal lme4's
-        # ``vcov_full`` (lmer.R:2281) reads off the **cached** ``pp$L`` /
-        # ``pp$RZX`` factors — i.e. from the *last PIRLS iteration's
-        # start*, one ``updateXwts`` behind the converged μ. Building M
-        # from ``self.working_weights`` (fresh) instead would be slightly
-        # more accurate but differs from lme4 at ~1e-5. We match lme4 by
-        # reading the cached weighted matrices off ``self._pred`` so SEs
-        # agree byte-for-byte.
-        #
-        # For Gaussian-identity, working weights ≡ 1, so the stale-vs-fresh
-        # distinction collapses; we just rebuild M densely with W=I, which
-        # is also what the cached ``_pred`` would give since for LMMs we
-        # only need the unweighted version.
+        # se.fit is lme4's quad.tdiag(vcov_full(), cbind(Z, X)): the diagonal
+        # of σ² [ZΛ X] M⁻¹ [ZΛ X]ᵀ, M the Henderson matrix
+        # [[ΛᵀUᵀUΛ + I, ΛᵀUᵀV], [VᵀUΛ, VᵀV]] (U, V the weighted Z, X).
+        # vcov_full builds M⁻¹ from pp's L, RZX and RX, M's block Cholesky
+        # factor; through them a prediction row [a, x] contributes
+        # ‖CL‖² + ‖CR‖² with CL = L⁻¹P Λᵀa and CR = RX⁻ᵀ(x − RZXᵀ CL), so the
+        # rows are taken a block at a time and no n×(q+p) array is formed.
+        # A GLMM reads the weighted matrices its last PIRLS step cached, as
+        # vcov_full reads pp: one updateXwts behind the converged μ.
         if is_glmm:
             pp = self._pred
-            lamt_ut_dense = np.asarray(pp.lamt_ut.todense())
-            M_top = lamt_ut_dense @ lamt_ut_dense.T + np.eye(self.q)
-            M_brc = pp.RZX_unfactored  # = lamt_ut · V = Λᵀ Z' W X
-            M_bot = pp.VtV  # = V' V = X' W X
+            F = self._chol_factor
+            F.factorize((pp.lamt_ut @ pp.lamt_ut.T + pp._eye_q_sp).tocsc())
+            RX, RZX = self._rx_rzx(F, pp.lamt_ut, pp.V, pp.VtV)
         else:
-            X_fit = self.X.to_numpy().astype(float)
-            if X_fit.shape == (0, 0):
-                X_fit = np.zeros((self.n, 0), dtype=float)
-            ZL_fit = self.Z @ self.Lambda
-            M_top = ZL_fit.T @ ZL_fit + np.eye(self.q)
-            M_brc = ZL_fit.T @ X_fit
-            M_bot = X_fit.T @ X_fit
-        M_full = np.block([[M_top, M_brc], [M_brc.T, M_bot]])
+            F, LamtUt = self._mle_factor()
+            RX, RZX = self._rx_rzx(F, LamtUt, self._X_solve, self._XtX)
 
-        if random_only:
-            X_for_se = np.zeros((n_pred, self.p))
-        else:
-            X_for_se = X_pred
-        if include_re:
-            ZL_for_se = ZL_pred
-        else:
-            ZL_for_se = np.zeros((n_pred, self.q))
-        ZLX_new = np.hstack([ZL_for_se, X_for_se])
-        Minv_ZLX = np.linalg.solve(M_full, ZLX_new.T)
-        var_pred = self.sigma_squared * np.einsum("ij,ji->i", ZLX_new, Minv_ZLX)
-        var_pred = np.maximum(var_pred, 0.0)
+        X_for_se = np.zeros((n_pred, self.p)) if random_only else X_pred
+        ZL_for_se = None if Z_pred is None else csr_array(Z_pred @ Lam_eff)
+        l_solve = _l_solver(F)
+        var_pred = np.empty(n_pred)
+        for i0, i1 in _column_blocks(n_pred, self.q):
+            if ZL_for_se is None:
+                CL = np.zeros((self.q, i1 - i0))
+            else:
+                CL = l_solve(ZL_for_se[i0:i1].T.toarray())
+            CR = solve_triangular(RX.T, X_for_se[i0:i1].T - RZX.T @ CL, lower=True)
+            var_pred[i0:i1] = (CL**2).sum(axis=0) + (CR**2).sum(axis=0)
+        var_pred = np.maximum(self.sigma_squared * var_pred, 0.0)
         se = np.sqrt(var_pred)
         # Delta method: SE on response scale = SE on link scale · |dμ/dη|.
         # lme4 does this at predict.R:654 for isGLMM + type=="response".
@@ -6978,174 +8157,156 @@ class gmm:
             return False
         return not (fam.name == "gaussian" and fam.link.name == "identity")
 
-    def _header(self) -> str:
-        if self._is_glmm():
-            return (
-                "Generalized linear mixed model fit by maximum likelihood "
-                "(Laplace Approximation) ['glmerMod']"
+    def _print_class(self) -> str:
+        return "glmerMod" if self._is_glmm() else "lmerMod"
+
+    def _famlink(self) -> tuple[str | None, str | None]:
+        """``famlink``: the family and link names a GLMM's family object
+        carries (MASS's ``negative.binomial`` writes ``Negative
+        Binomial(format(round(theta, 4)))``); ``None`` for an LMM."""
+        if not self._is_glmm():
+            return None, None
+        return _lme4_family_name(self.family), self.family.link.name
+
+    def _formula_lines(self, cutoff: int = 60) -> list[str]:
+        """The formula lme4 keeps in the call (``||`` expanded by
+        ``expandDoubleVerts``), as ``deparse`` writes it with
+        ``width.cutoff = cutoff``."""
+        f = _parse_formula(self.formula)
+        return deparse_lines(Formula(lhs=f.lhs, rhs=expand_double_verts(f.rhs)), cutoff)
+
+    def _call_text(self, long: bool) -> str:
+        """``.prt.call(call, long)``: the formula, then the arguments the
+        call named (see ``_call_arg_names``); a control dict is written as
+        ``lmerControl(...)`` / ``glmerControl(...)``."""
+        ca = getattr(self, "_call_args", {})
+        ctrl = getattr(self, "_control_arg", None)
+        control = None
+        if ctrl is not None:
+            fname = "glmerControl" if self._is_glmm() else "lmerControl"
+            control = r_dput_call(
+                fname, [(k, _r_deparse_value(v)) for k, v in ctrl.items()]
             )
-        if self.REML:
-            return "Linear mixed model fit by REML ['lmerMod']"
-        return "Linear mixed model fit by maximum likelihood ['lmerMod']"
-
-    def _fit_criterion_lines(self) -> list[str]:
-        if self.REML:
-            return [f"REML criterion at convergence: {self.REML_criterion:.4f}"]
-        if self._is_glmm():
-            dev_val = self.deviance_laplace
-        else:
-            dev_val = self.deviance
-        labels = ["AIC", "BIC", "logLik", "-2*log(L)", "df.resid"]
-        vals = [
-            f"{self.AIC:.1f}",
-            f"{self.BIC:.1f}",
-            f"{self.loglike:.1f}",
-            f"{dev_val:.1f}",
-            f"{self.df_resid}",
-        ]
-        widths = [max(len(lab), len(v)) for lab, v in zip(labels, vals)]
-        hdr = " ".join(lab.rjust(w) for lab, w in zip(labels, widths))
-        row = " ".join(v.rjust(w) for v, w in zip(vals, widths))
-        return [hdr, row]
-
-    def _n_obs_line(self) -> str:
-        groups = "; ".join(f"{g}, {n}" for g, n in self.n_groups.items())
-        return f"Number of obs: {self.n}, groups:  {groups}"
-
-    @staticmethod
-    def _format_col(values: list[float]) -> list[str]:
-        """Format a numeric column with shared decimal places (R's format())."""
-        strs = [f"{v:.4g}" for v in values]
-        if any("e" in s or "E" in s for s in strs):
-            return strs
-        max_dp = max((len(s.split(".")[1]) for s in strs if "." in s), default=0)
-        if max_dp == 0:
-            return strs
-        return [f"{v:.{max_dp}f}" for v in values]
-
-    def _re_table_lines(self, include_variance: bool) -> list[str]:
-        max_corr_cols = 0
-        for c in self.corr_re.values():
-            if c is not None:
-                max_corr_cols = max(max_corr_cols, c.shape[0] - 1)
-
-        entries: list[tuple[str, str, float, float, list[float]]] = []
-        for key in self.sd_re:
-            names = self._re.cnms[key]
-            if not isinstance(names, list):
-                names = [names]
-            sds = self.sd_re[key]
-            corr = self.corr_re.get(key)
-            for i, (name, s) in enumerate(zip(names, sds)):
-                corrs = (
-                    [corr[i, j] for j in range(i)]
-                    if (corr is not None and i > 0)
-                    else []
-                )
-                entries.append(
-                    (key if i == 0 else "", name, float(s), float(s) ** 2, corrs)
-                )
-        if not (self._is_glmm() and getattr(self.family, "scale_known", False)):
-            entries.append(
-                ("Residual", "", float(self.sigma), float(self.sigma_squared), [])
-            )
-
-        sd_col = self._format_col([e[2] for e in entries])
-        var_col = (
-            self._format_col([e[3] for e in entries]) if include_variance else None
+        return _merprint.prt_call(
+            self._formula_lines(),
+            data=ca.get("data"),
+            weights=ca.get("weights"),
+            offset=ca.get("offset"),
+            control=control,
+            subset=ca.get("subset"),
+            long=long,
         )
 
-        rows: list[list[str]] = []
-        for idx, (group, name, _s, _v, corrs) in enumerate(entries):
-            if group == "Residual" and idx == len(entries) - 1:
-                name_cell = ""
-            else:
-                name_cell = name
-            row = [group, name_cell]
-            if var_col is not None:
-                row.append(var_col[idx])
-            row.append(sd_col[idx])
-            row.extend(f"{c:.2f}" for c in corrs)
-            rows.append(row)
-
-        header = ["Groups", "Name"]
-        if include_variance:
-            header.append("Variance")
-        header.append("Std.Dev.")
-        if max_corr_cols > 0:
-            header.append("Corr")
-            header.extend([""] * (max_corr_cols - 1))
-
-        ncols = len(header)
-        for r in rows:
-            r.extend([""] * (ncols - len(r)))
-        widths = [len(h) for h in header]
-        for r in rows:
-            for i, c in enumerate(r):
-                widths[i] = max(widths[i], len(c))
-
-        def fmt(cells: list[str], is_header: bool = False) -> str:
-            out = []
-            for i, (c, w) in enumerate(zip(cells, widths)):
-                out.append(c.ljust(w) if (is_header or i < 2) else c.rjust(w))
-            return (" " + " ".join(out)).rstrip()
-
-        return [fmt(header, is_header=True)] + [fmt(r) for r in rows]
-
-    def _fixef_table(self) -> pl.DataFrame:
-        return pl.DataFrame(
-            {
-                "coef": self.column_names,
-                "Estimate": self._beta.astype(float),
-                "Std. Error": self._se_beta.astype(float),
-                "t value": (self._beta / self._se_beta).astype(float),
-            }
+    def _aictab(self) -> tuple[list[str], list[float]]:
+        """``llikAIC``'s table: the REML criterion of a REML fit, else AIC,
+        BIC, logLik, ``-2*log(L)`` and the residual degrees of freedom."""
+        if self.REML and not self._is_glmm():
+            return ["REML"], [float(self.REML_criterion)]
+        dev = self.deviance_laplace if self._is_glmm() else self.deviance
+        return (
+            ["AIC", "BIC", "logLik", "-2*log(L)", "df.resid"],
+            [self.AIC, self.BIC, self.loglike, dev, float(self.df_resid)],
         )
 
-    def _fixef_corr_lines(self) -> list[str]:
-        """Correlation-of-fixed-effects block, lme4-style (lower-triangular)."""
-        p = self._vcov_beta_arr.shape[0]
-        if p <= 1:
-            return []
-        vcov = self._vcov_beta_arr
-        d = np.sqrt(np.diag(vcov))
-        with np.errstate(invalid="ignore", divide="ignore"):
-            corr = vcov / np.outer(d, d)
-        corr = np.where(np.isfinite(corr), corr, 0.0)
-        names = ["(Intr)" if n == "(Intercept)" else n for n in self.column_names]
-        row_w = max(len(n) for n in names[1:])
-        cell_w = max(6, max(len(n) for n in names[: p - 1]))
-        header = (
-            " " * row_w + " " + " ".join(names[j].rjust(cell_w) for j in range(p - 1))
+    def _vc_terms(self) -> list[tuple]:
+        """``VarCorr``'s terms as ``formatVC`` reads them: ``(name, cnms,
+        stddev, correlation)``, the names those of each term's grouping
+        factor, through ``make.names(unique = TRUE)`` when one repeats."""
+        re = self._re
+        nms = [re.flist_names[a] for a in re.assign]
+        if len(set(nms)) < len(nms):
+            nms = r_make_names(nms, unique=True)
+        out = []
+        for key, nm in zip(re.cnms, nms):
+            sd = np.asarray(self.sd_re[key], dtype=float)
+            cor = self.corr_re.get(key)
+            cor = np.ones((1, 1)) if cor is None else np.asarray(cor, dtype=float)
+            out.append((nm, _cnms_list(re.cnms[key]), sd, cor))
+        return out
+
+    def _vc_text(self, digits: int, comp) -> str:
+        return _merprint.prt_vc(
+            self._vc_terms(),
+            float(self.sigma),
+            not self._is_glmm(),
+            digits=digits,
+            comp=comp,
         )
-        rows = []
-        for i in range(1, p):
-            cells = " ".join(f"{corr[i, j]:.3f}".rjust(cell_w) for j in range(i))
-            rows.append(names[i].ljust(row_w) + " " + cells)
-        return ["Correlation of Fixed Effects:", header] + rows
+
+    def _print_text(self, digits: int = 4) -> str:
+        """What ``print.merMod`` writes."""
+        out = _merprint.prt_meth_tit(
+            _merprint.meth_title(self._is_glmm(), bool(self.REML), self._nAGQ),
+            self._print_class(),
+        )
+        out += _merprint.prt_family(*self._famlink())
+        out += self._call_text(long=False)
+        out += _merprint.prt_aictab(*self._aictab(), digits=4)
+        out += self._vc_text(digits, ("Std.Dev.",))
+        out += _merprint.prt_grps(self.n_groups, self.n, as_double=False)
+        out += _merprint.prt_fixef(self.column_names, self._beta, digits)
+        out += "".join(line + "\n" for line in self._fit_msgs_lines())
+        out += "".join(
+            line + "\n"
+            for line in _prt_warn(getattr(self, "optinfo", None), summary=True)
+        )
+        return out
 
     def __repr__(self) -> str:
-        out = [self._header(), f"Formula: {self.formula}"]
-        out.extend(self._fit_criterion_lines())
-        out.append("Random effects:")
-        out.extend(self._re_table_lines(include_variance=False))
-        out.append(self._n_obs_line())
-        out.append("Fixed Effects:")
-        out.append(format_df(self.bhat))
-        return "\n".join(out)
+        return self._print_text().rstrip("\n")
+
+    def _fit_msgs_lines(self) -> list[str]:
+        """``cat("fit warnings:\\n"); writeLines(fitMsgs)``: the messages
+        ``chkRank.drop.cols`` and ``checkScaleX`` left on X
+        (``.merMod.msgs``), when there are any."""
+        msgs = getattr(self, "_fit_msgs", None) or []
+        if not msgs:
+            return []
+        return ["fit warnings:", *"\n".join(msgs).split("\n")]
 
     def __str__(self) -> str:
         return self.__repr__()
 
-    def _scaled_residuals_lines(self) -> list[str]:
-        scaled = self.residuals_of("pearson") / self.sigma
-        qs = np.quantile(scaled, [0.0, 0.25, 0.5, 0.75, 1.0])
-        labels = ["Min", "1Q", "Median", "3Q", "Max"]
-        vals = [f"{v:.4f}" for v in qs]
-        widths = [max(len(lab), len(v)) for lab, v in zip(labels, vals)]
-        hdr = " ".join(lab.rjust(w) for lab, w in zip(labels, widths))
-        row = " ".join(v.rjust(w) for v, w in zip(vals, widths))
-        return ["Scaled residuals:", hdr, row]
+    def _summary_parts(self, digits: int = 4) -> tuple[str, str | None, str]:
+        """What ``print(summary(m))`` writes, split around the message it
+        sends when the correlation matrix is not shown: ``(head, message,
+        tail)``."""
+        glmm = self._is_glmm()
+        head = _merprint.prt_meth_tit(
+            _merprint.meth_title(glmm, bool(self.REML), self._nAGQ), self._print_class()
+        )
+        head += _merprint.prt_family(*self._famlink())
+        head += self._call_text(long=True) + "\n"
+        head += _merprint.prt_aictab(*self._aictab()) + "\n"
+        with np.errstate(divide="ignore", invalid="ignore"):
+            resids = np.asarray(self.residuals_of("pearson"), dtype=float) / self.sigma
+        head += _merprint.prt_resids(resids, digits)
+        head += self._vc_text(digits, ("Variance", "Std.Dev."))
+        head += _merprint.prt_grps(self.n_groups, self.n, as_double=True)
+        msg = None
+        p = len(self.column_names)
+        if p > 0:
+            use_sc = not (glmm and _has_no_scale(self.family))
+            mat, cl = _merprint.coef_table(self._beta, self._se_beta, glmm, use_sc)
+            head += _merprint.print_coefs(mat, self.column_names, cl, digits)
+            if _merprint.show_correlation(p):
+                head += _merprint.prt_fixef_corr(
+                    self.column_names, np.asarray(self._vcov_beta_arr, dtype=float)
+                )
+            else:
+                msg = _merprint.corr_not_shown_message(p)
+        tail = "".join(line + "\n" for line in self._fit_msgs_lines())
+        tail += "".join(
+            line + "\n"
+            for line in _prt_warn(getattr(self, "optinfo", None), summary=False)
+        )
+        return head, msg, tail
+
+    def summary_text(self, digits: int = 4) -> str:
+        """The text :meth:`summary` prints (without the message it sends to
+        stderr)."""
+        head, _msg, tail = self._summary_parts(digits)
+        return head + tail
 
     def simulate(
         self,
@@ -7181,13 +8342,14 @@ class gmm:
         then the family draws over the column-major-flattened ``(n, nsim)`` mean
         matrix) and the per-family samplers (``rpois``/``rbinom``/``rgamma``/…)
         mirror ``simulate.merMod`` draw-for-draw. Given **identical** fitted
-        parameters it reproduces R's ``simulate(model, seed=s)`` exactly; in
-        practice hea's fit differs from lme4's at the ~1e-9 optimiser floor, so
-        continuous draws agree to ~1e-9 and discrete draws can occasionally flip
-        (most visibly when an obs's μ straddles the rpois inversion/PD boundary
-        at μ=10, which switches RNG-consumption and desyncs the stream after it).
+        parameters it reproduces R's ``simulate(model, seed=s)`` exactly. Where
+        the fit itself differs from lme4's in the last bits, a discrete draw can
+        flip, most visibly when an observation's μ straddles the rpois
+        inversion/PD boundary at μ=10, which switches RNG consumption and
+        desyncs the stream after it.
         """
-        beta_eff = np.asarray(self._beta, dtype=float).ravel()
+        # The fit's own X is the scaled one under autoscale; newdata's is not.
+        beta_eff = (self._beta_fitted() if newdata is None else self._beta).ravel()
         theta_eff = np.asarray(self.theta, dtype=float).ravel()
         sigma_eff = float(self.sigma)
         theta_overridden = False
@@ -7228,9 +8390,7 @@ class gmm:
             offset_eff = self._offset
             Z_eff = self._Z_sp
             Lam_eff = (
-                self._build_Lt_sparse(theta_eff).T.toarray()
-                if theta_overridden
-                else self.Lambda
+                self._build_Lt_sparse(theta_eff).T if theta_overridden else self.Lambda
             )
             n_eff, q_eff = self.n, self.q
         else:
@@ -7247,46 +8407,114 @@ class gmm:
                 X_eff = np.zeros((newdata.height, 0))
             offset_eff = self._build_offset_for_newdata(newdata)
             Z_eff = csc_array(re_nd.Z)
-            Lt_tmpl = np.asarray(re_nd.Lambdat)  # integer θ-position template
-            Lt_nd = Lt_tmpl.astype(float).copy()
-            nz = Lt_tmpl != 0
-            Lt_nd[nz] = theta_eff[Lt_tmpl[nz].astype(int) - 1]
-            Lam_eff = Lt_nd.T
+            Lt_tmpl = csc_array(re_nd.Lambdat)  # 1-indexed θ positions
+            Lam_eff = csc_array(
+                (theta_eff[Lt_tmpl.data - 1], Lt_tmpl.indices, Lt_tmpl.indptr),
+                shape=Lt_tmpl.shape,
+            ).T
             n_eff, q_eff = X_eff.shape[0], Z_eff.shape[1]
 
         rng = _simulate_rng(seed)
         nsim = int(nsim)
-        fam = self.family
-        is_gaussian = fam.name == "gaussian"
-        offset_eff = np.asarray(offset_eff, dtype=float).ravel()
-        eta_pop = np.asarray(X_eff @ beta_eff, dtype=float).ravel() + offset_eff
-
+        # predict(re.form = ~0, type = "link"): X %*% fixef + the offset.
+        etapred = (
+            r_matprod(X_eff, beta_eff[:, None])[:, 0]
+            + np.asarray(offset_eff, dtype=float).ravel()
+        )
         if use_u:
-            zb_hat = np.asarray(Z_eff @ (Lam_eff @ self._u)).ravel()
-            eta_mat = np.repeat((eta_pop + zb_hat)[:, None], nsim, axis=1)
+            # predict(re.form = <the RE terms>) adds b %*% Zt, b = Lambdat'u.
+            b_hat = _lambdat_adjoint_times(self._build_Lt_sparse(theta_eff), self._u)
+            etapred = etapred + _rfma_csr_dense(Z_eff, b_hat)
+            sim_reff = 0.0
         else:
+            # U = t(Lambdat %*% Zt), times matrix(rnorm(ncol(U)*nsim), ncol = nsim).
+            U = _rfma_csr_spgemm(Z_eff, Lam_eff)
             u_all = np.asarray(rng.rnorm(q_eff * nsim)).reshape((nsim, q_eff)).T
-            reff = np.asarray(Z_eff @ (Lam_eff @ u_all))
-            if is_gaussian:
-                reff = sigma_eff * reff
-            eta_mat = eta_pop[:, None] + reff
+            sim_reff = _rfma_csr_dense(U, u_all)
 
-        if is_gaussian:
+        if not self._is_glmm():
             resid = np.asarray(rng.rnorm(n_eff * nsim)).reshape((nsim, n_eff)).T
-            y_mat = eta_mat + sigma_eff * resid
+            y_mat = etapred[:, None] + sigma_eff * (sim_reff + resid)
         else:
-            mu_flat = fam.link.linkinv(eta_mat).ravel(order="F")
-            w = getattr(self, "prior_weights", None)
-            w_flat = None if w is None else np.tile(np.asarray(w, float), nsim)
-            y_flat = _simulate_family_draw(rng, fam, mu_flat, w_flat, sigma_eff)
+            etasim = np.broadcast_to(etapred[:, None] + sim_reff, (n_eff, nsim))
+            ftd = np.asarray(self.family.link.linkinv(etasim), dtype=float).ravel(
+                order="F"
+            )
+            pw = getattr(self, "prior_weights", None)
+            pw = np.ones(self.n) if pw is None else np.asarray(pw, dtype=float)
+            wts = pw if newdata is None else np.ones(n_eff)
+            y_flat = _simulate_family_draw(rng, self.family, ftd, wts, sigma_eff, pw)
             y_mat = y_flat.reshape((nsim, n_eff)).T
         return pl.DataFrame({f"sim_{k + 1}": y_mat[:, k] for k in range(nsim)})
+
+    def _refit_merMod(self, newresp=None, control=None) -> gmm:
+        """lme4's ``refit.merMod`` for a linear mixed model: the fitted model
+        with ``newresp`` as its response (the same one when ``None``),
+        optimized by one ``optwrap`` from the fitted θ.
+
+        ``control`` is the ``control`` passed to ``refit`` (bootMer passes the
+        fit's own): when given, its ``optCtrl`` (the fit's ``optinfo$control``
+        without ``xst``/``xt`` when it has none) and its optimizer's last
+        element; when ``None``, ``lmerControl()``'s and the fit's optimizer.
+        The derivatives are computed when the fit has them.
+        """
+        if self._is_glmm():
+            raise NotImplementedError("refit.merMod is ported for lmer fits only")
+        inputs = self._fit_inputs
+        y = inputs.y
+        data = inputs.data
+        if newresp is not None:
+            y = np.asarray(newresp, dtype=float).ravel()
+            if y.shape != (self.n,):
+                raise ValueError(
+                    f"refit: newresp must have length {self.n}; got {y.shape}"
+                )
+            lhs = self.formula.split("~", 1)[0].strip()
+            if data is not None and lhs in data.columns:
+                data = data.with_columns(pl.Series(lhs, y))
+        full = _normalize_lmer_control(control)
+        optimizer = self.optinfo["optimizer"]
+        if control is not None:
+            if not full["optCtrl"]:
+                full["optCtrl"] = {
+                    k: v
+                    for k, v in (self.optinfo["control"] or {}).items()
+                    if k not in ("xst", "xt")
+                }
+            newopt = full["optimizer"]
+            optimizer = newopt if isinstance(newopt, str) else list(newopt)[-1]
+        refit_inputs = replace(
+            inputs,
+            y=y,
+            data=data,
+            start={"theta": np.asarray(self.theta, dtype=float).copy()},
+            optimizer=optimizer,
+            opt_ctrl=full["optCtrl"],
+            calc_derivs=self.optinfo["derivs"] is not None,
+            force_calc_derivs=False,
+            use_last_params=False,
+            restart_edge=False,
+            boundary_tol=0.0,
+            check_conv={k: full[k] for k in _GLMER_CHECK_CONV},
+            refit=True,
+        )
+        new = gmm.__new__(gmm)
+        for a in self._INIT_STATE:
+            setattr(new, a, getattr(self, a))
+        new._fit_inputs = refit_inputs
+        new._fit_from_components(refit_inputs)
+        new._undo_autoscale()
+        return new
 
     def _refit_response(self, newresp) -> gmm:
         """Refit this model to a new response vector, preserving family / REML
         / weights / offset / nAGQ / control — the engine behind :meth:`bootMer`
-        and the ``refit(model, newresp=)`` generic (lme4's ``refit.merMod``).
+        and the ``refit(model, newresp=)`` generic. A linear mixed model goes
+        through :meth:`_refit_merMod` with the fit's own control, as bootMer
+        does; a GLMM is fitted afresh.
         """
+        if not self._is_glmm():
+            return self._refit_merMod(newresp, control=self._control_arg)
         resp = np.asarray(newresp, dtype=float).ravel()
         if resp.shape != (self.n,):
             raise ValueError(
@@ -7405,26 +8633,60 @@ class gmm:
                 for _ in range(nsim)
             ]
 
-        def _one(y_k):
-            try:
-                return self._boot_apply_fun(FUN, self._refit_response(y_k))[0]
-            except Exception:  # noqa: BLE001
-                return np.full(t0.shape, np.nan)
-
+        f1 = _factory(
+            lambda y_k: self._boot_apply_fun(FUN, self._refit_response(y_k))[0],
+            np.full(t0.shape, np.nan),
+        )
         if parallel == "no" or ncpus <= 1:
-            results = []
+            res = []
             for i, y_k in enumerate(sims):
-                results.append(_one(y_k))
+                res.append(f1(y_k))
                 if verbose:
-                    print(f"{i + 1:5d} : {results[-1]}")
+                    print(f"{i + 1:5d} : {res[-1][0]}")
         else:
-            results = self._bootmer_parallel(sims, FUN, t0, ncpus)
+            res = self._bootmer_parallel(sims, FUN, t0, ncpus)
 
-        t = np.vstack(results)
-        nfail = int(np.isnan(t).any(axis=1).sum())
-        if nfail > 0:
-            warnings.warn(f"some bootstrap runs failed ({nfail}/{nsim})")
-        return BootMer(t0, t, t0_names, R=nsim, seed=seed, nfail=nfail)
+        t = np.vstack([r[0] for r in res])
+        # Each kind of condition, trimmed and tabulated over the runs; the
+        # failures are the errors.
+        msgs = {
+            f"factory-{mtype}": _r_table(
+                [m.strip(" \t\r\n") for _, attrs in res for m in attrs[mtype]]
+            )
+            for mtype in ("message", "warning", "error")
+        }
+        num_fail = sum(msgs["factory-error"].values())
+        if num_fail > 0:
+            warnings.warn(f"some bootstrap runs failed ({num_fail}/{nsim})")
+        call = [("x", f"<{self.__class__.__name__}>"), ("FUN", _deparse_fun(FUN))]
+        for rname, val, default in (
+            ("nsim", nsim, 1),
+            ("seed", seed, None),
+            ("use.u", use_u, False),
+            ("re.form", re_form, None),
+            ("type", type, "parametric"),
+            ("verbose", verbose, False),
+            ("parallel", parallel, "no"),
+            ("ncpus", ncpus, 1),
+        ):
+            if val is not default and val != default:
+                text = (
+                    _deparse_re_form(val)
+                    if rname == "re.form"
+                    else r_deparse_scalar(val)
+                )
+                call.append((rname, text))
+        return BootMer(
+            t0,
+            t,
+            t0_names,
+            R=nsim,
+            seed=seed,
+            nfail=num_fail,
+            fail_msgs=None if num_fail == 0 else msgs["factory-error"],
+            all_msgs=msgs,
+            call=call,
+        )
 
     def _bootmer_parallel(self, sims, FUN, t0, ncpus):
         """Process-pool refit fan-out for ``parallel != "no"``. Ships a
@@ -7460,143 +8722,133 @@ class gmm:
             warnings.warn(
                 f"bootMer: parallel run failed ({exc!r}); falling back to sequential"
             )
-            out = []
-            for y_k in sims:
-                try:
-                    out.append(self._boot_apply_fun(FUN, self._refit_response(y_k))[0])
-                except Exception:  # noqa: BLE001
-                    out.append(np.full(int(t0.size), np.nan))
-            return out
+            f1 = _factory(
+                lambda y_k: self._boot_apply_fun(FUN, self._refit_response(y_k))[0],
+                np.full(int(t0.size), np.nan),
+            )
+            return [f1(y_k) for y_k in sims]
 
     def summary(self, digits: int = 4) -> None:
-        out = [self._header()]
-        if self._is_glmm():
-            out.append(f" Family: {self.family.name}  ( {self.family.link.name} )")
-        out.append(f"Formula: {self.formula}")
-        out.append("")
-        out.extend(self._fit_criterion_lines())
-        out.append("")
-        out.extend(self._scaled_residuals_lines())
-        out.append("")
-        out.append("Random effects:")
-        out.extend(self._re_table_lines(include_variance=True))
-        out.append(self._n_obs_line())
-        out.append("")
-        out.append("Fixed effects:")
-        raw = self._fixef_table().rename({"coef": ""})
-        est_arr = raw["Estimate"].to_numpy()
-        se_arr = raw["Std. Error"].to_numpy()
-        tval = raw["t value"].to_numpy()
-        est_s, se_s = format_signif_jointly([est_arr, se_arr], digits=digits)
-        if self._is_glmm():
-            p_arr = 2.0 * _nmath.pnorm5_vec(np.abs(tval), lower_tail=False)
-            tbl = pl.DataFrame(
-                {
-                    "": raw[""].to_list(),
-                    "Estimate": est_s,
-                    "Std. Error": se_s,
-                    "z value": format_signif(tval, digits=digits),
-                    "Pr(>|z|)": format_pval(p_arr),
-                    " ": significance_code(p_arr),
-                }
-            )
-            align_cols = ("Estimate", "Std. Error", "z value", "Pr(>|z|)")
-        else:
-            tbl = pl.DataFrame(
-                {
-                    "": raw[""].to_list(),
-                    "Estimate": est_s,
-                    "Std. Error": se_s,
-                    "t value": format_signif(tval, digits=digits),
-                }
-            )
-            align_cols = ("Estimate", "Std. Error", "t value")
-        out.append(format_df(tbl, align={c: "right" for c in align_cols}))
-        if self._is_glmm():
-            out.append("---")
-            out.append("Signif. codes:  0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-        corr_lines = self._fixef_corr_lines()
-        if corr_lines:
-            out.append("")
-            out.extend(corr_lines)
-        # convergence diagnostics block, appended verbatim after the
-        # correlation matrix when there's anything to report. Mirrors lme4's
-        # ``print.summary.merMod`` (methods.R:158-176) which prints the
-        # collected ``optinfo$conv$lme4$messages`` at the tail.
-        opt_messages = (
-            getattr(self, "optinfo", {})
-            .get("conv", {})
-            .get("lme4", {})
-            .get("messages", [])
-        )
-        if opt_messages:
-            out.append("")
-            opt_name = getattr(self, "optinfo", {}).get(
-                "optimizer", "bobyqa+Nelder_Mead"
-            )
-            out.append(f"optimizer ({opt_name}) convergence code: 0 (OK)")
-            out.extend(opt_messages)
-        print("\n".join(out))
+        """``print(summary(m))``: lme4's ``print.summary.merMod`` with its
+        defaults (``digits`` 4, significance stars, the correlation of the
+        fixed effects up to ``lme4.summary.cor.max`` = 12 of them, the
+        message beyond)."""
+        head, msg, tail = self._summary_parts(digits)
+        sys.stdout.write(head)
+        if msg is not None:
+            sys.stdout.flush()
+            message(msg)
+        sys.stdout.write(tail)
 
     def _ranef(self):
-        """BLUPs in original units with posterior SEs, sliced per bar."""
+        """BLUPs per term, ``(key, levels, cnames, b)``: ``b`` is the term's
+        ``n_levels``-by-``c`` block of ``pp$b(1)``, one row per level, as
+        ``ranef.merMod`` splits it."""
         cache = getattr(self, "_ranef_cache", None)
         if cache is not None:
             return cache
-        Lt = self._build_Lt_sparse(self.theta)
-        ZL = self._Z_sp_solve @ Lt.T
-        M = (ZL.T @ ZL + self._eye_q_sp).tocsc()
-        self._chol_factor.factorize(M)
-        F = self._chol_factor
-        Lt_dense = Lt.toarray()
-        b_full = (Lt_dense.T @ self._u).ravel()
-        M_inv_Lt = F.solve(Lt_dense)
-        var_b = self.sigma_squared * (Lt_dense * M_inv_Lt).sum(axis=0)
-        se_full = np.sqrt(np.clip(var_b, 0.0, None))
-
+        re = self._re
+        b_full = _lambdat_adjoint_times(self._build_Lt_sparse(self.theta), self._u)
         out = []
-        Gp = self._re.Gp
-        flist = self._re.flist_levels
-        for k, key in enumerate(self._re.cnms):
-            start, end = Gp[k], Gp[k + 1]
-            cnames = self._re.cnms[key]
-            cnames = list(cnames) if isinstance(cnames, list) else [cnames]
+        for k, key in enumerate(re.cnms):
+            start, end = re.Gp[k], re.Gp[k + 1]
+            cnames = _cnms_list(re.cnms[key])
             c = len(cnames)
-            n_levels = (end - start) // c
-            b_mat = b_full[start:end].reshape(n_levels, c)
-            se_mat = se_full[start:end].reshape(n_levels, c)
-            gname = key
-            if gname not in flist:
-                base, _, tail = key.rpartition(".")
-                if tail.isdigit() and base in flist:
-                    gname = base
-            levels = list(flist[gname])
-            out.append((key, levels, cnames, b_mat, se_mat))
+            levels = list(re.flist_levels[re.flist_names[re.assign[k]]])
+            b = b_full[start:end].reshape((end - start) // c, c)
+            out.append((key, levels, cnames, b))
         self._ranef_cache = out
         return out
 
-    def _ranef_postvar(self) -> dict[str, np.ndarray]:
-        """Full per-level conditional covariance ``Var(b̂_i | y) = σ²(ΛM⁻¹Λᵀ)``
-        per bar, as a ``(c, c, n_levels)`` array — lme4's ``postVar``. Computed
-        block-by-block (``O(c·q²)``), never the full ``q×q`` product."""
-        Lt = self._build_Lt_sparse(self.theta)
-        ZL = self._Z_sp_solve @ Lt.T
-        M = (ZL.T @ ZL + self._eye_q_sp).tocsc()
-        self._chol_factor.factorize(M)
-        Lt_dense = Lt.toarray()
-        M_inv_Lt = self._chol_factor.solve(Lt_dense)
-        out: dict[str, np.ndarray] = {}
-        Gp = self._re.Gp
-        for k, key in enumerate(self._re.cnms):
-            start, end = Gp[k], Gp[k + 1]
-            cnames = self._re.cnms[key]
-            c = len(cnames) if isinstance(cnames, list) else 1
-            n_levels = (end - start) // c
-            pv = np.empty((c, c, n_levels))
-            for i in range(n_levels):
-                s = slice(start + c * i, start + c * i + c)
-                pv[:, :, i] = self.sigma_squared * (Lt_dense[:, s].T @ M_inv_Lt[:, s])
-            out[key] = pv
+    def _ranef_se(self):
+        """Per term, the conditional SDs ``sqrt(postVar[i, i, ])`` as an
+        ``n_levels``-by-``c`` matrix."""
+        cache = getattr(self, "_ranef_se_cache", None)
+        if cache is None:
+            cache = [np.sqrt(np.einsum("iik->ki", pv)) for pv in self._cond_var()]
+            self._ranef_se_cache = cache
+        return cache
+
+    def _ranef_frames(self):
+        """``ranef.merMod``'s per-factor frames, in ``flist`` order:
+        ``(factor, levels, names, b, terms)`` with the columns of the factor's
+        terms side by side (``cbind`` in term order, names as R gives them,
+        duplicates kept)."""
+        re = self._re
+        per_term = self._ranef()
+        out = []
+        for i, f in enumerate(re.flist_names):
+            tt = [t for t, a in enumerate(re.assign) if a == i]
+            nb = {per_term[t][3].shape[0] for t in tt}
+            if len(nb) > 1:
+                raise ValueError("differing numbers of b per group")
+            names = [cn for t in tt for cn in per_term[t][2]]
+            b = np.hstack([per_term[t][3] for t in tt])
+            out.append((f, per_term[tt[0]][1], names, b, tt))
+        return out
+
+    def _final_factor(self):
+        """``(L, Lambdat)`` at the fitted θ: the Cholesky factor of
+        ``Lambdat Ut U Lambda + I`` as ``object@pp`` holds it after the fit.
+        An LMM's comes from lme4's ``updateL`` (one more ``lmer_dev`` call
+        at θ̂, which is how ``optwrap`` leaves it), a GLMM's from the
+        weighted ``LamtUt`` of its last PIRLS step, and otherwise it is
+        refactorized from the weighted ``Z``."""
+        theta = np.ascontiguousarray(self.theta, dtype=float)
+        Lt = csc_array(self._build_Lt_sparse(theta))
+        Lt.sort_indices()
+        lmer = getattr(self, "_lmer", None)
+        if lmer is not None:
+            lmer.dev(theta)
+        elif self._is_glmm():
+            pp = self._pred
+            self._chol_factor.factorize(
+                (pp.lamt_ut @ pp.lamt_ut.T + pp._eye_q_sp).tocsc()
+            )
+        else:
+            ZL = self._Z_sp_solve @ Lt.T
+            self._chol_factor.factorize((ZL.T @ ZL + self._eye_q_sp).tocsc())
+        return self._chol_factor, Lt
+
+    def _cond_var(self) -> list[np.ndarray]:
+        """Per term, the conditional variances of its random effects as an
+        ``(c, c, n_levels)`` array, as ``ranef.merMod`` computes them: the
+        level's diagonal block of ``Lambda A⁻¹ Lambdat`` times
+        ``sigma(object)^2``, through ``merPredD::condVar`` when every
+        grouping factor has one term and ``condVar(object, scaled = TRUE)``
+        otherwise (see :func:`_cond_var_blocks`)."""
+        cache = getattr(self, "_cond_var_cache", None)
+        if cache is not None:
+            return cache
+        re = self._re
+        F, Lt = self._final_factor()
+        sigsqr = self.sigma * self.sigma
+        terms = [
+            (len(_cnms_list(c)), len(re.flist_levels[re.flist_names[a]]), int(g))
+            for c, a, g in zip(re.cnms.values(), re.assign, re.Gp)
+        ]
+        arrange = bool(
+            np.any(np.bincount(re.assign, minlength=len(re.flist_names)) > 1)
+        )
+        if _lmer_cond_var_rs is not None:
+            flat = _lmer_cond_var_rs(
+                F._F,
+                Lt.indptr.astype(np.int64),
+                Lt.indices.astype(np.int64),
+                np.ascontiguousarray(Lt.data, dtype=float),
+                terms,
+                arrange,
+            )
+            blocks = [
+                np.ascontiguousarray(
+                    np.asarray(v).reshape(nl, nct, nct).transpose(2, 1, 0)
+                )
+                for v, (nct, nl, _) in zip(flat, terms)
+            ]
+        else:
+            blocks = _cond_var_blocks(F, Lt, terms, arrange)
+        out = [b * sigsqr for b in blocks]
+        self._cond_var_cache = out
         return out
 
     def ranef(
@@ -7606,50 +8858,60 @@ class gmm:
         drop: bool = False,
         whichel=None,
     ) -> RanefResult:
-        """BLUPs per random-effect bar — lme4's ``ranef(m, condVar=, postVar=,
+        """BLUPs per grouping factor — lme4's ``ranef(m, condVar=, postVar=,
         drop=, whichel=)``.
 
-        Returns a :class:`RanefResult` (a ``dict`` subclass, so ``ranef()[key]``
-        keeps working) of one polars DataFrame per bar (keyed by bar name, e.g.
-        ``"Subject"``, or ``"Subject.1"`` when the same grouping factor appears
-        twice). The first column carries the level labels under the grouping
-        factor's name; the rest are the BLUPs, one per random-effect component.
+        Returns a :class:`RanefResult` (a ``dict`` subclass) of one polars
+        DataFrame per grouping factor, in ``flist`` order, keyed by the
+        factor's name. The first column holds the level labels under that
+        name (R's row names); the rest are the BLUPs of every term of that
+        factor side by side, in term order. A name two terms share appears
+        once per term, made unique as ``make.unique`` does (``"x"``,
+        ``"x.1"``), since a frame's column names must differ.
 
         * ``condVar=True`` appends one conditional-SD column per component,
-          ``"<component> condsd"`` — the per-level posterior SDs √diag(postVar).
-        * ``postVar=True`` additionally attaches the full per-level covariance
-          arrays under ``.postVar`` (``{key: (c, c, n_levels) ndarray}``), the
-          array lme4 stores as the ``"postVar"`` attribute.
-        * ``drop=True`` returns a level-named vector instead of a 1-column frame
-          for single-component (scalar) bars (lme4's ``drop``).
-        * ``whichel=`` restricts the result to the named bars/grouping factors.
+          ``"<component> condsd"``: ``sqrt`` of the diagonal of the factor's
+          ``postVar``.
+        * ``postVar=True`` attaches the conditional variances under
+          ``.postVar`` (lme4's ``"postVar"`` attribute), keyed by factor: a
+          ``(c, c, n_levels)`` array for a factor with one term, and a dict
+          of such arrays, one per term, for a factor with several (R's
+          list, named by each term's column names as ``as.character``
+          gives them).
+        * ``drop=True`` returns a level-named vector instead of a 1-column
+          frame for a factor with one column (lme4's ``drop``).
+        * ``whichel=`` restricts the result to the named grouping factors.
         """
         from ..R._shared import NamedVector
 
         want = None if whichel is None else set(np.atleast_1d(whichel).tolist())
+        frames = self._ranef_frames()
+        pv_terms = self._cond_var() if postVar else None
+        se_terms = self._ranef_se() if condVar else None
+        cnms = list(self._re.cnms.values())
         out = RanefResult()
-        pv_all = self._ranef_postvar() if postVar else None
-        pv_out: dict[str, np.ndarray] = {}
-        for key, levels, cnames, b_mat, se in self._ranef():
-            gname = key
-            if gname not in self.n_groups:
-                base, _, tail = key.rpartition(".")
-                if tail.isdigit() and base in self.n_groups:
-                    gname = base
-            if want is not None and key not in want and gname not in want:
+        pv_out: dict[str, object] = {}
+        for f, levels, names, b, tt in frames:
+            if want is not None and f not in want:
                 continue
-            if drop and len(cnames) == 1:
-                out[key] = NamedVector(list(levels), b_mat[:, 0])
+            cols = _r_make_unique(names)
+            if drop and len(names) == 1:
+                out[f] = NamedVector(list(levels), b[:, 0])
             else:
-                cols: dict[str, list] = {gname: list(levels)}
-                for j, cn in enumerate(cnames):
-                    cols[cn] = b_mat[:, j].tolist()
+                data: dict[str, list] = {f: list(levels)}
+                for j, cn in enumerate(cols):
+                    data[cn] = b[:, j].tolist()
                 if condVar:
-                    for j, cn in enumerate(cnames):
-                        cols[f"{cn} condsd"] = se[:, j].tolist()
-                out[key] = pl.DataFrame(cols)
+                    se = np.hstack([se_terms[t] for t in tt])
+                    for j, cn in enumerate(cols):
+                        data[f"{cn} condsd"] = se[:, j].tolist()
+                out[f] = pl.DataFrame(data)
             if postVar:
-                pv_out[key] = pv_all[key]
+                if len(tt) == 1:
+                    pv_out[f] = pv_terms[tt[0]]
+                else:
+                    keys = _r_make_unique([_r_as_character(cnms[t]) for t in tt])
+                    pv_out[f] = {k: pv_terms[t] for k, t in zip(keys, tt)}
         if postVar:
             out.postVar = pv_out
         return out
@@ -7719,12 +8981,9 @@ class gmm:
         """Row/col labels for :meth:`_joint_vcov`: ``"<grp>.<level>.<comp>"`` in
         the level-major RE order, then the fixed-effect names."""
         labels: list[str] = []
-        for key, levels, cnames, _b, _se in self._ranef():
-            gname = key
-            if gname not in self.n_groups:
-                base, _, tail = key.rpartition(".")
-                if tail.isdigit() and base in self.n_groups:
-                    gname = base
+        re = self._re
+        for k, (_key, levels, cnames, _b) in enumerate(self._ranef()):
+            gname = re.flist_names[re.assign[k]]
             for lev in levels:
                 for cn in cnames:
                     labels.append(f"{gname}.{lev}.{cn}")
@@ -7747,7 +9006,7 @@ class gmm:
             if want_reml
             else self._ml_deviance(self.theta)
         )
-        return -0.5 * (dev - self._log_det_weights)
+        return -0.5 * dev
 
     def isREML(self) -> bool:
         """``isREML()`` — ``True`` only for a REML-fit LMM.
@@ -7831,17 +9090,13 @@ class gmm:
         """``getME(name)`` — extract a named piece of the fitted model
         (``lme4::getME``).
 
-        Supported names (raw matrices/vectors as ``ndarray``, scalars as
-        ``int``/``float``): ``X`` ``Z`` ``Zt`` design matrices; ``y`` response;
-        ``mu`` fitted mean; ``beta``/``fixef`` fixed effects; ``theta``
-        relative-covariance parameters; ``u`` spherical and ``b`` original-scale
-        random effects; ``Lambda`` ``Lambdat`` ``L`` the relative-covariance
-        factor and its Cholesky; ``sigma`` residual SD; ``lower`` θ lower
-        bounds; ``flist`` ``cnms`` ``Gp`` RE bookkeeping; ``n``/``N`` ``p`` ``q``
-        dims; ``n_rtrms`` ``n_rfacs`` term/factor counts; ``is_REML``/``REML``.
-
-        Names lme4 supports but hea does not (``Ztlist``, ``mmList``, ``A``,
-        ``RX``, ``RZX``, ``Tlist``, ``devcomp``, …) raise ``ValueError``."""
+        The random-effect matrices lme4 returns as sparse ``dgCMatrix`` —
+        ``Z``, ``Zt``, ``Lambda``, ``Lambdat``, ``L``, ``A`` and each entry of
+        ``Ztlist`` — come back as scipy CSC arrays; the other matrices and
+        vectors (``X``, ``y``, ``mu``, ``beta``/``fixef``, ``theta``, ``u``,
+        ``b``, ``RX``, ``RZX``, ``mmList``, ``Tlist``, …) as ``ndarray``, and
+        scalars as ``int``/``float``. A name lme4 supports and hea does not
+        raises ``ValueError``."""
         re = self._re
         if name == "X":
             X = self.X
@@ -7849,25 +9104,27 @@ class gmm:
                 X.to_numpy() if hasattr(X, "to_numpy") else X, dtype=float
             )
         if name == "Z":
-            return np.asarray(self.Z, dtype=float)
+            return csc_array(self.Z, copy=True)
         if name == "Zt":
-            return np.asarray(self.Z, dtype=float).T
+            return csc_array(self.Z.T)
         if name == "y":
             return np.asarray(self.y, dtype=float).ravel()
         if name == "mu":
             return np.asarray(self.fitted, dtype=float).ravel()
-        if name in ("beta", "fixef"):
+        if name == "beta":
+            return self._beta_fitted().ravel().copy()
+        if name == "fixef":
             return np.asarray(self._beta, dtype=float).ravel()
         if name == "theta":
             return np.asarray(self.theta, dtype=float).ravel()
         if name == "u":
             return np.asarray(self._u, dtype=float).ravel()
         if name == "b":
-            return np.asarray(self.Lambda @ self._u, dtype=float).ravel()
+            return _lambdat_adjoint_times(self._build_Lt_sparse(self.theta), self._u)
         if name == "Lambda":
-            return np.asarray(self.Lambda, dtype=float)
+            return csc_array(self.Lambda, copy=True)
         if name == "Lambdat":
-            return np.asarray(self.Lambda, dtype=float).T
+            return csc_array(self.Lambda.T)
         if name == "L":
             return csc_array(self.L)
         if name == "sigma":
@@ -7901,7 +9158,7 @@ class gmm:
         if name == "REML":
             return int(self.p) if self.REML else 0
         if name == "A":
-            return np.asarray(self.Lambda.T @ np.asarray(self.Z, dtype=float).T)
+            return csc_array(self.Lambda.T @ csc_array(self.Z).T)
         if name in ("RX", "RZX"):
             RX, RZX = self._getme_rx_rzx()
             return RX if name == "RX" else RZX
@@ -7920,11 +9177,11 @@ class gmm:
             return [mm for _key, mm in self._bar_model_matrices()]
         if name == "Ztlist":
             out_zt = []
-            Z = np.asarray(self.Z, dtype=float)
+            Z = csc_array(self.Z)
             for _key, start, c, n_levels in self._bar_layout():
                 for j in range(c):
                     cols = start + j + c * np.arange(n_levels)
-                    out_zt.append(Z[:, cols].T)
+                    out_zt.append(csc_array(Z[:, cols].T))
             return out_zt
         if name == "Tp":
             tp = [0]
@@ -7983,13 +9240,13 @@ class gmm:
         """Per-bar raw RE model matrix (``n×c``) recovered from ``Z`` — lme4's
         ``mmList``. Each row has one nonzero per component (its level), so a
         row-wise sum over that component's level-columns recovers the design."""
-        Z = np.asarray(self.Z, dtype=float)
+        Z = csc_array(self.Z)
         out = []
         for key, start, c, n_levels in self._bar_layout():
             mm = np.empty((Z.shape[0], c))
             for j in range(c):
                 cols = start + j + c * np.arange(n_levels)
-                mm[:, j] = Z[:, cols].sum(axis=1)
+                mm[:, j] = np.asarray(Z[:, cols].sum(axis=1)).ravel()
             out.append((key, mm))
         return out
 
@@ -7998,33 +9255,47 @@ class gmm:
         L = self.L
         return np.asarray(L.toarray() if hasattr(L, "toarray") else L, dtype=float)
 
-    def _apply_L_perm(self, B: np.ndarray) -> np.ndarray:
-        """``P·B`` — CHOLMOD's ``solve(L, B, system="P")``."""
-        p = getattr(self, "_L_perm", None)
-        if p is None:
-            return B
-        p = np.asarray(p, dtype=np.intp)
-        if p.shape[0] != B.shape[0]:
-            raise ValueError(
-                f"Cholesky permutation has length {p.shape[0]}, "
-                f"right-hand side has {B.shape[0]} rows"
-            )
-        return B[p]
-
     def _getme_rx_rzx(self):
-        """``RX`` (``p×p`` upper-tri fixed-effect Cholesky, basis-invariant —
-        matches lme4) and ``RZX`` (``q×p`` cross factor ``L⁻¹P(ZΛ)ᵀX``;
-        ``RXᵀRX + RZXᵀRZX = XᵀX``). LMM path only."""
+        """``RX`` (``p×p``, ``merPredD::RX()``, the upper Cholesky factor of
+        the downdated ``VtV``) and ``RZX`` (``q×p``, ``L⁻¹P(ΛᵀZᵀ)V``) at the
+        fitted θ. A fitted merMod's ``pp`` rebuilds them by
+        ``updateDecomp`` at its θ, which the lmer kernel computes as lme4
+        does; RX is the transpose of the LLT's lower triangle. LMM path
+        only."""
+        K = getattr(self, "_lmer", None)
+        if K is not None:
+            K.dev(np.ascontiguousarray(self.theta, dtype=float))
+            q, p = int(self.q), int(self.p)
+            m = np.asarray(K.rx, dtype=float).reshape((p, p), order="F")
+            rzx = np.asarray(K.rzx, dtype=float).reshape((q, p), order="F")
+            return np.ascontiguousarray(np.tril(m).T), rzx
         if not hasattr(self, "_X_solve"):
             raise ValueError(
                 "getME('RX'/'RZX') is currently implemented for the LMM (lmer) "
                 "path only"
             )
-        ZL = self._Z_sp_solve @ self.Lambda
-        ZLtX = np.asarray(ZL.T @ self._X_solve)
-        RZX = solve_triangular(self._L_dense(), self._apply_L_perm(ZLtX), lower=True)
-        XtX_eff = self._XtX - RZX.T @ RZX
-        RX = np.linalg.cholesky(XtX_eff).T  # upper-tri (lme4 RX)
+        F, LamtUt = self._mle_factor()
+        return self._rx_rzx(F, LamtUt, self._X_solve, self._XtX)
+
+    def _mle_factor(self):
+        """``(F, LamtUt)`` at θ̂ — lme4's ``pp$L`` and ``pp$LamtUt``:
+        ``_chol_factor`` factorized on ``ΛᵀUᵀUΛ + I`` and ``LamtUt = ΛᵀUᵀ``
+        (``U`` the √w-scaled Z) kept sparse. ``profile()`` and ``_ranef()``
+        leave ``_chol_factor`` at other θ, so it is refactorized here."""
+        Lt = self._build_Lt_sparse(self.theta)
+        ZL = self._Z_sp_solve @ Lt.T
+        self._chol_factor.factorize((ZL.T @ ZL + self._eye_q_sp).tocsc())
+        return self._chol_factor, csc_array(ZL.T)
+
+    @staticmethod
+    def _rx_rzx(F, LamtUt, V, VtV):
+        """lme4's ``updateDecomp``: ``RZX = L⁻¹P (LamtUt V)`` by CHOLMOD's
+        ``P`` then ``L`` solves against ``F``, and ``RX`` the upper Cholesky
+        factor of ``VᵀV − RZXᵀRZX``."""
+        RZX = np.asarray(LamtUt @ np.asarray(V, dtype=float), dtype=float)
+        if RZX.shape[1] > 0:
+            RZX = F.solve(F.solve(RZX, system="P"), system="L")
+        RX = np.linalg.cholesky(np.asarray(VtV, dtype=float) - RZX.T @ RZX).T
         return RX, RZX
 
     def _getme_devcomp(self) -> dict:
@@ -8081,38 +9352,37 @@ class gmm:
         return VarCorr(self)
 
     def coef(self) -> dict[str, pl.DataFrame]:
-        """``coef()`` — per-group coefficients: fixed effects plus the matching
-        random-effect BLUP at every level of each grouping factor
-        (``lme4::coef.merMod``).
+        """``coef()`` — lme4's ``coef.merMod`` (``coefMer``): per grouping
+        factor, the fixed effects at every level plus that factor's BLUPs.
 
-        Returns one polars DataFrame per bar (a level-label column named for the
-        grouping factor, then one column per coefficient). A fixed-only
-        coefficient is the fixef value repeated down the column; a coefficient
-        that also varies by group has its BLUP added; a random-only coefficient
-        is the BLUP alone. Column order is the fixed-effect order, then any
-        random-only names appended (lme4's order)."""
+        Returns one polars DataFrame per grouping factor (a level-label
+        column named for the factor, then one column per coefficient). The
+        columns are the names any factor's random effects have and the fixed
+        effects lack, in order of appearance and zero before the BLUPs, then
+        the fixed effects; every factor's frame has all of them. Each of the
+        factor's random-effect columns adds its BLUPs to the column of that
+        name; a name two of its terms share adds the first one twice, as
+        ``refi[, nm]`` does in R."""
         fixef_names = list(self.column_names)
-        fixef_map = dict(zip(fixef_names, np.asarray(self._beta, dtype=float).ravel()))
+        fef = dict(zip(fixef_names, np.asarray(self._beta, dtype=float).ravel()))
+        frames = self._ranef_frames()
+        missnames: list[str] = []
+        for _f, _levels, names, _b, _tt in frames:
+            for nm in names:
+                if nm not in fef and nm not in missnames:
+                    missnames.append(nm)
+        fef_names = missnames + fixef_names
+        fef_vals = {nm: 0.0 for nm in missnames} | fef
         out: dict[str, pl.DataFrame] = {}
-        for key, levels, cnames, b_mat, _se in self._ranef():
-            gname = key
-            if gname not in self.n_groups:
-                base, _, tail = key.rpartition(".")
-                if tail.isdigit() and base in self.n_groups:
-                    gname = base
-            cols_order = list(fixef_names)
-            for cn in cnames:
-                if cn not in cols_order:
-                    cols_order.append(cn)
-            ranef_idx = {cn: j for j, cn in enumerate(cnames)}
+        for f, levels, names, b, _tt in frames:
             n_levels = len(levels)
-            data: dict[str, list] = {gname: list(levels)}
-            for cn in cols_order:
-                col = np.full(n_levels, float(fixef_map.get(cn, 0.0)), dtype=float)
-                if cn in ranef_idx:
-                    col = col + b_mat[:, ranef_idx[cn]]
-                data[cn] = col.tolist()
-            out[key] = pl.DataFrame(data)
+            cols = {nm: np.full(n_levels, fef_vals[nm]) for nm in fef_names}
+            for nm in names:
+                cols[nm] = cols[nm] + b[:, names.index(nm)]
+            data: dict[str, list] = {f: list(levels)}
+            for nm in fef_names:
+                data[nm] = cols[nm].tolist()
+            out[f] = pl.DataFrame(data)
         return out
 
     def getData(self) -> pl.DataFrame:
@@ -8121,14 +9391,14 @@ class gmm:
 
     def _na_pad(self, arr):
         """``na.action='na.exclude'`` (R's ``napredict`` / ``naresid``): re-insert
-        ``NaN`` at the rows dropped for missing data so the ``fitted()`` /
+        NA at the rows dropped for missing data so the ``fitted()`` /
         ``residuals()`` generics return the full model-frame length. A no-op for
         an ``na.omit`` fit (no recorded mask)."""
         nm = getattr(self, "_na_exclude_mask", None)
         if nm is None:
             return arr
         arr = np.asarray(arr, dtype=float).ravel()
-        out = np.full(nm.shape[0], np.nan)
+        out = np.full(nm.shape[0], NA_REAL)
         out[~nm] = arr
         return out
 
@@ -8154,24 +9424,22 @@ class gmm:
         edf = int(self.npar)
         return (edf, float(-2.0 * self.logLik() + k * edf))
 
-    def rePCA(self) -> dict[str, np.ndarray]:
-        """``rePCA()`` — principal-component SDs of each grouping factor's
-        relative covariance (``lme4::rePCA``).
+    def rePCA(self) -> PrcompList:
+        """``rePCA()`` — lme4's ``rePCA.merMod``: for each grouping factor,
+        ``svd(bdiag(Tlist[same factor]), nv = 0)`` of its terms' relative
+        Cholesky factors, as a ``prcomp`` with ``sdev`` the singular values
+        and ``rotation`` the left singular vectors. A near-zero ``sdev``
+        flags a degenerate random-effects term."""
+        from scipy.linalg import block_diag
 
-        Per bar, returns the singular values of the relative covariance
-        ``Σ_g/σ² = Λ_gΛ_gᵀ`` (the component SDs in units of σ, largest first).
-        A near-zero entry flags a degenerate / singular random-effects term.
-        Basis-invariant, so bit-exact to lme4 despite hea's distinct Λ basis."""
-        out: dict[str, np.ndarray] = {}
-        for key in self.sd_re:
-            sd_rel = np.asarray(self.sd_re[key], dtype=float) / self.sigma
-            corr = self.corr_re.get(key)
-            corr = (
-                np.eye(len(sd_rel)) if corr is None else np.asarray(corr, dtype=float)
-            )
-            Sigma_rel = np.outer(sd_rel, sd_rel) * corr
-            evals = np.linalg.eigvalsh(Sigma_rel)[::-1]
-            out[key] = np.sqrt(np.clip(evals, 0.0, None))
+        re = self._re
+        names = [re.flist_names[a] for a in re.assign]
+        blocks = [blk for _key, blk in self._bar_lambda_blocks()]
+        out = PrcompList()
+        for nm in dict.fromkeys(names):
+            bd = block_diag(*[b for n, b in zip(names, blocks) if n == nm])
+            sv = r_svd(bd, nv=0)
+            out[nm] = Prcomp(sv["d"], sv["u"])
         return out
 
     def hatvalues(self, fullHatMatrix: bool = False):
@@ -8184,16 +9452,26 @@ class gmm:
             raise NotImplementedError(
                 "hatvalues() is implemented for the LMM (lmer) path only"
             )
-        ZLt = np.asarray(self._Z_sp_solve @ self.Lambda).T  # Λᵀ Zᵀ√W (q×n)
+        F, LamtUt = self._mle_factor()  # LamtUt = Λᵀ Zᵀ√W (q×n), sparse
         Xs = np.asarray(self._X_solve, dtype=float)  # √W X (n×p)
-        CL = solve_triangular(
-            self._L_dense(), self._apply_L_perm(ZLt), lower=True
-        )  # q×n
-        RX, RZX = self._getme_rx_rzx()
-        CR = solve_triangular(RX.T, Xs.T - RZX.T @ CL, lower=True)  # p×n
+        RX, RZX = self._rx_rzx(F, LamtUt, Xs, self._XtX)
+
+        l_solve = _l_solver(F)
+
+        def _cl_cr(i0, i1):
+            CL = l_solve(LamtUt[:, i0:i1].toarray())
+            CR = solve_triangular(RX.T, Xs[i0:i1].T - RZX.T @ CL, lower=True)
+            return CL, CR
+
+        n = Xs.shape[0]
         if fullHatMatrix:
+            CL, CR = _cl_cr(0, n)
             return CL.T @ CL + CR.T @ CR
-        return (CL**2).sum(axis=0) + (CR**2).sum(axis=0)
+        h = np.empty(n)
+        for i0, i1 in _column_blocks(n, self.q):
+            CL, CR = _cl_cr(i0, i1)
+            h[i0:i1] = (CL**2).sum(axis=0) + (CR**2).sum(axis=0)
+        return h
 
     def cooks_distance(self) -> np.ndarray:
         """``cooks.distance()`` — lme4's ``cooks.distance.merMod``:
@@ -8214,14 +9492,21 @@ class gmm:
         h = self.hatvalues()
         with np.errstate(divide="ignore", invalid="ignore"):
             rr = np.sign(r) * np.sqrt(r**2 + (h * pr**2) / (1.0 - h))
-        return np.where(np.isfinite(rr), rr, np.nan) / self.sigma
+        return _ieee_div(np.where(np.isfinite(rr), rr, np.nan), self.sigma)
 
-    def influence(self, groups=None, do_coef: bool = True) -> Influence:
+    def influence(
+        self, groups=None, do_coef: bool = True, maxfun: int = 1000
+    ) -> Influence:
         """``influence()`` — case/group-deletion influence (lme4's
         ``influence.merMod``). ``groups=None`` deletes each observation in turn;
         ``groups="<factor>"`` deletes each level of that grouping factor. Each
-        reduced model is refit (same formula/family/REML) and its fixed effects
-        and covariance recorded. Returns an :class:`Influence` whose
+        reduced model is refit as lme4's ``update(model, subset=, start=,
+        control=)`` does: same formula, family, REML flag, contrasts, prior
+        weights and offset on the remaining rows, started from this fit's θ̂
+        (and β̂ for a GLMM with ``nAGQ > 0``), under the default optimizer
+        with ``optCtrl = list(maxfun = maxfun)`` — which lme4's ``nloptwrap``
+        passes to nloptr, where it is not an option and is ignored, so it
+        caps only a GLMM's refits. Returns an :class:`Influence` whose
         ``.dfbeta()`` / ``.dfbetas()`` / ``.cooks_distance()`` give the
         deletion diagnostics."""
         data = self.data
@@ -8234,10 +9519,27 @@ class gmm:
             labels = [str(lev) for lev in levels]
             masks = [col != lev for lev in levels]
         cols = list(self.column_names)
+        start: dict = {"theta": np.asarray(self.theta, dtype=float).copy()}
+        control = None
+        if self._is_glmm():
+            control = {"optCtrl": {"maxfun": int(maxfun)}}
+            if self._nAGQ > 0:
+                start["fixef"] = self._beta_fitted().ravel().copy()
+        w, off = self._weights_arg, self._offset_arg
         fixef_sub, vcov_sub = [], []
         for mask in masks:
             sub = data.filter(pl.Series(mask))
-            mm = gmm(self.formula, sub, family=self.family, REML=self.REML)
+            mm = gmm(
+                self.formula,
+                sub,
+                family=self.family,
+                REML=self.REML,
+                weights=None if w is None else w[mask],
+                offset=None if off is None else off[mask],
+                contrasts=self._contrasts_arg,
+                start=start,
+                control=control,
+            )
             sub_map = {c: float(mm.bhat[c][0]) for c in mm.bhat.columns}
             fixef_sub.append([sub_map.get(c, np.nan) for c in cols])
             vcov_sub.append(np.asarray(mm._vcov_beta_arr))
@@ -8253,7 +9555,7 @@ class gmm:
     def _pooled_std_blups(self) -> np.ndarray:
         """All BLUPs concatenated, each component scaled by its model SD."""
         out = []
-        for key, _levels, _cnames, b_mat, _se in self._ranef():
+        for key, _levels, _cnames, b_mat in self._ranef():
             sds = self.sd_re[key]
             for j, sd in enumerate(sds):
                 if sd > 0:
@@ -8369,7 +9671,7 @@ class gmm:
         import matplotlib.pyplot as plt
         from matplotlib.colors import PowerNorm
 
-        Z = self.Z if isinstance(self.Z, np.ndarray) else self.Z.toarray()
+        Z = csc_array(self.Z)
         ZtZ = Z.T @ Z
 
         if figsize is None:
@@ -8428,7 +9730,9 @@ class gmm:
         """
         z = float(_nmath.qnorm5(0.5 + level / 2))
         panels = []
-        for key, _levels, cnames, b_mat, se_mat in self._ranef():
+        for (key, _levels, cnames, b_mat), se_mat in zip(
+            self._ranef(), self._ranef_se()
+        ):
             for j, cname in enumerate(cnames):
                 panels.append((f"{key}: {cname}", b_mat[:, j], se_mat[:, j]))
         n_panels = len(panels)
@@ -8502,7 +9806,9 @@ class gmm:
         """
         z = float(_nmath.qnorm5(0.5 + level / 2))
         panels = []
-        for key, levels, cnames, b_mat, se_mat in self._ranef():
+        for (key, levels, cnames, b_mat), se_mat in zip(
+            self._ranef(), self._ranef_se()
+        ):
             for j, cname in enumerate(cnames):
                 panels.append(
                     (f"{key}: {cname}", b_mat[:, j], se_mat[:, j], levels, key)
@@ -8609,6 +9915,13 @@ class gmm:
         return fig
 
 
+def _r_log(x):
+    """R's ``log``: ``log(0)`` is ``-Inf`` and a negative value ``NaN``,
+    neither one a warning (numpy warns on both)."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.log(x)
+
+
 def _resolve_transform(t):
     """Map a ``transform=`` argument to a (forward-fn, title-format) pair."""
     if t is None:
@@ -8616,7 +9929,7 @@ def _resolve_transform(t):
     if callable(t):
         return t, "{}"
     if t == "log":
-        return np.log, "log({})"
+        return _r_log, "log({})"
     if t in ("square", "sq"):
         return np.square, "{}²"
     raise ValueError(f"unknown transform {t!r}; use 'log', 'square', or a callable")
@@ -8703,10 +10016,45 @@ def _boot_ci_one(
     raise ValueError(f"unknown boot CI type {kind!r}; use perc/basic/norm")
 
 
+def _factory(fun, errval):
+    """lme4's ``factory`` (``R/error_factory.R``) with its default ``types``:
+    ``fun``'s warnings and messages are muffled and kept, and an error makes
+    the result ``errval``. The wrapped function returns ``(result, attrs)``,
+    ``attrs`` holding the ``message``, ``warning`` and ``error`` texts, as
+    R's ``factory-*`` attributes."""
+
+    def wrapped(*args):
+        msg: list[str] = []
+        err = []
+        with (
+            warnings.catch_warnings(record=True) as caught,
+            handling_messages(msg.append),
+        ):
+            warnings.simplefilter("always")
+            try:
+                res = fun(*args)
+            except Exception as e:  # noqa: BLE001
+                err.append(str(e))
+                res = errval
+        warn = [str(w.message) for w in caught]
+        return res, {"message": msg, "warning": warn, "error": err}
+
+    return wrapped
+
+
+def _r_table(values):
+    """``table()`` of a character vector: each distinct value with its count,
+    in the order of ``sort(unique(values))`` under R's collation."""
+    counts: dict[str, int] = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    return {k: counts[k] for k in sorted(counts, key=_factor_sort_key)}
+
+
 def _bootmer_worker(spec):
     """Top-level (picklable) bootstrap worker for ``ProcessPoolExecutor`` —
-    refit on one simulated response and apply ``FUN``. Returns an all-``NaN``
-    row on failure (mirrors lme4's ``factory(errval=NA)``)."""
+    refit on one simulated response and apply ``FUN`` inside lme4's
+    ``factory(errval = NA)``; returns its ``(result, attrs)``."""
     (
         formula,
         lhs,
@@ -8721,8 +10069,9 @@ def _bootmer_worker(spec):
         t0_len,
         y_k,
     ) = spec
-    try:
-        data_k = data.with_columns(pl.Series(lhs, np.asarray(y_k, dtype=float).ravel()))
+
+    def one(y):
+        data_k = data.with_columns(pl.Series(lhs, np.asarray(y, dtype=float).ravel()))
         m = gmm(
             formula,
             data_k,
@@ -8734,8 +10083,8 @@ def _bootmer_worker(spec):
             control=control,
         )
         return gmm._boot_apply_fun(FUN, m)[0]
-    except Exception:  # noqa: BLE001
-        return np.full(t0_len, np.nan)
+
+    return _factory(one, np.full(t0_len, np.nan))(y_k)
 
 
 class VarCorr:
@@ -8743,11 +10092,12 @@ class VarCorr:
     object ``lme4::VarCorr.merMod`` returns.
 
     Built from the fit's ``sd_re`` / ``corr_re`` / ``sigma``. For each
-    grouping-factor bar it carries the covariance matrix ``σ²·Λ_gΛ_gᵀ`` with
+    grouping-factor bar it carries the covariance matrix ``σ²·Λ_gΛ_gᵀ``
+    (``Λ_gΛ_gᵀ`` for a GLMM, as ``mkVarCorr`` gets ``relReCovs = FALSE``) with
     its standard-deviation (:meth:`stddev`) and correlation (:meth:`correlation`)
     views; ``sc`` is the residual SD. Indexing by bar name returns that bar's
     covariance ``ndarray``; :meth:`as_dict` gives every bar (plus ``"sc"``);
-    ``print`` / ``repr`` reproduces lme4's Groups / Name / Std.Dev. / Corr table.
+    :meth:`print` and ``repr`` write ``print.VarCorr.merMod``'s table.
     """
 
     def __init__(self, model: gmm):
@@ -8764,7 +10114,10 @@ class VarCorr:
             corr = np.eye(len(sd)) if corr is None else np.asarray(corr, dtype=float)
             self._sd[key] = sd
             self._corr[key] = corr
-            self._cov[key] = np.outer(sd, sd) * corr
+            S = getattr(model, "_vc_S", {}).get(key)
+            self._cov[key] = (
+                np.asarray(S, dtype=float) if S is not None else np.outer(sd, sd) * corr
+            )
             names = model._re.cnms[key]
             self._names[key] = list(names) if isinstance(names, list) else [names]
 
@@ -8790,21 +10143,37 @@ class VarCorr:
         out["sc"] = self.sc
         return out
 
+    def _print_text(self, digits: int = 5, comp=("Std.Dev.",)) -> str:
+        """``print.VarCorr.merMod``: reformulas' ``formatVC(x, digits,
+        comp)`` printed unquoted; the residual row only for a model with a
+        residual scale (``attr(x, "useSc")``, not a GLMM)."""
+        comp = (comp,) if isinstance(comp, str) else tuple(comp)
+        m = self._model
+        rows, cl = _merprint.format_vc(
+            m._vc_terms(), self.sc, not m._is_glmm(), digits=digits, comp=comp
+        )
+        return r_print_string_matrix(rows, [""] * len(rows), cl)
+
+    def print(self, digits: int = 5, comp=("Std.Dev.",)) -> None:
+        """``print(VarCorr(m), digits, comp)``; ``comp`` is ``"Std.Dev."``,
+        ``"Variance"`` or both."""
+        sys.stdout.write(self._print_text(digits, comp))
+
     def __repr__(self) -> str:
-        return "\n".join(self._model._re_table_lines(include_variance=False))
+        return self._print_text().removesuffix("\n")
 
     def __str__(self) -> str:
         return self.__repr__()
 
 
 class RanefResult(dict):
-    """``ranef()`` return value — a ``dict`` of per-bar BLUP frames (so all
-    existing ``ranef()[key]`` access keeps working), optionally carrying the
-    full conditional-covariance arrays under ``.postVar`` (lme4 attaches these
-    as the ``"postVar"`` attribute when ``condVar=TRUE``).
+    """``ranef()`` return value — a ``dict`` of per-grouping-factor BLUP
+    frames, optionally carrying the conditional variances under ``.postVar``
+    (lme4's ``"postVar"`` attribute).
 
-    ``.postVar[key]`` is a ``(c, c, n_levels)`` ndarray — the per-level
-    posterior covariance ``Var(b̂_i | y)`` of that bar's ``c`` components."""
+    ``.postVar[factor]`` is a ``(c, c, n_levels)`` ndarray, the per-level
+    conditional covariance of the factor's ``c`` components, or, for a factor
+    with several terms, a dict of one such array per term."""
 
     postVar: dict | None = None
 
@@ -9323,6 +10692,29 @@ class Profile:
         return f"Profile({list(self.data)})"
 
 
+def _deparse_fun(fun) -> str:
+    """``FUN`` as the call shows it: the function's name, backquoted when it
+    is not a syntactic R name (a lambda's ``<lambda>``), ``<function>``
+    when it has none."""
+    name = getattr(fun, "__name__", None)
+    if name is None:
+        return "<function>"
+    return name if r_is_valid_name(name) else f"`{name}`"
+
+
+def _deparse_re_form(v) -> str:
+    """``re.form`` as the call shows it: a one-sided formula string as
+    written, R's NA for the ``"NA"`` and NaN sentinels, any other value
+    deparsed."""
+    if isinstance(v, str) and v.strip().startswith("~"):
+        return v.strip()
+    if (isinstance(v, str) and v.strip() == "NA") or (
+        isinstance(v, float) and math.isnan(v)
+    ):
+        return "NA"
+    return r_deparse_scalar(v)
+
+
 class BootMer:
     """Parametric-bootstrap output from :meth:`gmm.bootMer` — the analogue of
     lme4's ``"bootMer"`` / ``boot`` object.
@@ -9342,19 +10734,116 @@ class BootMer:
     seed : int
         The seed that drove the simulation (echoes R's ``$seed``).
     nfail : int
-        How many of the ``R`` refits failed.
+        How many of the ``R`` refits failed (``attr(, "bootFail")``): the
+        refits that raised.
+    fail_msgs : dict or None
+        The failures' error messages with their counts
+        (``attr(, "boot.fail.msgs")``), ``None`` when none failed.
+    all_msgs : dict
+        Under ``"factory-message"``, ``"factory-warning"`` and
+        ``"factory-error"``, every refit's conditions of that kind with their
+        counts (``attr(, "boot.all.msgs")``).
+    call : list
+        The ``(name, deparsed value)`` arguments of the call that made it, as
+        ``print`` shows it (``$call``).
     """
 
-    def __init__(self, t0, t, t0_names, R, seed, nfail=0):
+    def __init__(
+        self,
+        t0,
+        t,
+        t0_names,
+        R,
+        seed,
+        nfail=0,
+        fail_msgs=None,
+        all_msgs=None,
+        call=None,
+    ):
         self.t0 = np.asarray(t0, dtype=float)
         self.t = np.asarray(t, dtype=float)
         self.t0_names = list(t0_names)
         self.R = int(R)
         self.seed = seed
         self.nfail = int(nfail)
+        self.fail_msgs = fail_msgs
+        self.all_msgs = (
+            all_msgs
+            if all_msgs is not None
+            else {"factory-message": {}, "factory-warning": {}, "factory-error": {}}
+        )
+
+        self.call = list(call) if call is not None else []
+
+    def _print_text(self, digits: int = 7, index=None) -> tuple[str, str]:
+        """What lme4's ``print.bootMer`` writes: boot's ``print.boot``
+        report, and the condition message of ``print.bootWarnings`` (empty
+        when no refit raised one).
+
+        ``print.boot`` for a ``"boot"``-type object with ``sim =
+        "parametric"`` and no weights: the statistics ``index`` (1-based,
+        all by default) whose replicates are not all NA, each row ``t0``,
+        the bias ``mean(t, na.rm = TRUE) - t0`` and the standard error
+        ``sqrt(var(t[!is.na(t)]))``, printed as a matrix at ``digits``; a
+        line for each all-NA statistic. ``print.bootWarnings`` sorts each
+        kind's table by count (stably, from R's table order) and names the
+        least frequent condition."""
+        t = np.asarray(self.t, dtype=float)
+        if index is None:
+            index = list(range(1, t.shape[1] + 1))
+        index = [int(i) for i in index]
+        tt = t[:, [i - 1 for i in index]].reshape(t.shape[0], len(index))
+        all_na = np.isnan(tt).all(axis=0)
+        ind1 = [i for i, a in zip(index, all_na) if a]
+        index = [i for i, a in zip(index, all_na) if not a]
+        tt = tt[:, ~all_na]
+        out = ["\nPARAMETRIC BOOTSTRAP\n\n", "\nCall:\n"]
+        out.extend(line + "\n" for line in r_dput_call("bootMer", self.call))
+        out.append("\n\nBootstrap Statistics :\n")
+        if index:
+            t0 = self.t0[[i - 1 for i in index]]
+            cols = [c[~np.isnan(c)] for c in tt.T]
+            bias = np.array([r_mean(c) for c in cols]) - t0
+            se = np.array([math.sqrt(r_var(c)) for c in cols])
+            op = np.column_stack([t0, bias, se])
+            out.append(
+                r_print_matrix(
+                    op,
+                    [f"t{i}*" for i in index],
+                    ["original", " bias  ", " std. error"],
+                    digits=digits,
+                )
+            )
+        out.extend(f"WARNING: All values of t{j}* are NA\n" for j in ind1)
+        msgs = self.all_msgs or {}
+        kinds = ("message", "warning", "error")
+        if all(len(msgs.get(f"factory-{k}") or {}) == 0 for k in kinds):
+            return "".join(out), ""
+        wstr = ["\n"]
+        for k in kinds:
+            m = msgs.get(f"factory-{k}") or {}
+            if m:
+                first = min(m.items(), key=lambda kv: kv[1])[0]
+                wstr.append(f"{sum(m.values())} {k}(s): {first}")
+                if len(m) > 1:
+                    wstr.append(" (and others)")
+                wstr.append("\n")
+        return "".join(out), "".join(wstr)
+
+    def print(self, digits: int = 7, index=None) -> None:
+        """lme4's ``print.bootMer``: boot's ``print.boot`` report on stdout,
+        then ``print.bootWarnings``' summary of the refits' conditions as a
+        ``message()`` (see :meth:`_print_text`)."""
+        out, msg = self._print_text(digits, index)
+        sys.stdout.write(out)
+        if msg:
+            message(msg)
 
     def __repr__(self) -> str:
-        return f"BootMer(R={self.R}, statistics={self.t0_names!r}, nfail={self.nfail})"
+        """The console text of :meth:`print`: the report, then the
+        conditions message, without the final newline."""
+        out, msg = self._print_text()
+        return (out + (msg + "\n" if msg else "")).removesuffix("\n")
 
     def confint(
         self, parm=None, level: float = 0.95, type: str = "perc"

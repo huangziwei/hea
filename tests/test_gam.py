@@ -1,57 +1,69 @@
-"""End-to-end tests for ``hea.gam``.
-
-Sections (top → bottom):
-
-1. **mgcv-oracle parity** — each test pins the printed numerical
-   outputs of ``mgcv::gam(..., method=...)`` on a fixed dataset so
-   the hea port can be validated against the canonical R/mgcv
-   results. Coverage spans tp / cr / ps basis types; REML, ML, and
-   GCV.Cp criteria; parametric + smooth combinations; tensor-product
-   (te) smooths; by=factor multi-block smooths; random-effect
-   (bs='re') smooths; family/link plumbing (Gaussian, Gamma, IG,
-   Tweedie/tw, Binomial); LHS expressions; offset(...) handling;
-   plot_smooth dispatching; select=TRUE null-space penalties;
-   gam.check. Tolerances are set per-quantity — ρ=log(sp) typically
-   pins to 4 decimals for tp and ps; edf, σ², and the criterion
-   typically agree to 4–5 decimals. Smooth basis coefficients
-   themselves are not pinned (identifiable only up to mgcv's
-   reparametrization), but per-smooth edf totals are.
-
-2. **vis()** — port of mgcv's ``vis.gam``. Correctness invariant is
-   ``vis(view) == predict(grid)``: the method just calls predict on a
-   regular grid over two view variables, with all other variables
-   held at their typical (median / modal) value. The predict
-   end-to-end vs mgcv comparison lives in ``test_smooths.py``; here
-   we check grid construction, dtype handling, SE pipeline,
-   ``too_far`` masking, and factor-axis support.
-
-3. **get_difference() — port of itsadug::get_difference** —
-   numerical-equivalence tests against R's ``itsadug``. Per case
-   under ``tests/fixtures/itsadug_plot_diff/``, re-fit the same
-   model in hea, replay the same ``(comp, cond, f, sim_ci,
-   rm_ranef)`` arguments, and compare per-row ``difference`` and
-   ``CI`` against R's output. The deterministic ``se_fit`` lands at
-   high precision; the empirical ``crit`` matches to Monte-Carlo SE
-   (Python and R don't share an RNG).
-"""
+"""gam (hea.models.gam): the fits, gam.fit3 and gam.fit4, mgcv's gdi
+derivatives and magic, prediction, summaries and plots."""
 
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import matplotlib
+import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 import pytest
-from conftest import FIXTURE_ROOT, PINNED_ARITHMETIC, load_dataset
+from conftest import (
+    FIXTURE_ROOT,
+    PINNED_ARITHMETIC,
+    assert_allclose_up_to_signs,
+    load_dataset,
+    load_hex_fixture,
+)
 from conftest import assert_fp_equiv as _assert_fp_equiv
 
-from hea.family import Gamma, Poisson, Tweedie, tw
-from hea.models import gam, glm
+import hea
+from hea._dispatch import HAVE_RS, rs_fn
+from hea.family import Binomial, Gamma, Gaussian, Poisson, Tweedie, tw
+from hea.models import _gdi, gam, glm
+from hea.models._magic import _magic_c_py, magic, magic_post_proc
+from hea.models.gam import gam_control
 
-matplotlib.use("Agg")  # headless — must be set before pyplot import below.
-import matplotlib.pyplot as plt
+# ---------------------------------------------------------------------------
+# End-to-end tests for ``hea.gam``.
+#
+# Sections (top → bottom):
+#
+# 1. **mgcv-oracle parity** — each test pins the printed numerical
+#    outputs of ``mgcv::gam(..., method=...)`` on a fixed dataset so
+#    the hea port can be validated against the canonical R/mgcv
+#    results. Coverage spans tp / cr / ps basis types; REML, ML, and
+#    GCV.Cp criteria; parametric + smooth combinations; tensor-product
+#    (te) smooths; by=factor multi-block smooths; random-effect
+#    (bs='re') smooths; family/link plumbing (Gaussian, Gamma, IG,
+#    Tweedie/tw, Binomial); LHS expressions; offset(...) handling;
+#    plot_smooth dispatching; select=TRUE null-space penalties;
+#    gam.check. Tolerances are set per-quantity — ρ=log(sp) typically
+#    pins to 4 decimals for tp and ps; edf, σ², and the criterion
+#    typically agree to 4–5 decimals. Smooth basis coefficients
+#    themselves are not pinned (identifiable only up to mgcv's
+#    reparametrization), but per-smooth edf totals are.
+#
+# 2. **vis()** — port of mgcv's ``vis.gam``. Correctness invariant is
+#    ``vis(view) == predict(grid)``: the method just calls predict on a
+#    regular grid over two view variables, with all other variables
+#    held at their typical (median / modal) value. The predict
+#    end-to-end vs mgcv comparison lives in ``test_smooths.py``; here
+#    we check grid construction, dtype handling, SE pipeline,
+#    ``too_far`` masking, and factor-axis support.
+#
+# 3. **get_difference() — port of itsadug::get_difference** —
+#    numerical-equivalence tests against R's ``itsadug``. Per case
+#    under ``tests/fixtures/itsadug_plot_diff/``, re-fit the same
+#    model in hea, replay the same ``(comp, cond, f, sim_ci,
+#    rm_ranef)`` arguments, and compare per-row ``difference`` and
+#    ``CI`` against R's output. The deterministic ``se_fit`` lands at
+#    high precision; the empirical ``crit`` matches to Monte-Carlo SE
+#    (Python and R don't share an RNG).
 
 
 def _allclose(actual, expected, *, atol, name=""):
@@ -591,9 +603,13 @@ def test_trees_gamma_log_smoke():
         atol=5e-3,
     )
 
-    pearson = m.residuals_of("pearson")
+    # gam.fit3's working residuals for a non-canonical link take the full
+    # Newton working response, z = eta + (y - mu)/(mu.eta * alpha); for
+    # Gamma(log) alpha = y/mu, so the working residual is (y - mu)/y.
     working = m.residuals_of("working")
-    np.testing.assert_allclose(pearson, working, atol=1e-12)
+    np.testing.assert_allclose(
+        working, (m._y_arr - m.fitted_values) / m._y_arr, rtol=1e-12, atol=1e-14
+    )
     response = m.residuals_of("response")
     np.testing.assert_allclose(response, m._y_arr - m.fitted_values, atol=0.0)
     np.testing.assert_array_equal(m.residuals, m.residuals_of("deviance"))
@@ -895,7 +911,6 @@ def test_gam_gamma_kwarg_matches_mgcv_on_trees():
 def test_plot_smooth_dispatches_2d_to_contour():
     """``plot_smooth`` should auto-render contour for 2D smooths
     (Wood 2017 Fig. 4.14 — bold/dashed/dotted contours + data scatter)."""
-    import matplotlib
 
     matplotlib.use("Agg")
     from hea.family import Gamma
@@ -924,7 +939,6 @@ def test_plot_smooth_dispatches_2d_to_contour():
 def test_plot_smooth_all_terms_factor_termplot():
     """``plot_smooth(all_terms=True)`` should add a parametric panel for
     the factor — Wood 2017 Fig. 4.15."""
-    import matplotlib
 
     matplotlib.use("Agg")
     from hea.family import Gamma
@@ -957,7 +971,6 @@ def test_plot_smooth_all_terms_factor_termplot():
 def test_plot_smooth_select_by_name_and_list():
     """``select=`` accepts a smooth label, a list of labels, or a list of
     ints; ordering follows the list."""
-    import matplotlib
 
     matplotlib.use("Agg")
     d = load_dataset("synthetic", "seed_synth_basic")
@@ -986,7 +999,6 @@ def test_plot_smooth_select_by_name_and_list():
 def test_plot_smooth_scheme_persp_for_2d():
     """``scheme=1`` renders a 2D smooth as a 3D persp wireframe; the panel's
     axes must be a 3D Axes3D and carry the smooth label as zlabel."""
-    import matplotlib
 
     matplotlib.use("Agg")
     from mpl_toolkits.mplot3d import Axes3D
@@ -1009,7 +1021,6 @@ def test_plot_smooth_scheme_persp_for_2d():
 def test_plot_smooth_scheme_per_panel_list():
     """``scheme=[...]`` aligns to selected panels — 1D smooths ignore it,
     2D panels get persp where requested. Mirrors Wood 2017 Fig. 7.9."""
-    import matplotlib
 
     matplotlib.use("Agg")
     from mpl_toolkits.mplot3d import Axes3D
@@ -1034,7 +1045,6 @@ def test_plot_smooth_scheme_per_panel_list():
 
 def test_plot_smooth_ax_3d_required_for_persp():
     """Passing ``ax=`` for a 2D scheme=1 panel demands a 3D Axes."""
-    import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1203,6 +1213,41 @@ def test_select_true_doubles_n_sp():
     assert len(m_on.sp) == 6
 
 
+@pytest.mark.parametrize(
+    ("formula", "select", "ncoef", "n_pen", "plot_me"),
+    [
+        ('y ~ te(x, r, bs=c("cr","mrf"), k=c(5,4))', False, [19], [2], [False]),
+        ('y ~ te(x, r, bs=c("cr","mrf"), k=c(5,4))', True, [19], [3], [False]),
+        (
+            'y ~ s(x) + te(x, r, bs=c("cr","mrf"), k=c(5,4))',
+            False,
+            [9, 18],
+            [1, 2],
+            [True, False],
+        ),
+    ],
+)
+def test_plot_me_survives_select_and_side_constraints(
+    formula, select, ncoef, n_pen, plot_me
+):
+    """A tensor product with an mrf margin is not plotted (``plot.me`` FALSE),
+    also once select adds its null-space penalty and once gam.side drops a
+    column it shares with s(x). mgcv 1.9-4's values for the same model."""
+    rng = np.random.default_rng(1)
+    n = 300
+    x = rng.uniform(size=n)
+    r = rng.integers(0, 4, n).astype(str)
+    y = np.sin(4 * x) + (r == "2") + rng.normal(size=n) * 0.3
+    d = pl.DataFrame(
+        {"x": x, "r": pl.Series(r).cast(pl.Enum(["0", "1", "2", "3"])), "y": y}
+    )
+    nb = {"0": ["1"], "1": ["0", "2"], "2": ["1", "3"], "3": ["2"]}
+    m = gam(formula, d, method="REML", select=select, xt={"r": {"nb": nb}})
+    assert [b.X.shape[1] for b in m._blocks] == ncoef
+    assert [len(b.S) for b in m._blocks] == n_pen
+    assert [b.plot_me for b in m._blocks] == plot_me
+
+
 def test_select_true_three_smooth_REML():
     """gam(y ~ s(x1)+s(x2)+s(x3), data=seed_synth_basic, method="REML", select=TRUE)"""
     d = load_dataset("synthetic", "seed_synth_basic")
@@ -1275,7 +1320,6 @@ def test_select_true_binomial_summary_matches_mgcv():
     (2013) reTest with Davies' weighted-χ² CDF for smooth significance,
     not t/F. Pinned to mgcv on wesdr at mgcv's converged sp.
     """
-    from scipy.stats import norm
 
     from hea.family import Binomial
 
@@ -1304,11 +1348,9 @@ def test_select_true_binomial_summary_matches_mgcv():
     _allclose(m.edf_total, 7.430392736, atol=1e-3, name="edf_total")
     _allclose(m.REML_criterion / 2, 389.4888704, atol=1e-3, name="REML/2")
 
-    j = list(m.bhat.columns).index("(Intercept)")
-    est = float(m._beta[j])
-    se = float(m._se[j])
-    z = est / se
-    p_z = 2.0 * norm.sf(abs(z))
+    sm = m.summary()
+    j = sm.p_rows.index("(Intercept)")
+    est, se, z, p_z = sm.p_table.row(j)
     _allclose(est, -0.4150103, atol=1e-3, name="intercept")
     _allclose(se, 0.0887844, atol=1e-3, name="intercept SE")
     _allclose(z, -4.674361, atol=5e-3, name="z")
@@ -1536,14 +1578,6 @@ def test_tw_gcv_method_coerced_to_reml():
     m = gam("y ~ s(x, k=6)", df, family=tw(), method="GCV.Cp")
     assert m.method == "REML"
     assert np.isfinite(m.REML_criterion)
-
-
-def test_tw_rejects_fixed_sp():
-    rng = np.random.default_rng(0)
-    x, y, _ = _simulate_compound_poisson_gamma(rng, n=100)
-    df = pl.DataFrame({"y": y, "x": x})
-    with pytest.raises(ValueError, match="incompatible"):
-        gam("y ~ s(x, k=6)", df, family=tw(), method="REML", sp=np.array([0.1]))
 
 
 @pytest.fixture(scope="module")
@@ -1947,10 +1981,11 @@ def test_teststat_mixture_pvalue_poisson_matches_mgcv():
     )
 
 
-def test_rank_deficient_design_detected_and_warned():
+def test_rank_deficient_design_detected():
     """Exactly collinear parametric columns: mgcv keeps all 12 columns and
     its rank detection (pls_fit1 and gdi1, gdi.c:1740-1775) finds rank 11
-    and zeroes one coefficient — SE 0, t NaN — as hea's fit does."""
+    and zeroes one coefficient — SE 0, t NaN — as hea's fit does. Neither
+    warns; print reports ``rank: 11/12``."""
     rng = np.random.default_rng(0)
     n = 100
     x1 = rng.uniform(0, 1, n)
@@ -1958,8 +1993,7 @@ def test_rank_deficient_design_detected_and_warned():
     z = rng.uniform(0, 1, n)
     y = 1 + 2 * x1 + np.sin(2 * np.pi * z) + rng.normal(0, 0.3, n)
     df = pl.DataFrame({"x1": x1, "x2": x2, "z": z, "y": y})
-    with pytest.warns(UserWarning, match="rank deficient"):
-        m = gam("y ~ x1 + x2 + s(z)", df, method="REML")
+    m = gam("y ~ x1 + x2 + s(z)", df, method="REML")
     assert m.rank == 11
     # the gam.fit3 port keeps all 12 columns, as mgcv does
     assert m.p == 12
@@ -1978,8 +2012,8 @@ def test_rank_deficient_drop_matches_mgcv_exactly():
     z = g.uniform(0.0, 1.0, n)
     y = 1.96 * x1 + np.sin(2 * np.pi * z) + g.normal(0.0, 0.3, n)
     df = pl.DataFrame({"x1": x1, "x2": x1.copy(), "z": z, "y": y})
-    with pytest.warns(UserWarning, match="rank deficient"):
-        m = gam("y ~ x1 + x2 + s(z)", df, method="REML")
+    m = gam("y ~ x1 + x2 + s(z)", df, method="REML")
+    assert "rank: 11/12" in str(m)
     kept = float(np.asarray(m.bhat["x2"])[0]) or float(np.asarray(m.bhat["x1"])[0])
     np.testing.assert_allclose(kept, 1.981807588, rtol=0, atol=1e-6)
     np.testing.assert_allclose(m.REML_criterion / 2, 29.91747549, rtol=0, atol=1e-6)
@@ -3142,16 +3176,24 @@ def test_weights_tw_matches_mgcv():
 
 def test_weights_validation():
     df, w, _, _ = _weights_fixture()
-    with pytest.raises(ValueError, match="length"):
+    with pytest.raises(ValueError, match="variable lengths differ"):
         gam("y ~ s(x)", df, weights=w[:-1], method="REML")
     bad = w.copy()
     bad[3] = -1.0
     with pytest.raises(ValueError, match="negative"):
         gam("y ~ s(x)", df, weights=bad, method="REML")
+    # an NA weight is NA in the model frame: na.omit drops its row, as R's
+    # gam does (na.action = 4), and na.fail stops
     nan = w.copy()
     nan[3] = np.nan
+    m = gam("y ~ s(x)", df, weights=nan, method="REML")
+    assert m.n == df.height - 1 and list(m._na_action.omit) == [3]
+    with pytest.raises(ValueError, match="missing values in object"):
+        gam("y ~ s(x)", df, weights=nan, method="REML", na_action="na.fail")
+    inf = w.copy()
+    inf[3] = np.inf
     with pytest.raises(ValueError, match="non-finite"):
-        gam("y ~ s(x)", df, weights=nan, method="REML")
+        gam("y ~ s(x)", df, weights=inf, method="REML")
 
 
 def _cbind_fixture():
@@ -3734,8 +3776,7 @@ def test_gam_control_validation():
         gam_control(irls_reg=-0.5)
     c = gam_control(irls_reg=0.5, mgcv_tol=1e-6, mgcv_half=10)
     assert (c["irls_reg"], c["mgcv_tol"], c["mgcv_half"]) == (0.5, 1e-6, 10)
-    with pytest.raises(NotImplementedError, match="idLinksBases"):
-        gam_control(idLinksBases=False)
+    assert gam_control(idLinksBases=False)["idLinksBases"] is False
     with pytest.raises(ValueError, match="newton control"):
         gam_control(newton={"bogus": 1})
     with pytest.raises(ValueError, match="nlm control"):
@@ -3962,14 +4003,6 @@ def test_scat_fixed_theta_fixed_sp_matches_mgcv():
     np.testing.assert_allclose(
         np.asarray(m.coef)[0], 0.411261775854293, rtol=0, atol=1e-8
     )
-
-
-def test_extended_family_rejects_free_theta_with_fixed_sp():
-    from hea.family import Scat
-
-    df = _scat_fixture()
-    with pytest.raises(ValueError, match="incompatible"):
-        gam("y ~ s(x)", df, family=Scat(), method="REML", sp=np.array([0.1]))
 
 
 def _nb_fixture():
@@ -4248,6 +4281,36 @@ def test_gam_family_constructor_autocall():
     assert isinstance(m2.family, gaulss)
 
 
+def test_gam_bam_family_string_is_evaluated():
+    # mgcv.r:2323 / bam.r:2198: ``if (is.character(family)) family <-
+    # eval(parse(text = family))`` before the constructor call, so a name
+    # and a call with literal arguments both work, and an unknown name
+    # stops with eval's message.
+    from hea.family import Binomial, Gaussian
+    from hea.models import bam
+
+    df = _mf_fixture()
+    ref = gam("y ~ s(x)", df, family=Gaussian(), method="REML")
+    for txt in ("gaussian", "gaussian()", 'gaussian(link = "identity")'):
+        m = gam("y ~ s(x)", df, family=txt, method="REML")
+        assert np.array_equal(m.coefficients, ref.coefficients), txt
+    fam = gam(
+        "yb ~ s(x)",
+        df.with_columns(yb=(df["y"] > df["y"].median()).cast(pl.Float64)),
+        family="binomial(link = probit)",
+        method="REML",
+    ).family
+    assert isinstance(fam, Binomial)
+    assert fam.link.name == "probit"
+    b = bam("y ~ s(x)", df, family="gaussian")
+    b_ref = bam("y ~ s(x)", df, family=Gaussian)
+    assert np.array_equal(b.coefficients, b_ref.coefficients)
+    with pytest.raises(ValueError, match="^object 'nope' not found$"):
+        gam("y ~ s(x)", df, family="nope")
+    with pytest.raises(ValueError, match='^could not find function "nope"$'):
+        bam("y ~ s(x)", df, family="nope(1)")
+
+
 # ---------------------------------------------------------------------------
 # gam.vcomp rescale=TRUE default — mgcv 1.9-4 references.
 # R fits read the identical data via full-precision CSV; pins are printed
@@ -4477,8 +4540,7 @@ def test_pterms_poisson_chisq_matches_mgcv():
 
 def test_pterms_dropped_term_is_nan_like_mgcv():
     df = _pterms_fixture().with_columns(pl.col("z").alias("z2"))
-    with pytest.warns(UserWarning, match="rank deficient"):
-        m = gam("ygau ~ f4 + z + z2 + s(x)", df, method="REML")
+    m = gam("ygau ~ f4 + z + z2 + s(x)", df, method="REML")
     rows = m._pterms_rows()
     assert [r[0] for r in rows] == ["f4", "z", "z2"]
     np.testing.assert_allclose(
@@ -4643,8 +4705,8 @@ def test_gam_fit5_reml1_matches_finite_differences():
     np.testing.assert_allclose(fit["REML1"], g_fd, rtol=0, atol=1e-6)
 
 
-# control epsilon = 1e-10 reaches gam.fit5 below its rounding floor, so
-# the inner loop can end on a step-failure warning.
+# mgcv warns on the epsilon = 1e-10 fit too: its last inner step fails with
+# the gradient above the accuracy gam.fit5 can reach.
 @pytest.mark.filterwarnings("ignore:gam.fit5 step failed:UserWarning")
 def test_gam_fit5_tolerances_follow_gam_control(monkeypatch):
     # gam.control reaches gam.fit5 the way mgcv threads it: inside newton
@@ -4889,17 +4951,6 @@ def test_gaulss_predict_and_summary_surface_matches_mgcv():
     m.summary()  # prints the mgcv-layout summary without error
 
 
-# The inner tolerance here is min(1e-10, conv.tol/100) = 1e-13, as in mgcv.
-# gam.fit5 accepts a step only if it raises the penalized log-likelihood, and
-# once the relative gradient is below ~1e-8 a Newton step's gain is under one
-# ulp of |l|, so reaching 1e-13 needs one quadratic step to land there; an
-# iterate that lands at ~1e-11 instead ends on gam.fit5's step-failure
-# warning. Which happens is decided at rounding level (mgcv's run lands below,
-# hea's above), so the warning is filtered rather than asserted. The outer
-# newton then sees score noise at that level, finds no improving trial and
-# stops on its own step failure (mgcv's run converges), hence the second filter.
-@pytest.mark.filterwarnings("ignore:gam.fit5 step failed:UserWarning")
-@pytest.mark.filterwarnings("ignore:Fitting terminated with step failure:UserWarning")
 def test_fit5_fully_penalized_summary_matches_mgcv():
     # Fully-penalized smooths (zero penalty null space after the
     # centering constraint: cc here, re below) route summary through
@@ -4916,11 +4967,13 @@ def test_fit5_fully_penalized_summary_matches_mgcv():
     #   m2 s(v) (tp)      — testStat through the same _R_fit5.
     # Both engines run at tightened convergence (conv_tol=1e-11,
     # epsilon=1e-10) so early stops don't masquerade as disagreement.
-    # On this R-native seed-31 data s(v) fully SATURATES (sp→∞, edf→1):
-    # its λ rides a flat ridge where hea (3.69e10) and mgcv (3.43e10) stop
-    # at different huge values, yet the s.table row (edf 1, Chi.sq 10.54)
-    # is identical. s(v)'s λ is asserted >1e9; s(x,cc)/s(g,re) λ and the whole
-    # s.table pin at one uniform 5e-5 tolerance.
+    # On this R-native seed-31 data s(v) saturates (sp→∞, edf→1): the REML
+    # score is flat along its λ, so only its size is asserted. g keeps its
+    # levels in order of appearance where R's factor() sorts them, so the
+    # random effect's columns are a permutation of R's and the fit agrees
+    # with R's to rounding rather than bit for bit (with R's level order it
+    # is bit for bit, tests/test_gam_fit5_r_parity.py); the pins are R's
+    # printed values.
     # R: gam(list(y ~ ..., ~ 1), family=gaulss(), method="REML",
     # knots=list(x=c(0, 2*pi)), control=gam.control(epsilon=1e-10,
     # newton=list(conv.tol=1e-11))) on the same %.17g CSV; pins from
@@ -4945,7 +4998,7 @@ def test_fit5_fully_penalized_summary_matches_mgcv():
     )
     kn = {"x": [0.0, 2 * np.pi]}
     ctl = {"epsilon": 1e-10, "newton": {"conv_tol": 1e-11}}
-    TOL = 5e-5  # one class, ~14x the worst cross-BLAS floor (s(v) λ)
+    TOL = 5e-5
 
     m1 = gam(
         ['y ~ s(x, bs="cc")', "~ 1"],
@@ -4955,8 +5008,7 @@ def test_fit5_fully_penalized_summary_matches_mgcv():
         knots=kn,
         control=ctl,
     )
-    # No convergence assertion: at this tolerance the outer stop label is
-    # set by the inner fit's rounding floor (see the comment above).
+    assert m1.converged
     np.testing.assert_allclose(
         m1.REML_criterion / 2, 131.957334123150, rtol=0, atol=TOL
     )
@@ -5274,8 +5326,8 @@ def test_optimizer_knob_efs_and_validation():
     # gam.outer's "unknown outer optimization method." (mgcv.r:
     # 1643-1644), efs forcing method="REML" (mgcv.r:1914), and the
     # available.derivs==1 coercion skipped when efs is requested
-    # (mgcv.r:1907). newton/efs/nlm/optim are ported (nlm/optim pins:
-    # test_nlm_optim_* below); standard-family bfgs raises (C9).
+    # (mgcv.r:1907). nlm/optim pins: test_nlm_optim_* below; bfgs pins:
+    # tests/test_gam_bfgs_r_parity.py.
     from hea.family import gaulss
 
     df = _fit5_fixture()
@@ -5367,8 +5419,6 @@ def test_optimizer_knob_efs_and_validation():
         m_bfgs.REML_criterion, m_newton.REML_criterion, rtol=0, atol=1e-6
     )
     assert m_bfgs.optimizer == ("outer", "bfgs")
-    with pytest.raises(NotImplementedError, match="general families only"):
-        gam("y ~ s(x)", df, method="REML", optimizer=("outer", "bfgs"))
     # single-formula efs → efsudr (gam.fit4.r:822): method coerced to
     # REML, and the Fellner-Schall optimum agrees with newton's to the
     # EFS stopping tolerance (exact mgcv pins live in
@@ -6054,8 +6104,11 @@ def test_general_family_authoring_contract():
     off1 = 0.3 * rng.normal(size=n)
     y = 1.0 + np.sin(2 * np.pi * x) + off1 + rng.standard_t(df=7.0, size=n) * 0.7
     df = pl.DataFrame({"y": y, "x": x, "off1": off1})
-    fam2 = _TLSS()
-    m = gam(["y ~ s(x) + offset(off1)", "~ 1", "~ 1"], df, family=fam2, method="REML")
+    m = gam(
+        ["y ~ s(x) + offset(off1)", "~ 1", "~ 1"], df, family=_TLSS(), method="REML"
+    )
+    # the fit records on its own copy of the family
+    fam2 = m.family
 
     assert max(fam2.seen["deriv"]) <= 1
     assert set(fam2.seen["use_unscaled"]) == {False, True}
@@ -6375,8 +6428,8 @@ def test_general_family_newton_reml_nlp4_robustness():
     x = rng.uniform(size=N)
     y = np.sin(2 * np.pi * x) + rng.normal(size=N) * 0.3
     df = pl.DataFrame({"y": y, "x": x})
-    fam2 = _K4()
-    m = gam(["y ~ s(x)", "~ 1", "~ 1", "~ 1"], df, family=fam2, method="REML")
+    m = gam(["y ~ s(x)", "~ 1", "~ 1", "~ 1"], df, family=_K4(), method="REML")
+    fam2 = m.family
     assert 4 in fam2.seen["deriv"] and 3 in fam2.seen["deriv"]
     assert m.outer_info["conv"] == "full convergence"
     assert fam2.seen["lpi_cols"] == list(range(len(np.asarray(m._beta))))
@@ -6823,8 +6876,10 @@ def test_cox_ph_residuals_predict_match_mgcv():
         rtol=0,
         atol=1e-8 if tight else 1e-5,
     )
-    with pytest.raises(NotImplementedError, match="score/schoenfeld"):
-        m.residuals_of("score")
+    score = m.residuals_of("score")
+    assert score.columns == m.column_names and score.shape == (200, 10)
+    with pytest.raises(ValueError, match="should be one of"):
+        m.residuals_of("pearson")
     nd = df[:6].select(["time", "x", "z"])
     pr = m.predict(nd, type="response", se_fit=True)
     np.testing.assert_allclose(
@@ -6853,6 +6908,74 @@ def test_cox_ph_residuals_predict_match_mgcv():
         rtol=0,
         atol=1e-10 if tight else 1e-6,
     )
+
+
+def test_cox_ph_predict_stops_on_na_times():
+    # coxph.r:211: stop("NA times supplied for cox.ph prediction"); an NA
+    # covariate instead gives that row NA, as predict.gam's na.pass does
+    from hea.family import cox_ph
+
+    df = _cox_ph_fixture()
+    m = gam("time ~ s(x) + z", df, family=cox_ph(), weights=df["event"], method="REML")
+    t = df["time"].to_list()
+    nd = df[:4].with_columns(pl.Series("time", [t[0], None, t[2], t[3]]))
+    with pytest.raises(ValueError, match="^NA times supplied for cox.ph prediction$"):
+        m.predict(nd, type="response")
+    x = df["x"].to_list()
+    nd = df[:4].with_columns(pl.Series("x", [x[0], None, x[2], x[3]]))
+    fit = m.predict(nd, type="response").to_numpy().ravel()
+    assert np.isnan(fit[1]) and not np.isnan(fit[[0, 2, 3]]).any()
+
+
+def test_family_object_reused_across_fits_stays_per_fit():
+    # R passes the family by value: each fit keeps its own theta and the
+    # family's per-fit data, so a second fit with the same family object
+    # leaves the first model as it was
+    from hea.family import cox_ph, nb
+    from hea.models import bam
+    from hea.R.rng import RGenerator
+
+    g = RGenerator(3)
+    n = 300
+    x = g.uniform(size=n)
+    y = np.floor(np.exp(1 + np.sin(3 * x)) * g.uniform(size=n) * 2)
+    d1 = pl.DataFrame({"y": y, "x": x})
+    d2 = d1.with_columns(pl.col("y") * 7 + 3)
+    for fit in (gam, bam):
+        fam = nb()
+        m1 = fit("y ~ s(x)", d1, family=fam, method="REML")
+        th1 = np.array(m1.family.get_theta(trans=True))
+        m2 = fit("y ~ s(x)", d2, family=fam, method="REML")
+        assert m1.family is not m2.family
+        assert not np.array_equal(th1, np.array(m2.family.get_theta(trans=True)))
+        assert np.array_equal(np.array(m1.family.get_theta(trans=True)), th1)
+
+    df = _cox_ph_fixture()
+    fam = cox_ph()
+    m1 = gam("time ~ s(x) + z", df, family=fam, weights=df["event"], method="REML")
+    nd = df[:4].select(["time", "x", "z"])
+    p1 = np.asarray(m1.predict(nd, type="response")["fit"])
+    df2 = df.with_columns(pl.col("time") * 3.0)
+    gam("time ~ s(x)", df2, family=fam, weights=df2["event"], method="REML")
+    assert np.array_equal(np.asarray(m1.predict(nd, type="response")["fit"]), p1)
+
+
+def test_cox_ph_fit_reads_its_own_event_indicator():
+    # two fits on one design whose event indicators are a permutation of
+    # each other (same count, same first and last rows): the second fit is
+    # the same whether or not the first ran before it
+    from hea.family import cox_ph
+
+    df = _cox_ph_fixture()
+    ev = df["event"].to_numpy()
+    ev2 = ev.copy()
+    ev2[1:-1] = np.roll(ev[1:-1], 7)
+    df2 = df.with_columns(pl.Series("event", ev2))
+    f = "time ~ z + x"
+    cold = gam(f, df2, family=cox_ph(), weights=df2["event"], method="REML")
+    gam(f, df, family=cox_ph(), weights=df["event"], method="REML")
+    after = gam(f, df2, family=cox_ph(), weights=df2["event"], method="REML")
+    assert np.array_equal(np.asarray(after._beta), np.asarray(cold._beta))
 
 
 def test_cox_ph_pbc_textbook_matches_mgcv():
@@ -7973,7 +8096,6 @@ def test_qq_gam_simulation_branch_matches_mgcv():
 
 
 def test_qq_gam_plot_and_gaulss_simulation():
-    import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -8021,12 +8143,13 @@ def test_gaulss_residuals_match_mgcv():
         rtol=1e-6,
     )
     np.testing.assert_array_equal(m.residuals_of("pearson"), rd)
-    with pytest.raises(ValueError, match="gaulss residuals"):
+    with pytest.raises(
+        ValueError, match="'arg' should be one of “deviance”, “pearson”, “response”"
+    ):
         m.residuals_of("working")
 
 
 def test_gaulss_check_and_k_check_match_mgcv(capsys):
-    import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -8034,7 +8157,7 @@ def test_gaulss_check_and_k_check_match_mgcv(capsys):
     from hea.family import gaulss
 
     m = gam(["y ~ s(x) + w", "~ s(z)"], _fit5_fixture(), family=gaulss(), method="REML")
-    kt = m._k_check(seed=0)
+    kt = m._k_check(seed=0, n_rep=200)
     assert kt[""].to_list() == ["s(x)", "s.1(z)"]
     np.testing.assert_allclose(kt["k'"].to_numpy(), [9.0, 9.0])
     np.testing.assert_allclose(
@@ -8107,21 +8230,20 @@ def test_family_qf_rd_unit_values_match_R():
 def test_summary_freq_dispersion_parametric_matches_mgcv():
     m = gam("ygau ~ f4 + z + s(x)", _pterms_fixture(), method="REML")
     np.testing.assert_allclose(
-        m._se_report_for(True, None)[:5],
+        m.summary(freq=True).se[:5],
         [0.0729556790, 0.0735110295, 0.0728551167, 0.0746810309, 0.0932363029],
         rtol=1e-7,
     )
     np.testing.assert_allclose(
-        m._se_report_for(False, 2.0)[:5],
+        m.summary(dispersion=2.0).se[:5],
         [0.2906511136, 0.2925519833, 0.2910747763, 0.2973692805, 0.3704794923],
         rtol=1e-7,
     )
     np.testing.assert_allclose(
-        m._se_report_for(True, 0.5)[:5],
+        m.summary(freq=True, dispersion=0.5).se[:5],
         [0.1444843226, 0.1455841607, 0.1442851649, 0.1479012779, 0.1846488750],
         rtol=1e-7,
     )
-    np.testing.assert_array_equal(m._se_report_for(False, None), m._se_report)
     rows_f = m._pterms_rows(freq=True)
     assert [(r[0], r[1]) for r in rows_f] == [("f4", 3), ("z", 1)]
     np.testing.assert_allclose(
@@ -8152,7 +8274,7 @@ def test_summary_dispersion_smooth_tables_match_mgcv():
     assert sm0 == sm0b
     mp = gam("ypois ~ z + s(x)", df, family=Poisson(), method="REML")
     np.testing.assert_allclose(
-        mp._se_report_for(False, 1.5)[:2], [0.1157668914, 0.1779806259], rtol=1e-7
+        mp.summary(dispersion=1.5).se[:2], [0.1157668914, 0.1779806259], rtol=1e-7
     )
     smp = mp._smooth_significance_rows(dispersion=1.5)
     np.testing.assert_allclose(smp[0][3], 160.5454171000, rtol=1e-6)
@@ -8167,7 +8289,7 @@ def test_summary_dispersion_re_test_matches_mgcv():
     np.testing.assert_allclose(sm_d[1][3], sm_0[1][3] * sm_0[1][2], rtol=1e-10)
 
 
-def test_summary_re_test_false_drops_re_rows(capsys):
+def test_summary_re_test_false_drops_re_rows():
     # summary.gam(re.test=FALSE) (mgcv.r:3858 formal, 4024 gate): the
     # reTest-path smooths get res <- NULL and their rows are DROPPED —
     # not rerouted to testStat. mgcv receipt (1.9-4): s.table goes 2
@@ -8178,12 +8300,11 @@ def test_summary_re_test_false_drops_re_rows(capsys):
     assert [r[0] for r in r1] == ["s(x)", "s(g5)"]
     assert [r[0] for r in r0] == ["s(x)"]
     assert r0[0] == r1[0]  # surviving row bit-identical
-    m.summary(re_test=False)
-    out = capsys.readouterr().out
+    out = repr(m.summary(re_test=False))
     assert "s(g5)" not in out and "s(x)" in out
 
 
-def test_summary_freq_dispersion_gaulss_and_print(capsys):
+def test_summary_freq_dispersion_gaulss_and_print():
     from hea.family import gaulss
 
     mg = gam(
@@ -8191,33 +8312,31 @@ def test_summary_freq_dispersion_gaulss_and_print(capsys):
     )
     idx = mg._param_idx
     np.testing.assert_allclose(
-        mg._se_report_for(True, None)[idx],
+        mg.summary(freq=True).se[idx],
         [0.0561071082, 0.0980386275, 0.0488761346],
         rtol=1e-6,
     )
     m1 = gam("ygau ~ f4 + z + s(x)", _pterms_fixture(), method="REML")
-    m1.summary(dispersion=2.0)
-    out = capsys.readouterr().out
+    out = repr(m1.summary(dispersion=2.0))
     assert "Scale est. = 2  " in out
     assert "Chi.sq" in out and "z value" in out
-    m1.summary(freq=True)
-    out_f = capsys.readouterr().out
+    out_f = repr(m1.summary(freq=True))
     assert "t value" in out_f and "F" in out_f
 
 
-def test_anova_gam_freq_dispersion_passthrough(capsys):
+def test_anova_gam_freq_dispersion_passthrough():
+    """anova.gam hands dispersion and freq to summary.gam for one fit, and
+    dispersion to anova.glmlist for several, where it makes the test
+    Chisq."""
     from hea.R import anova
 
     m = gam("ygau ~ f4 + z + s(x)", _pterms_fixture(), method="REML")
-    anova(m, dispersion=2.0)
-    out = capsys.readouterr().out
+    out = repr(anova(m, dispersion=2.0))
     assert "Chi.sq" in out and "15.3" in out
-    anova(m, freq=True)
-    out_f = capsys.readouterr().out
+    out_f = repr(anova(m, freq=True))
     assert "80.7" in out_f or "80.71" in out_f
     m2 = gam("ygau ~ z + s(x)", _pterms_fixture(), method="REML")
-    with pytest.raises(TypeError, match="single-gam"):
-        anova(m, m2, dispersion=2.0)
+    assert anova(m2, m, dispersion=2.0).table.columns[-1] == "Pr(>Chi)"
 
 
 # ---------------------------------------------------------------------------
@@ -8384,10 +8503,10 @@ def test_influence_cooks_distance_match_mgcv():
     mg = gam(
         ["y ~ s(x) + w", "~ s(z)"], _fit5_fixture(), family=gaulss(), method="REML"
     )
-    with pytest.raises(NotImplementedError, match="general-family"):
-        mg.influence()
-    with pytest.raises(NotImplementedError, match="general-family"):
-        mg.cooks_distance()
+    # influence.gam is a general-family fit's NULL hat, and
+    # cooks.distance.gam's arithmetic on it is empty
+    assert mg.influence() is None
+    assert mg.cooks_distance().shape == (0,)
 
 
 def _betar_fixture():
@@ -8671,13 +8790,7 @@ def test_ziP_through_gam_matches_mgcv():
 
     assert ocat(R=4).no_r_sq is True
     assert np.isnan(m.r_squared) and np.isnan(m.r_squared_adjusted)
-    import contextlib
-    import io
-
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        m.summary()
-    out_txt = buf.getvalue()
+    out_txt = repr(m.summary())
     assert "R-sq" not in out_txt and "Deviance explained" in out_txt
 
 
@@ -8819,8 +8932,7 @@ def test_cnorm_through_gam_matches_mgcv():
 # 3679) REPLACES the default sum-to-zero identifiability constraint
 # (C = colMeans(X)) with the smooth's basis row evaluated AT the pc point
 # (always.apply=TRUE), so the smooth passes through 0 there and the intercept
-# absorbs the shift. Was SILENTLY IGNORED before (pc= unparsed → fit identical
-# to s(x)). Pins: mgcv 1.9-4.
+# absorbs the shift. Pins: mgcv 1.9-4.
 # =============================================================================
 
 
@@ -8867,26 +8979,20 @@ def test_s_pc_with_by_factor_matches_mgcv():
     assert float(np.sum(m.edf)) == pytest.approx(13.85115823, rel=1e-5)
 
 
-def test_s_pc_unsupported_forms_raise():
-    """Honest raises (no silent mis-fit) for the pc forms hea doesn't port:
-    the general list-of-lists constraint, t2()/matrix-arg te(), a numeric by=,
-    and a covariate-count mismatch."""
+def test_s_pc_general_constraint_without_weights_raises():
+    """A general constraint (``pc`` a list of lists, smooth.r:3656-3675)
+    with no unnamed weight matrix stops as mgcv does: ``Wb[[1]]`` of an
+    empty list is out of bounds."""
     d = _pc_fixture()
-    d = d.with_columns(z=pl.col("x") * 0.5 + 0.1)
-    with pytest.raises(NotImplementedError, match="general"):
-        gam("y ~ s(x, pc=list(1))", d, method="REML")
-    with pytest.raises(NotImplementedError, match="t2"):
-        gam("y ~ t2(x, z, pc=0.5)", d, method="REML")
-    with pytest.raises(ValueError, match="one value per smooth covariate"):
-        gam("y ~ s(x, pc=c(0.5, 0.3))", d, method="REML")
+    with pytest.raises(ValueError, match="subscript out of bounds"):
+        gam("y ~ s(x, pc=list(list(x=0.5)))", d, method="REML")
 
 
 # -----------------------------------------------------------------------------
-# S1b — te/ti fx=TRUE (fixed / unpenalized tensor). mgcv builds every margin
-# penalized then drops the corresponding TENSOR penalty for fx margins
-# (smooth.r:462, 830). hea was forwarding fx INTO the marginal s() call,
-# emptying its penalty and crashing the one-penalty-per-margin assembly. t2 has
-# NO fx (t2() hardcodes fx<-FALSE, smooth.r:539) — honest raise. Pins: mgcv 1.9-4.
+# te/ti fx=TRUE (fixed / unpenalized tensor). mgcv builds every margin
+# penalized, then drops the corresponding tensor penalty for fx margins
+# (smooth.r:462, 830), so fx never reaches the marginal s() call. t2 has no fx
+# (t2() hardcodes fx<-FALSE, smooth.r:539) and raises. Pins: mgcv 1.9-4.
 # -----------------------------------------------------------------------------
 
 
@@ -8917,8 +9023,9 @@ def test_te_ti_fx_matches_mgcv(form, edf, coef0, dev):
 
 
 def test_t2_fx_raises():
-    """t2 has no fx in mgcv (hardcoded FALSE) — honest raise, not a mis-fit."""
-    with pytest.raises(NotImplementedError, match="t2.. does not support fx"):
+    """``t2()`` has no ``fx`` formal, so R takes ``fx=TRUE`` as a third
+    covariate, the constant TRUE, and mgcv fails naming the term."""
+    with pytest.raises(ValueError, match="replacement has length zero"):
         gam("y ~ t2(x, z, k=3, fx=TRUE)", _tensor_fx_fixture(), method="REML")
 
 
@@ -9066,17 +9173,16 @@ def test_te_matrix_arg_no_by_scale_penalty_matches_mgcv():
 
 
 def test_matrix_arg_by_unsupported_forms_raise():
-    """Honest raises (no silent mis-fit): factor by= (mgcv stops too,
-    smooth.r:3970), t2() matrix args (no summation port), and pc= with a
-    matrix argument."""
+    """A factor by= with matrix arguments stops, as mgcv does
+    (smooth.r:3970); t2's cr margins need as many unique values as knots,
+    R's message (smooth.r:1468-1472)."""
     d = _rf_matrix_fixture()
     d = d.with_columns(fac=pl.Series((np.arange(d.height) % 2).astype(str)))
     with pytest.raises(NotImplementedError, match="factor by="):
         gam("y ~ te(Lag2, Xc, by=fac, k=c(5,4))", d, method="REML")
-    with pytest.raises(NotImplementedError, match="t2.. with matrix arguments"):
+    msg = "Xc has insufficient unique values to support 5 knots: reduce k."
+    with pytest.raises(ValueError, match=re.escape(msg)):
         gam("y ~ t2(Lag2, Xc, by=Stim2)", d, method="REML")
-    with pytest.raises(NotImplementedError, match="pc="):
-        gam("y ~ te(Lag2, Xc, by=Stim2, pc=c(1.0, 1.0), k=c(5,4))", d, method="REML")
 
 
 # -----------------------------------------------------------------------------
@@ -9103,10 +9209,10 @@ def _mrf_fixture(n: int = 180) -> pl.DataFrame:
     from hea.R.rng import RGenerator
 
     g = RGenerator(5)
-    region = np.arange(n) % 9  # rep(0:8, length.out=n)
+    region = np.arange(n) % 9  # factor(rep(0:8, length.out=n))
     reff = np.array([-1, -0.5, 0.2, 0.8, 0, -0.8, 0.5, 1, -1.2])
     y = reff[region] + g.normal(0.0, 1.0, n) * 0.5
-    return pl.DataFrame({"region": region, "y": y})
+    return pl.DataFrame({"region": region.astype(str), "y": y})
 
 
 def test_mrf_through_gam_matches_mgcv():
@@ -9240,7 +9346,7 @@ def test_mrf_unsupported_and_validation_raise():
     """Honest boundaries: missing xt; malformed polys vertex matrix;
     wrong-dimension penalty."""
     d = _mrf_fixture()
-    with pytest.raises(ValueError, match="needs xt"):
+    with pytest.raises(ValueError, match="must be supplied in xt"):
         gam('y ~ s(region, bs="mrf")', d, method="REML")
     with pytest.raises(ValueError, match="2-column"):
         gam(
@@ -9249,7 +9355,7 @@ def test_mrf_unsupported_and_validation_raise():
             method="REML",
             xt={"region": {"polys": {"0": [[0.0, 0.0, 0.0]]}}},
         )
-    with pytest.raises(ValueError, match="expected"):
+    with pytest.raises(ValueError, match="supplied penalty wrong dimension!"):
         gam(
             'y ~ s(region, bs="mrf")',
             d,
@@ -9411,8 +9517,7 @@ def test_print_gam_layout_wrap_general_and_rank():
     xb = 2 * xa
     yy = xa + g2.normal(0, 1, m) * 0.2
     dr = pl.DataFrame({"yy": yy, "xa": xa, "xb": xb})
-    with pytest.warns(UserWarning, match="rank deficient"):
-        mr = gam("yy ~ xa + xb", dr, method="REML")
+    mr = gam("yy ~ xa + xb", dr, method="REML")
     assert repr(mr).split("\n") == [
         "",
         "Family: gaussian ",
@@ -9688,8 +9793,12 @@ def test_te_multi_dim_margin_d_arg():
     assert np.asarray(m.sp).size == 2  # one sp per margin
     m2 = gam("y ~ te(x, z, w, d=c(1,2), bs=c('cr','tp'))", d, method="REML")
     assert np.asarray(m2.sp).size == 2
-    with pytest.raises(ValueError, match="sum to"):
-        gam("y ~ te(x, z, w, d=c(1,1))", d, method="REML")  # sums to 2 != 3
+    # a d that does not sum to the covariate count: mgcv warns and builds one
+    # margin per covariate (smooth.r:399-410)
+    with pytest.warns(UserWarning, match="something wrong with argument d"):
+        m3 = gam("y ~ te(x, z, w, d=c(1,1))", d, method="REML")
+    assert np.asarray(m3.sp).size == 3
+    assert m3.p == 125
 
 
 def test_ad_adaptive_smooth_1d_2d():
@@ -9714,7 +9823,7 @@ def test_ad_adaptive_smooth_1d_2d():
     m2 = gam("y ~ s(x, z, bs='ad')", d, method="REML")
     assert np.asarray(m2.sp).size == 9  # 3x3 wiggliness grid
     assert np.isfinite(np.asarray(m2.fitted_values)).all()
-    with pytest.raises(ValueError, match="ad smooth"):
+    with pytest.raises(ValueError, match="limited to 1 or 2 covariates"):
         gam("y ~ s(x, z, w, bs='ad')", d, method="REML")
 
 
@@ -9739,7 +9848,7 @@ def test_te_ad_multi_penalty_margin():
 
 
 # ===========================================================================
-# negbin — fixed-θ NB through gam (audit-2 B10; mgcv negbin(),
+# negbin — fixed-θ NB through gam (mgcv negbin(),
 # gam.fit3.r:2564-2642 + estimate.gam mgcv.r:1963-1979 + gam.outer:1649).
 # Pins: mgcv 1.9-4 on the RGenerator(66) recipe (see test_bam.py
 # ``_method_probe_frame`` for the bit-identical R data).
@@ -9828,7 +9937,7 @@ def test_negbin_through_gam_matches_mgcv():
 
 
 # ===========================================================================
-# cpois — censored Poisson through gam (audit-2 B11; mgcv cpois(),
+# cpois — censored Poisson through gam (mgcv cpois(),
 # efam.r:344-537 + dppois:312-339). Pins: mgcv 1.9-4 on the RGenerator(66)
 # recipe with deterministic yp%%7 censoring. The free-fit sp pins carry the
 # outer-Newton ENDPOINT scatter (both sides stop at "full convergence" with
@@ -9957,7 +10066,7 @@ def test_cpois_uncensored_matches_mgcv_and_poisson():
 
 
 # ===========================================================================
-# clog — censored logistic through gam (audit-2 B12; mgcv clog(),
+# clog — censored logistic through gam (mgcv clog(),
 # efam.r:2192-2612). Pins: mgcv 1.9-4 on the RGenerator(66) recipe with
 # deterministic floor(y*10)%%7 censoring; identity link (the default), the
 # log-scale θ estimated jointly (free-fit values matched R at ~1e-11 at pin
@@ -10057,7 +10166,7 @@ def test_clog_uncensored_matches_mgcv():
 
 
 # ===========================================================================
-# bcg — censored Box-Cox Gaussian through gam (audit-2 B13; mgcv bcg(),
+# bcg — censored Box-Cox Gaussian through gam (mgcv bcg(),
 # efam.r:1477-2170). Pins: mgcv 1.9-4 on the RGenerator(66) recipe with a
 # positive lognormal-ish response and deterministic floor(y*10)%%7
 # censoring under bcg's conventions (left = yat≤0). Both θ = (λ, log σ)
@@ -10293,8 +10402,12 @@ def test_gfam_through_gam_matches_mgcv():
     # no family index anywhere → gfam's own error (gfam.r:492).
     with pytest.raises(ValueError, match="no family index"):
         m.predict(nd.drop("fin"))
-    with pytest.raises(NotImplementedError):
-        m.residuals_of("pearson")
+    # no component family has its own residuals, so gfam has none and
+    # gfam has no variance: residuals.gam warns and returns deviance
+    # residuals (mgcv.r:3449-3454)
+    with pytest.warns(UserWarning, match="Pearson residuals not available"):
+        rp = m.residuals_of("pearson")
+    np.testing.assert_array_equal(rp, m.residuals_of("deviance"))
 
     m2 = gam(
         "cbind(y, fin) ~ s(x0) + s(x1) + s(x2)",
@@ -10703,3 +10816,1166 @@ def test_initial_spg_linked_sp_regression_matches_mgcv(monkeypatch):
         cap["lsp"],
         np.fromfile(FIXTURE_ROOT / "initial_spg" / "binomial_id_lsp0.bin", dtype="<f8"),
     )
+
+
+# ---------------------------------------------------------------------------
+# mgcv's ``gam.fit3`` against mgcv itself: ``hea.models._fit3.gam_fit3``
+# on the arguments mgcv's own fits passed to ``gam.fit3`` (the first call of
+# each fit, from scratch, and the last, from the previous fit's coefficients
+# and means), compared with every numeric value gam.fit3 returned. The
+# fixtures in ``tests/fixtures/gam_fit3`` are written by
+# ``tests/scripts/make_gdi1_fixtures.R``, over REML, ML, UBRE and GCV, Fisher
+# and Newton weights (with negative weights), known and unknown scale, a fixed
+# penalty and ranks 8 to 28.
+#
+# Under the arithmetic the fixtures were written with (``PINNED_ARITHMETIC``)
+# every value must be mgcv's to the bit. Elsewhere the BLAS, the C library's
+# ``log`` and the fused multiply-adds round differently: ``K`` and ``rV`` are
+# then fixed only up to an orthogonal change of their columns (a pivot tie can
+# break the other way), so ``K K'`` and ``rV rV'`` are compared, and each array
+# to ``1e-10`` of the larger of 1 and its largest entry, the score's
+# derivatives at an optimum being near zero.
+
+
+_FIT3 = FIXTURE_ROOT / "gam_fit3"
+_FIT3_CASES = sorted(p.name for p in _FIT3.glob("*_[12].txt.gz"))
+_FAMILY = {
+    "gaussian": Gaussian,
+    "poisson": Poisson,
+    "binomial": Binomial,
+    "Gamma": Gamma,
+}
+
+
+# off the pinned arithmetic: the fitted values of a whole fit, relative
+_OFF_MU = 1e-10
+# off the pinned arithmetic: what the fitted gam reports, to this fraction of
+# the larger of 1 and each array's largest entry; the smoothing parameters,
+# which a flat direction lets move further, to the second
+_OFF_POST = 1e-10
+_OFF_POST_SP = 1e-7
+# fits whose L-BFGS-B has three or more parameters: off the pinned
+# arithmetic its 2 col-term dot products round otherwise, and the optimizer
+# stops elsewhere within its tolerance (factr 1e7) - (fitted values, report,
+# smoothing parameters)
+_FIT3_OFF_OPTIM = {"gauss_reml_optim": (1e-8, 1e-8, 1e-5)}
+
+
+def _num(a: dict, key: str) -> float:
+    return float(np.ravel(a[key])[0])
+
+
+@pytest.mark.parametrize("name", _FIT3_CASES)
+def test_gam_fit3_matches_mgcv(name):
+    """The coefficients, fit, deviance, score and its derivatives (REML or
+    GCV/UBRE), ``rV``, ``db.drho``, ``dw.drho``, ``K``, the scale estimates
+    and the AIC are mgcv's; where mgcv returns NULL, so does the port."""
+    from hea.models._fit3 import gam_fit3
+
+    fx = load_hex_fixture(_FIT3 / name)
+    a = {k[2:]: v for k, v in fx.items() if k.startswith("a_")}
+    want = {k[2:]: v for k, v in fx.items() if k.startswith("o_")}
+    UrS = [a[f"UrS{i + 1}"] for i in range(int(_num(a, "nUrS")))]
+    got = gam_fit3(
+        a["x"],
+        a["y"],
+        np.ravel(a["sp"]),
+        a["Eb"],
+        UrS,
+        family=_FAMILY[a["family"]](link=a["link"]),
+        weights=a["weights"],
+        start=a["start"],
+        etastart=a["etastart"],
+        mustart=a["mustart"],
+        offset=a["offset"],
+        U1=a["U1"],
+        Mp=_num(a, "Mp"),
+        epsilon=_num(a, "epsilon"),
+        maxit=int(_num(a, "maxit")),
+        intercept=bool(_num(a, "intercept")),
+        deriv=int(_num(a, "deriv")),
+        gamma=_num(a, "gamma"),
+        scale=_num(a, "scale"),
+        score_type=a["scoreType"],
+        null_coef=a["null.coef"],
+        pearson_extra=_num(a, "pearson.extra"),
+        dev_extra=_num(a, "dev.extra"),
+        n_true=_num(a, "n.true"),
+    )
+    for key, w in want.items():
+        g = got[key]
+        if w is None:
+            assert g is None, key
+            continue
+        w = np.asarray(w, dtype=float)
+        g = np.asarray(g, dtype=float).reshape(w.shape)
+        if PINNED_ARITHMETIC:
+            np.testing.assert_array_equal(g, w, err_msg=key)
+            continue
+        if key in ("K", "rV"):
+            g, w = g @ g.T, w @ w.T
+        finite = np.isfinite(w)
+        scale = max(1.0, float(np.max(np.abs(w[finite])))) if finite.any() else 1.0
+        np.testing.assert_allclose(g, w, rtol=0, atol=1e-10 * scale, err_msg=key)
+
+
+# The fits the fixtures record, as hea calls them (yp and yb are R integers).
+_FIT3_SETUP = {
+    "gauss_reml": ("y ~ s(x1) + s(x2)", Gaussian, {}, "REML", {}),
+    "pois_reml": ("yp ~ s(x1) + s(x2)", Poisson, {}, "REML", {}),
+    "binom_ml": ("yb ~ s(x1) + s(x2)", Binomial, {}, "ML", {}),
+    "gauss_ml_cr": ("y ~ s(x1, bs = 'cr') + s(x2, bs = 'cr')", Gaussian, {}, "ML", {}),
+    "pois_flat": ("yp ~ s(x1) + s(x2) + s(x3)", Poisson, {}, "REML", {}),
+    "gauss_parapen1_sp": (
+        "y ~ s(x1) + x3",
+        Gaussian,
+        {},
+        "REML",
+        {"paraPen": {"x3": {"S": np.array([[1.0]]), "sp": 0.5}}},
+    ),
+    "gauss_rankdef": ("y ~ x1 + xc + s(x2)", Gaussian, {}, "REML", {}),
+    "gauss_reml_id": ("y ~ s(x1, id = 1) + s(x2, id = 1)", Gaussian, {}, "REML", {}),
+    "gauss_reml_nlm": (
+        "y ~ s(x1) + s(x2)",
+        Gaussian,
+        {},
+        "REML",
+        {"optimizer": ("outer", "nlm")},
+    ),
+    "pois_reml_optim": (
+        "yp ~ s(x1) + s(x2)",
+        Poisson,
+        {},
+        "REML",
+        {"optimizer": ("outer", "optim")},
+    ),
+    "gauss_reml_optim": (
+        "y ~ s(x1) + s(x2)",
+        Gaussian,
+        {},
+        "REML",
+        {"optimizer": ("outer", "optim")},
+    ),
+    "gamma_log_gcv_nlm": (
+        "yg ~ s(x1) + s(x2)",
+        Gamma,
+        {"link": "log"},
+        "GCV.Cp",
+        {"optimizer": ("outer", "nlm")},
+    ),
+    "gauss_reml_efs": ("y ~ s(x1) + s(x2)", Gaussian, {}, "REML", {"optimizer": "efs"}),
+    "pois_reml_efs": ("yp ~ s(x1) + s(x2)", Poisson, {}, "REML", {"optimizer": "efs"}),
+    "gauss_reml_nosmooth": ("y ~ x1 + x2", Gaussian, {}, "REML", {}),
+    "pois_reml_nosmooth": ("yp ~ x1 + x2", Poisson, {}, "REML", {}),
+    "gamma_log_gcv_nosmooth": ("yg ~ x1 + x2", Gamma, {"link": "log"}, "GCV.Cp", {}),
+    "gauss_reml_fixsp": (
+        "y ~ s(x1) + s(x2)",
+        Gaussian,
+        {},
+        "REML",
+        {"sp": [0.5, 20.0]},
+    ),
+    "pois_reml_fixsp": ("yp ~ s(x1) + s(x2)", Poisson, {}, "REML", {"sp": [0.5, 20.0]}),
+    "gamma_log_gcv_fixsp": (
+        "yg ~ s(x1) + s(x2)",
+        Gamma,
+        {"link": "log"},
+        "GCV.Cp",
+        {"sp": [0.5, 20.0]},
+    ),
+    "gauss_min_sp": (
+        "y ~ s(x1) + s(x2)",
+        Gaussian,
+        {},
+        "REML",
+        {"min_sp": [0.01, 0.1]},
+    ),
+    "pois_sqrt_reml": ("yp ~ s(x1) + s(x2)", Poisson, {"link": "sqrt"}, "REML", {}),
+    "binom_cloglog_ml": ("yb ~ s(x1) + s(x2)", Binomial, {"link": "cloglog"}, "ML", {}),
+    "gamma_id_reml": ("yg ~ s(x1) + s(x2)", Gamma, {"link": "identity"}, "REML", {}),
+    "gamma_id_ml": ("yg ~ s(x1) + s(x2)", Gamma, {"link": "identity"}, "ML", {}),
+    "pois_ubre": ("yp ~ s(x1) + s(x2)", Poisson, {}, "GCV.Cp", {}),
+    "gamma_log_gcv": ("yg ~ s(x1) + s(x2)", Gamma, {"link": "log"}, "GCV.Cp", {}),
+    "gauss_reml_q9": ("y ~ s(x1, k = 5) + s(x2, k = 5)", Gaussian, {}, "REML", {}),
+    "pois_reml_q10": ("yp ~ s(x1, k = 6) + s(x2, k = 5)", Poisson, {}, "REML", {}),
+    "binom_ml_q11": ("yb ~ s(x1, k = 6) + s(x2, k = 6)", Binomial, {}, "ML", {}),
+    "gamma_id_ml_q8": (
+        "yg ~ s(x1, k = 4) + s(x2, k = 5)",
+        Gamma,
+        {"link": "identity"},
+        "ML",
+        {},
+    ),
+    "pois_ubre_q9": ("yp ~ s(x1, k = 5) + s(x2, k = 5)", Poisson, {}, "GCV.Cp", {}),
+    "gamma_log_gcv_q10": (
+        "yg ~ s(x1, k = 6) + s(x2, k = 5)",
+        Gamma,
+        {"link": "log"},
+        "GCV.Cp",
+        {},
+    ),
+    "gauss_reml_n30": (
+        "y ~ s(x1, k = 5) + s(x2, k = 5)",
+        Gaussian,
+        {},
+        "REML",
+        {"n": 30},
+    ),
+    "pois_ubre_n30": (
+        "yp ~ s(x1, k = 5) + s(x2, k = 5)",
+        Poisson,
+        {},
+        "GCV.Cp",
+        {"n": 30},
+    ),
+    "gamma_id_reml_n30": (
+        "yg ~ s(x1, k = 5) + s(x2, k = 5)",
+        Gamma,
+        {"link": "identity"},
+        "REML",
+        {"n": 30},
+    ),
+}
+
+
+def _fit3_spied(case, monkeypatch):
+    """The fixture fit by hea, with every gam.fit3 call it makes."""
+    import importlib
+
+    import polars as pl
+
+    import hea
+
+    fit3_mod = importlib.import_module("hea.models._fit3")
+    data = load_hex_fixture(_FIT3 / "data.txt.gz")
+    df = pl.DataFrame(
+        {
+            "x1": data["x1"],
+            "x2": data["x2"],
+            "x3": data["x3"],
+            "y": data["y"],
+            "yg": data["yg"],
+            "yp": data["yp"].astype(np.int64),
+            "yb": data["yb"].astype(np.int64),
+            "xc": data["xc"],
+        }
+    )
+    form, fam, fam_kw, method, extra = _FIT3_SETUP[case]
+    if "n" in extra:
+        df = df.head(extra["n"])
+    kw = {k: extra[k] for k in ("min_sp", "paraPen", "sp", "optimizer") if k in extra}
+    calls: list = []
+    real = fit3_mod.gam_fit3
+
+    def spy(*a, **k):
+        calls.append((a, k))
+        return real(*a, **k)
+
+    monkeypatch.setattr(fit3_mod, "gam_fit3", spy)
+    m = hea.models.gam(form, df, family=fam(**fam_kw), method=method, **kw)
+    return m, calls
+
+
+def _same_args(a, k, want, keys):
+    got = {
+        "x": a[0],
+        "y": a[1],
+        "sp": a[2],
+        "Eb": a[3],
+        "null.coef": k["null_coef"],
+        "U1": k["U1"],
+        "Mp": k["Mp"],
+        "weights": k["weights"],
+        "offset": k["offset"],
+        "start": k["start"],
+        "mustart": k["mustart"],
+        "epsilon": k["epsilon"],
+        "maxit": k["maxit"],
+        "scale": k["scale"],
+        "gamma": k["gamma"],
+        "deriv": k["deriv"],
+    }
+    for key in keys:
+        w = want["a_" + key]
+        if w is None:
+            assert got[key] is None, key
+            continue
+        np.testing.assert_array_equal(
+            np.ravel(np.asarray(got[key], dtype=float)), np.ravel(w), err_msg=key
+        )
+    assert k["score_type"] == want["a_scoreType"]
+    for i in range(int(_num(want, "a_nUrS"))):
+        np.testing.assert_array_equal(
+            a[4][i], want[f"a_UrS{i + 1}"], err_msg=f"UrS{i + 1}"
+        )
+
+
+@pytest.mark.parametrize("case", sorted(_FIT3_SETUP))
+def test_gam_follows_mgcv_newton_path(case, monkeypatch):
+    """hea's gam calls gam.fit3 as mgcv's newton does. The first call gets
+    mgcv's arguments (the model matrix, the initial log smoothing parameters
+    with the log scale when it is estimated, the penalty roots ``UrS``, the
+    null coefficients, where an integer response keeps R's integer
+    ``mean``, ``U1`` and ``Eb``), and the last, after the same Newton
+    steps, mgcv's smoothing parameters and starting values, so the fit ends
+    on mgcv's coefficients. Under other arithmetic the path cannot be the
+    same to the bit, so the fitted values and the score are compared."""
+    m, calls = _fit3_spied(case, monkeypatch)
+    first = load_hex_fixture(_FIT3 / f"{case}_1.txt.gz")
+    # a fit with nothing to optimize makes a single gam.fit3 call
+    last_file = _FIT3 / f"{case}_2.txt.gz"
+    last = load_hex_fixture(last_file) if last_file.exists() else first
+    if not PINNED_ARITHMETIC:
+        mu = np.asarray(m.fitted_values, dtype=float)
+        np.testing.assert_allclose(
+            mu,
+            np.ravel(last["o_fitted.values"]),
+            rtol=_FIT3_OFF_OPTIM.get(case, (_OFF_MU,))[0],
+            atol=0,
+        )
+        return
+    keys = ("x", "y", "sp", "Eb", "null.coef", "U1", "Mp", "weights", "offset")
+    keys += ("start", "mustart", "epsilon", "maxit", "scale", "gamma", "deriv")
+    _same_args(*calls[0], first, keys)
+    _same_args(*calls[-1], last, ("sp", "start", "mustart", "deriv"))
+    np.testing.assert_array_equal(m._beta, np.ravel(last["o_coefficients"]))
+
+
+@pytest.mark.parametrize("case", sorted(_FIT3_SETUP))
+def test_gam_post_fit_matches_mgcv(case, monkeypatch):
+    """What the fitted gam reports is what mgcv's does: coefficients, the
+    gam.fit3.post.proc covariances (``Vp``, ``Ve``, ``Vc``), edfs and
+    leverages, scale, AIC and logLik, the score, the outer Newton Hessian,
+    the deviances, rank and the QR factor ``R``. Under other arithmetic a
+    smooth's basis vectors can come out with the other sign, so the
+    coefficients and covariances are compared in absolute value and ``R``
+    through ``R'R``."""
+    m, _ = _fit3_spied(case, monkeypatch)
+    want = load_hex_fixture(_FIT3 / f"{case}_gam.txt.gz")
+    score = (
+        m.GCV_score
+        if not m._is_laplace
+        else ((m.REML_criterion if m._reml_ind == 1.0 else m.ML_criterion) / 2)
+    )
+    got = {
+        "coefficients": m._beta,
+        "Vp": m.Vp,
+        "Ve": m.Ve,
+        "Vc": m.Vc,
+        "edf": m.edf,
+        "edf1": m.edf1,
+        "edf2": m.edf2,
+        "hat": m.leverage,
+        "scale": m.scale,
+        "aic": m._mgcv_aic,
+        "gcv.ubre": score,
+        "null.deviance": m.null_deviance,
+        "deviance": m.deviance,
+        "rank": m.rank,
+        "sp": m.sp,
+        "hess": (m._outer_info or {}).get("hess"),
+        "R": m._object_R(),
+        "df.residual": m.df_residuals,
+        "fitted.values": m.fitted_values,
+        "linear.predictors": m.linear_predictors,
+        "weights": m._fisher_w,
+        "logLik": m.logLik,
+        "AIC": m.AIC,
+    }
+    for key, g in got.items():
+        w = want[key]
+        if w is None:
+            continue
+        w = np.asarray(w, dtype=float)
+        g = np.asarray(g, dtype=float).reshape(w.shape)
+        if PINNED_ARITHMETIC:
+            np.testing.assert_array_equal(g, w, err_msg=key)
+            continue
+        if key == "R":
+            g, w = g.T @ g, w.T @ w
+        if key in ("coefficients", "Vp", "Ve", "Vc", "R"):
+            g, w = np.abs(g), np.abs(w)
+        off, off_sp = _FIT3_OFF_OPTIM.get(case, (0, _OFF_POST, _OFF_POST_SP))[1:]
+        tol = off_sp if key == "sp" else off
+        scale = max(1.0, float(np.max(np.abs(w)))) if w.size else 1.0
+        np.testing.assert_allclose(g, w, rtol=0, atol=tol * scale, err_msg=key)
+
+
+# ---------------------------------------------------------------------------
+# mgcv's ``gam.fit4`` against mgcv itself: ``hea.models._fit4.gam_fit4`` on
+# the arguments mgcv's own fits passed to ``gam.fit4`` (the first call of each
+# fit and the last), compared with every numeric value gam.fit4 returned. The
+# fixtures in ``tests/fixtures/gam_fit4`` are written by
+# ``tests/scripts/make_gdi2_fixtures.R`` from fits of nb (REML, ML, a fixed
+# theta, zero prior weights), tw, scat, betar, ocat and ziP, and of nb, tw and
+# scat with every smoothing parameter fixed.
+#
+# Under ``PINNED_ARITHMETIC`` every value must be mgcv's to the bit.
+# Elsewhere ``K`` and ``rV`` are compared through ``K K'`` and ``rV rV'`` and
+# each array to ``1e-10`` of the larger of 1 and its largest entry. hea's
+# ocat numbers its classes from 0, mgcv's from 1, which moves only gam.fit4's
+# provisional null deviance (taken at the labels' weighted mean; the family's
+# postproc replaces it).
+
+
+_FIT4 = FIXTURE_ROOT / "gam_fit4"
+_FIT4_CASES = sorted(p.name for p in _FIT4.glob("*_[12].txt.gz"))
+
+
+def _family(case: str):
+    from hea import family as F
+
+    kind = case.rsplit("_", 1)[0]
+    if kind == "nb_fixed_reml":
+        return F.nb(theta=3.0)
+    if kind.startswith("nb"):
+        return F.nb()
+    if kind.startswith("tw"):
+        return F.tw()
+    if kind.startswith("scat"):
+        return F.scat()
+    if kind.startswith("betar"):
+        return F.betar()
+    if kind.startswith("ocat"):
+        return F.ocat(R=3)
+    if kind.startswith("zip"):
+        return F.ziP()
+    raise KeyError(case)
+
+
+@pytest.mark.parametrize("name", _FIT4_CASES)
+def test_gam_fit4_matches_mgcv(name):
+    """The coefficients, fit, deviance, the REML/ML score and its
+    derivatives, ``rV``, ``db.drho``, ``dw.drho``, ``K``, the scale and the
+    AIC are mgcv's."""
+    from hea.models._fit4 import gam_fit4
+
+    fx = load_hex_fixture(_FIT4 / name)
+    a = {k[2:]: v for k, v in fx.items() if k.startswith("a_")}
+    want = {k[2:]: v for k, v in fx.items() if k.startswith("o_")}
+    fam = _family(name)
+    if fam.n_theta == 0:
+        fam.set_theta(np.ravel(a["theta"]))
+    UrS = [a[f"UrS{i + 1}"] for i in range(int(_num(a, "nUrS")))]
+    y = np.ravel(a["y"])
+    if name.startswith("ocat"):
+        y = y - 1
+    got = gam_fit4(
+        a["x"],
+        y,
+        np.ravel(a["sp"]),
+        a["Eb"],
+        UrS,
+        family=fam,
+        weights=a["weights"],
+        start=a["start"],
+        etastart=a["etastart"],
+        mustart=a["mustart"],
+        offset=a["offset"],
+        U1=a["U1"],
+        Mp=_num(a, "Mp"),
+        epsilon=_num(a, "epsilon"),
+        maxit=int(_num(a, "maxit")),
+        deriv=int(_num(a, "deriv")),
+        gamma=_num(a, "gamma"),
+        scale=_num(a, "scale"),
+        score_type=a["scoreType"],
+        null_coef=a["null.coef"],
+    )
+    for key, w in want.items():
+        if key == "null.deviance" and name.startswith("ocat"):
+            continue
+        g = got[key]
+        if w is None:
+            assert g is None, key
+            continue
+        w = np.asarray(w, dtype=float)
+        g = np.asarray(g, dtype=float).reshape(w.shape)
+        if PINNED_ARITHMETIC:
+            np.testing.assert_array_equal(g, w, err_msg=key)
+            continue
+        if key in ("K", "rV"):
+            g, w = g @ g.T, w @ w.T
+        finite = np.isfinite(w)
+        scale = max(1.0, float(np.max(np.abs(w[finite])))) if finite.any() else 1.0
+        np.testing.assert_allclose(g, w, rtol=0, atol=1e-10 * scale, err_msg=key)
+
+
+# fits whose L-BFGS-B has three or more parameters: off the pinned
+# arithmetic its 2 col-term dot products round otherwise, and the optimizer
+# stops elsewhere within its tolerance (factr 1e7) - (fitted values, report,
+# smoothing and family parameters)
+_FIT4_OFF_OPTIM = {"tw_optim": (1e-5, 1e-5, 1e-3)}
+
+# The fits the fixtures record, as hea calls them (ocat's classes 0-based).
+_FIT4_SETUP = {
+    "nb_reml": ("ynb ~ s(x1) + s(x2)", "REML", {}),
+    "nb_ml": ("ynb ~ s(x1) + s(x2)", "ML", {}),
+    "nb_fixed_reml": ("ynb ~ s(x1) + s(x2)", "REML", {}),
+    "tw_reml": ("ytw ~ s(x1) + s(x2)", "REML", {}),
+    "scat_reml": ("yt ~ s(x1) + s(x2)", "REML", {}),
+    "betar_reml": ("ybr ~ s(x1) + s(x2)", "REML", {}),
+    "ocat_reml": ("yoc ~ s(x1) + s(x2)", "REML", {}),
+    "zip_reml": ("yzp ~ s(x1) + s(x2)", "REML", {}),
+    "nb_reml_w0": ("ynb ~ s(x1) + s(x2)", "REML", {"weights": True}),
+    "nb_efs": ("ynb ~ s(x1) + s(x2)", "REML", {"optimizer": "efs"}),
+    "nb_nlm": ("ynb ~ s(x1) + s(x2)", "REML", {"optimizer": ("outer", "nlm")}),
+    "nb_ml_optim": ("ynb ~ s(x1) + s(x2)", "ML", {"optimizer": ("outer", "optim")}),
+    "tw_optim": ("ytw ~ s(x1) + s(x2)", "REML", {"optimizer": ("outer", "optim")}),
+    "tw_efs": ("ytw ~ s(x1) + s(x2)", "REML", {"optimizer": "efs"}),
+}
+
+
+def _fit4_spied(case, monkeypatch):
+    """The fixture fit by hea, with every gam.fit4 call it makes."""
+    import importlib
+    import warnings
+
+    import polars as pl
+
+    import hea
+
+    fit4_mod = importlib.import_module("hea.models._fit4")
+    data = load_hex_fixture(_FIT4 / "data.txt.gz")
+    cols = ("x1", "x2", "ynb", "ytw", "yt", "ybr", "yoc", "yzp", "w0")
+    df = pl.DataFrame({k: np.ravel(data[k]) for k in cols})
+    df = df.with_columns(pl.col("yoc") - 1)
+    form, method, extra = _FIT4_SETUP[case]
+    kw = {"weights": df["w0"].to_numpy()} if extra.get("weights") else {}
+    for key in ("optimizer", "sp"):
+        if key in extra:
+            kw[key] = extra[key]
+    calls: list = []
+    real = fit4_mod.gam_fit4
+
+    def spy(*a, **k):
+        calls.append(
+            (tuple(np.array(v) if isinstance(v, np.ndarray) else v for v in a), k)
+        )
+        return real(*a, **k)
+
+    monkeypatch.setattr(fit4_mod, "gam_fit4", spy)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        m = hea.models.gam(form, df, family=_family(case + "_1"), method=method, **kw)
+    return m, calls
+
+
+@pytest.mark.parametrize("case", sorted(_FIT4_SETUP))
+def test_extended_gam_follows_mgcv_newton_path(case, monkeypatch):
+    """hea's gam calls gam.fit4 as mgcv's newton does: the first call gets
+    mgcv's arguments (model matrix, the family's starting parameters, log
+    smoothing parameters and log scale, penalty roots, null coefficients,
+    ``U1``, ``Eb``) and the last, after the same Newton steps, mgcv's, so
+    the fit ends on mgcv's coefficients. Under other arithmetic the fitted
+    values are compared."""
+    m, calls = _fit4_spied(case, monkeypatch)
+    first = load_hex_fixture(_FIT4 / f"{case}_1.txt.gz")
+    # one gam.fit4 call (nothing estimated) is both the first and the last
+    last_path = _FIT4 / f"{case}_2.txt.gz"
+    last = load_hex_fixture(last_path) if last_path.exists() else first
+    if not PINNED_ARITHMETIC:
+        np.testing.assert_allclose(
+            np.asarray(m.fitted_values, dtype=float),
+            np.ravel(last["o_fitted.values"]),
+            rtol=_FIT4_OFF_OPTIM.get(case, (1e-10,))[0],
+            atol=0,
+        )
+        return
+    a, k = calls[0]
+    for key, got in (
+        ("x", a[0]),
+        ("sp", a[2]),
+        ("Eb", a[3]),
+        ("null.coef", k["null_coef"]),
+        ("U1", k["U1"]),
+        ("weights", k["weights"]),
+    ):
+        np.testing.assert_array_equal(
+            np.ravel(got), np.ravel(first["a_" + key]), err_msg=key
+        )
+    for i in range(int(_num(first, "a_nUrS"))):
+        np.testing.assert_array_equal(a[4][i], first[f"a_UrS{i + 1}"], err_msg="UrS")
+    a, k = calls[-1]
+    np.testing.assert_array_equal(np.ravel(a[2]), np.ravel(last["a_sp"]), err_msg="sp")
+    for key in ("start", "mustart"):
+        w = last["a_" + key]
+        if w is None:
+            assert k[key] is None, key
+        else:
+            np.testing.assert_array_equal(np.ravel(k[key]), np.ravel(w), err_msg=key)
+    np.testing.assert_array_equal(m._beta, np.ravel(last["o_coefficients"]))
+
+
+@pytest.mark.parametrize("case", sorted(_FIT4_SETUP))
+def test_extended_gam_post_fit_matches_mgcv(case, monkeypatch):
+    """What the fitted gam reports is mgcv's: coefficients, ``Vp``, ``Ve``,
+    ``Vc``, edfs, leverages, scale, AIC and logLik, the score, the outer
+    Hessian, the deviances, rank, ``R`` and the family's parameters. Where
+    mgcv's fit has no outer Hessian, and so no ``Vc`` or ``edf2``, hea's
+    ``Vc`` is ``Vp`` and its ``edf2`` the ``edf``, as logLik and AIC read
+    them."""
+    m, _ = _fit4_spied(case, monkeypatch)
+    want = load_hex_fixture(_FIT4 / f"{case}_gam.txt.gz")
+    score = (m.REML_criterion if m._reml_ind == 1.0 else m.ML_criterion) / 2
+    got = {
+        "coefficients": m._beta,
+        "Vp": m.Vp,
+        "Ve": m.Ve,
+        "Vc": m.Vc,
+        "edf": m.edf,
+        "edf1": m.edf1,
+        "edf2": m.edf2,
+        "hat": m.leverage,
+        "scale": m.scale,
+        "aic": m._mgcv_aic,
+        "gcv.ubre": score,
+        "deviance": m.deviance,
+        "rank": m.rank,
+        "sp": m.sp,
+        "hess": (m._outer_info or {}).get("hess"),
+        "R": m._object_R(),
+        "df.residual": m.df_residuals,
+        "fitted.values": m.fitted_values,
+        "linear.predictors": m.linear_predictors,
+        "weights": m._fisher_w,
+        "logLik": m.logLik,
+        "AIC": m.AIC,
+        "theta": m.family.get_theta(),
+    }
+    for key, g in got.items():
+        w = want[key]
+        if w is None:
+            stand_in = {"Vc": m.Vp, "edf2": m.edf, "hess": None}
+            if key in stand_in:
+                if stand_in[key] is None:
+                    assert g is None, key
+                else:
+                    np.testing.assert_array_equal(g, stand_in[key], err_msg=key)
+            continue
+        w = np.asarray(w, dtype=float)
+        g = np.asarray(g, dtype=float).reshape(w.shape)
+        if PINNED_ARITHMETIC:
+            np.testing.assert_array_equal(g, w, err_msg=key)
+            continue
+        if key == "R":
+            g, w = g.T @ g, w.T @ w
+        if key in ("coefficients", "Vp", "Ve", "Vc", "R"):
+            g, w = np.abs(g), np.abs(w)
+        off, off_sp = _FIT4_OFF_OPTIM.get(case, (0, 1e-10, 1e-7))[1:]
+        tol = off_sp if key in ("sp", "theta") else off
+        scale = max(1.0, float(np.max(np.abs(w)))) if w.size else 1.0
+        np.testing.assert_allclose(g, w, rtol=0, atol=tol * scale, err_msg=key)
+
+
+# ---------------------------------------------------------------------------
+# mgcv's ``gdi1`` and ``pls_fit1`` (gdi.c) against mgcv itself:
+# ``gdi1_c`` and ``pls_fit1_c`` on the arguments gam.fit3 passed to
+# ``.C(C_gdi1, ...)`` and ``.C(C_pls_fit1, ...)`` in mgcv's own fits, compared
+# with every array those calls changed. Both implementations run: the
+# extension's (when it is built) and the Python twin in
+# :mod:`hea.models._gdi`. The fixtures in ``tests/fixtures/gdi1``
+# and ``tests/fixtures/pls_fit1`` are written by
+# ``tests/scripts/make_gdi1_fixtures.R``: the first, middle and last call of
+# each fit, over REML, ML and GCV/UBRE, Fisher scoring and full
+# Newton (with negative weights, for REML and for ML), a fixed penalty from
+# ``min.sp``, a smoothing parameter fixed through ``lsp0``, a flat large-lambda
+# direction, ranks 8 to 28 and 30 to 300 observations.
+#
+# Under the arithmetic the fixtures were written with (``PINNED_ARITHMETIC``)
+# every value must be mgcv's to the bit. Elsewhere the BLAS, the C library's
+# ``log`` and the fused multiply-adds round differently: each array is then
+# compared to a fraction of its largest entry, as the small entries of ``K``,
+# ``w1`` and ``b1`` are sums that cancel: ``1e-10`` for gdi1's derivatives,
+# ``1e-12`` for pls_fit1's fit.
+
+
+_GDI1 = FIXTURE_ROOT / "gdi1"
+_GDI_CASES = sorted(p.name for p in _GDI1.glob("*.txt.gz"))
+_PLS = FIXTURE_ROOT / "pls_fit1"
+_PLS_CASES = sorted(p.name for p in _PLS.glob("*.txt.gz"))
+
+# the extension's port, and the Python twin
+IMPLS = [
+    pytest.param(
+        "rs", marks=pytest.mark.skipif(not HAVE_RS, reason="the extension is absent")
+    ),
+    "py",
+]
+
+
+def _flat(v) -> list[float]:
+    return np.ravel(np.asarray(v, dtype=float), order="F").tolist()
+
+
+def _call(name: str, root=_GDI1, fn="gdi1_c", impl="rs"):
+    fx = load_hex_fixture(root / name)
+    args = {k[2:]: _flat(v) for k, v in fx.items() if k.startswith("a_")}
+    want = {k[2:]: np.ravel(v, order="F") for k, v in fx.items() if k.startswith("o_")}
+    got = (rs_fn(fn) if impl == "rs" else getattr(_gdi, fn))(args)
+    return args, want, {k: np.asarray(v, dtype=float) for k, v in got.items()}
+
+
+def _check(args, want, got, off_pin=1e-10):
+    for key, w in want.items():
+        g = got[key][: w.size]
+        if PINNED_ARITHMETIC:
+            np.testing.assert_array_equal(g, w, err_msg=key)
+        else:
+            scale = float(np.max(np.abs(w))) if w.size else 0.0
+            np.testing.assert_allclose(g, w, rtol=0, atol=off_pin * scale, err_msg=key)
+    for key, g in got.items():
+        if key in want:
+            continue
+        a = np.asarray(args[key], dtype=float)
+        if PINNED_ARITHMETIC:
+            np.testing.assert_array_equal(g, a, err_msg=key)
+        else:
+            # left as it came in by mgcv's call, recomputed here
+            scale = float(np.max(np.abs(a))) if a.size else 0.0
+            np.testing.assert_allclose(
+                g[: a.size], a, rtol=0, atol=off_pin * scale, err_msg=key
+            )
+
+
+def test_fixtures_cover_every_branch():
+    """The recorded calls reach REML, ML and GCV/UBRE, both Fisher and
+    Newton weights, negative weights under REML and under ML, the fixed
+    penalty, and ranks below the 12 at which clang starts vectorizing
+    ``beta' S beta``."""
+    seen = set()
+    for name in _GDI_CASES:
+        fx = load_hex_fixture(_GDI1 / name)
+        reml = int(fx["a_REML"][0])
+        fisher = int(fx["a_fisher"][0])
+        seen.add(("REML", reml))
+        seen.add(("fisher", fisher))
+        if np.any(fx["a_w"] < 0):
+            seen.add(("neg_w", reml))
+        if int(fx["a_fixed.penalty"][0]):
+            seen.add("fixed penalty")
+        if int(fx["a_p"][0]) < 12:
+            seen.add("rank below 12")
+        if int(fx["a_n"][0]) < 34:
+            seen.add("n below 34")
+    want = {
+        ("REML", 1),
+        ("REML", -1),
+        ("REML", 0),
+        ("fisher", 0),
+        ("fisher", 1),
+        ("neg_w", 1),
+        ("neg_w", -1),
+        "fixed penalty",
+        "rank below 12",
+        "n below 34",
+    }
+    assert want <= seen, want - seen
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("name", _GDI_CASES)
+def test_gdi1_matches_mgcv(name, impl):
+    """Every array ``gdi1`` changed is mgcv's (``K`` in ``X``, the
+    coefficients and their derivatives, the deviance, Pearson and ``tr(A)``
+    derivatives, the REML or ML penalty in ``rank.tol`` with ``beta' S beta``
+    in ``conv.tol``, ``rV``, the rank, and ``E`` and ``rS`` as it leaves
+    them); every array it left alone comes back unchanged."""
+    args, want, got = _call(name, impl=impl)
+    assert int(got["rank.est"][0]) == int(want.get("rank.est", args["rank.est"])[0])
+    _check(args, want, got)
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("name", _PLS_CASES)
+def test_pls_fit1_matches_mgcv(name, impl):
+    """The PIRLS steps of the same fits: the coefficients (in ``y``), the
+    linear predictor, the penalty and ``E`` with its unidentifiable columns
+    dropped are mgcv's; what the call left alone comes back unchanged."""
+    _check(*_call(name, _PLS, "pls_fit1_c", impl), off_pin=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# mgcv's C ``gdi2`` (gdi.c:1953) against mgcv itself, through the
+# extension's port ``hea._rs.gdi2_c`` (when it is built) and the Python twin
+# ``hea.models._gdi.gdi2_c``: each recorded ``.C(C_gdi2, ...)`` call of
+# gam.fit4 is replayed and every array it changed compared. The fixtures in
+# ``tests/fixtures/gdi2`` are written by ``tests/scripts/make_gdi2_fixtures.R``
+# from fits of nb (REML and ML, estimated and fixed theta), tw, scat (negative
+# weights), betar, ocat and ziP, and nb with zero prior weights (gdi2's
+# ``type = 1``).
+#
+# Under ``PINNED_ARITHMETIC`` every array must be mgcv's to the bit; elsewhere
+# to ``1e-10`` of its largest entry.
+
+
+_GDI2 = FIXTURE_ROOT / "gdi2"
+_GDI2_CASES = sorted(p.name for p in _GDI2.glob("*.txt.gz"))
+
+
+@pytest.mark.parametrize("impl", IMPLS)
+@pytest.mark.parametrize("name", _GDI2_CASES)
+def test_gdi2_matches_mgcv(name, impl):
+    """Coefficients and their derivatives, the deviance's, penalty's and
+    log determinant's derivatives, ``rV``, ``K`` (in ``X``), the weights'
+    derivatives and the rank are mgcv's; arrays mgcv's call left alone are
+    left alone."""
+    args, want, got = _call(name, root=_GDI2, fn="gdi2_c", impl=impl)
+    _check(args, want, got)
+
+
+def test_gdi2_fixtures_cover_every_branch():
+    """The recorded calls reach REML and ML, one and two likelihood
+    parameters (gam.fit4 passes a fixed theta too, gam.fit4.r:260),
+    negative weights, and ``type = 1``."""
+    seen = set()
+    for name in _GDI2_CASES:
+        fx = load_hex_fixture(_GDI2 / name)
+        seen.add("ml" if fx["a_ldet"][0] < 0 else "reml")
+        seen.add(f"theta{int(fx['a_n.theta'][0])}")
+        seen.add("type1" if fx["a_type"][0] == 1 else "type0")
+        if np.any(np.asarray(fx["a_w"]) < 0):
+            seen.add("negative w")
+    assert seen == {"ml", "reml", "theta1", "theta2", "type0", "type1", "negative w"}
+
+
+# ---------------------------------------------------------------------------
+# mgcv's ``magic`` and its callers against mgcv itself: the C engine on fixed
+# inputs, the R wrapper ``magic()`` with ``magic.post.proc``, gam's Gaussian
+# additive GCV/UBRE fits (``am.fit``), bam's GCV.Cp fits (``bam.fit`` and the
+# ``bgam.fit`` PIRLS rail), the null deviance gam refits by ``glm`` when there
+# is an offset, and bam's id-linked bases. The fixtures in
+# ``tests/fixtures/magic`` are written by ``tests/scripts/make_magic_fixtures.R``.
+#
+# With the compiled port under the arithmetic the fixtures were written with
+# (``PINNED_ARITHMETIC``) every value must be mgcv's to the bit; elsewhere the
+# BLAS and LAPACK round differently, the comparisons take a tolerance and the
+# singular vectors in ``rV`` may change sign.
+
+
+_MAGIC = FIXTURE_ROOT / "magic"
+
+
+def _load(name: str) -> dict:
+    return load_hex_fixture(_MAGIC / f"{name}.txt")
+
+
+def _same(got, want, name, rtol=1e-8, atol=1e-10):
+    """Exact under PINNED_ARITHMETIC, else to the tolerance. Off the pinned
+    arithmetic ``rV``'s columns, singular vectors, may each be mgcv's
+    negated; and ``R``, the pivoted QR factor with its columns unpivoted,
+    is compared through ``R'R = X'X``: when columns of X tie in norm (two of
+    norm 20 in the ``big`` case), the pivot order and with it the rows of
+    ``R`` follow the arithmetic."""
+    got = np.asarray(got, dtype=float)
+    want = np.asarray(want, dtype=float)
+    if PINNED_ARITHMETIC:
+        np.testing.assert_array_equal(got, want, err_msg=name)
+    elif name == "rV":
+        assert_allclose_up_to_signs(got, want, rtol=rtol, atol=atol, err_msg=name)
+    elif name == "R":
+        np.testing.assert_allclose(
+            got.T @ got, want.T @ want, rtol=rtol, atol=atol, err_msg=name
+        )
+    else:
+        np.testing.assert_allclose(got, want, rtol=rtol, atol=atol, err_msg=name)
+
+
+class _Slot:
+    def __init__(self, S, col_start):
+        self.S = S
+        self.col_start = col_start
+        self.col_end = col_start + S.shape[0]
+
+
+_ENGINE_CASES = [
+    "gcv_auto",
+    "ubre_auto",
+    "gcv_given",
+    "gcv_flat",
+    "gcv_gamma",
+    "gcv_L",
+    "ubre_L",
+    "gcv_H",
+    "small",
+    "L0",
+    "big",
+]
+
+
+@pytest.mark.parametrize("impl", ["rs", "py"])
+@pytest.mark.parametrize("case", _ENGINE_CASES)
+def test_magic_engine_matches_mgcv(case, impl):
+    """``_rs.magic_c`` and its twin ``_magic_c_py`` are mgcv's C ``magic``:
+    the pivoted QR, the ``fit_magic`` SVDs and scores, ``magic_gH``'s
+    derivatives, the Newton/steepest-descent search with step halving and
+    the infinite-smoothing-parameter checks give mgcv's coefficients,
+    smoothing parameters, score, scale, rms gradient, ``rV``, ``R`` and
+    convergence record (autoinitialized, given and flat-reset starting
+    values; an ``L`` map, one with no columns; a fixed penalty)."""
+    if impl == "rs" and not HAVE_RS:
+        pytest.skip("the C engine's port lives in hea._rs")
+    d = _load(f"c_{case}")
+    q = d["X"].shape[1]
+    S = d["S"] if d["S"].ndim == 2 else d["S"].reshape(q, -1, order="F")
+    L = d["L"]
+    if L is not None and L.ndim == 1:
+        L = L.reshape(-1, 0)
+    engine = rs_fn("magic_c") if impl == "rs" else _magic_c_py
+    b, sp, score, scale, info, rms, rV, R = engine(
+        d["y"],
+        d["X"],
+        np.atleast_1d(d["sp0"]),
+        np.atleast_1d(d["def_sp"]),
+        S,
+        d["H"],
+        L,
+        np.atleast_1d(d["lsp0"]),
+        float(d["gamma"][0]),
+        float(d["scale_in"][0]),
+        bool(d["gcv"][0]),
+        int(d["max_half"][0]),
+        [int(c) for c in np.atleast_1d(d["cS"])] if d["cS"] is not None else [],
+        float(d["rank_tol"][0]),
+        float(d["tol"][0]),
+        float(d["norm_const"][0]),
+        int(d["n_score"][0]),
+    )
+    assert tuple(int(v) for v in info) == tuple(int(v) for v in d["o_info"])
+    for name, got in [
+        ("b", b),
+        ("sp", sp),
+        ("score", score),
+        ("scale", scale),
+        ("rms", rms),
+        ("rV", rV),
+        ("R", R),
+    ]:
+        _same(got, d[f"o_{name}"], name, rtol=1e-6, atol=1e-9)
+
+
+_WRAPPER_CASES = [
+    "chol",
+    "svd",
+    "w",
+    "ubre",
+    "given",
+    "control",
+    "L",
+    "C",
+    "H",
+    "pad",
+    "C0",
+]
+
+
+@pytest.mark.parametrize("case", _WRAPPER_CASES)
+def test_magic_wrapper_matches_mgcv(case):
+    """``magic()`` is mgcv's R ``magic``: ``initial.sp`` starting values,
+    penalty roots by ``mroot`` (pivoted Cholesky with the ranks, the
+    eigen route without), ``L`` mapped by ``lm``, constraints absorbed by
+    ``qr(t(C))``, weights, the zero padding of a short design, the ridge
+    added to ``H``; ``magic_post_proc`` is ``magic.post.proc``."""
+    d = _load(f"r_{case}")
+    slots = [_Slot(d[f"S{i + 1}"], int(d["off"][i])) for i in range(int(d["nS"][0]))]
+    kw: dict = {}
+    for key, v in d.items():
+        if not key.startswith("a_"):
+            continue
+        arg = key[2:]
+        if arg == "rank":
+            kw["rank"] = [int(x) for x in v]
+        elif arg == "control":
+            kw["control"] = {"tol": v[0], "step_half": int(v[1]), "rank_tol": v[2]}
+        elif arg == "C":
+            kw["C"] = v if v.ndim == 2 else v.reshape(-1, d["X"].shape[1], order="F")
+        elif arg in ("L", "lsp0", "H"):
+            kw[arg] = v
+        elif arg == "gcv":
+            kw["gcv"] = bool(v[0])
+        elif arg == "n_score":
+            kw["n_score"] = int(v[0])
+        else:
+            kw[arg] = float(v[0])
+    m = magic(d["y"], d["X"], d["sp_in"], slots, w=d["w"], **kw)
+    gi = m["gcv_info"]
+    assert (
+        gi["full_rank"],
+        gi["rank"],
+        int(gi["fully_converged"]),
+        int(gi["hess_pos_def"]),
+        gi["iter"],
+        gi["score_calls"],
+    ) == tuple(int(v) for v in d["o_info"])
+    for name in ("b", "scale", "score", "sp", "sp_full", "R", "rV"):
+        _same(m[name], d[f"o_{name}"], name, rtol=1e-6, atol=1e-9)
+    if "p_Ve" in d:
+        w = d["w"]
+        mv = magic_post_proc(d["X"], m, w=None if w is None else w**2)
+        for name in ("Ve", "Vb", "hat", "edf", "edf1", "F"):
+            _same(mv[name], d[f"p_{name}"], name, rtol=1e-6, atol=1e-9)
+
+
+def _data() -> pl.DataFrame:
+    D = _load("data")
+    fac = np.array(["a", "b", "c"])[D["fac"].astype(int) - 1]
+    return pl.DataFrame(
+        {
+            "x1": D["x1"],
+            "x2": D["x2"],
+            "x3": D["x3"],
+            "fac": fac,
+            "y": D["y"],
+            "w": D["w"],
+            "off": D["off"],
+            "yp": D["yp"],
+        }
+    )
+
+
+def _fit_values(m, hat: bool) -> dict:
+    got = {
+        "coef": np.asarray(m.coef, dtype=float),
+        "sp": np.asarray(m.sp, dtype=float),
+        "full_sp": np.asarray(m.full_sp, dtype=float),
+        "sig2": m.scale,
+        "edf": np.asarray(m.edf, dtype=float),
+        "edf1": np.asarray(m.edf1, dtype=float),
+        "Vp": np.asarray(m.Vp, dtype=float),
+        "Ve": np.asarray(m.Ve, dtype=float),
+        "gcv": m.GCV_score,
+        "aic": m._mgcv_aic,
+        "deviance": m.deviance,
+        "null_deviance": m.null_deviance,
+        "fitted": np.asarray(m.fitted_values, dtype=float),
+        "rank": float(m.rank),
+    }
+    if hat:
+        got["hat"] = np.asarray(m.leverage, dtype=float)
+    return got
+
+
+_GAM_CASES = {
+    "s2": ("y ~ s(x1) + s(x2)", {}),
+    "w": ("y ~ s(x1) + s(x2)", {"weights": "w"}),
+    "off": ("y ~ s(x1) + s(x2) + offset(off)", {}),
+    "ubre": ("y ~ s(x1) + s(x2)", {"scale": 0.1}),
+    "id": ("y ~ s(x1, id = 1) + s(x2, id = 1)", {}),
+    "pfix": ("y ~ s(x1) + s(x2) + s(x3)", {"sp": [-1, 0.5, -1]}),
+    "afix": ("y ~ s(x1) + s(x2)", {"sp": [0.1, 2]}),
+    "zsp": ("y ~ s(x1) + s(x2)", {"sp": [0, 2]}),
+    "param": ("y ~ x1 + x2 + fac", {}),
+    "te": ("y ~ te(x1, x2)", {}),
+    "gamma": ("y ~ s(x1) + s(x2)", {"gamma": 1.4}),
+    "ridge": ("y ~ s(x1) + s(x2)", {"control": gam_control(irls_reg=0.1)}),
+    "by": ("y ~ fac + s(x1, by = fac)", {}),
+    "cr3": ('y ~ s(x1, bs = "cr") + s(x2, bs = "cr") + s(x3, bs = "cr")', {}),
+}
+
+
+@pytest.mark.skipif(not HAVE_RS, reason="the bases' reference LAPACK lives in hea._rs")
+@pytest.mark.parametrize("case", list(_GAM_CASES))
+def test_gam_am_fit_matches_mgcv(case):
+    """A Gaussian identity gam selected by GCV.Cp is mgcv's ``am.fit``:
+    magic on the rows of positive weight, then ``magic.post.proc`` — with
+    weights (some zero), an offset, a known scale (UBRE), id-linked,
+    partly and wholly fixed smoothing parameters (one of them zero), no
+    smooths, a tensor product, gamma, the ``irls.reg`` ridge, a factor
+    ``by`` and several cr smooths."""
+    df = _data()
+    formula, kw = _GAM_CASES[case]
+    kw = dict(kw)
+    if "weights" in kw:
+        kw["weights"] = df[kw["weights"]].to_numpy()
+    m = hea.models.gam(formula, df, **kw)
+    want = _load(f"gam_{case}")
+    got = _fit_values(m, hat=True)
+    if "weights" in kw:
+        got["hat"] = got["hat"][kw["weights"] > 0]
+    for name, value in got.items():
+        if want.get(name) is not None:
+            _same(value, want[name], name)
+    conv = want.get("conv")
+    if conv is not None:
+        mc = m._mgcv_conv
+        assert (mc["iter"], int(mc["fully_converged"]), int(mc["hess_pos_def"])) == (
+            int(conv[0]),
+            int(conv[1]),
+            int(conv[2]),
+        )
+        _same(mc["rms_grad"], conv[3], "rms_grad", rtol=1e-4, atol=1e-12)
+
+
+_BAM_CASES = {
+    "s2": ("y ~ s(x1) + s(x2)", {}),
+    "w": ("y ~ s(x1) + s(x2)", {"weights": "w"}),
+    "ubre": ("y ~ s(x1) + s(x2)", {"scale": 0.1}),
+    "id": ("y ~ s(x1, id = 1) + s(x2, id = 1)", {}),
+    "pfix": ("y ~ s(x1) + s(x2) + s(x3)", {"sp": [-1, 0.5, -1]}),
+    "afix": ("y ~ s(x1) + s(x2)", {"sp": [0.1, 2]}),
+    "pois": ("yp ~ s(x1) + s(x2)", {"family": Poisson()}),
+    "pois_off": ("yp ~ s(x1) + s(x2) + offset(off)", {"family": Poisson()}),
+    "pois_gcv": ("yp ~ s(x1) + s(x2)", {"family": Poisson(), "scale": -1}),
+}
+
+
+@pytest.mark.skipif(not HAVE_RS, reason="the bases' reference LAPACK lives in hea._rs")
+@pytest.mark.parametrize("case", list(_BAM_CASES))
+def test_bam_gcv_matches_mgcv(case):
+    """bam(method = "GCV.Cp") runs magic on the accumulated QR and reports
+    magic's coefficients, smoothing parameters, score and scale with
+    ``magic.post.proc``'s covariances and edf: Gaussian (``bam.fit``) and
+    Poisson (each ``bgam.fit`` PIRLS iteration), with weights, a known
+    scale, id linkage, fixed smoothing parameters and an offset."""
+    df = _data()
+    formula, kw = _BAM_CASES[case]
+    kw = dict(kw)
+    if "weights" in kw:
+        kw["weights"] = df[kw["weights"]].to_numpy()
+    m = hea.models.bam(formula, df, method="GCV.Cp", **kw)
+    want = _load(f"bam_{case}")
+    for name, value in _fit_values(m, hat=False).items():
+        if want.get(name) is not None:
+            _same(value, want[name], name)
+
+
+def test_offset_null_deviance_matches_glm():
+    """With an intercept and an offset, gam's null deviance is that of
+    ``glm(y ~ offset(off), family, weights)`` (estimate.gam), R's glm.fit
+    iterations included."""
+    df = _data()
+    want = _load("null_deviance")["null_deviance"]
+    m_p = hea.models.gam(
+        "yp ~ s(x1) + offset(off)", df, family=Poisson(), method="REML"
+    )
+    m_g = hea.models.gam("y ~ s(x1) + offset(off)", df, method="REML")
+    _same([m_p.null_deviance, m_g.null_deviance], want, "null.deviance")
+
+
+@pytest.mark.skipif(not HAVE_RS, reason="the bases' reference LAPACK lives in hea._rs")
+def test_bam_id_linked_basis_matches_mgcv():
+    """bam's sweep-and-drop constraint on id-linked smooths takes the
+    constraint and the dropped column from the pooled basis construction
+    (smoothCon, before the model matrix is replaced by each smooth's own
+    data), so the intercept is mgcv's as well as the smooth coefficients."""
+    m = hea.models.bam("y ~ s(x1, id = 1) + s(x2, id = 1)", _data(), method="fREML")
+    _same(np.asarray(m.coef, dtype=float), _load("bam_id_freml")["coef"], "coef")
+
+
+@pytest.mark.skipif(not HAVE_RS, reason="the bases' reference LAPACK lives in hea._rs")
+def test_check_reports_magic_convergence(capsys):
+    """gam.check's convergence lines for a magic fit come from
+    ``mgcv.conv`` (plots.r:316-326)."""
+    m = hea.models.gam("y ~ s(x1) + s(x2)", _data())
+    mc = m._mgcv_conv
+    m.check(plots=False, seed=1)
+    text = capsys.readouterr().out
+    assert "Method: GCV   Optimizer: magic" in text
+    assert (
+        f"Smoothing parameter selection converged after {mc['iter']} iterations."
+        in text
+    )
+    assert (
+        f"The RMS GCV score gradient at convergence was {mc['rms_grad']:.7g} ." in text
+    )
+    assert "The Hessian was positive definite." in text

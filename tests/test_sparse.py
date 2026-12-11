@@ -1,23 +1,5 @@
-"""Sparse symbolic parity — hea's Rust port vs SuiteSparse 7.6.0.
-
-The port targets SuiteSparse **7.6.0** (AMD 3.3.1), the version R's ``Matrix``
-ships and therefore the one ``lme4`` factorizes with. The references below were
-produced by compiling upstream ``AMD/Source/{amd_2,amd_postorder,
-amd_post_tree}.c`` at that tag and driving them exactly as
-``CHOLMOD/Cholesky/cholmod_amd.c`` does — build ``C = A+A'`` (pattern, no
-diagonal, ``mode = -2`` elbow room) and call ``amd_2`` directly, with
-``Control = NULL`` so AMD's own defaults apply, which is also what CHOLMOD
-passes (``prune_dense = 10.0``, ``aggressive = TRUE``).
-
-Do **not** re-pin these from ``scikit-sparse``'s ``F.perm``. That is a
-*different quantity*: ``cholmod_analyze`` composes the fill-reducing ordering
-with a weighted etree postorder before storing it (``cholmod_analyze.c:832-845``,
-``Lperm[k] = Lperm[Post[k]]``). The two agree only when the postorder happens to
-be the identity — true for banded/tridiagonal/arrow and for every ``gmm`` model
-tested, false for 5 of the 17 matrices in the original sweep. AMD itself is
-byte-identical between 7.6.0 and 7.12.2, so the divergence is the postorder, not
-a version gap.
-"""
+"""hea.sparse: CHOLMOD's analyse, factor and solve, sparse least squares,
+patterns, the sparse inverse and symmetry kinds."""
 
 from __future__ import annotations
 
@@ -27,9 +9,41 @@ from dataclasses import dataclass
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from scipy.sparse.linalg import lsmr as sp_lsmr
+from scipy.sparse.linalg import lsqr as sp_lsqr
 
 import hea.sparse
 from hea import _rs
+from hea.sparse import (
+    CholmodError,
+    Factor,
+    PatternPlan,
+    cho_factor,
+    cho_solve,
+    lsmr,
+    lsqr,
+)
+
+# ---------------------------------------------------------------------------
+# Sparse symbolic parity — hea's Rust port vs SuiteSparse 7.6.0.
+#
+# The port targets SuiteSparse **7.6.0** (AMD 3.3.1), the version R's ``Matrix``
+# ships and therefore the one ``lme4`` factorizes with. The references below were
+# produced by compiling upstream ``AMD/Source/{amd_2,amd_postorder,
+# amd_post_tree}.c`` at that tag and driving them exactly as
+# ``CHOLMOD/Cholesky/cholmod_amd.c`` does — build ``C = A+A'`` (pattern, no
+# diagonal, ``mode = -2`` elbow room) and call ``amd_2`` directly, with
+# ``Control = NULL`` so AMD's own defaults apply, which is also what CHOLMOD
+# passes (``prune_dense = 10.0``, ``aggressive = TRUE``).
+#
+# Do **not** re-pin these from ``scikit-sparse``'s ``F.perm``. That is a
+# *different quantity*: ``cholmod_analyze`` composes the fill-reducing ordering
+# with a weighted etree postorder before storing it (``cholmod_analyze.c:832-845``,
+# ``Lperm[k] = Lperm[Post[k]]``). The two agree only when the postorder happens to
+# be the identity — true for banded/tridiagonal/arrow and for every ``gmm`` model
+# tested, false for 5 of the 17 matrices in the original sweep. AMD itself is
+# byte-identical between 7.6.0 and 7.12.2, so the divergence is the postorder, not
+# a version gap.
 
 
 @dataclass(frozen=True)
@@ -1628,3 +1642,823 @@ def test_refactorize_reanalyzes_when_the_supernodes_cannot_hold_the_pattern():
 
     with pytest.raises(ValueError, match="expected n = 3"):
         hea.sparse.cho_factor(narrow).factorize(sp.csc_array(np.eye(4)))
+
+
+# ---------------------------------------------------------------------------
+# ``hea.sparse.lsqr`` / ``lsmr`` against the scipy implementations they port.
+#
+# The port targets scipy 1.18.0's ``scipy.sparse.linalg.lsqr`` and ``lsmr``, which
+# are translations of the Paige-Saunders and Fong-Saunders originals. The
+# signatures, defaults and return tuples are scipy's, so the check is
+# element-for-element equality of the whole return, not a tolerance on ``x``.
+
+
+EXACT = {"rtol": 0.0, "atol": 0.0}
+
+
+def _cases():
+    """Least-squares problems spanning the shapes and ranks that branch."""
+    rng = np.random.default_rng(11)
+    out = {}
+
+    A = sp.csc_array(sp.random_array((60, 20), density=0.3, rng=rng))
+    out["overdetermined"] = (A, rng.standard_normal(60))
+
+    A = sp.csc_array(sp.random_array((20, 60), density=0.3, rng=rng))
+    out["underdetermined"] = (A, rng.standard_normal(20))
+
+    A = sp.csc_array(sp.random_array((40, 40), density=0.2, rng=rng))
+    out["square"] = (A, rng.standard_normal(40))
+
+    A = sp.csc_array(sp.random_array((50, 15), density=0.4, rng=rng))
+    out["consistent"] = (A, np.asarray(A @ rng.standard_normal(15)).ravel())
+
+    D = np.asarray(sp.random_array((30, 8), density=0.5, rng=rng).todense())
+    D[:, 6] = D[:, 0]
+    D[:, 7] = D[:, 1]
+    out["rank_deficient"] = (sp.csc_array(D), rng.standard_normal(30))
+
+    D = np.asarray(sp.random_array((40, 12), density=0.4, rng=rng).todense())
+    D[:, 0] *= 1e-8
+    out["ill_conditioned"] = (sp.csc_array(D), rng.standard_normal(40))
+
+    out["dense"] = (rng.standard_normal((25, 10)), rng.standard_normal(25))
+
+    A = sp.csc_array(sp.random_array((20, 10), density=0.4, rng=rng))
+    out["zero_rhs"] = (A, np.zeros(20))
+    return out
+
+
+CASES = _cases()
+NAMES = sorted(CASES)
+
+
+def _same(got, want, name):
+    assert len(got) == len(want), name
+    for i, (g, w) in enumerate(zip(got, want, strict=True)):
+        np.testing.assert_allclose(g, w, err_msg=f"{name}[{i}]", **EXACT)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_lsqr_matches_scipy(name):
+    A, b = CASES[name]
+    _same(lsqr(A, b), sp_lsqr(A, b), name)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_lsmr_matches_scipy(name):
+    A, b = CASES[name]
+    _same(lsmr(A, b), sp_lsmr(A, b), name)
+
+
+@pytest.mark.parametrize("damp", [0.0, 1e-3, 0.5, 10.0])
+def test_lsqr_damped_matches_scipy(damp):
+    A, b = CASES["overdetermined"]
+    _same(lsqr(A, b, damp=damp), sp_lsqr(A, b, damp=damp), f"damp={damp}")
+
+
+@pytest.mark.parametrize("damp", [0.0, 1e-3, 0.5, 10.0])
+def test_lsmr_damped_matches_scipy(damp):
+    A, b = CASES["overdetermined"]
+    _same(lsmr(A, b, damp=damp), sp_lsmr(A, b, damp=damp), f"damp={damp}")
+
+
+@pytest.mark.parametrize("tol", [1e-2, 1e-6, 1e-12, 0.0])
+def test_tolerances_match_scipy(tol):
+    A, b = CASES["overdetermined"]
+    _same(lsqr(A, b, atol=tol, btol=tol), sp_lsqr(A, b, atol=tol, btol=tol), "lsqr")
+    _same(lsmr(A, b, atol=tol, btol=tol), sp_lsmr(A, b, atol=tol, btol=tol), "lsmr")
+
+
+@pytest.mark.parametrize("conlim", [1e2, 1e8, 0.0])
+def test_conlim_matches_scipy(conlim):
+    A, b = CASES["ill_conditioned"]
+    _same(lsqr(A, b, conlim=conlim), sp_lsqr(A, b, conlim=conlim), "lsqr")
+    _same(lsmr(A, b, conlim=conlim), sp_lsmr(A, b, conlim=conlim), "lsmr")
+
+
+def test_x0_matches_scipy():
+    A, b = CASES["overdetermined"]
+    x0 = np.linspace(-1.0, 1.0, A.shape[1])
+    _same(lsqr(A, b, x0=x0.copy()), sp_lsqr(A, b, x0=x0.copy()), "lsqr")
+    _same(lsmr(A, b, x0=x0.copy()), sp_lsmr(A, b, x0=x0.copy()), "lsmr")
+
+
+def test_calc_var_matches_scipy():
+    A, b = CASES["overdetermined"]
+    _same(lsqr(A, b, calc_var=True), sp_lsqr(A, b, calc_var=True), "lsqr")
+
+
+def test_a_2d_b_is_squeezed_like_scipy():
+    A, b = CASES["overdetermined"]
+    _same(lsqr(A, b.reshape(-1, 1)), sp_lsqr(A, b.reshape(-1, 1)), "lsqr")
+    _same(lsmr(A, b.reshape(-1, 1)), sp_lsmr(A, b.reshape(-1, 1)), "lsmr")
+
+
+def test_csr_and_coo_inputs_agree_with_csc():
+    A, b = CASES["overdetermined"]
+    ref = lsqr(A, b)
+    _same(lsqr(sp.csr_array(A), b), ref, "csr")
+    _same(lsqr(sp.coo_array(A).tocsr(), b), ref, "coo")
+
+
+def test_the_iteration_limit_is_reported_not_raised():
+    A, b = CASES["ill_conditioned"]
+    x, istop, itn = lsqr(A, b, atol=0.0, btol=0.0, conlim=0.0, iter_lim=3)[:3]
+    assert istop == 7
+    assert itn == 3
+    assert np.all(np.isfinite(x))
+
+    x, istop, itn = lsmr(A, b, atol=0.0, btol=0.0, conlim=0.0, maxiter=3)[:3]
+    assert istop == 7
+    assert itn == 3
+    assert np.all(np.isfinite(x))
+
+
+def test_no_cholmod_error_escapes_a_singular_system():
+    A, b = CASES["rank_deficient"]
+    for solver in (lsqr, lsmr):
+        x, istop = solver(A, b)[:2]
+        assert istop in (1, 2, 3, 4, 5, 6, 7)
+        assert np.all(np.isfinite(x))
+
+
+def test_the_first_two_returns_are_x_and_istop():
+    A, b = CASES["overdetermined"]
+    x, istop = lsqr(A, b)[:2]
+    assert x.shape == (A.shape[1],)
+    assert isinstance(istop, int)
+
+
+def test_normal_equations_and_lsqr_reach_the_same_least_squares_answer():
+    A, b = CASES["overdetermined"]
+    dense = np.asarray(A.todense())
+    exact = np.linalg.lstsq(dense, b, rcond=None)[0]
+    for solver, kw in ((lsqr, {"iter_lim": 500}), (lsmr, {"maxiter": 500})):
+        x = solver(A, b, atol=1e-14, btol=1e-14, conlim=1e15, **kw)[0]
+        np.testing.assert_allclose(x, exact, rtol=1e-6, atol=1e-8)
+
+
+def test_a_matvec_only_operator_is_accepted():
+    A, b = CASES["overdetermined"]
+
+    class Op:
+        shape = A.shape
+        dtype = np.dtype(np.float64)
+
+        def matvec(self, x):
+            return A @ x
+
+        def rmatvec(self, x):
+            return A.T @ x
+
+    _same(lsqr(Op(), b), lsqr(A, b), "operator")
+    _same(lsmr(Op(), b), lsmr(A, b), "operator")
+
+
+def test_a_3d_input_is_rejected():
+    for solver in (lsqr, lsmr):
+        with pytest.raises(ValueError, match="unsupported"):
+            solver(np.zeros((2, 2, 2)), np.zeros(2))
+
+
+# ---------------------------------------------------------------------------
+# ``hea.sparse.PatternPlan`` — a pattern held open across changing values.
+#
+# The behaviour under test is mostly scipy's, negated: scipy prunes entries that
+# come out exactly zero, so a pattern derived from an expression is a property of
+# that expression's arithmetic. These check that a plan's pattern is not.
+
+
+def _linear_index(M):
+    """``col * nrow + row`` for every stored entry of a sorted CSC matrix."""
+    M = sp.csc_array(M)
+    cols = np.repeat(np.arange(M.shape[1], dtype=np.int64), np.diff(M.indptr))
+    return M.indices.astype(np.int64) + M.shape[0] * cols
+
+
+def _dense(M):
+    return np.asarray(M.todense() if sp.issparse(M) else M, dtype=float)
+
+
+def test_union_keeps_what_a_scipy_add_cancels():
+    A = sp.csc_array(np.array([[1.0, 0.0], [2.0, 3.0]]))
+    B = sp.csc_array(np.array([[0.0, 4.0], [-2.0, 0.0]]))
+    assert (A + B).nnz == 3
+    assert PatternPlan.union(A, B).nnz == 4
+
+
+def test_of_product_keeps_what_a_scipy_product_cancels():
+    A = sp.csc_array(np.array([[1.0, 1.0], [1.0, -1.0], [0.0, 0.0]]))
+    assert (A.T @ A).nnz == 2
+    assert PatternPlan.of_product(A).nnz == 4
+
+
+def test_of_product_survives_an_explicitly_stored_zero():
+    A = sp.csc_array(
+        (np.array([1.0, 0.0]), np.array([0, 1]), np.array([0, 1, 2])), shape=(2, 2)
+    )
+    assert A.nnz == 2
+    assert (abs(A).T @ abs(A)).nnz == 1
+    assert PatternPlan.of_product(A).nnz == 2
+
+
+def test_of_product_is_a_superset_of_the_real_product():
+    rng = np.random.default_rng(0)
+    A = sp.random_array((40, 12), density=0.25, rng=rng, format="csc")
+    plan = PatternPlan.of_product(A)
+    G = sp.csc_array(A.T @ A)
+    assert plan.scatter(G).shape == (plan.nnz,)
+    assert plan.nnz >= G.nnz
+
+
+def test_scatter_then_materialize_round_trips():
+    rng = np.random.default_rng(1)
+    A = sp.csc_array(sp.random_array((20, 20), density=0.2, rng=rng))
+    plan = PatternPlan.union(A)
+    assert np.allclose(_dense(plan.materialize(plan.scatter(A))), _dense(A))
+
+
+def test_scatter_is_zero_where_the_matrix_has_no_entry():
+    A = sp.csc_array(np.array([[1.0, 0.0], [2.0, 3.0]]))
+    B = sp.csc_array(np.array([[0.0, 4.0], [-2.0, 0.0]]))
+    plan = PatternPlan.union(A, B)
+    assert plan.scatter(A).tolist() == [1.0, 2.0, 0.0, 3.0]
+    assert plan.scatter(B).tolist() == [0.0, -2.0, 4.0, 0.0]
+
+
+def test_scatter_accepts_unsorted_and_non_csc_input():
+    A = sp.csc_array(np.array([[1.0, 0.0], [2.0, 3.0]]))
+    plan = PatternPlan.union(A)
+    coo = sp.coo_array(A)
+    csr = sp.csr_array(A)
+    assert plan.scatter(coo).tolist() == plan.scatter(A).tolist()
+    assert plan.scatter(csr).tolist() == plan.scatter(A).tolist()
+
+
+def _unsorted_csc():
+    """A CSC matrix whose column 0 lists row 1 before row 0."""
+    M = sp.csc_array(
+        (np.array([5.0, 4.0]), np.array([1, 0]), np.array([0, 2, 2])), shape=(2, 2)
+    )
+    assert not M.has_sorted_indices
+    return M
+
+
+def test_scatter_handles_unsorted_indices_without_touching_the_caller():
+    plan = PatternPlan.union(sp.csc_array(np.array([[4.0, 0.0], [5.0, 0.0]])))
+    M = _unsorted_csc()
+    assert plan.scatter(M).tolist() == [4.0, 5.0]
+    assert M.indices.tolist() == [1, 0]  # still the caller's own ordering
+
+
+def test_union_handles_unsorted_indices_without_touching_the_caller():
+    M = _unsorted_csc()
+    plan = PatternPlan.union(M)
+    assert plan.indices.tolist() == [0, 1]
+    assert M.indices.tolist() == [1, 0]
+
+
+def test_scatter_rejects_an_entry_outside_the_pattern():
+    A = sp.csc_array(np.array([[1.0, 0.0], [0.0, 3.0]]))
+    plan = PatternPlan.union(A)
+    outside = sp.csc_array(np.array([[1.0, 7.0], [0.0, 3.0]]))
+    with pytest.raises(ValueError, match="outside the pattern"):
+        plan.scatter(outside)
+
+
+def test_scatter_rejects_an_entry_past_the_last_slot():
+    A = sp.csc_array(np.array([[1.0, 0.0], [0.0, 0.0]]))
+    plan = PatternPlan.union(A)
+    outside = sp.csc_array(np.array([[1.0, 0.0], [0.0, 5.0]]))
+    with pytest.raises(ValueError, match="outside the pattern"):
+        plan.scatter(outside)
+
+
+def test_scatter_onto_an_empty_pattern_rejects_every_entry():
+    plan = PatternPlan.union(sp.csc_array((2, 2)))
+    assert plan.nnz == 0
+    with pytest.raises(ValueError, match="2 entries outside the pattern"):
+        plan.scatter(sp.csc_array(np.array([[1.0, 0.0], [0.0, 3.0]])))
+
+
+def test_union_of_empty_matrices_is_empty():
+    empty = sp.csc_array((3, 3))
+    plan = PatternPlan.union(empty, empty)
+    assert plan.nnz == 0
+    assert plan.indptr.tolist() == [0, 0, 0, 0]
+    assert plan.materialize(np.zeros(0)).nnz == 0
+
+
+def test_union_of_one_empty_and_one_full_matrix():
+    A = sp.csc_array(np.array([[1.0, 0.0], [0.0, 3.0]]))
+    plan = PatternPlan.union(A, sp.csc_array((2, 2)))
+    assert plan.nnz == 2
+    assert plan.scatter(A).tolist() == [1.0, 3.0]
+
+
+def test_union_of_three_matrices():
+    A = sp.csc_array(np.array([[1.0, 0.0], [0.0, 0.0]]))
+    B = sp.csc_array(np.array([[0.0, 2.0], [0.0, 0.0]]))
+    C = sp.csc_array(np.array([[0.0, 0.0], [0.0, 3.0]]))
+    plan = PatternPlan.union(A, B, C)
+    assert plan.nnz == 3
+    assert np.allclose(
+        _dense(plan.materialize(plan.scatter(A) + plan.scatter(B) + plan.scatter(C))),
+        _dense(A) + _dense(B) + _dense(C),
+    )
+
+
+def test_union_matches_a_general_set_union():
+    rng = np.random.default_rng(5)
+    A = sp.csc_array(sp.random_array((50, 50), density=0.1, rng=rng))
+    B = sp.csc_array(sp.random_array((50, 50), density=0.1, rng=rng))
+    plan = PatternPlan.union(A, B)
+    want = np.union1d(_linear_index(A), _linear_index(B))
+    got = _linear_index(plan.materialize(np.ones(plan.nnz)))
+    assert np.array_equal(got, want)
+
+
+def test_scatter_rejects_a_shape_mismatch():
+    plan = PatternPlan.union(sp.csc_array(np.eye(3)))
+    with pytest.raises(ValueError, match="expected"):
+        plan.scatter(sp.csc_array(np.eye(2)))
+
+
+def test_scatter_of_an_empty_matrix_is_all_zeros():
+    A = sp.csc_array(np.array([[1.0, 0.0], [0.0, 3.0]]))
+    plan = PatternPlan.union(A)
+    empty = sp.csc_array((2, 2))
+    assert plan.scatter(empty).tolist() == [0.0, 0.0]
+
+
+def test_materialize_rejects_the_wrong_number_of_values():
+    plan = PatternPlan.union(sp.csc_array(np.eye(3)))
+    with pytest.raises(ValueError, match="expected"):
+        plan.materialize(np.ones(2))
+
+
+def test_materialize_keeps_explicit_zeros():
+    A = sp.csc_array(np.array([[1.0, 0.0], [2.0, 3.0]]))
+    B = sp.csc_array(np.array([[0.0, 4.0], [-2.0, 0.0]]))
+    plan = PatternPlan.union(A, B)
+    M = plan.materialize(plan.scatter(A) + plan.scatter(B))
+    assert M.nnz == 4  # the (1, 0) entry is 2 + (-2) and is stored as zero
+    assert np.allclose(_dense(M), _dense(A) + _dense(B))
+
+
+def test_materialize_does_not_alias_the_plan():
+    plan = PatternPlan.union(sp.csc_array(np.eye(3)))
+    first = plan.materialize(np.ones(3))
+    second = plan.materialize(np.full(3, 2.0))
+    first.data[:] = 99.0
+    assert second.data.tolist() == [2.0, 2.0, 2.0]
+    assert plan.nnz == 3
+
+
+def test_an_all_zero_pattern_is_not_factorizable():
+    plan = PatternPlan.union(sp.csc_array(np.eye(3)))
+    with pytest.raises(CholmodError, match="not positive definite"):
+        cho_factor(plan.materialize(np.zeros(3)))
+
+
+def test_the_pattern_is_immutable_through_the_views():
+    plan = PatternPlan.union(sp.csc_array(np.eye(3)))
+    with pytest.raises(ValueError):
+        plan.indices[0] = 7
+    with pytest.raises(ValueError):
+        plan.indptr[0] = 7
+
+
+def _penalized_system(n=24, seed=3):
+    """A data term and a second-difference penalty on the same unknowns."""
+    rng = np.random.default_rng(seed)
+    m = 3 * n
+    rows = np.repeat(np.arange(m), 2)
+    cols = np.empty(2 * m, dtype=np.int64)
+    cols[0::2] = np.arange(m) % n
+    cols[1::2] = rng.integers(0, n, size=m)
+    A = sp.csc_array((rng.standard_normal(2 * m), (rows, cols)), shape=(m, n))
+    d = sp.diags_array(
+        [np.ones(n - 2), -2.0 * np.ones(n - 2), np.ones(n - 2)],
+        offsets=[0, 1, 2],
+        shape=(n - 2, n),
+        format="csc",
+    )
+    return A, sp.csc_array(d)
+
+
+def test_one_analysis_many_refactorizations_matches_factorizing_each():
+    A, R = _penalized_system()
+    AtA = sp.csc_array(A.T @ A)
+    RtR = sp.csc_array(R.T @ R)
+    plan = PatternPlan.union(AtA, RtR)
+    a, r = plan.scatter(AtA), plan.scatter(RtR)
+    rhs = np.arange(1.0, A.shape[1] + 1.0)
+
+    lambdas = [1e-3, 1.0, 7.5, 250.0]
+    M = plan.materialize(a + lambdas[0] * lambdas[0] * r)
+    factor = cho_factor(M)
+    for lam in lambdas:
+        M.data = a + lam * lam * r
+        factor.factorize(M)
+        shared = factor.solve(rhs)
+        fresh = cho_factor(sp.csc_array(AtA + lam * lam * RtR)).solve(rhs)
+        assert np.allclose(shared, fresh, rtol=1e-10, atol=1e-12)
+
+
+def test_the_shared_pattern_is_wider_than_any_one_lambda():
+    A, R = _penalized_system()
+    AtA = sp.csc_array(A.T @ A)
+    RtR = sp.csc_array(R.T @ R)
+    plan = PatternPlan.union(AtA, RtR)
+    assert plan.nnz >= sp.csc_array(AtA + RtR).nnz
+    assert plan.nnz > AtA.nnz
+    assert plan.nnz > RtR.nnz
+
+
+def test_a_factor_on_the_plan_takes_a_narrower_matrix():
+    A, R = _penalized_system()
+    AtA = sp.csc_array(A.T @ A)
+    RtR = sp.csc_array(R.T @ R)
+    plan = PatternPlan.union(AtA, RtR)
+    factor = cho_factor(plan.materialize(plan.scatter(AtA) + plan.scatter(RtR)))
+    narrower = sp.csc_array(AtA + 1e-6 * sp.eye_array(AtA.shape[0], format="csc"))
+    assert narrower.nnz < plan.nnz
+    factor.factorize(narrower)
+    rhs = np.ones(AtA.shape[0])
+    assert np.allclose(factor.solve(rhs), cho_factor(narrower).solve(rhs))
+
+
+def test_of_product_supports_the_same_loop():
+    A, _ = _penalized_system()
+    plan = PatternPlan.of_product(A)
+    G = sp.csc_array(A.T @ A)
+    n = G.shape[0]
+    ridge = sp.eye_array(n, format="csc")
+    values = plan.scatter(G) + plan.scatter(sp.csc_array(ridge))
+    M = plan.materialize(values)
+    rhs = np.ones(n)
+    assert np.allclose(
+        cho_factor(M).solve(rhs), cho_factor(sp.csc_array(G + ridge)).solve(rhs)
+    )
+
+
+# ---------------------------------------------------------------------------
+# ``Factor.inv_diagonal`` / ``Factor.selected_inverse`` — the selected inverse.
+#
+# Ported from ``SuiteSparse/MATLAB_Tools/sparseinv`` at 7.6.0. The oracle here is
+# a dense inverse and an ``n``-solve reconstruction, both of which catch the
+# failure this module is most exposed to: the sweep produces the selected inverse
+# of ``P A P'``, so an unpermute that is wrong agrees with upstream — upstream is
+# handed the already-permuted matrix — and only disagrees with ``A``.
+
+
+def _spd(n, seed=0, density=0.2):
+    rng = np.random.default_rng(seed)
+    B = sp.random_array((n, n), density=density, rng=rng, format="csc")
+    return sp.csc_array(B @ B.T + sp.eye_array(n, format="csc") * (n * 0.05 + 1.0))
+
+
+def _dense_inv(A):
+    return np.linalg.inv(np.asarray(A.todense()))
+
+
+@pytest.mark.parametrize("n", [1, 2, 5, 30, 120])
+def test_inv_diagonal_matches_a_dense_inverse(n):
+    A = _spd(n)
+    got = cho_factor(A).inv_diagonal()
+    want = np.diag(_dense_inv(A))
+    np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("order", ["amd", "metis", "natural", "best"])
+def test_inv_diagonal_is_in_a_s_ordering_not_the_factors(order):
+    A = _spd(60, seed=3)
+    F = cho_factor(A, order=order)
+    if order != "natural":
+        assert not np.array_equal(F.P, np.arange(60)), "ordering is the identity"
+    np.testing.assert_allclose(
+        F.inv_diagonal(), np.diag(_dense_inv(A)), rtol=1e-9, atol=1e-12
+    )
+
+
+def test_a_permuted_answer_would_be_visibly_wrong():
+    A = _spd(60, seed=3)
+    d = np.diag(_dense_inv(A))
+    assert d.max() / d.min() > 1.5
+
+
+@pytest.mark.parametrize("n", [8, 40])
+def test_inv_diagonal_matches_n_solves(n):
+    A = _spd(n, seed=1)
+    F = cho_factor(A)
+    columns = F.solve(np.eye(n))
+    np.testing.assert_allclose(
+        F.inv_diagonal(), np.diag(columns), rtol=1e-9, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("n", [5, 30, 120])
+def test_selected_inverse_entries_match_a_dense_inverse(n):
+    A = _spd(n)
+    Z = cho_factor(A).selected_inverse()
+    want = _dense_inv(A)
+    Zc = Z.tocoo()
+    np.testing.assert_allclose(Zc.data, want[Zc.row, Zc.col], rtol=1e-9, atol=1e-12)
+
+
+def test_selected_inverse_is_symmetric():
+    A = _spd(40, seed=2)
+    Z = cho_factor(A).selected_inverse()
+    np.testing.assert_allclose(
+        np.asarray(Z.todense()), np.asarray(Z.T.todense()), rtol=1e-9, atol=1e-12
+    )
+
+
+def test_selected_inverse_covers_the_diagonal_and_agrees_with_inv_diagonal():
+    A = _spd(50, seed=4)
+    F = cho_factor(A)
+    Z = F.selected_inverse()
+    np.testing.assert_allclose(Z.diagonal(), F.inv_diagonal(), rtol=0, atol=0)
+
+
+def test_selected_inverse_has_sorted_indices():
+    Z = cho_factor(_spd(40, seed=5)).selected_inverse()
+    assert Z.has_sorted_indices
+    for j in range(Z.shape[1]):
+        rows = Z.indices[Z.indptr[j] : Z.indptr[j + 1]]
+        assert np.all(np.diff(rows) > 0)
+
+
+def test_the_pattern_contains_a_s_own_pattern():
+    A = _spd(60, seed=6)
+    Z = cho_factor(A).selected_inverse()
+    inside = set(zip(*sp.coo_array(Z).nonzero(), strict=True))
+    for i, j in zip(*sp.coo_array(A).nonzero(), strict=True):
+        assert (i, j) in inside
+
+
+def test_the_trace_of_inv_a_times_b_is_exact_on_the_pattern():
+    A = _spd(60, seed=7)
+    Z = cho_factor(A).selected_inverse()
+    B = sp.csc_array(A)  # any B whose pattern fits inside Z's
+    exact = float(np.trace(_dense_inv(A) @ np.asarray(B.todense())))
+    Zc, Bc = Z.tocsr(), B.tocsr()
+    selected = float(sum((Zc.multiply(Bc.T)).data))
+    assert abs(selected - exact) <= 1e-9 * abs(exact)
+
+
+def test_the_supernodal_and_simplicial_paths_agree():
+    A = _spd(150, seed=8, density=0.08)
+    want = np.diag(_dense_inv(A))
+    simp = cho_factor(A, supernodal="simplicial")
+    sup = cho_factor(A, supernodal="supernodal")
+    assert simp.is_super is False
+    assert sup.is_super is True
+    np.testing.assert_allclose(simp.inv_diagonal(), want, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(sup.inv_diagonal(), want, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(
+        np.asarray(simp.selected_inverse().todense()),
+        np.asarray(sup.selected_inverse().todense()),
+        rtol=1e-9,
+        atol=1e-12,
+    )
+
+
+def test_an_ll_factor_is_converted_rather_than_refused():
+    A = _spd(40, seed=9)
+    F = cho_factor(A)
+    assert F.is_ll is True
+    np.testing.assert_allclose(
+        F.inv_diagonal(), np.diag(_dense_inv(A)), rtol=1e-9, atol=1e-12
+    )
+
+
+def test_the_factor_still_solves_after_a_selected_inverse():
+    A = _spd(40, seed=10)
+    F = cho_factor(A)
+    b = np.arange(1.0, 41.0)
+    before = F.solve(b)
+    F.inv_diagonal()
+    assert F.is_ll is True
+    np.testing.assert_allclose(F.solve(b), before, rtol=0, atol=0)
+
+
+def test_it_survives_a_refactorization():
+    A = _spd(40, seed=11)
+    F = cho_factor(A)
+    F.inv_diagonal()
+    A2 = sp.csc_array(A * 2.0)
+    F.factorize(A2)
+    np.testing.assert_allclose(
+        F.inv_diagonal(), np.diag(_dense_inv(A2)), rtol=1e-9, atol=1e-12
+    )
+
+
+@pytest.mark.parametrize("n", [1, 2, 3])
+def test_tiny_systems(n):
+    A = sp.csc_array(np.eye(n) * 3.0)
+    F = cho_factor(A)
+    np.testing.assert_allclose(F.inv_diagonal(), np.full(n, 1 / 3), rtol=1e-12)
+    assert F.selected_inverse().nnz == n
+
+
+def test_a_diagonal_matrix_has_no_off_diagonal_entries():
+    A = sp.csc_array(sp.diags_array(np.arange(1.0, 11.0), format="csc"))
+    Z = cho_factor(A).selected_inverse()
+    assert Z.nnz == 10
+    np.testing.assert_allclose(Z.diagonal(), 1.0 / np.arange(1.0, 11.0), rtol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# ``sym_kind`` — factorizing a Gram matrix without forming it.
+#
+# ``cho_factor(A, sym_kind="col")`` factorizes ``AᵀA`` from ``A`` and ``Aᵀ``
+# directly, which is CHOLMOD's ``A->stype == 0``. The checks here are that it is
+# the *same* factorization as the explicitly-formed product, to the floor a
+# Cholesky of that matrix has, and that the shape plumbing follows the Gram
+# matrix rather than the input.
+
+
+def _rect(m, n, seed=0, density=0.3):
+    rng = np.random.default_rng(seed)
+    A = sp.csc_array(sp.random_array((m, n), density=density, rng=rng))
+    A = sp.csc_array(A + sp.eye_array(m, n, format="csc"))
+    A.sort_indices()
+    return A
+
+
+def _gram(A, kind, ridge):
+    G = (A.T @ A) if kind == "col" else (A @ A.T)
+    n = G.shape[0]
+    return sp.csc_array(G + ridge * sp.eye_array(n, format="csc"))
+
+
+@pytest.mark.parametrize("kind", ["col", "row"])
+@pytest.mark.parametrize("shape", [(60, 20), (20, 60), (40, 40), (1, 5), (5, 1)])
+def test_the_factorization_matches_the_explicit_product(kind, shape):
+    m, n = shape
+    A = _rect(m, n, seed=m * 100 + n)
+    ridge = 1.0
+    G = _gram(A, kind, ridge)
+    rng = np.random.default_rng(1)
+    b = rng.standard_normal(G.shape[0])
+
+    got = cho_factor(A, beta=ridge, sym_kind=kind).solve(b)
+    want = cho_factor(G).solve(b)
+    np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize("kind", ["col", "row"])
+def test_the_residual_is_the_gram_matrix_s(kind):
+    A = _rect(50, 18, seed=7)
+    ridge = 0.5
+    G = _gram(A, kind, ridge)
+    rng = np.random.default_rng(2)
+    b = rng.standard_normal(G.shape[0])
+    x = cho_factor(A, beta=ridge, sym_kind=kind).solve(b)
+    np.testing.assert_allclose(np.asarray(G @ x).ravel(), b, rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize("order", ["amd", "metis", "natural", "best"])
+def test_every_ordering_agrees(order):
+    A = _rect(45, 22, seed=3)
+    G = _gram(A, "col", 1.0)
+    rng = np.random.default_rng(4)
+    b = rng.standard_normal(22)
+    got = cho_factor(A, beta=1.0, sym_kind="col", order=order).solve(b)
+    want = cho_factor(G, order=order).solve(b)
+    np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize("supernodal", ["simplicial", "supernodal", "auto"])
+def test_both_factorization_paths_agree(supernodal):
+    A = _rect(120, 60, seed=5, density=0.15)
+    G = _gram(A, "col", 1.0)
+    rng = np.random.default_rng(6)
+    b = rng.standard_normal(60)
+    got = cho_factor(A, beta=1.0, sym_kind="col", supernodal=supernodal).solve(b)
+    want = cho_factor(G, supernodal=supernodal).solve(b)
+    np.testing.assert_allclose(got, want, rtol=1e-9, atol=1e-11)
+
+
+def test_the_ldl_factorization_works_too():
+    A = _rect(40, 15, seed=8)
+    G = _gram(A, "col", 1.0)
+    rng = np.random.default_rng(9)
+    b = rng.standard_normal(15)
+    F = cho_factor(A, beta=1.0, sym_kind="col", use_ll=False)
+    assert F.is_ll is False
+    np.testing.assert_allclose(
+        F.solve(b), cho_factor(G, use_ll=False).solve(b), rtol=1e-9, atol=1e-11
+    )
+
+
+def test_n_is_the_gram_matrix_s_dimension():
+    A = _rect(60, 20, seed=10)
+    assert cho_factor(A, beta=1.0, sym_kind="col").n == 20
+    assert cho_factor(A, beta=1.0, sym_kind="row").n == 60
+
+
+def test_the_right_hand_side_is_checked_against_the_factored_dimension():
+    A = _rect(60, 20, seed=11)
+    F = cho_factor(A, beta=1.0, sym_kind="col")
+    with pytest.raises(ValueError, match="expected n = 20"):
+        F.solve(np.ones(60))
+    assert F.solve(np.ones(20)).shape == (20,)
+
+
+def test_L_is_the_gram_matrix_s_factor():
+    A = _rect(50, 16, seed=12)
+    F = cho_factor(A, beta=1.0, sym_kind="col")
+    L = F.L
+    assert L.shape == (16, 16)
+    G = _gram(A, "col", 1.0)
+    p = F.P
+    np.testing.assert_allclose(
+        np.asarray((L @ L.T).todense()),
+        np.asarray(G.todense())[np.ix_(p, p)],
+        rtol=1e-9,
+        atol=1e-11,
+    )
+
+
+@pytest.mark.parametrize("supernodal", ["simplicial", "supernodal"])
+def test_L_survives_both_factorization_paths(supernodal):
+    A = _rect(200, 90, seed=24, density=0.12)
+    F = cho_factor(A, beta=1.0, sym_kind="col", supernodal=supernodal)
+    assert F.is_super is (supernodal == "supernodal")
+    L = F.L
+    assert L.shape == (90, 90)
+    G = _gram(A, "col", 1.0)
+    p = F.P
+    np.testing.assert_allclose(
+        np.asarray((L @ L.T).todense()),
+        np.asarray(G.todense())[np.ix_(p, p)],
+        rtol=1e-9,
+        atol=1e-10,
+    )
+
+
+def test_a_rectangular_input_is_rejected_under_sym():
+    A = _rect(60, 20, seed=13)
+    with pytest.raises(ValueError, match="expected a square matrix"):
+        cho_factor(A)
+    with pytest.raises(ValueError, match="expected a square matrix"):
+        cho_factor(A, sym_kind="sym")
+
+
+def test_none_normalises_to_sym():
+    G = _gram(_rect(30, 30, seed=14), "col", 1.0)
+    rng = np.random.default_rng(15)
+    b = rng.standard_normal(30)
+    np.testing.assert_allclose(
+        cho_factor(G, sym_kind=None).solve(b), cho_factor(G).solve(b), rtol=0, atol=0
+    )
+
+
+def test_an_unknown_sym_kind_is_rejected():
+    with pytest.raises(ValueError, match="sym_kind must be one of"):
+        cho_factor(_rect(10, 10, seed=16), sym_kind="colwise")
+
+
+def test_refactorize_keeps_the_analysis():
+    A = _rect(60, 20, seed=17)
+    F = cho_factor(A, beta=1.0, sym_kind="col")
+    rng = np.random.default_rng(18)
+    b = rng.standard_normal(20)
+    for scale in (1.0, 2.0, 0.5):
+        A2 = sp.csc_array(A * scale)
+        F.factorize(A2, beta=1.0)
+        want = cho_factor(_gram(A2, "col", 1.0)).solve(b)
+        np.testing.assert_allclose(F.solve(b), want, rtol=1e-9, atol=1e-11)
+
+
+def test_cho_solve_takes_sym_kind():
+    A = _rect(50, 18, seed=19)
+    G = _gram(A, "col", 1.0)
+    rng = np.random.default_rng(20)
+    b = rng.standard_normal(18)
+    np.testing.assert_allclose(
+        cho_solve(A, b, beta=1.0, sym_kind="col"),
+        cho_solve(G, b),
+        rtol=1e-9,
+        atol=1e-11,
+    )
+
+
+def test_a_rank_deficient_gram_matrix_still_raises():
+    A = _rect(6, 20, seed=21)
+    with pytest.raises(CholmodError, match="not positive definite"):
+        cho_factor(A, sym_kind="col")
+
+
+def test_the_factor_class_takes_it_directly():
+    A = _rect(40, 12, seed=22)
+    rng = np.random.default_rng(23)
+    b = rng.standard_normal(12)
+    F = Factor(A, 1.0, sym_kind="col")
+    np.testing.assert_allclose(
+        F.solve(b), cho_factor(_gram(A, "col", 1.0)).solve(b), rtol=1e-9, atol=1e-11
+    )

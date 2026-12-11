@@ -21,17 +21,25 @@
 use pyo3::prelude::*;
 
 mod cluster;
+mod davies;
+mod density;
 mod discrete;
 mod family;
+mod farver;
 mod fexact;
+mod fft;
 #[cfg(vendor_blas)]
 mod gdi;
+mod isoband;
+mod kdtree;
 #[cfg(vendor_blas)]
 mod lapack;
 #[cfg(vendor_blas)]
 mod lapack_py;
 mod linalg;
+mod lmer;
 mod loess;
+mod lowess;
 #[cfg(vendor_blas)]
 mod magic;
 #[cfg(vendor_blas)]
@@ -40,9 +48,15 @@ mod nmath;
 mod optimize;
 mod par;
 mod ralign;
+mod rformat;
 mod rng;
+mod rqbr;
+mod rsort;
+mod sos;
 mod sparse;
+mod splines;
 mod tprs;
+mod xspline;
 #[cfg(vendor_blas)]
 mod xwxd;
 
@@ -51,14 +65,27 @@ fn _rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     nmath::register(m)?;
     rng::register(m)?;
     linalg::register(m)?;
+    lmer::register(m)?;
     loess::register(m)?;
+    lowess::register(m)?;
     cluster::register(m)?;
+    davies::register(m)?;
     tprs::register(m)?;
+    sos::register(m)?;
+    kdtree::register(m)?;
     family::register(m)?;
+    farver::register(m)?;
     discrete::register(m)?;
     optimize::register(m)?;
     fexact::register(m)?;
     sparse::register(m)?;
+    splines::register(m)?;
+    fft::register(m)?;
+    isoband::register(m)?;
+    rqbr::register(m)?;
+    rformat::register(m)?;
+    density::register(m)?;
+    xspline::register(m)?;
     #[cfg(vendor_blas)]
     lapack_py::register(m)?;
     #[cfg(vendor_blas)]

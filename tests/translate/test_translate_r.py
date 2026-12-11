@@ -1,3 +1,5 @@
+import ast
+
 """Tests for hea.translate.r_to_py.
 
 Each test parses an R snippet, runs the translator, and asserts on the
@@ -686,6 +688,22 @@ class TestGgplot:
         out = _tr("ggplot(d, aes(x, y)) + geom_point() + facet_grid(year ~ month)")
         assert out == ("d.ggplot(x='x', y='y').geom_point().facet_grid('year ~ month')")
 
+    def test_facet_vars_become_lists_of_their_text(self):
+        """``vars()`` quotes its facets: their R text, a list, or a dict
+        when some are named (the name the facet's)."""
+        out = _tr(
+            "ggplot(d, aes(x, y)) + geom_point()"
+            " + facet_grid(rows = vars(g), cols = vars(h, cut(x, 3)))"
+        )
+        assert out == (
+            "d.ggplot(x='x', y='y').geom_point()"
+            ".facet_grid(rows=['g'], cols=['h', 'cut(x, 3)'])"
+        )
+        out = _tr("facet_wrap(vars(G = g, x > 2), strip.position = 'left')")
+        assert out.endswith(
+            "facet_wrap({'G': 'g', 'x > 2': 'x > 2'}, strip_position='left')"
+        )
+
     def test_theme_with_element_text(self):
         out = _tr(
             "ggplot(d, aes(x, y)) + geom_point() "
@@ -738,6 +756,33 @@ class TestControlFlow:
     def test_lambda_shorthand(self):
         out = _tr("f <- \\(x) x + 1")
         assert out == "f = lambda x: x + 1"
+
+    @pytest.mark.parametrize(
+        ("src", "want"),
+        [
+            # parameter names become the identifiers the body uses
+            ("f <- function(.x) .x + 1", "f = lambda _x: _x + 1"),
+            (
+                "g <- function(data.frame, lambda) lambda + data.frame",
+                "g = lambda data_frame, lambda_: lambda_ + data_frame",
+            ),
+            # ``...`` is ``*args, **kwargs``, passed on as both
+            (
+                "f <- function(x, ...) sum(x, ...)",
+                "f = lambda x, *args, **kwargs: sum(x, *args, **kwargs)",
+            ),
+            # parameters after ``...`` are keyword-only, as R binds them
+            (
+                "k <- function(x, ..., na.rm = TRUE) x",
+                "k = lambda x, *args, na_rm=True, **kwargs: x",
+            ),
+            ("m <- function(a = 1, b) a + b", "m = lambda a=1, b=None: a + b"),
+        ],
+    )
+    def test_function_parameters(self, src, want):
+        out = _tr(src)
+        assert out == want
+        ast.parse(out)
 
 
 class TestMixedModels:

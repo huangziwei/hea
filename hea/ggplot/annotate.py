@@ -11,8 +11,8 @@ keyword arguments rather than from the plot's main data. Common cases:
 
 Scalars are broadcast to a common length when an iterable is mixed in.
 ``inherit_aes`` is forced off (the layer doesn't pull from the plot
-mapping) and ``broadcast_panels`` is on (the annotation appears on every
-facet panel, matching ggplot2 behaviour).
+mapping); having none of the facet variables, the layer's data appears in
+every facet panel (``map_facet_data``).
 """
 
 from __future__ import annotations
@@ -22,84 +22,12 @@ from collections.abc import Iterable
 import polars as pl
 
 from .aes import Aes
-from .layer import Layer
-from .positions import resolve_position
+from .layer import Layer, validate_subclass
 from .stats.identity import StatIdentity
-
-_NAME_TO_GEOM_CLS: dict[str, str] = {
-    "point": "geoms.point.GeomPoint",
-    "text": "geoms.text.GeomText",
-    "label": "geoms.text.GeomLabel",
-    "rect": "geoms.rect.GeomRect",
-    "tile": "geoms.rect.GeomTile",
-    "raster": "geoms.rect.GeomRaster",
-    "polygon": "geoms.polygon.GeomPolygon",
-    "segment": "geoms.segment.GeomSegment",
-    "curve": "geoms.segment.GeomCurve",
-    "path": "geoms.path.GeomPath",
-    "line": "geoms.path.GeomPath",
-    "step": "geoms.path.GeomPath",
-    "ribbon": "geoms.ribbon.GeomRibbon",
-    "area": "geoms.ribbon.GeomArea",
-    "hline": "geoms.refline.GeomHline",
-    "vline": "geoms.refline.GeomVline",
-    "abline": "geoms.refline.GeomAbline",
-    "errorbar": "geoms.errorbar.GeomErrorbar",
-    "errorbarh": "geoms.errorbar.GeomErrorbarh",
-    "linerange": "geoms.errorbar.GeomLinerange",
-    "pointrange": "geoms.errorbar.GeomPointrange",
-    "crossbar": "geoms.errorbar.GeomCrossbar",
-}
-
-
-def _resolve_geom(geom, **geom_kwargs):
-    """Return a Geom instance. ``geom_kwargs`` are passed to the
-    constructor (string form) or set as attributes (instance form) —
-    used for non-aesthetic params like ``arrow=`` on segment-style
-    geoms."""
-    if hasattr(geom, "draw_panel"):
-        for k, v in geom_kwargs.items():
-            setattr(geom, k, v)
-        return geom
-    if not isinstance(geom, str):
-        raise TypeError(
-            f"annotate: geom must be a Geom or string name, got {type(geom).__name__}"
-        )
-    if geom not in _NAME_TO_GEOM_CLS:
-        raise ValueError(
-            f"annotate: unknown geom {geom!r}; valid names: {sorted(_NAME_TO_GEOM_CLS)}"
-        )
-    import importlib
-
-    path = _NAME_TO_GEOM_CLS[geom]
-    module_path, class_name = path.rsplit(".", 1)
-    module = importlib.import_module(f"hea.ggplot.{module_path}")
-    return getattr(module, class_name)(**geom_kwargs)
-
-
-def _value_length(v):
-    if isinstance(v, str) or not isinstance(v, Iterable):
-        return 1
-    return len(list(v))
-
-
-def _broadcast(v, n):
-    if isinstance(v, str) or not isinstance(v, Iterable):
-        return [v] * n
-    lst = list(v)
-    if len(lst) == 1:
-        return lst * n
-    if len(lst) != n:
-        raise ValueError(
-            f"annotate: values have inconsistent lengths "
-            f"(got {len(lst)} vs {n}; broadcast requires scalar or matching length)"
-        )
-    return lst
 
 
 def annotate(
     geom,
-    *,
     x=None,
     y=None,
     xmin=None,
@@ -108,89 +36,139 @@ def annotate(
     ymax=None,
     xend=None,
     yend=None,
+    *,
+    na_rm=False,
     **kwargs,
 ):
-    """One-row (or N-row) annotation layer with constant aesthetics.
+    """ggplot2's ``annotate``: a layer of ``geom`` whose data are the given
+    positions, recycled to the one length of all the given aesthetics, and
+    whose other arguments (``label``, ``colour``, ...) are its parameters,
+    set rather than mapped; without the plot's mapping, legend, stat or
+    position adjustment."""
+    import dataclasses
+    import warnings
 
-    Positional aesthetics (``x``, ``y``, ``xmin``…) and ``label`` go into
-    the layer data and are mapped, so they reach the geom. Other
-    aesthetics (``color``, ``size``, ``hjust``…) are routed to
-    ``aes_params`` — i.e. SET, not MAPPED — so they bypass the scale
-    machinery and don't generate a legend, matching ggplot2's
-    ``annotate()`` (which uses ``show.legend = NA`` plus param-style
-    constants). Non-aesthetic kwargs (e.g. ``arrow=``) flow to the
-    geom constructor.
-    """
-    from .aes import _ALL_AES_NAMES
+    from ._util import aes_size, to_series
 
-    POSITIONAL = {"x", "y", "xmin", "xmax", "ymin", "ymax", "xend", "yend", "label"}
-
-    mapped_values: dict = {}  # → data + Aes mapping
-    set_aes_params: dict = {}  # → layer.aes_params (no scale, no legend)
-    geom_kwargs: dict = {}  # → geom constructor (e.g. arrow=)
-
-    for key, value in (
-        ("x", x),
-        ("y", y),
-        ("xmin", xmin),
-        ("xmax", xmax),
-        ("ymin", ymin),
-        ("ymax", ymax),
-        ("xend", xend),
-        ("yend", yend),
-    ):
-        if value is not None:
-            mapped_values[key] = value
-    for key, value in kwargs.items():
-        if value is None:
-            continue
-        canonical = "colour" if key == "color" else key
-        if canonical in POSITIONAL:
-            mapped_values[canonical] = value
-        elif canonical in _ALL_AES_NAMES:
-            set_aes_params[canonical] = value
-        else:
-            geom_kwargs[key] = value
-
-    geom_obj = _resolve_geom(geom, **geom_kwargs)
-
-    if not mapped_values and not set_aes_params:
-        raise ValueError(
-            "annotate: at least one aesthetic value (x, y, xmin, …) is required"
+    if isinstance(geom, str) and geom in ("abline", "hline", "vline"):
+        warnings.warn(
+            f'`geom` must not be "{geom}".\n'
+            f"ℹ Please use `geom_{geom}()` directly instead.",
+            UserWarning,
+            stacklevel=2,
         )
-
-    if mapped_values:
-        n = max((_value_length(v) for v in mapped_values.values()), default=1)
-        df = pl.DataFrame({k: _broadcast(v, n) for k, v in mapped_values.items()})
-    else:
-        df = pl.DataFrame()
-    mapping = Aes(**{k: k for k in mapped_values})
-
-    return Layer(
-        geom=geom_obj,
-        stat=StatIdentity(),
-        position=resolve_position("identity"),
-        mapping=mapping,
-        data=df,
-        aes_params=set_aes_params,
-        inherit_aes=False,
-        broadcast_panels=True,
-        show_legend=False,
+    position = {
+        k: v
+        for k, v in (
+            ("x", x),
+            ("xmin", xmin),
+            ("xmax", xmax),
+            ("xend", xend),
+            ("y", y),
+            ("ymin", ymin),
+            ("ymax", ymax),
+            ("yend", yend),
+        )
+        if v is not None
+    }
+    lengths = {k: aes_size(v) for k, v in {**position, **kwargs}.items()}
+    ns = list(dict.fromkeys(lengths.values()))
+    if len(ns) > 1:
+        ns = [n for n in ns if n != 1]
+    if len(ns) > 1:
+        bad = [f"{k} ({n})" for k, n in lengths.items() if n != 1]
+        details = (
+            " and ".join(bad)
+            if len(bad) == 2
+            else ", ".join(bad[:-1]) + f", and {bad[-1]}"
+        )
+        raise ValueError(f"Unequal parameter lengths: {details}")
+    if not ns:
+        raise ValueError(
+            "`.size` must be a single number, not an empty integer vector."
+        )
+    n = ns[0]
+    data = pl.DataFrame(
+        {k: to_series(_recycled(v, n), n, name=k) for k, v in position.items()}
     )
+
+    reject = [k for k in ("position", "stat") if k in kwargs]
+    if reject:
+        names = " or ".join(f"`{k}`" for k in reject)
+        plural = "s" if len(reject) > 1 else ""
+        warnings.warn(
+            f"`annotate()` can't accept {names} argument{plural}.",
+            UserWarning,
+            stacklevel=2,
+        )
+        kwargs = {k: v for k, v in kwargs.items() if k not in reject}
+
+    geom = validate_subclass(geom, "Geom")
+    fields = (
+        {f.name for f in dataclasses.fields(geom) if f.init}
+        if dataclasses.is_dataclass(geom)
+        else set()
+    ) - {"default_aes", "required_aes"}
+    ctor = {k: v for k, v in kwargs.items() if k in fields}
+    params = {k: v for k, v in kwargs.items() if k not in fields}
+    return Layer(
+        geom=dataclasses.replace(geom, **ctor) if ctor else geom,
+        stat=StatIdentity(),
+        position=validate_subclass("identity", "Position"),
+        mapping=Aes(**{k: k for k in data.columns}),
+        data=data,
+        geom_params=params,
+        inherit_aes=False,
+        show_legend=False,
+        na_rm=na_rm,
+        map_string_params=False,
+    )
+
+
+def _recycled(v, n: int) -> list:
+    """An argument's values as a list of ``n``, a single value repeated."""
+    values = [v] if isinstance(v, str) or not isinstance(v, Iterable) else list(v)
+    return values * n if len(values) == 1 else values
 
 
 from .geoms.geom import Geom
 
 
-class _GeomCustomArtist(Geom):
-    """Geom that paints a single matplotlib Artist (provided by the user)
-    inside the ``[xmin, xmax] × [ymin, ymax]`` bounding box. Used by
-    :func:`annotation_custom`.
+def ranges_annotation(ax, xmin, xmax, ymin, ymax, fun: str) -> dict:
+    """ggplot2's ``ranges_annotation``: the bounds through the panel's
+    scale transforms and the coord's transform (``squish_infinite`` at the
+    panel's range; x and y swapped under coord_flip), each axis's
+    ``range(na.rm = TRUE)``; only a Cartesian coord takes them."""
+    import math
 
-    The artist is deep-copied per panel so faceted plots don't share one
-    artist across panels (matplotlib won't render the same Artist on
-    multiple axes).
-    """
+    import numpy as np
+
+    if getattr(ax, "name", None) == "polar" or not getattr(
+        ax, "_hea_coord_linear", True
+    ):
+        raise ValueError(f"`{fun}()` only works with `coord_cartesian()`.")
+    scales = getattr(ax, "_hea_panel_scales", None) or {}
+    ranges = getattr(ax, "_hea_panel_ranges", None) or {}
+    out = {}
+    for axis, pair in (("x", (xmin, xmax)), ("y", (ymin, ymax))):
+        v = np.array([math.nan if b is None else float(b) for b in pair])
+        sc = scales.get(axis)
+        if sc is not None and hasattr(sc, "transform"):
+            with np.errstate(all="ignore"):
+                v = np.asarray(sc.transform.transform(v), dtype=float)
+        lo, hi = ranges.get(axis, (-math.inf, math.inf))
+        v = np.where(v == -math.inf, lo, np.where(v == math.inf, hi, v))
+        out[axis] = (float(np.nanmin(v)), float(np.nanmax(v)))
+    if getattr(ax, "_hea_coord_flipped", False):
+        out = {"x": out["y"], "y": out["x"]}
+    return out
+
+
+class GeomCustomAnn(Geom):
+    """ggplot2's ``GeomCustomAnn``: the user's matplotlib Artist (the grob)
+    placed over the bounds' ``ranges_annotation`` in each panel, a copy
+    per panel (matplotlib draws an Artist on one axes only); the data's
+    missing values are kept (``handle_na``)."""
 
     def __init__(self, artist, xmin, xmax, ymin, ymax):
         super().__init__()
@@ -200,43 +178,50 @@ class _GeomCustomArtist(Geom):
         self.ymin = ymin
         self.ymax = ymax
 
+    def handle_na(self, data, na_rm):
+        return data
+
     def draw_panel(self, data, ax) -> None:
         import copy as _copy
 
+        r = ranges_annotation(
+            ax, self.xmin, self.xmax, self.ymin, self.ymax, "annotation_custom"
+        )
+        (x0, x1), (y0, y1) = r["x"], r["y"]
         artist = _copy.copy(self.artist)
         if hasattr(artist, "set_extent"):
-            artist.set_extent((self.xmin, self.xmax, self.ymin, self.ymax))
+            artist.set_extent((x0, x1, y0, y1))
         elif hasattr(artist, "set_bounds"):
-            artist.set_bounds(
-                self.xmin, self.ymin, self.xmax - self.xmin, self.ymax - self.ymin
-            )
+            artist.set_bounds(x0, y0, x1 - x0, y1 - y0)
         ax.add_artist(artist)
 
 
-def annotation_custom(grob, *, xmin=None, xmax=None, ymin=None, ymax=None):
-    """Place an arbitrary matplotlib :class:`~matplotlib.artist.Artist`
-    (often an :class:`~matplotlib.image.AxesImage` or a
-    :class:`~matplotlib.patches.Patch`) inside the
-    ``[xmin, xmax] × [ymin, ymax]`` bounding box in data coordinates.
+def dummy_data() -> pl.DataFrame:
+    """ggplot2's ``dummy_data`` (utilities.R): one row, ``x`` missing."""
+    return pl.DataFrame({"x": pl.Series([None], dtype=pl.Boolean)})
 
-    Pass an iterable of ``-Inf``/``Inf`` (or ``None``) to span the panel.
-    Currently None / Inf is mapped to "use the artist's intrinsic bounds";
-    explicit numeric bounds are required for Image-style artists that
-    accept ``set_extent``.
-    """
-    if xmin is None or xmax is None or ymin is None or ymax is None:
-        raise ValueError(
-            "annotation_custom: xmin/xmax/ymin/ymax must all be set "
-            "(panel-spanning '-Inf'/Inf shorthand is not yet supported)"
-        )
-    geom = _GeomCustomArtist(grob, xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax)
+
+def annotation_custom(
+    grob,
+    *,
+    xmin=-float("inf"),
+    xmax=float("inf"),
+    ymin=-float("inf"),
+    ymax=float("inf"),
+):
+    """ggplot2's ``annotation_custom``: a matplotlib
+    :class:`~matplotlib.artist.Artist` (often an
+    :class:`~matplotlib.image.AxesImage` or a
+    :class:`~matplotlib.patches.Patch`) over ``[xmin, xmax] × [ymin,
+    ymax]`` in data coordinates, the whole panel by default; an infinite
+    bound is the panel's edge."""
+    geom = GeomCustomAnn(grob, xmin=xmin, xmax=xmax, ymin=ymin, ymax=ymax)
     return Layer(
         geom=geom,
         stat=StatIdentity(),
-        position=resolve_position("identity"),
-        mapping=Aes(group=1),
-        data=pl.DataFrame({"_marker": [1]}),
+        position=validate_subclass("identity", "Position"),
+        mapping=Aes(),
+        data=dummy_data(),
         aes_params={},
         inherit_aes=False,
-        broadcast_panels=True,
     )

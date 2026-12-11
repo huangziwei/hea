@@ -1,3 +1,4 @@
+mod bobyqa;
 mod lbfgsb;
 mod linpack;
 mod uncmin;
@@ -178,7 +179,75 @@ pub fn lbfgsb_drive(
     ))
 }
 
+/// BOBYQB of `bobyqa.rs` for `hea.models.gmm._bobyqa_bobyqb`: `x`, `xl`,
+/// `xu`, `sl` and `su` are BOBYQA's arrays after its bound check, `calfun`
+/// takes the point as a float array. `nlopt` selects NLopt's `bobyqb_` with
+/// the stops `ftol_rel`, `ftol_abs`, `maxeval`, `minf_max` and `maxtime`
+/// (seconds from this call), otherwise minqa's with `maxfun`. Returns
+/// `(x, f, nevals, code)`.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (calfun, n, npt, x, xl, xu, rhobeg, rhoend, maxfun, sl, su,
+                    nlopt, ftol_rel, ftol_abs, maxeval, minf_max, maxtime=0.0))]
+pub fn bobyqa_bobyqb(
+    py: Python<'_>,
+    calfun: PyObject,
+    n: usize,
+    npt: usize,
+    x: PyReadonlyArray1<f64>,
+    xl: PyReadonlyArray1<f64>,
+    xu: PyReadonlyArray1<f64>,
+    rhobeg: f64,
+    rhoend: f64,
+    maxfun: i64,
+    sl: PyReadonlyArray1<f64>,
+    su: PyReadonlyArray1<f64>,
+    nlopt: bool,
+    ftol_rel: f64,
+    ftol_abs: f64,
+    maxeval: i64,
+    minf_max: f64,
+    maxtime: f64,
+) -> PyResult<(Py<PyArray1<f64>>, f64, usize, i32)> {
+    let start = std::time::Instant::now();
+    let mut xv = x.as_array().to_vec();
+    let xlv = xl.as_array().to_vec();
+    let xuv = xu.as_array().to_vec();
+    let slv = sl.as_array().to_vec();
+    let suv = su.as_array().to_vec();
+    if n == 0 || [&xv, &xlv, &xuv, &slv, &suv].iter().any(|a| a.len() != n) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "x, xl, xu, sl and su must all have length n >= 1",
+        ));
+    }
+    if npt < n + 2 || npt > (n + 2) * (n + 1) / 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "npt must lie in [n + 2, (n + 1)(n + 2)/2]",
+        ));
+    }
+    let stop = bobyqa::Stop {
+        nlopt,
+        maxfun: maxfun.max(0) as usize,
+        ftol_rel,
+        ftol_abs,
+        maxeval,
+        minf_max,
+        maxtime,
+        start,
+    };
+    let mut cb = |xs: &[f64]| -> PyResult<f64> {
+        let xa = xs.to_vec().into_pyarray(py);
+        let args = PyTuple::new(py, [xa])?;
+        calfun.call1(py, args)?.extract::<f64>(py)
+    };
+    let (f, nevals, code) = bobyqa::bobyqb(
+        &mut cb, n, npt, &mut xv, &xlv, &xuv, rhobeg, rhoend, &stop, &slv, &suv,
+    )?;
+    Ok((xv.into_pyarray(py).unbind(), f, nevals, code))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(bobyqa_bobyqb, m)?)?;
     m.add_function(wrap_pyfunction!(optif9, m)?)?;
     m.add_function(wrap_pyfunction!(uncmin_fdhess, m)?)?;
     m.add_function(wrap_pyfunction!(lbfgsb_drive, m)?)?;

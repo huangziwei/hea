@@ -4,9 +4,8 @@ of ``stats`` that sits just outside the core ``lm`` / ``glm`` fit:
 * **Model accessors** — ``sigma`` (``vcov.R``), ``cov2cor`` (``cor.R``),
   ``weighted.residuals`` (``lm.influence.R``).
 * **Influence table** — ``covratio`` and ``influence.measures`` (the
-  ``infmat`` / ``is.inf`` bundle, ``lm.influence.R``). These reuse the
-  deletion primitives hea already caches (leverage, leave-one-out σ, the
-  closed-form dfbeta) in :mod:`hea.R.diagnostics`.
+  ``infmat`` / ``is.inf`` bundle, ``lm.influence.R``), over ``lm.influence``
+  (:func:`hea.R.diagnostics.influence`).
 * **Standalone least squares** — ``lsfit`` / ``ls.diag`` / ``ls.print``
   (``lsfit.R``), the pre-``lm`` QR interface. Built directly on
   :func:`hea.R.linalg.Cdqrls` (the same ``dqrls`` LINPACK kernel ``lm.fit``
@@ -21,13 +20,18 @@ Faithful to base R 4.6.0; verified against live ``Rscript``.
 
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
 import polars as pl
 
+from .._rformat import NA_REAL
+from .._rlinalg import r_matprod, r_qr_qy, r_solve, r_tcrossprod
+from .._rpow import _rpow
+from .._rsum import r_colsums, r_rowsums, r_sum
 from .diagnostics import influence
-from .linalg import Cdqrls, dqrsl
+from .linalg import Cdqrls
 from .model_generics import coef, deviance, nobs, residuals, weights
 
 __all__ = [
@@ -82,17 +86,24 @@ def sigma(object, use_fallback=True):
 
     * ``sigma.default`` — ``sqrt(deviance / (nobs − #non-NA coef))``
       (``vcov.R``); for an ``lm`` this is exactly ``summary(m)$sigma``.
-    * ``sigma.glm`` — ``sqrt(dispersion)`` (the ``summary.glm`` dispersion:
-      1 for binomial/poisson, the Pearson estimate otherwise).
+    * ``sigma.glm`` — ``sqrt(summary(object)$dispersion)``: for a glm
+      ``summary.glm``'s (1 for binomial/poisson, the Pearson estimate
+      otherwise); for a gam or bam ``summary.gam``'s, mgcv's ``sig2``.
     * ``sigma.mlm`` — per-response ``sqrt(colSums(resid²) / df.residual)``.
+    * ``sigma.merMod`` — lme4's: ``sigmaREML`` for a REML fit, else
+      ``sigmaML``, or 1 for a GLMM whose family has no scale.
     """
     cls = object.__class__.__name__
     if _is_mlm(object):  # sigma.mlm
         R = np.asarray(object.residuals.to_numpy(), dtype=float)
         dfres = float(object.df_residual)
-        return np.sqrt(np.sum(R * R, axis=0) / dfres)
-    if cls in ("glm",):  # sigma.glm
-        return float(np.sqrt(object.dispersion))
+        return np.sqrt(r_colsums(R * R) / dfres)
+    if cls == "glm":  # sigma.glm
+        return float(np.sqrt(object._summary_dispersion()))
+    if cls in ("gam", "bam"):  # sigma.glm
+        return float(np.sqrt(object.sigma_squared))
+    if cls == "gmm":  # sigma.merMod
+        return float(object.sigma)
     cf = np.asarray(coef(object), dtype=float).reshape(-1)  # sigma.default
     k = int(np.sum(~np.isnan(cf)))
     return float(np.sqrt(deviance(object) / (nobs(object) - k)))
@@ -109,6 +120,8 @@ def weighted_residuals(obj, drop0=True):
     that is the response residual times ``sqrt(prior weight)`` (unchanged when
     unweighted). With ``drop0=True`` the zero-(prior-)weight rows are dropped.
     """
+    if hasattr(obj, "_weighted_residuals") and not _is_mlm(obj):
+        return obj._weighted_residuals(drop0)
     if _is_glm_like(obj):
         w = getattr(obj, "w", None)  # IRLS working weights
         r = np.asarray(residuals(obj, type="working"), dtype=float)
@@ -127,63 +140,45 @@ def weighted_residuals(obj, drop0=True):
 
 
 def covratio(model, infl=None, res=None):
-    """R: ``covratio(model)`` (``lm.influence.R``) — covariance ratio ``COVRATIO_i``.
-
-    ``1 / ((1−h_i)·(((n−p−1)+e*²_i)/(n−p))^p)`` with the internally
-    externally-studentized ``e*_i = r_i / (σ_(−i)·√(1−h_i))``.
+    """R: ``covratio(model, infl, res)`` (``lm.influence.R``):
+    ``1/(omh*(((n - p - 1) + e*^2)/(n - p))^p)`` with ``omh = 1 - hat``,
+    ``n = nrow(qr)``, ``p`` the rank and ``e* = res/(sigma_i*sqrt(omh))``
+    (``sigma(model)`` in place of ``sigma_i`` for a glm with a fixed
+    dispersion; infinite values NaN); ``infl`` defaults to
+    ``lm.influence(model, do.coef = FALSE)`` and ``res`` to the weighted
+    residuals.
     """
+    from ..models.glm import _est_disp
+    from .diagnostics import (
+        _QR_LM_STOP,
+        _is_glm,
+        _is_mgcv,
+        _mgcv_lm_influence,
+        _sigma_glm,
+    )
+
+    if _is_mgcv(model):
+        # nrow(qr.lm(model)$qr): qr.lm stops on a gam; a bam's qr has no $qr,
+        # and lm.influence stops next
+        if model.__class__.__name__ != "bam":
+            raise ValueError(_QR_LM_STOP)
+        _mgcv_lm_influence(model)
     if infl is None:
-        infl = influence(model)
-    h = np.asarray(infl["hat"], dtype=float)
-    sigma_i = np.asarray(infl["sigma"], dtype=float)
+        infl = model.lm_influence(do_coef=False)
     if res is None:
         res = weighted_residuals(model)
     res = np.asarray(res, dtype=float)
-    n = int(nobs(model))
-    p = int(model.rank if hasattr(model, "rank") else model.p)
-    omh = 1.0 - h
+    n = int(np.shape(model._qr_list()["qr"])[0])
+    p = int(model.rank)
+    omh = 1 - np.asarray(infl["hat"], dtype=float)
+    if _is_glm(model) and not _est_disp(model.family):
+        s = _sigma_glm(model)
+    else:
+        s = np.asarray(infl["sigma"], dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
-        e_star = res / (sigma_i * np.sqrt(omh))
-    e_star = np.where(np.isinf(e_star), np.nan, e_star)
-    return 1.0 / (omh * (((n - p - 1) + e_star**2) / (n - p)) ** p)
-
-
-def _abbreviate(names, minlength=4):
-    """base R ``abbreviate(names, minlength)`` (default ``use.classes=TRUE``)."""
-
-    def strip_one(s):
-        if len(s) <= minlength:
-            return s
-        chars = list(s)
-        protected = {0}
-        for i in range(1, len(chars)):
-            if chars[i - 1] == " ":
-                protected.add(i)
-
-        def do_pass(pred):
-            while len(chars) > minlength:
-                target = None
-                for i in range(len(chars) - 1, 0, -1):
-                    if i in protected:
-                        continue
-                    if pred(chars[i]):
-                        target = i
-                        break
-                if target is None:
-                    return
-                del chars[target]
-                protected.clear()
-                protected.add(0)
-                for i in range(1, len(chars)):
-                    if chars[i - 1] == " ":
-                        protected.add(i)
-
-        do_pass(lambda c: c in "aeiou")  # lower-case vowels
-        do_pass(lambda c: c.islower())  # lower-case consonants
-        do_pass(lambda c: not c.isspace())  # anything else but spaces
-        return "".join(chars)
-
-    return [strip_one(s) for s in names]
+        e_star = res / (s * np.sqrt(omh))
+        e_star[np.isinf(e_star)] = np.nan
+        return 1 / (omh * _rpow(((n - p - 1) + e_star * e_star) / (n - p), p))
 
 
 class Infl:
@@ -193,89 +188,179 @@ class Infl:
       ``dfb.*`` columns, then ``dffit``, ``cov.r``, ``cook.d``, ``hat``.
     * ``is_inf`` — a boolean DataFrame of the same shape flagging each measure
       that crosses R's cut-off.
-    * ``call`` — the model formula string (hea has no unevaluated call object).
+    * ``call`` — the model's call as ``deparse`` writes it (its lines
+      joined by spaces, as ``cat`` prints them).
+    * ``row_names`` — the model frame's row names.
     """
 
-    def __init__(self, infmat: pl.DataFrame, is_inf: pl.DataFrame, call: str):
+    def __init__(
+        self,
+        infmat: pl.DataFrame,
+        is_inf: pl.DataFrame,
+        call: str,
+        row_names: list[str] | None = None,
+    ):
         self.infmat = infmat
         self.is_inf = is_inf
         self.call = call
+        self.row_names = (
+            row_names
+            if row_names is not None
+            else [str(i + 1) for i in range(infmat.height)]
+        )
+
+    def _print_text(self, digits: int = 3, max_print: int = 99999) -> str:
+        """``print.infl``: the call, then ``print.data.frame`` of ``infmat``
+        with the ``inf`` column (``*`` where any measure is influential):
+        each column formatted on its own at ``digits``, printed
+        right-justified, rows past ``max.print %/% ncol`` left out with
+        R's note."""
+        from .._rformat import r_format_num, r_print_string_matrix
+
+        star = self.is_inf.fill_null(False).to_numpy().any(axis=1)
+        out = ["Influence measures of\n\t " + self.call + " :\n\n"]
+        n = self.infmat.height
+        ncol = self.infmat.width + 1
+        n0 = max_print // ncol
+        nshow = min(n, n0)
+        cols = [
+            r_format_num(self.infmat[c].to_numpy()[:nshow], digits=digits)
+            for c in self.infmat.columns
+        ]
+        cols.append(["*" if v else " " for v in star[:nshow]])
+        cells = [[col[i] for col in cols] for i in range(nshow)]
+        out.append(
+            r_print_string_matrix(
+                cells,
+                self.row_names[:nshow],
+                [*self.infmat.columns, "inf"],
+                right=True,
+                max_print=max_print,
+            )
+        )
+        if n0 < n:
+            out.append(
+                f" [ reached 'max' / getOption(\"max.print\") -- omitted {n - n0} rows ]\n"
+            )
+        return "".join(out)
 
     def __repr__(self) -> str:
-        star = self.is_inf.to_numpy().any(axis=1)
-        lines = [f"Influence measures of\n\t {self.call} :\n"]
-        cols = self.infmat.columns
-        header = "    " + " ".join(f"{c:>8s}" for c in cols) + "  inf"
-        lines.append(header)
-        M = self.infmat.to_numpy()
-        for i in range(M.shape[0]):
-            row = " ".join(f"{v:8.3g}" for v in M[i])
-            lines.append(f"{i + 1:<3d} {row}  {'*' if star[i] else ' '}")
-        return "\n".join(lines)
+        return self._print_text().removesuffix("\n")
+
+
+def _model_row_names(model, n: int) -> list[str]:
+    """The row names of ``n`` rows of an influence measure: those of the
+    fitted rows of nonzero prior weight (``weighted.residuals``' ``drop0``),
+    spread by ``naresid.exclude`` under ``na.exclude``: in order over the
+    places the ``na.action`` does not name, its names at the places it
+    does."""
+    w = getattr(model, "_w", None)
+    if w is None:
+        w = getattr(model, "_prior_w", None)
+    rows = [
+        str(int(i) + 1)
+        for k, i in enumerate(model._frame_rows)
+        if w is None or w[k] != 0
+    ]
+    act = getattr(model, "_na_action", None)
+    if act is None or act.kind != "exclude" or n == len(rows):
+        return rows
+    slots = np.ones(n, dtype=bool)
+    slots[act.omit[act.omit < n]] = False
+    full = np.empty(n, dtype=object)
+    full[slots] = np.resize(np.asarray(rows, dtype=object), int(slots.sum()))
+    for j, nm in zip(act.omit, act.names, strict=True):
+        if j < n:
+            full[j] = nm
+    return [str(v) for v in full]
+
+
+def _is_influential(infmat: np.ndarray, n: int) -> list[np.ndarray]:
+    """``is.influential``: per column of ``infmat`` (``k`` dfbetas, then
+    dffit, cov.r, cook.d, hat) whether it passes R's cut-off, as values
+    1/0 with NaN where R's comparison is NA."""
+    from .distributions import pf
+
+    k = infmat.shape[1] - 4
+    if n <= k:
+        raise ValueError("too few cases i with h_ii > 0), n < k")
+    absmat = np.abs(infmat)
+
+    def gt(x, c):
+        x = np.asarray(x, dtype=float)
+        return np.where(np.isnan(x), np.nan, (x > c).astype(float))
+
+    cols = [gt(absmat[:, j], 1) for j in range(k)]
+    cols.append(gt(absmat[:, k], 3 * math.sqrt(k / (n - k))))
+    cols.append(gt(np.abs(1 - infmat[:, k + 1]), (3 * k) / (n - k)))
+    cols.append(gt(np.asarray(pf(infmat[:, k + 2], k, n - k), dtype=float), 0.5))
+    cols.append(gt(infmat[:, k + 3], (3 * k) / n))
+    return cols
 
 
 def influence_measures(model, infl=None):
-    """R: ``influence.measures(model)`` (``lm.influence.R``).
+    """R: ``influence.measures(model, infl = influence(model))``
+    (``lm.influence.R``) for an ``lm`` or a ``glm``.
 
-    Assembles the standard deletion-diagnostic table for a fitted ``lm`` /
-    ``glm``: standardized ``dfbetas`` (one column per coefficient), ``dffit``,
-    ``cov.r`` (covariance ratio), ``cook.d`` (Cook's distance) and ``hat``
-    (leverage), plus the matching ``is.inf`` flag matrix. Returns an
-    :class:`Infl`.
+    ``infmat``: the ``dfbetas`` (``coefficients / outer(sigma,
+    sqrt(diag(chol2inv(qr, rank))))``, columns ``dfb.`` plus the
+    abbreviated coefficient names), ``dffit``, ``cov.r`` (``(sigma/s)^(2p)
+    / (1 - hat)``), ``cook.d`` (from the Pearson residuals and the
+    dispersion for a glm) and ``hat``, infinite values NaN, with ``s`` the
+    root mean square of the weighted residuals. ``is_inf`` flags each value past R's
+    cut-off (null where R's comparison is NA). Returns an :class:`Infl`.
     """
-    if infl is None:
-        infl = influence(model)
-    p = int(model.rank if hasattr(model, "rank") else model.p)
-    e = np.asarray(weighted_residuals(model), dtype=float)
+    from .._rformat import r_abbreviate
+    from .._rlinalg import r_chol2inv
+    from .diagnostics import _is_mgcv, _mgcv_qr_chol2inv
     from .model_generics import df_residual
 
-    s = float(np.sqrt(np.sum(e**2) / df_residual(model)))
-    xxi = np.asarray(model.XtXinv, dtype=float)
+    if _is_mgcv(model):
+        # weighted.residuals, then chol2inv(qr.lm(model)$qr, ...)
+        model.residuals_of("working")
+        _mgcv_qr_chol2inv(model)
+    if infl is None:
+        infl = influence(model)
+    p = int(model.rank)
+    e = np.asarray(weighted_residuals(model), dtype=float)
+    ee = e[~np.isnan(e)]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        s = float(np.sqrt(np.float64(r_sum(ee * ee)) / df_residual(model)))
+    mqr = model._qr_list()
+    xxi = r_chol2inv(mqr["qr"], mqr["rank"])
     si = np.asarray(infl["sigma"], dtype=float)
     h = np.asarray(infl["hat"], dtype=float)
-    cf = infl["coefficients"]  # unstandardized dfbeta
-    cf = cf.to_numpy() if isinstance(cf, pl.DataFrame) else np.asarray(cf)
-
-    sd = np.sqrt(np.diag(xxi))
-    dfbetas = cf / (si[:, None] * sd[None, :])
+    cf = infl["coefficients"].to_numpy()
     with np.errstate(divide="ignore", invalid="ignore"):
-        dffit = e * np.sqrt(h) / (si * (1.0 - h))
-    dffit = np.where(np.isinf(dffit), np.nan, dffit)
-    cov_r = (si / s) ** (2 * p) / (1.0 - h)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        cook_d = ((e / (s * (1.0 - h))) ** 2 * h) / p
-
-    vn = list(model.column_names)
-    vn = ["1_" if v == "(Intercept)" else v for v in vn]
-    dfb_names = [f"dfb.{a}" for a in _abbreviate(vn)]
-    cols = {}
-    for j, name in enumerate(dfb_names):
-        cols[name] = dfbetas[:, j]
-    cols["dffit"] = dffit
-    cols["cov.r"] = cov_r
-    cols["cook.d"] = cook_d
-    cols["hat"] = h
-    infmat = pl.DataFrame(cols)
-    M = infmat.to_numpy()
-    M = np.where(np.isinf(M), np.nan, M)
-    infmat = pl.DataFrame({c: M[:, i] for i, c in enumerate(infmat.columns)})
-
-    n_pos = int(np.sum(h > 0))
-    k = p
-    if n_pos <= k:
-        raise ValueError("too few cases i with h_ii > 0), n < k")
-    absM = np.abs(M)
-    flags = np.empty_like(M, dtype=bool)
-    flags[:, :k] = absM[:, :k] > 1  # |dfbetas| > 1
-    flags[:, k] = absM[:, k] > 3 * np.sqrt(k / (n_pos - k))  # |dffit|
-    flags[:, k + 1] = np.abs(1 - M[:, k + 1]) > (3 * k) / (n_pos - k)  # |1-cov.r|
-    from .distributions import pf
-
-    flags[:, k + 2] = np.asarray(pf(M[:, k + 2], k, n_pos - k)) > 0.5  # cook.d
-    flags[:, k + 3] = M[:, k + 3] > (3 * k) / n_pos  # hat
-    is_inf = pl.DataFrame({c: flags[:, i] for i, c in enumerate(infmat.columns)})
-    call = getattr(model, "formula", model.__class__.__name__)
-    return Infl(infmat, is_inf, call)
+        dfbetas = cf / (si[:, None] * np.sqrt(np.diag(xxi))[None, :])
+        dffits = e * np.sqrt(h) / (si * (1 - h))
+        dffits[np.isinf(dffits)] = np.nan
+        cov_ratio = _rpow(si / s, 2 * p) / (1 - h)
+        if model.__class__.__name__ == "glm":
+            x = infl["pear.res"] / (1 - h)
+            cooks_d = (x * x) * h / (np.float64(model._summary_dispersion()) * p)
+        else:
+            x = e / (s * (1 - h))
+            cooks_d = ((x * x) * h) / p
+    vn = ["1_" if v == "(Intercept)" else v for v in model._estimable_names()]
+    names = [f"dfb.{a}" for a in r_abbreviate(vn)]
+    names += ["dffit", "cov.r", "cook.d", "hat"]
+    M = np.column_stack([dfbetas, dffits, cov_ratio, cooks_d, h])
+    M[np.isinf(M)] = np.nan
+    flags = _is_influential(M, int(np.count_nonzero(h > 0)))
+    infmat = pl.DataFrame({c: M[:, i] for i, c in enumerate(names)})
+    is_inf = pl.DataFrame(
+        {
+            c: pl.Series(c, [None if np.isnan(v) else bool(v) for v in f], pl.Boolean)
+            for c, f in zip(names, flags, strict=True)
+        }
+    )
+    return Infl(
+        infmat,
+        is_inf,
+        " ".join(model._call_lines()),
+        _model_row_names(model, M.shape[0]),
+    )
 
 
 def _as_matrix(a) -> np.ndarray:
@@ -296,21 +381,28 @@ def lsfit(x, y, wt=None, intercept=True, tolerance=1e-7, yname=None):
     consume. ``x`` may be a vector or matrix; a single-column ``x`` is named
     ``"X"`` (else ``X1``, ``X2``, …) when it has no column names.
     """
+    xcols = list(x.columns) if isinstance(x, pl.DataFrame) else None
     x = _as_matrix(x)
     y = _as_matrix(y)
     ncx0 = x.shape[1]
-    xnames = [f"X{i + 1}" for i in range(ncx0)] if ncx0 > 1 else ["X"]
+    if xcols is not None:
+        xnames = xcols
+    else:
+        xnames = [f"X{i + 1}" for i in range(ncx0)] if ncx0 > 1 else ["X"]
     if intercept:
         x = np.column_stack([np.ones(x.shape[0]), x])
         xnames = ["Intercept"] + xnames
 
+    if isinstance(yname, str):
+        yname = [yname]
     if yname is None and y.shape[1] > 1:
         yname = [f"Y{i + 1}" for i in range(y.shape[1])]
 
-    good = np.all(np.isfinite(x), axis=1) & np.all(np.isfinite(y), axis=1)
+    # complete.cases: NA and NaN are missing; Inf is not, and Cdqrls stops on it
+    good = ~np.any(np.isnan(x), axis=1) & ~np.any(np.isnan(y), axis=1)
     if wt is not None:
         wt = np.asarray(wt, dtype=float)
-        good = good & np.isfinite(wt)
+        good = good & ~np.isnan(wt)
     dimy = y.shape
     if not good.all():
         ndel = int(np.sum(~good))
@@ -325,17 +417,24 @@ def lsfit(x, y, wt=None, intercept=True, tolerance=1e-7, yname=None):
     nrx, ncx = x.shape
     nry, ncy = y.shape
     if nry != nrx:
-        raise ValueError(
-            f"'X' matrix has {nrx} cases (rows), 'Y' has {nry} cases (rows)"
-        )
+        xs = "case (row)" if nrx == 1 else "cases (rows)"
+        ys = "case (row)" if nry == 1 else "cases (rows)"
+        raise ValueError(f"'X' matrix has {nrx} {xs}, 'Y' has {nry} {ys}")
     if nry < ncx:
-        raise ValueError(f"only {nry} cases, but {ncx} variables")
+        cs = "case" if nry == 1 else "cases"
+        vs = "variable" if ncx == 1 else "variables"
+        raise ValueError(f"only {nry} {cs}, but {ncx} {vs}")
 
     invmult = None
     xzero = yzero = None
     if wt is not None:
         if np.any(wt < 0):
             raise ValueError("negative weights not allowed")
+        if wt.size != nry:
+            raise ValueError(
+                f"number of weights = {wt.size} should equal {nry} "
+                "(number of responses)"
+            )
         wtmult = np.sqrt(wt)
         if np.any(wt == 0):
             xzero = x[wt == 0]
@@ -344,23 +443,19 @@ def lsfit(x, y, wt=None, intercept=True, tolerance=1e-7, yname=None):
         y = y * wtmult[:, None]
         invmult = 1.0 / np.where(wt == 0, 1.0, wtmult)
 
-    coefs = np.zeros((ncx, ncy))
-    resid_w = np.zeros((nry, ncy))
-    z = None
-    for j in range(ncy):
-        z = Cdqrls(x, y[:, j], tolerance)
-        coefs[:, j] = z["coefficients"]
-        resid_w[:, j] = z["residuals"]
+    z = Cdqrls(x, y, tolerance)
+    coefs = np.asarray(z["coefficients"], dtype=float).reshape(ncx, ncy, order="F")
+    resid_w = np.asarray(z["residuals"], dtype=float).reshape(nry, ncy, order="F")
     rank = z["rank"]
     pivot = z["pivot"]
     qraux = z["qraux"]
     qr_factor = np.asarray(z["qr"]).reshape(nrx, ncx)
-    effects = z["effects"]
+    effects = np.asarray(z["effects"], dtype=float)
 
-    resids = np.full(dimy, np.nan)
+    resids = np.full(dimy, NA_REAL)
     if wt is not None:
         if np.any(wt == 0):
-            fitted_zeros = xzero @ coefs
+            fitted_zeros = r_matprod(xzero, coefs)
             resid_w[wt == 0, :] = yzero - fitted_zeros
         resid_w = resid_w * invmult[:, None]
     resids[good, :] = resid_w
@@ -372,7 +467,9 @@ def lsfit(x, y, wt=None, intercept=True, tolerance=1e-7, yname=None):
     else:
         coef_out = coefs
 
+    qr_colnames = list(coef_names)
     if rank != ncx:
+        qr_colnames = [qr_colnames[int(j) - 1] for j in pivot]
         warnings.warn("'X' matrix was collinear", stacklevel=2)
 
     qr_obj = {
@@ -382,16 +479,18 @@ def lsfit(x, y, wt=None, intercept=True, tolerance=1e-7, yname=None):
         "rank": rank,
         "pivot": pivot,
         "tol": tolerance,
-        "qr_colnames": coef_names,
+        "qr_colnames": qr_colnames,
     }
     out = {
         "coefficients": coef_out,
         "residuals": resids,
         "intercept": intercept,
         "qr": qr_obj,
+        # colnames(residuals): none for one unnamed response
+        "_ynames": None if (dimy[1] == 1 and yname is None) else list(yname),
     }
     if wt is not None:
-        wfull = np.full(dimy[0], np.nan)
+        wfull = np.full(dimy[0], NA_REAL)
         wfull[good] = wt
         out["wt"] = wfull
     return out
@@ -413,39 +512,26 @@ class _NamedVec(dict):
         return self._values
 
 
-def _qr_qy_matrix(qr_obj, ymat: np.ndarray) -> np.ndarray:
-    """``qr.qy(qr_obj, ymat)`` — apply Q (full, n×n) to each column of ymat."""
-    qr = np.asarray(qr_obj["qr"], dtype=float)
-    n = qr.shape[0]
-    k = int(qr_obj["rank"])
-    qraux = np.asarray(qr_obj["qraux"], dtype=float)
-    ymat = np.asarray(ymat, dtype=float)
-    if ymat.ndim == 1:
-        ymat = ymat.reshape(-1, 1)
-    out = np.empty((n, ymat.shape[1]))
-    for j in range(ymat.shape[1]):
-        qy, *_ = dqrsl(qr.copy(), n, k, qraux, ymat[:, j], 10000)
-        out[:, j] = qy
-    return out
-
-
 def ls_diag(ls_out):
     """R: ``ls.diag(ls.out)`` (``lsfit.R``) — diagnostics from an :func:`lsfit`.
 
     Returns a dict: ``std.dev`` (residual σ), ``hat`` (leverage), ``std.res``
     (internally studentized), ``stud.res`` (externally studentized), ``cooks``,
     ``dfits``, ``correlation`` / ``cov.scaled`` / ``cov.unscaled`` (coefficient
-    covariance) and ``std.err``. Single-response fits return vectors (R's
-    ``as.vector`` collapse); the hat diagonal comes from ``qr.qy``.
+    covariance) and ``std.err``. A single response without a name (vector
+    residuals) returns vectors (R's ``as.vector`` collapse). The hat diagonal is ``rowSums(qr.qy(qr,
+    rbind(diag(p), 0))^2)`` and the unscaled covariance
+    ``tcrossprod(solve(R))``, each through R's own routine.
     """
     resids = _as_matrix(ls_out["residuals"])
     d0 = resids.shape
     qr_obj = ls_out["qr"]
 
-    good = np.all(np.isfinite(resids), axis=1)
+    # complete.cases: NA and NaN are missing, Inf is not
+    good = ~np.any(np.isnan(resids), axis=1)
     wt = ls_out.get("wt")
     if wt is not None:
-        good = good & np.isfinite(np.asarray(wt, dtype=float))
+        good = good & ~np.isnan(np.asarray(wt, dtype=float))
     if not good.all():
         warnings.warn("missing observations deleted", stacklevel=2)
         resids = resids[good]
@@ -460,21 +546,21 @@ def ls_diag(ls_out):
 
     p = int(qr_obj["rank"])
     n = resids.shape[0]
-    hatdiag = np.full(d0[0], np.nan)
+    hatdiag = np.full(d0[0], NA_REAL)
     ncy = resids.shape[1]
 
-    e_basis = np.zeros((qr_obj["qr"].shape[0], p))
+    e_basis = np.zeros((n, p))
     e_basis[:p, :] = np.eye(p)
-    q = _qr_qy_matrix(qr_obj, e_basis)
-    hatdiag[good] = np.sum(q**2, axis=1)
+    q = r_qr_qy(qr_obj, e_basis)
+    hatdiag[good] = r_rowsums(q * q)
 
-    stddev = np.sqrt(np.sum(resids**2, axis=0) / (n - p))
+    stddev = np.sqrt(r_colsums(resids * resids) / (n - p))
     stddevmat = np.broadcast_to(stddev, (int(np.sum(good)), ncy))
     hg = hatdiag[good]
-    stdres = np.full(d0, np.nan)
-    studres = np.full(d0, np.nan)
-    dfits = np.full(d0, np.nan)
-    cooks = np.full(d0, np.nan)
+    stdres = np.full(d0, NA_REAL)
+    studres = np.full(d0, NA_REAL)
+    dfits = np.full(d0, NA_REAL)
+    cooks = np.full(d0, NA_REAL)
     sr = resids / (np.sqrt(1 - hg)[:, None] * stddevmat)
     stdres[good] = sr
     studres[good] = (sr * stddevmat) / np.sqrt(
@@ -485,14 +571,14 @@ def ls_diag(ls_out):
 
     R = np.asarray(qr_obj["qr"], dtype=float)[:p, :p].copy()
     R[np.tril_indices(p, -1)] = 0.0
-    Rinv = np.linalg.solve(R, np.eye(p))
-    covmat_unscaled = Rinv @ Rinv.T
-    covmat_scaled = float(np.sum(stddev**2)) * covmat_unscaled
+    covmat_unscaled = r_tcrossprod(r_solve(R))
+    covmat_scaled = r_sum(stddev * stddev) * covmat_unscaled
     dg = np.diag(covmat_scaled)
     cormat = covmat_scaled / np.sqrt(np.outer(dg, dg))
     stderr = np.outer(np.sqrt(np.diag(covmat_unscaled)), stddev)
 
-    if ncy == 1:
+    # a single response without a name (lsfit's vector residuals) collapses
+    if ncy == 1 and np.ndim(ls_out["residuals"]) == 1:
         stdres = stdres.reshape(-1)
         cooks = cooks.reshape(-1)
         studres = studres.reshape(-1)
@@ -516,11 +602,18 @@ def ls_print(ls_out, digits=4, print_it=True):
     """R: ``ls.print(ls.out, digits, print.it)`` (``lsfit.R``).
 
     Regression-summary tables for an :func:`lsfit`. Returns a dict with
-    ``summary`` (RSE / R² / F / dfs / p) and ``coef.table`` (one entry per
-    response: Estimate / Std.Err / t-value / Pr(>|t|)). With ``print_it=True``
-    the same is echoed to stdout, matching R's layout.
+    ``summary`` (RSE / R² / F / dfs / p, ``rows`` the response names or
+    ``None`` where R has none) and ``coef.table`` (one entry per response:
+    Estimate / Std.Err / t-value / Pr(>|t|), keyed by the response name, or
+    by position without one). With ``print_it=True`` each response is
+    written to stdout as R writes it: the summary lines through
+    ``format(round(., digits))``, then ``print(round(coef.table, digits))``.
     """
+    import sys
+
+    from .._rformat import r_format_num, r_print_matrix
     from .distributions import pf, pt
+    from .nmath import fround_vec
 
     resids = _as_matrix(ls_out["residuals"])
     wt = ls_out.get("wt")
@@ -529,73 +622,75 @@ def ls_print(ls_out, digits=4, print_it=True):
         if np.any(wt == 0):
             warnings.warn("observations with 0 weights not used", stacklevel=2)
         resids = resids * np.sqrt(wt)[:, None]
-    n = resids.shape[0] - np.sum(np.isnan(resids), axis=0)
-    qr_obj = ls_out["qr"]
-    p = int(qr_obj["rank"])
-    qt = _as_matrix(qr_obj["qt"])
+    n = resids.shape[0] - np.sum(np.isnan(resids), axis=0).astype(float)
+    lsqr = ls_out["qr"]
+    p = int(lsqr["rank"])
+    qt = np.asarray(lsqr["qt"], dtype=float)
 
     if ls_out["intercept"]:
-        totss = np.sum(qt[1:] ** 2, axis=0)
-        degfree = p - 1
+        if qt.ndim == 2:
+            q1 = qt[1:, :]
+            totss = r_colsums(q1 * q1)
+        else:
+            totss = np.array([r_sum(qt[1:] * qt[1:])])
+        degfree = p - 1.0
     else:
-        totss = np.sum(qt**2, axis=0)
-        degfree = p
+        q = _as_matrix(qt)
+        totss = r_colsums(q * q)
+        degfree = float(p)
 
-    resss = np.nansum(resids**2, axis=0)
-    resse = np.sqrt(resss / (n - p))
-    regss = totss - resss
-    rsquared = regss / totss
-    fstat = (regss / degfree) / (resss / (n - p))
-    pvalue = np.asarray(pf(fstat, degfree, n - p, lower_tail=False))
+    resss = r_colsums(resids * resids, na_rm=True)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        resse = np.sqrt(resss / (n - p))
+        regss = totss - resss
+        rsquared = regss / totss
+        fstat = (regss / degfree) / (resss / (n - p))
+    pvalue = np.asarray(pf(fstat, degfree, n - p, lower_tail=False), dtype=float)
+    ynames = ls_out.get("_ynames")
 
-    R = np.asarray(qr_obj["qr"], dtype=float)[:p, :p].copy()
-    R[np.tril_indices(p, -1)] = 0.0
-    Rinv = np.linalg.solve(R, np.eye(p))
-    uVar = np.diag(Rinv @ Rinv.T)
+    mat = _as_matrix(np.asarray(lsqr["qr"], dtype=float)[:p, :p]).copy()
+    mat[np.tril_indices(p, -1)] = 0.0
+    uVar = np.diag(r_tcrossprod(r_solve(mat))).copy()
 
+    m_y = resids.shape[1]
     coef_in = ls_out["coefficients"]
     coef_arr = (
         coef_in.to_numpy().reshape(-1, 1)
         if isinstance(coef_in, _NamedVec)
-        else np.asarray(coef_in)
+        else _as_matrix(coef_in)
     )
-    m_y = resids.shape[1]
-    xnames = qr_obj["qr_colnames"]
-    ynames = ls_out.get("_ynames")
+    xnames = lsqr["qr_colnames"]
+    cols = ["Estimate", "Std.Err", "t-value", "Pr(>|t|)"]
     coef_table = {}
     for i in range(m_y):
         se = np.sqrt((resss[i] / (n[i] - p)) * uVar)
         est = coef_arr[:, i]
-        tval = est / se
+        with np.errstate(divide="ignore", invalid="ignore"):
+            tval = est / se
         pv = 2 * np.asarray(pt(np.abs(tval), n[i] - p, lower_tail=False))
         tbl = np.column_stack([est, se, tval, pv])
         key = ynames[i] if ynames is not None else i + 1
-        coef_table[key] = {
-            "rows": xnames,
-            "cols": ["Estimate", "Std.Err", "t-value", "Pr(>|t|)"],
-            "values": tbl,
-        }
+        coef_table[key] = {"rows": xnames, "cols": cols, "values": tbl}
         if print_it:
+            out = sys.stdout
             if m_y > 1:
-                print(f"Response: {key}\n")
-            print(
-                f"Residual Standard Error={round(float(resse[i]), digits)}, "
-                f"R-Square={round(float(rsquared[i]), digits)}"
+                out.write(f"Response: {ynames[i]} \n\n")
+
+            def fmt(v):
+                return r_format_num([v])[0]
+
+            out.write(
+                f"Residual Standard Error={fmt(fround_vec(resse[i], digits))}"
+                f"\nR-Square={fmt(fround_vec(rsquared[i], digits))}"
+                f"\nF-statistic (df={fmt(degfree)}, {fmt(n[i] - p)})="
+                f"{fmt(fround_vec(fstat[i], digits))}"
+                f"\np-value={fmt(fround_vec(pvalue[i], digits))}\n\n"
             )
-            print(
-                f"F-statistic (df={degfree}, {n[i] - p})="
-                f"{round(float(fstat[i]), digits)}, "
-                f"p-value={round(float(pvalue[i]), digits)}\n"
-            )
-            hdr = " ".join(f"{c:>10s}" for c in coef_table[key]["cols"])
-            print(f"{'':>12s}{hdr}")
-            for rname, rowv in zip(xnames, tbl):
-                cells = " ".join(f"{round(float(v), digits):>10g}" for v in rowv)
-                print(f"{rname:>12s}{cells}")
-            print()
+            out.write(r_print_matrix(fround_vec(tbl, digits), xnames, cols))
+            out.write("\n\n")
     return {
         "summary": {
-            "rows": ynames if ynames is not None else ["Y"],
+            "rows": ynames,
             "resse": resse,
             "rsquared": rsquared,
             "fstat": fstat,

@@ -37,7 +37,7 @@ import warnings
 import numpy as np
 
 from .._dispatch import rs_fn
-from ._shared import _rfma_vec
+from ._shared import _pmatch, _rfma_vec
 
 __all__ = [
     "Dist",
@@ -57,15 +57,6 @@ _DBL_MIN = 2.2250738585072014e-308
 _DBL_MAX = 1.7976931348623157e308
 
 _rs_cdist = rs_fn("cdist")
-
-
-def _pmatch(x, table):
-    """R ``pmatch(x, table)`` for a single string: exact, else unique prefix."""
-    for i, t in enumerate(table):
-        if t == x:
-            return i
-    hits = [i for i, t in enumerate(table) if t.startswith(x)]
-    return hits[0] if len(hits) == 1 else None
 
 
 def _lower_tri_ij(n):

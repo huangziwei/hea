@@ -7,6 +7,7 @@ pub mod consts;
 pub mod contin;
 pub mod discrete;
 pub mod exp;
+pub mod fround;
 pub mod gamma;
 pub mod hyper;
 pub mod lgamma;
@@ -22,8 +23,16 @@ pub mod util;
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(util::rfma_vec, m)?)?;
+    m.add_function(wrap_pyfunction!(fround::fround_vec, m)?)?;
+    m.add_function(wrap_pyfunction!(util::r_pow_vec, m)?)?;
+    m.add_function(wrap_pyfunction!(util::r_pow_vv, m)?)?;
+    m.add_function(wrap_pyfunction!(util::tanh_vec, m)?)?;
+    m.add_function(wrap_pyfunction!(util::rfma_acc, m)?)?;
     m.add_function(wrap_pyfunction!(util::rfma_dot, m)?)?;
     m.add_function(wrap_pyfunction!(util::sum_cols_inorder, m)?)?;
+    m.add_function(wrap_pyfunction!(util::rowsums_prod, m)?)?;
+    m.add_function(wrap_pyfunction!(util::all_abs_below, m)?)?;
+    m.add_function(wrap_pyfunction!(util::sum_inorder, m)?)?;
     m.add_function(wrap_pyfunction!(norm::pnorm, m)?)?;
     m.add_function(wrap_pyfunction!(norm::qnorm, m)?)?;
     m.add_function(wrap_pyfunction!(norm::dnorm, m)?)?;

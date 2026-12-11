@@ -66,6 +66,10 @@ hea_dnbinom_mu <- function(x, size, mu, gl)     dnbinom(x, size, mu = mu, log = 
 hea_pnbinom  <- function(x, size, prob, lt, lp) pnbinom(x, size, prob, lower.tail = lt, log.p = lp)
 hea_qnbinom  <- function(p, size, prob, lt, lp) qnbinom(p, size, prob, lower.tail = lt, log.p = lp)
 hea_qhyper   <- function(p, m, n, k, lt, lp)    qhyper(p, m, n, k, lower.tail = lt, log.p = lp)
+hea_pnt      <- function(x, df, ncp, lt, lp)     pt(x, df, ncp, lower.tail = lt, log.p = lp)
+hea_pnchisq  <- function(x, df, ncp, lt, lp)     pchisq(x, df, ncp, lower.tail = lt, log.p = lp)
+hea_qnchisq  <- function(p, df, ncp, lt, lp)     qchisq(p, df, ncp, lower.tail = lt, log.p = lp)
+hea_pnbeta   <- function(x, a, b, ncp, lt, lp)   pbeta(x, a, b, ncp, lower.tail = lt, log.p = lp)
 
 spec <- readLines(file.path(td, "spec.txt"))
 for (line in spec) {

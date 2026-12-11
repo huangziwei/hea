@@ -25,9 +25,8 @@ from __future__ import annotations
 import ctypes
 
 import numpy as np
-from scipy.linalg import cython_blas
 
-from .._dispatch import ACCELERATE
+from .._rblas import blas_fn
 from .._rfma import _rfma, _rfma_vec
 from .._rlinalg import mgcv_svd_full as _svd_full
 from .._rlinalg import r_dgeqp3, r_dormqr_left
@@ -37,31 +36,10 @@ _I = ctypes.POINTER(ctypes.c_int)
 _C = ctypes.c_char_p
 
 
-def _blas_fn(name: str, *argtypes):
-    """The BLAS routine ``name`` as the extension calls it, as a ctypes
-    function taking Fortran's by-reference arguments: Accelerate's
-    ``name_`` where the BLAS is Accelerate, else the pointer in SciPy's
-    ``cython_blas`` capsule."""
-    if ACCELERATE:
-        lib = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
-        fn = getattr(lib, name + "_")
-        fn.restype = None
-        fn.argtypes = list(argtypes)
-        return fn
-    cap = cython_blas.__pyx_capi__[name]
-    get_name = ctypes.pythonapi.PyCapsule_GetName
-    get_name.restype = ctypes.c_char_p
-    get_name.argtypes = [ctypes.py_object]
-    get_ptr = ctypes.pythonapi.PyCapsule_GetPointer
-    get_ptr.restype = ctypes.c_void_p
-    get_ptr.argtypes = [ctypes.py_object, ctypes.c_char_p]
-    return ctypes.CFUNCTYPE(None, *argtypes)(get_ptr(cap, get_name(cap)))
-
-
-_dgemm = _blas_fn("dgemm", _C, _C, _I, _I, _I, _D, _D, _I, _D, _I, _D, _D, _I)
-_dgemv = _blas_fn("dgemv", _C, _I, _I, _D, _D, _I, _D, _I, _D, _D, _I)
-_dsyrk = _blas_fn("dsyrk", _C, _C, _I, _I, _D, _D, _I, _D, _D, _I)
-_dtrsm = _blas_fn("dtrsm", _C, _C, _C, _C, _I, _I, _D, _D, _I, _D, _I)
+_dgemm = blas_fn("dgemm", None, _C, _C, _I, _I, _I, _D, _D, _I, _D, _I, _D, _D, _I)
+_dgemv = blas_fn("dgemv", None, _C, _I, _I, _D, _D, _I, _D, _I, _D, _D, _I)
+_dsyrk = blas_fn("dsyrk", None, _C, _C, _I, _I, _D, _D, _I, _D, _D, _I)
+_dtrsm = blas_fn("dtrsm", None, _C, _C, _C, _C, _I, _I, _D, _D, _I, _D, _I)
 
 
 def _i(v):

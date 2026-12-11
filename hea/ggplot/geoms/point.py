@@ -3,95 +3,56 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
+
+import numpy as np
 
 from ..aes import split_layer_kwargs
 from .geom import Geom
-
-_PT_PER_MM = 72.27 / 25.4
 
 
 @dataclass
 class GeomPoint(Geom):
     default_aes: dict = field(
         default_factory=lambda: {
+            "shape": 19,
             "colour": "black",
-            "size": 1.5,
-            "shape": "o",
-            "alpha": 1.0,
             "fill": None,
+            "size": 1.5,
+            "alpha": None,
             "stroke": 0.5,
         }
     )
     required_aes: tuple = ("x", "y")
+    non_missing_aes: ClassVar[tuple[str, ...]] = ("size", "shape", "colour")
 
     def draw_panel(self, data, ax) -> None:
-        import numpy as np
-        from matplotlib.colors import to_rgba
-
-        from .._util import r_shape
+        """``GeomPoint$draw_panel``: the points as ``pointsGrob`` draws
+        them (:func:`.._glyph.draw_points`)."""
+        from .._glyph import draw_points
 
         if len(data) == 0:
             return
-
         n = len(data)
-        x = data["x"].to_numpy()
-        y = data["y"].to_numpy()
 
-        colour = (
-            data["colour"].to_list()
-            if "colour" in data.columns
-            else [self.default_aes["colour"]] * n
+        def col(name):
+            if name in data.columns:
+                return data[name].to_list()
+            return [self.default_aes.get(name)] * n
+
+        draw_points(
+            ax,
+            data["x"].to_numpy(),
+            data["y"].to_numpy(),
+            col("shape"),
+            col("colour"),
+            col("fill"),
+            col("alpha"),
+            np.asarray(col("size"), dtype=float),
+            np.asarray(
+                [np.nan if v is None else v for v in col("stroke")], dtype=float
+            ),
         )
-        fill = (
-            data["fill"].to_list() if "fill" in data.columns else colour
-        )  # ggplot2: ``fill`` defaults to ``colour`` for fillable shapes.
-        size_arr = (
-            data["size"].to_numpy()
-            if "size" in data.columns
-            else np.full(n, self.default_aes["size"])
-        )
-        shape = (
-            data["shape"].to_list()
-            if "shape" in data.columns
-            else [self.default_aes["shape"]] * n
-        )
-        alpha_arr = (
-            data["alpha"].to_numpy()
-            if "alpha" in data.columns
-            else np.full(n, self.default_aes["alpha"])
-        )
-
-        s = (size_arr.astype(float) * _PT_PER_MM) ** 2
-
-        translated = [r_shape(sh) for sh in shape]
-        markers = [t[0] for t in translated]
-        modes = [t[1] for t in translated]
-
-        def _rgba(colours, alphas):
-            """Bake per-row alpha into RGBA tuples. Avoids matplotlib's
-            ``alpha=`` kwarg, which clobbers face=``"none"`` (transparent
-            face becomes opaque black when alpha override hits a list of
-            ``"none"`` strings)."""
-            return [to_rgba(c, a) for c, a in zip(colours, alphas)]
-
-        keys = list(dict.fromkeys(zip(markers, modes)))
-        for marker, mode in keys:
-            mask = np.array(
-                [m == marker and md == mode for m, md in zip(markers, modes)]
-            )
-            sel_colour = [colour[i] for i, b in enumerate(mask) if b]
-            sel_alpha = alpha_arr[mask]
-            kw = {"s": s[mask], "marker": marker}
-            if mode == "open":
-                kw["facecolors"] = "none"
-                kw["edgecolors"] = _rgba(sel_colour, sel_alpha)
-            elif mode == "fillable":
-                sel_fill = [fill[i] for i, b in enumerate(mask) if b]
-                kw["facecolors"] = _rgba(sel_fill, sel_alpha)
-                kw["edgecolors"] = _rgba(sel_colour, sel_alpha)
-            else:
-                kw["c"] = _rgba(sel_colour, sel_alpha)
-            ax.scatter(x[mask], y[mask], **kw)
 
 
 def geom_point(
@@ -101,20 +62,18 @@ def geom_point(
     stat="identity",
     position="identity",
     na_rm=False,
-    show_legend=True,
+    show_legend=None,
     inherit_aes=True,
     **kwargs,
 ):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
+    from ..layer import Layer, validate_subclass
 
     aes_params, geom_params = split_layer_kwargs(kwargs)
 
     return Layer(
         geom=GeomPoint(),
-        stat=resolve_stat(stat) if isinstance(stat, str) else stat,
-        position=resolve_position(position),
+        stat=validate_subclass(stat, "Stat"),
+        position=validate_subclass(position, "Position"),
         mapping=mapping,
         data=data,
         aes_params=aes_params,
@@ -125,15 +84,47 @@ def geom_point(
     )
 
 
+_MISSING = object()
+
+
 def geom_jitter(
-    mapping=None, data=None, *, width=None, height=None, seed=None, **kwargs
+    mapping=None,
+    data=None,
+    *,
+    stat="identity",
+    position=_MISSING,
+    width=_MISSING,
+    height=_MISSING,
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
 ):
-    """``geom_point(position=position_jitter(...))`` — shortcut matching ggplot2."""
+    """ggplot2's ``geom_jitter``: GeomPoint with ``position_jitter``, whose
+    ``width`` and ``height`` may be given here instead of a ``position``
+    (not both)."""
+    from ..layer import layer
     from ..positions.jitter import position_jitter
 
-    return geom_point(
-        mapping=mapping,
+    if width is not _MISSING or height is not _MISSING:
+        if position is not _MISSING:
+            raise ValueError(
+                "Both `position` and `width`/`height` were supplied.\n"
+                "ℹ Choose a single approach to alter the position."
+            )
+        position = position_jitter(
+            width=None if width is _MISSING else width,
+            height=None if height is _MISSING else height,
+        )
+    elif position is _MISSING:
+        position = "jitter"
+    return layer(
         data=data,
-        position=position_jitter(width=width, height=height, seed=seed),
-        **kwargs,
+        mapping=mapping,
+        stat=stat,
+        geom=GeomPoint(),
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={"na_rm": na_rm, **kwargs},
     )
