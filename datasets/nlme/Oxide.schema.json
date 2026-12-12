@@ -16,5 +16,8 @@
       "levels": ["1", "2", "3"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Thickness": "double"
   }
 }

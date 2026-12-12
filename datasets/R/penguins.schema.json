@@ -12,5 +12,9 @@
       "levels": ["female", "male"],
       "ordered": false
     }
+  },
+  "storage": {
+    "flipper_len": "integer",
+    "body_mass": "integer"
   }
 }

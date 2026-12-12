@@ -8,5 +8,8 @@
       "levels": ["Blend1", "Blend2", "Blend3", "Blend4", "Blend5"],
       "ordered": false
     }
+  },
+  "storage": {
+    "yield": "double"
   }
 }

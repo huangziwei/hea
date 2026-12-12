@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 
+from .._rmath1 import r_cos, r_sin
 from ._util import PT, linewidth_points, lwd_points, rotate_just
 
 _CM = 1 / 2.54
@@ -282,7 +283,7 @@ def title_extent(
     prop = text_font(element)
     lineheight = float(element.lineheight or 0.9)
     rad = math.radians(float(element.angle or 0.0) % 360)
-    c, s = abs(math.cos(rad)), abs(math.sin(rad))
+    c, s = abs(r_cos(rad)), abs(r_sin(rad))
     width = height = descent = 0.0
     for lab in labels:
         w, h, descent = text_metrics(prop, str(lab), lineheight)
@@ -559,7 +560,7 @@ def draw_key_path(data, params, size) -> KeyGlyph:
         (0.1, 0.9),
         (0.5, 0.5),
         blank_linetype=True,
-        attrs=(lambda a: math.cos(a) * 1.25, lambda a: math.sin(a) * 2),
+        attrs=(lambda a: r_cos(a) * 1.25, lambda a: r_sin(a) * 2),
     )
 
 
@@ -571,7 +572,7 @@ def draw_key_vpath(data, params, size) -> KeyGlyph:
         (0.5, 0.5),
         (0.1, 0.9),
         blank_linetype=False,
-        attrs=(lambda a: math.sin(a) * 2, lambda a: math.cos(a) * 1.25),
+        attrs=(lambda a: r_sin(a) * 2, lambda a: r_cos(a) * 1.25),
     )
 
 
@@ -583,7 +584,7 @@ def draw_key_vline(data, params, size) -> KeyGlyph:
         (0.5, 0.5),
         (0.0, 1.0),
         blank_linetype=False,
-        attrs=(lambda a: math.sin(a) * 2, lambda a: math.cos(a)),
+        attrs=(lambda a: r_sin(a) * 2, lambda a: r_cos(a)),
     )
 
 
@@ -935,7 +936,7 @@ def draw_key_text(data, params, size) -> KeyGlyph:
     pad = 0.1 * 12 * 1.2 / 72
     w, h, descent = text_metrics(prop, label, 1.2)
     rad = math.radians(angle % 360)
-    c, s = abs(math.cos(rad)), abs(math.sin(rad))
+    c, s = abs(r_cos(rad)), abs(r_sin(rad))
     width = w * c + h * s + s * descent
     height = w * s + h * c + c * descent
 
@@ -1001,8 +1002,8 @@ def draw_key_label(data, params, size) -> KeyGlyph:
     rad = math.radians(angle)
     xs = np.array([0.0, 0.0, tw, tw])
     ys = np.array([0.0, th, th, 0.0])
-    width = float(np.ptp(xs * math.cos(rad) - ys * math.sin(rad)))
-    height = float(np.ptp(xs * math.sin(rad) + ys * math.cos(rad)))
+    width = float(np.ptp(xs * r_cos(rad) - ys * r_sin(rad)))
+    height = float(np.ptp(xs * r_sin(rad) + ys * r_cos(rad)))
 
     def draw(ax, x0, y0, w_, h_, zorder):
         from ..plot._util import lty_style

@@ -8,6 +8,7 @@ use super::gamma::{r_dt_qiv, r_log1_exp};
 use super::loader::dbinom_raw;
 use super::norm::{dt0, dt1};
 use super::toms708::lbeta_scalar;
+use super::util::rfma;
 
 #[inline]
 fn r_nonint(x: f64) -> bool {
@@ -122,7 +123,7 @@ pub(crate) fn phyper_scalar(
     } else if lower_tail {
         d * pd
     } else {
-        0.5 - d * pd + 0.5
+        rfma(-d, pd, 0.5) + 0.5
     }
 }
 

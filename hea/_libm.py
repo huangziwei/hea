@@ -2,8 +2,11 @@
 module does not provide as libm: ``lgamma`` (``math.lgamma`` is CPython's own
 approximation, which differs from libm in the last bits). And libm maps over
 arrays where numpy's function is a kernel of its own: ``tanh``. And C's IEEE
-results where Python's float arithmetic raises instead: ``c_exp`` (overflow),
-``c_log1p`` (at and below -1) and ``c_div`` (a zero divisor).
+results where Python's ``math`` and float arithmetic raise instead: ``c_exp``
+and ``c_expm1`` (overflow), ``c_log`` (at and below 0), ``c_log1p`` (at and
+below -1), ``c_sqrt`` (below 0), ``c_pow`` (a zero base with a negative
+exponent, a negative base with a non-integer one, overflow) and ``c_div`` (a
+zero divisor).
 
 ``lgamma_r`` is the reentrant form; it returns the same value as ``lgamma``
 without writing the global ``signgam``.
@@ -50,6 +53,50 @@ def c_exp(x: float) -> float:
         return math.exp(x)
     except OverflowError:
         return math.inf
+
+
+def c_expm1(x: float) -> float:
+    """libm ``expm1(x)``, +Inf where ``math.expm1`` raises on overflow."""
+    try:
+        return math.expm1(x)
+    except OverflowError:
+        return math.inf
+
+
+def c_log(x: float) -> float:
+    """libm ``log(x)``: -Inf at ±0 and NaN below, where ``math.log`` raises."""
+    try:
+        return math.log(x)
+    except ValueError:
+        return -math.inf if x == 0.0 else math.nan
+
+
+def c_sqrt(x: float) -> float:
+    """libm ``sqrt(x)``: NaN below -0, where ``math.sqrt`` raises."""
+    try:
+        return math.sqrt(x)
+    except ValueError:
+        return math.nan
+
+
+def _odd_integer(y: float) -> bool:
+    return math.isfinite(y) and y == math.floor(y) and math.fmod(y, 2.0) != 0.0
+
+
+def c_pow(x: float, y: float) -> float:
+    """libm ``pow(x, y)`` (C99 Annex F) where ``math.pow`` raises: ±Inf for
+    a zero base with a negative exponent (the base's sign for an odd integer
+    exponent, else +Inf), NaN for a finite negative base with a finite
+    non-integer exponent, and ±Inf on overflow (negative for a negative base
+    with an odd integer exponent)."""
+    try:
+        return math.pow(x, y)
+    except OverflowError:
+        return -math.inf if x < 0.0 and _odd_integer(y) else math.inf
+    except ValueError:
+        if x == 0.0:
+            return math.copysign(math.inf, x) if _odd_integer(y) else math.inf
+        return math.nan
 
 
 def c_log1p(x: float) -> float:

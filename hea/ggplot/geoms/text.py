@@ -18,7 +18,7 @@ import numpy as np
 
 from ..._rformat import r_as_character_double
 from .._util import DEPRECATED, PT, arg_match0, linewidth_points
-from ..aes import split_layer_kwargs
+from ..aes import FromTheme, split_layer_kwargs
 from .geom import Geom
 
 
@@ -52,9 +52,9 @@ class GeomText(Geom):
 
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "family": "",
-            "size": 11 / PT,
+            "colour": FromTheme("colour %||% ink"),
+            "family": FromTheme("family"),
+            "size": FromTheme("fontsize"),
             "angle": 0.0,
             "hjust": 0.5,
             "vjust": 0.5,
@@ -99,7 +99,7 @@ class GeomText(Geom):
         def col(name):
             if name in data.columns:
                 return data[name].to_list()
-            return [self.default_aes[name]] * n
+            return [self.default_value(name)] * n
 
         size = col("size")
         family = col("family")
@@ -258,18 +258,18 @@ class GeomLabel(GeomText):
     required_aes: tuple = ("x", "y", "label")
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "fill": "white",
-            "family": "",
-            "size": 11 / PT,
+            "colour": FromTheme("colour %||% ink"),
+            "fill": FromTheme("fill %||% paper"),
+            "family": FromTheme("family"),
+            "size": FromTheme("fontsize"),
             "angle": 0.0,
             "hjust": 0.5,
             "vjust": 0.5,
             "alpha": None,
             "fontface": 1,
             "lineheight": 1.2,
-            "linewidth": 0.25,
-            "linetype": 1,
+            "linewidth": FromTheme("borderwidth * 0.5"),
+            "linetype": FromTheme("bordertype"),
         }
     )
 
@@ -323,7 +323,7 @@ class GeomLabel(GeomText):
         def col(name):
             if name in data.columns:
                 return data[name].to_list()
-            return [self.default_aes[name]] * n
+            return [self.default_value(name)] * n
 
         padding = (
             list(label_padding) * (4 // len(label_padding))
@@ -444,6 +444,24 @@ class GeomLabelRepel(GeomLabel):
     point — pure rad, no n-point control. ``parse`` (R plotmath) isn't
     portable; matplotlib supports its own mathtext with ``$...$``.
     """
+
+    # ggrepel's own defaults, which the theme does not set
+    default_aes: dict = field(
+        default_factory=lambda: {
+            "colour": "black",
+            "fill": "white",
+            "size": 3.88,
+            "angle": 0.0,
+            "alpha": None,
+            "family": "",
+            "fontface": 1,
+            "lineheight": 1.2,
+            "hjust": 0.5,
+            "vjust": 0.5,
+            "linewidth": 0.25,
+            "linetype": 1,
+        }
+    )
 
     key_glyph: str = "label"
 
@@ -688,6 +706,20 @@ class GeomTextRepel(GeomText):
     as bare text (no rounded background box). Useful when you want repel
     behaviour without the visual weight of a fill/border."""
 
+    # ggrepel's own defaults, which the theme does not set
+    default_aes: dict = field(
+        default_factory=lambda: {
+            "colour": "black",
+            "size": 3.88,
+            "angle": 0.0,
+            "alpha": None,
+            "family": "",
+            "fontface": 1,
+            "lineheight": 1.2,
+            "hjust": 0.5,
+            "vjust": 0.5,
+        }
+    )
     key_glyph: str = "text"
 
     non_missing_aes: ClassVar[tuple[str, ...]] = ()

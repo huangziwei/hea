@@ -4,5 +4,8 @@
       "levels": ["2", "1", "6", "3", "4", "5"],
       "ordered": true
     }
+  },
+  "storage": {
+    "Time": "double"
   }
 }

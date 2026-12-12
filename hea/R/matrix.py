@@ -228,10 +228,22 @@ def R_round(x, digits=0):
     Scalars, arrays, dicts (named vectors), Series and the float columns
     of a DataFrame take nmath's ``fround`` (:func:`hea.R.nmath.fround_vec`),
     R's algorithm bit for bit; a ``pl.Expr`` stays a native polars
-    ``round`` so it runs inside the query engine.
+    ``round`` so it runs inside the query engine. A vector ``digits`` is
+    recycled against a vector ``x``, as R's ``do_Math2`` does.
     """
-    from .nmath import fround_vec
+    from .nmath import fround, fround_vec
 
+    if np.ndim(digits) and not isinstance(x, dict | pl.Expr | pl.Series | pl.DataFrame):
+        xa = np.asarray(x, dtype=float).ravel()
+        da = np.asarray(digits, dtype=float).ravel()
+        n = max(xa.size, da.size) if xa.size and da.size else 0
+        return np.array(
+            [
+                fround(u, v)
+                for u, v in zip(np.resize(xa, n).tolist(), np.resize(da, n).tolist())
+            ],
+            dtype=float,
+        )
     d = float(digits)
     if isinstance(x, dict):
         return {k: float(fround_vec(v, d)) for k, v in x.items()}

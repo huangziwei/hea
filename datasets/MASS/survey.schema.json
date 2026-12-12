@@ -28,5 +28,8 @@
       "levels": ["Imperial", "Metric"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Pulse": "integer"
   }
 }

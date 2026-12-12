@@ -4,5 +4,9 @@
       "levels": ["high", "low", "middle"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Foster": "double",
+    "Biological": "double"
   }
 }

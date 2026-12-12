@@ -8,7 +8,8 @@ how to take that frame and render it into a matplotlib ``Axes``.
 
 from __future__ import annotations
 
-import functools
+import math
+import re
 from dataclasses import dataclass, field
 from typing import ClassVar
 
@@ -17,13 +18,43 @@ import polars as pl
 from .._util import remove_missing, snakeize
 
 
-@functools.cache
-def mix(amount: float) -> str:
-    """``from_theme(col_mix(ink, paper, amount))`` for theme_grey's ``ink``
-    (black) and ``paper`` (white): a default colour as ggplot2 writes it."""
-    from ..scales._palettes import col_mix
+def _dot_case(name: str) -> str:
+    """ggplot2's class name in dot case (``GeomPoint`` → ``geom.point``)."""
+    name = re.sub(r"([A-Za-z])([A-Z])([a-z])", r"\1.\2\3", name)
+    name = re.sub(r"([a-z])([A-Z])", r"\1.\2", name)
+    return name.lower()
 
-    return col_mix("black", "white", amount)[0]
+
+def eval_from_theme(aesthetics: dict, theme=None, geom=None) -> dict:
+    """ggplot2's ``eval_from_theme`` (geom-.R): the ``from_theme()``
+    values of ``aesthetics`` evaluated on the theme's ``geom`` element
+    (``.default_geom_element`` without one), combined with the elements the
+    theme sets for ``geom``'s classes in dot case, the class's over its
+    parents'; ``aesthetics`` itself when none is themed. A colour left
+    ``NA`` is ``None``."""
+    from ..aes import FromTheme
+    from ..theme import DEFAULT_GEOM_ELEMENT, calc_element, combine_elements
+
+    themed = [a for a, v in aesthetics.items() if isinstance(v, FromTheme)]
+    if not themed:
+        return aesthetics
+    el = calc_element("geom", theme) if theme is not None else None
+    if el is None:
+        el = DEFAULT_GEOM_ELEMENT
+    if geom is not None and theme is not None:
+        names = [
+            _dot_case(c.__name__)
+            for c in type(geom).__mro__
+            if c.__name__ not in ("Geom", "object")
+        ]
+        for name in reversed([c for c in names if c in theme.elements]):
+            el = combine_elements(theme.elements[name], el)
+    props = el.props()
+    out = {}
+    for a in themed:
+        value = aesthetics[a].evaluate(props)
+        out[a] = None if isinstance(value, float) and math.isnan(value) else value
+    return out
 
 
 @dataclass
@@ -46,6 +77,12 @@ class Geom:
     # the geom's parameters (``Geom$parameters(TRUE)``) named like an
     # aesthetic it does not have, kept as parameters by ``layer()``
     extra_params: ClassVar[tuple[str, ...]] = ()
+
+    def default_value(self, name: str, theme=None):
+        """The default of aesthetic ``name``: a ``from_theme()`` one
+        evaluated on ``theme`` (:func:`eval_from_theme`)."""
+        value = self.default_aes.get(name)
+        return eval_from_theme({name: value}, theme, self).get(name, value)
 
     def aesthetics(self) -> list[str]:
         """``Geom$aesthetics``: the required aesthetics (each side of an

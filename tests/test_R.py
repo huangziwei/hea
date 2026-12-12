@@ -57,6 +57,7 @@ from hea.R import (
     addmargins,
     anova,
     ansari_test,
+    aov,
     as_character,
     as_formula,
     as_integer,
@@ -509,6 +510,13 @@ def test_cor_scalar_and_matrix():
     assert cor(x, y) == pytest.approx(1.0)
     m = np.column_stack([x, y])
     assert cor(m).shape == (2, 2)
+    # the rank methods see only the order: a monotone transform is 1, one
+    # discordant swap in five is tau 0.8 and rho 0.9
+    assert cor(x, np.exp(x), method="spearman") == pytest.approx(1.0)
+    assert cor(x, [1, 2, 3, 5, 4], method="kendall") == pytest.approx(0.8)
+    assert cor(x, [1, 2, 3, 5, 4], method="s") == pytest.approx(0.9)
+    with pytest.raises(ValueError, match="cannot handle 'pairwise.complete.obs'"):
+        cov(m, use="pairwise", method="kendall")
 
 
 def test_IQR_eager_list_matches_R_default():
@@ -907,6 +915,7 @@ _R_EXPR_SKIP = {
     "extractAIC",
     "rePCA",
     "isREML",
+    "REMLcrit",
     "isLMM",
     "isGLMM",
     "isNLMM",
@@ -925,6 +934,19 @@ _R_EXPR_SKIP = {
     "covratio",
     "influence_measures",
     "Infl",
+    "SSD",
+    "Ssd",
+    "estVar",
+    "mauchly_test",
+    "family",
+    "qr",
+    "kappa",
+    "proj",
+    "Proj",
+    "alias",
+    "Alias",
+    "dummy_coef",
+    "DummyCoef",
     "lsfit",
     "ls_diag",
     "ls_print",
@@ -945,6 +967,7 @@ _R_EXPR_SKIP = {
     "pchisq",
     "qchisq",
     "rchisq",
+    "df",
     "pf",
     "qf",
     "rf",
@@ -1244,6 +1267,33 @@ def test_round_is_nmath_fround():
     np.testing.assert_array_equal(
         R.R_round(np.array([0.125, 2.5, -1.5, np.inf]), 0), [0.0, 2.0, -2.0, np.inf]
     )
+
+
+def test_one_argument_math_is_rs():
+    """R's ``exp``, ``cos``, ``log1p``, ... are ``math1_ari``'s: the fixed
+    point's exact value (``sin(-0)`` is +0, ``cosh(0)`` 1), the series'
+    first terms below the wrapper's bound (``cos`` is ``1 - x*x*0.5``,
+    ``exp`` is ``1 + x``), the incoming NaN kept; the same for a scalar, an
+    array of any shape and a polars column, whose nulls stay null."""
+    from hea import R
+    from hea._rmath1 import r_cos, r_cosh, r_exp, r_sin
+
+    x = 1e-5
+    assert r_cos(x) == 1.0 - x * x * 0.5
+    assert r_exp(1e-9) == 1.0 + 1e-9
+    assert math.copysign(1.0, r_sin(-0.0)) == 1.0
+    assert r_cosh(0.0) == 1.0 and isinstance(r_exp(0.5), np.float64)
+    m = np.array([[x, -0.0], [np.nan, 3.0]])
+    got = r_cos(m)
+    assert got.shape == (2, 2) and np.isnan(got[1, 0])
+    assert got[0, 0] == 1.0 - x * x * 0.5 and got[0, 1] == 1.0
+    s = pl.Series("v", [1e-10, None, 0.5])
+    out = R.log1p(s)
+    assert out.null_count() == 1
+    assert math.isclose(out[0], 9.9999999995e-11, rel_tol=4e-16)
+    assert math.isclose(R.expm1(s)[0], 1.00000000005e-10, rel_tol=4e-16)
+    df = pl.DataFrame({"v": [x, None]}).select(c=R.cos(pl.col("v")))
+    assert df["c"].to_list() == [1.0 - x * x * 0.5, None]
 
 
 def test_dnorm_pnorm_qnorm():
@@ -2300,6 +2350,36 @@ def test_nobs_counts_nonzero_prior_weights():
     assert nobs(hea.models.gam("y ~ x", d, family=pois, weights=w)) == 8
 
 
+def test_weights_working_is_the_fitters_object_weights():
+    """``weights(gam or bam, "working")`` is what the fitting routine
+    returned: Fisher weights ``w mu_eta^2 / V`` near the final fit for a
+    Poisson gam and bam, padded with NA under ``na.exclude``, and nothing
+    from a general family's gam.fit5."""
+    from hea.R import weights
+
+    rng = np.random.default_rng(4)
+    x = rng.uniform(size=60)
+    d = pl.DataFrame({"x": x, "c": rng.poisson(np.exp(1 + x)).astype(float)})
+    w = np.tile([1.0, 2.0, 0.5], 20)
+    pois = hea.family.poisson()
+    for fit in (hea.models.gam, hea.models.bam):
+        m = fit("c ~ s(x)", d, family=pois, weights=w)
+        ww = weights(m, "working")
+        assert ww.shape == (60,)
+        np.testing.assert_allclose(ww, w * np.asarray(m.fitted_values), rtol=1e-6)
+    dna = d.with_columns(
+        x=pl.when(pl.int_range(pl.len()) == 7).then(None).otherwise(pl.col("x"))
+    )
+    m = hea.models.gam("c ~ s(x)", dna, family=pois, weights=w, na_action="exclude")
+    ww = weights(m, "working")
+    assert ww.shape == (60,) and np.isnan(ww[7]) and np.isfinite(np.delete(ww, 7)).all()
+    gl = hea.models.gam(
+        ["c ~ s(x)", "~ 1"], d, family=hea.family.gaulss(), method="REML"
+    )
+    assert weights(gl, "working") is None
+    np.testing.assert_array_equal(weights(gl), np.ones(60))
+
+
 def test_df_residual_lm(m_lm):
     assert df_residual(m_lm) == 27
 
@@ -2561,6 +2641,15 @@ def test_chisq_test_still_works():
     out = chisq_test([10, 10, 10, 10])
     assert isinstance(out, HTest)
     assert out.statistic["X-squared"] == pytest.approx(0.0)
+    # observed, expected and the residuals R returns: the squared Pearson
+    # residuals sum to the statistic, and a 2 x c table's standardized
+    # residuals are equal and opposite down each column
+    m = np.array([[12.0, 9.0, 8.0], [5.0, 3.0, 16.0]])
+    r = chisq_test(m)
+    np.testing.assert_array_equal(r.observed, m)
+    np.testing.assert_allclose(r.expected.sum(axis=0), m.sum(axis=0))
+    assert np.sum(r.residuals**2) == pytest.approx(r.statistic["X-squared"])
+    np.testing.assert_allclose(r.stdres[0], -r.stdres[1])
 
 
 def test_fisher_test_2x2_bit_exact_vs_r():
@@ -3014,6 +3103,69 @@ def test_prop_trend_and_cmh_generalized_vs_r():
     )
 
 
+def test_mantelhaen_test_factor_input():
+    x = ["a", "B", "a", "B", "a", "a", "B", "B", "a", "B", "a", "B", None, "a"]
+    y = ["u", "V", "V", "u", "u", "V", "u", "V", "V", "u", "u", "u", "V", "V"]
+    z = [1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+    # complete cases, levels in R's order ("a" before "B"), strata from z
+    arr = np.zeros((2, 2, 2))
+    for a, b, c in zip(x, y, z):
+        if a is not None:
+            arr[("a", "B").index(a), ("u", "V").index(b), c - 1] += 1
+    got = mantelhaen_test(x, y, z, correct=False)
+    want = mantelhaen_test(arr, correct=False)
+    assert got.statistic == want.statistic and got.estimate == want.estimate
+    assert got.data_name == "x and y and z"
+    with pytest.raises(ValueError, match="at least 2 levels"):
+        mantelhaen_test(["a"] * 14, y, z)
+    with pytest.raises(ValueError, match="'z' must be given"):
+        mantelhaen_test(x, y)
+    bad = arr.copy()
+    bad[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="NAs are not allowed"):
+        mantelhaen_test(bad)
+
+
+def test_aov_is_car_anova():
+    from hea._rmessage import handling_messages
+
+    d = pl.DataFrame(
+        {
+            "y": [4.2, 5.1, 3.9, 6.3, 5.8, 7.1, 4.4, 6.9, 5.5, 8.2, 7.7, 6.1, 5.0, 6.6],
+            "A": ["p", "q", "r"] * 4 + ["p", "q"],
+            "B": ["s", "s", "t", "t"] * 3 + ["t", "s"],
+        }
+    )
+
+    def rss(f, data=d):
+        return lm(f, data).rss
+
+    # Type II respects marginality: a main effect is tested ignoring the
+    # interaction that contains it
+    a2 = aov("y ~ A * B", d)
+    ss = {r["term"]: r["sum_sq"] for r in a2.rows}
+    assert math.isclose(ss["A"], rss("y ~ B") - rss("y ~ A + B"), rel_tol=1e-9)
+    assert math.isclose(ss["A:B"], rss("y ~ A + B") - rss("y ~ A * B"), rel_tol=1e-9)
+    assert a2.row_names == ["A", "B", "A:B", "Residuals"]
+    assert repr(a2).startswith("Anova Table (Type II tests)\n\nResponse: y\n")
+    a3 = aov("y ~ A * B", d, type=3)
+    assert a3.row_names[0] == "(Intercept)" and a3.type == "III"
+    with pytest.warns(UserWarning, match="only an intercept"):
+        assert aov("y ~ 1", d).type == "III"
+    # an empty cell aliases A:B; Type II then compares gaussian glm refits
+    e = d.filter(~((pl.col("A") == "r") & (pl.col("B") == "t")))
+    notes = []
+    with handling_messages(notes.append):
+        ae = aov("y ~ A * B", e)
+    assert notes and notes[0].startswith("Note: model has aliased coefficients")
+    se = {r["term"]: r["sum_sq"] for r in ae.rows}
+    assert math.isclose(
+        se["A:B"], rss("y ~ A + B", e) - rss("y ~ A * B", e), rel_tol=1e-6
+    )
+    with pytest.raises(ValueError, match="aliased coefficients"):
+        aov("y ~ A * B", e, type="III")
+
+
 def test_pairwise_tests_bit_exact_vs_r():
     xv = [23.0, 25, 21, 30, 28, 35, 33, 31, 40, 42, 38, 29]
     gv = ["a", "a", "a", "a", "b", "b", "b", "b", "c", "c", "c", "c"]
@@ -3350,6 +3502,96 @@ def test_influence_measures_vs_r():
     assert np.array_equal(im.is_inf.to_numpy(), expected)
 
 
+def test_mlm_diagnostics_are_each_responses():
+    """An mlm's measures are its responses' single fits', column by column,
+    except ``cov.r`` in ``influence.measures``, which takes one ``s`` over
+    every response; ``summary.infl`` prints a slice per measure."""
+    from hea.models.lm import lm
+
+    d = _aov_frame().with_columns(
+        y2=pl.Series([1.2, 0.4, 2.5, 1.9, 3.3, 2.0, 1.1, 3.8, 0.7, 2.6])
+    )
+    m = lm("cbind(y, y2) ~ x1 + x2", d)
+    fits = [lm(f"{r} ~ x1 + x2", d) for r in ("y", "y2")]
+    np.testing.assert_allclose(hatvalues(m), hatvalues(fits[0]), rtol=1e-12)
+    assert influence(m)["coefficients"].shape == (10, 3, 2)
+    assert dfbetas(m).shape == (10, 2, 3)
+    for j, f in enumerate(fits):
+        for fn in (rstandard, rstudent, cooks_distance, dffits, covratio):
+            np.testing.assert_allclose(fn(m)[:, j], fn(f), rtol=1e-12)
+        np.testing.assert_allclose(
+            dfbetas(m)[:, j, :], dfbetas(f).to_numpy(), rtol=1e-12
+        )
+        assert deviance(m)[j] == pytest.approx(deviance(f), rel=1e-12)
+    im = influence_measures(m)
+    assert im.infmat.shape == (10, 2, 7)
+    assert im.dimnames[1] == ["y", "y2"]
+    assert repr(im.summary()).count(", , ") == 7
+
+
+def test_anova_of_an_mlm():
+    """``anova`` of an mlm is ``anova.mlm`` (a row per term and the
+    residuals) and of two ``anova.mlmlist`` (``Df`` the ``diff`` of the
+    residual df); ``SSD`` is the residual cross-products, and Mauchly's
+    ``W`` lies in (0, 1]."""
+    from hea.models.lm import lm
+    from hea.R import SSD, anova, estVar, mauchly_test
+
+    d = _aov_frame().with_columns(
+        y2=pl.Series([1.2, 0.4, 2.5, 1.9, 3.3, 2.0, 1.1, 3.8, 0.7, 2.6])
+    )
+    m0 = lm("cbind(y, y2) ~ x1", d)
+    m = lm("cbind(y, y2) ~ x1 + x2", d)
+    a = anova(m, test="Wilks")
+    assert a.row_names == ["(Intercept)", "x1", "x2", "Residuals"]
+    assert a.table.columns == ["Df", "Wilks", "approx F", "num Df", "den Df", "Pr(>F)"]
+    a2 = anova(m0, m, test="Spherical")
+    assert a2.table["Df"].to_list() == [None, -1.0]
+    assert a2.table.columns[-2:] == ["G-G Pr", "H-F Pr"]
+    r = np.column_stack(
+        [resid(f) for f in (lm("y ~ x1 + x2", d), lm("y2 ~ x1 + x2", d))]
+    )
+    np.testing.assert_allclose(SSD(m).SSD, r.T @ r, rtol=1e-12)
+    np.testing.assert_allclose(estVar(m), r.T @ r / 7, rtol=1e-12)
+    assert 0 < mauchly_test(m).statistic["W"] <= 1
+
+
+def test_lm_generics_family_qr_kappa_proj_alias_dummy_coef():
+    """The lm generics: ``family`` is gaussian, ``qr`` the fit's QR and
+    ``kappa`` its condition estimate (both stop on an empty model);
+    ``proj``'s columns add up to the response; ``alias`` writes an aliased
+    coefficient as a combination of the others; ``dummy_coef`` puts the
+    baseline level of a treatment-coded factor at 0, and an aliased one's
+    levels at NA under ``use_na``."""
+    from hea.models.lm import lm
+    from hea.R import alias, dummy_coef, family, kappa, proj, qr
+
+    d = _aov_frame().with_columns(
+        (pl.col("x1") + pl.col("x2")).alias("x3"),
+        pl.Series("g", list("abcabcabca")),
+    )
+    d = d.with_columns(pl.col("g").alias("g2"))
+    m = lm("y ~ x1 + x2 + g", d)
+    assert family(m).name == "gaussian"
+    assert qr(m)["rank"] == 5 and list(qr(m)["pivot"]) == [1, 2, 3, 4, 5]
+    assert 1 < kappa(m) < np.inf
+    np.testing.assert_allclose(proj(m).x.sum(axis=1), d["y"].to_numpy(), rtol=1e-12)
+    assert proj(m).columns == ["(Intercept)", "x1", "x2", "g", "Residuals"]
+    a = alias(lm("y ~ x1 + x2 + x3", d))
+    _values, fracs, rows, cols = a.Complete
+    assert rows == ["x3"] and cols == ["(Intercept)", "x1", "x2"]
+    assert fracs == ["0", "1", "1"]
+    dc = dict(dummy_coef(m).items)
+    assert dc["g"][1] == ["a", "b", "c"] and dc["g"][0][0] == 0.0
+    na = dict(dummy_coef(lm("y ~ g + g2", d), use_na=True).items)
+    assert np.isnan(na["g2"][0][1:]).all()
+    empty = lm("y ~ 0", d)
+    with pytest.raises(ValueError, match="does not have a proper 'qr'"):
+        qr(empty)
+    with pytest.raises(ValueError, match="is not TRUE"):
+        kappa(empty)
+
+
 def test_lsfit_ls_diag_ls_print_vs_r():
     d = _aov_frame()
     x = np.column_stack([d["x1"].to_numpy(), d["x2"].to_numpy()])
@@ -3670,6 +3912,11 @@ def test_wilcox_test_two_sample_exact():
     res = wilcox_test(x, y)
     assert res.statistic["W"] == 35.0
     _assert_r([(res.p_value, f"wilcox.test({xr}, {yr})$p.value", 0.2544122544122544)])
+    # nmath's cache is freed after each call, as stats' wrappers do: one
+    # left by a larger exact test would be reused, unrefilled, by this one.
+    rng = np.random.default_rng(0)
+    wilcox_test(rng.normal(size=20), rng.normal(size=25), conf_int=True)
+    assert wilcox_test(x, y).p_value == res.p_value
 
 
 def test_wilcox_test_two_sample_asymptotic():
@@ -3682,6 +3929,112 @@ def test_wilcox_test_two_sample_asymptotic():
     res = wilcox_test(x, y)
     assert "with continuity correction" in res.method
     _assert_r([(res.p_value, f"wilcox.test({xr}, {yr})$p.value", res.p_value)])
+
+
+def test_wilcox_test_conf_int():
+    """The exact interval's ends are Walsh averages (differences) at a
+    level no lower than asked, the estimate is their median and lies inside,
+    a wider level contains a narrower one, one-sided intervals are open on
+    one side, and a constant sample gives R's NaN interval at level 0."""
+    rng = np.random.default_rng(4)
+    x = rng.normal(size=12)
+    y = rng.normal(size=9) + 1
+    r = wilcox_test(x, conf_int=True)
+    walsh = np.sort((x[:, None] + x[None, :])[np.triu_indices(12)] / 2)
+    assert r.conf_level >= 0.95
+    assert set(r.conf_int) <= set(walsh)
+    assert r.estimate == {"(pseudo)median": float(np.median(walsh))}
+    assert r.conf_int[0] <= r.estimate["(pseudo)median"] <= r.conf_int[1]
+    r2 = wilcox_test(x, y, conf_int=True)
+    assert r2.estimate["difference in location"] == float(np.median(x[:, None] - y))
+    wide = wilcox_test(x, y, conf_int=True, conf_level=0.99).conf_int
+    narrow = wilcox_test(x, y, conf_int=True, conf_level=0.8).conf_int
+    assert wide[0] <= narrow[0] <= narrow[1] <= wide[1]
+    assert wilcox_test(x, conf_int=True, alternative="greater").conf_int[1] == np.inf
+    assert wilcox_test(x, y, conf_int=True, alternative="less").conf_int[0] == -np.inf
+    for exact in (True, False):
+        t = np.round(x, 1)
+        lo, hi = wilcox_test(t, conf_int=True, exact=exact).conf_int
+        assert lo < hi
+    with pytest.warns(UserWarning, match="all observations are zero or tied"):
+        deg = wilcox_test([2.0, 2.0, 2.0], conf_int=True, exact=False)
+    assert np.isnan(deg.conf_int).all() and deg.conf_level == 0
+    assert deg.estimate == {"midrange": 2.0}
+    with pytest.raises(ValueError, match="'conf.level' must be a single number"):
+        wilcox_test(x, conf_int=True, conf_level=1.0)
+    assert wilcox_test(x).conf_int is None
+
+
+def test_ansari_test_conf_int():
+    """The exact interval holds its estimate, one-sided intervals end at 0
+    or Inf; ties with ``exact`` give R's two warnings and no interval; a
+    statistic that never reaches both quantiles gives R's NA interval."""
+    rng = np.random.default_rng(6)
+    x = rng.normal(size=10) * 3
+    y = rng.normal(size=12)
+    r = ansari_test(x, y, conf_int=True)
+    lo, hi = r.conf_int
+    assert 0 < lo < r.estimate["ratio of scales"] < hi
+    assert ansari_test(x, y, conf_int=True, alternative="greater").conf_int[1] == np.inf
+    assert ansari_test(x, y, conf_int=True, alternative="less").conf_int[0] == 0
+    big = ansari_test(rng.normal(size=60) * 3, rng.normal(size=55), conf_int=True)
+    assert big.conf_int[0] < big.estimate["ratio of scales"] < big.conf_int[1]
+    with pytest.warns(UserWarning) as rec:
+        tied = ansari_test([1, 2, 2, 5], [3, 4, 7, 9, 1.5], conf_int=True)
+    assert [str(w.message) for w in rec] == [
+        "cannot compute exact p-value with ties",
+        "cannot compute exact confidence interval with ties",
+    ]
+    assert tied.conf_int is None and tied.estimate == {}
+    xs = [-0.032, -0.295, 0.205, 0.415, -0.822, -0.128, -0.49]
+    ys = [-0.173, -1.289, 0.021, -0.038, -0.304, -1.048, -0.396, -1.091, -1.355]
+    with pytest.warns(UserWarning, match="samples differ in location"):
+        far = ansari_test(xs, ys, conf_int=True)
+    assert np.isnan(far.conf_int).all()
+    assert 0 < far.estimate["ratio of scales"] < 1
+
+
+def test_r_str_writes_what_str_default_does():
+    """``str()`` of a named double vector with a further attribute, of
+    logical NAs, and of strings needing escapes, as R 4.6.0 writes them."""
+    from hea._rformat import r_str
+
+    assert r_str(
+        [251.405105, 10.467286],
+        "num",
+        names=["(Intercept)", "Days"],
+        attrs=[("factory-message", ["singular\n"])],
+    ) == (
+        " Named num [1:2] 251.4 10.5\n"
+        ' - attr(*, "names")= chr [1:2] "(Intercept)" "Days"\n'
+        ' - attr(*, "factory-message")= chr "singular\\n"\n'
+    )
+    assert r_str([None] * 8, "logi") == " logi [1:8] NA NA NA NA NA NA ...\n"
+    assert r_str([1.123456, 2e-12, 3], "num") == " num [1:3] 1.12 2.00e-12 3.00\n"
+    assert r_str(['a"\x01'], "chr") == ' chr "a\\"\\001"\n'
+
+
+def test_r_min_max_and_uniroot_follow_r():
+    """``min``/``max`` keep the first of ``-0`` and ``0`` and let NA win over
+    NaN; ``uniroot`` takes ``f.lower``/``f.upper`` and stops on an infinite
+    end as ``zeroin2`` does."""
+    from hea._rbase import r_max, r_min
+    from hea._rformat import NA_REAL, r_isna
+
+    assert math.copysign(1, r_min([-0.0, 0.0])) == -1
+    assert math.copysign(1, r_max([-0.25, 0.0, -0.0])) == 1
+    assert math.copysign(1, r_max([-0.0, 0.0])) == -1
+    assert r_isna(r_min([1.0, np.nan, NA_REAL]))
+    calls = []
+
+    def f(v):
+        calls.append(v)
+        return v - 1.0
+
+    root = _nm.uniroot(f, 0.0, 3.0, f_lower=-1.0, f_upper=2.0)
+    assert abs(root - 1.0) < 1e-4 and 0.0 not in calls and 3.0 not in calls
+    with pytest.raises(ValueError, match="invalid 'xmin' value"):
+        _nm.uniroot(lambda v: v, -np.inf, 1.0, f_lower=-1.0)
 
 
 def test_shapiro_test_bit_exact_vs_r():
@@ -4011,6 +4364,20 @@ def test_table_drops_nulls_by_default():
     out = table([1, 2, None, 2, None])
     assert out["value"].to_list() == ["1", "2"]
     assert out["n"].to_list() == [1, 2]
+
+
+def test_table_levels_are_factor_levels():
+    """R's ``factor`` order: numbers increasing (not as text), strings in
+    R's collation, FALSE before TRUE; a factor keeps its unused levels,
+    counted as 0, and NaN is left out like NA."""
+    assert table([10, 2, 1, 2, np.nan])["value"].to_list() == ["1", "2", "10"]
+    assert table(["b", "B", "a", "A"])["value"].to_list() == ["a", "A", "b", "B"]
+    assert table([True, False])["value"].to_list() == ["FALSE", "TRUE"]
+    f = pl.Series(["z", "y", "z"]).cast(pl.Enum(["z", "y", "w"]))
+    out = table(f, [10, 2, 10])
+    assert out.columns == ["", "2", "10"]
+    assert out[""].to_list() == ["z", "y", "w"]
+    assert out["10"].to_list() == [2, 0, 0]
 
 
 def test_xtabs_one_way():
@@ -4453,7 +4820,7 @@ def test_kappa_matches_r():
 # Committed pins (always run) plus a live-R differential (skipped without
 # ``Rscript``). ``merge``/``order`` are integer encodings (exact on every
 # platform); ``height`` is strict 0-ulp on macOS (shared Apple libm) and a few-ulp
-# tolerance off macOS — same rationale as ``test_distance`` / ``test_rs_parity``.
+# tolerance off macOS — same rationale as the distance tests below and test_rs.py.
 # On arm64 macOS R's gfortran fuses the Lance-Williams update to ``fmadd`` (hea
 # mirrors it per-arch via ``_rfma``), so fma-affected committed heights use a
 # small arm64 pin branch (``_HEIGHT_ARM64``); see that table.
@@ -4925,7 +5292,7 @@ def test_rs_hclust_members_matches_python():
 # ``Rscript``). The dendrogram is a tree of integers + float attributes:
 # ``members``/``order``/``merge`` are integer encodings (exact on every platform);
 # ``height``/``midpoint``/cophenetic values are strict 0-ulp on macOS (shared Apple
-# libm) and a tolerance off macOS — same rationale as ``test_clustering``.
+# libm) and a tolerance off macOS — same rationale as the clustering tests above.
 #
 # ``as.hclust(as.dendrogram(h))`` is **not** an identity on ``merge``: the reverse
 # coercion re-derives the merge order from a stable height sort, so equal-height
@@ -5257,7 +5624,7 @@ def test_merge_dendrogram_vs_live_R():
 # * **Committed pins** (always run): values captured from ``stats::dist`` /
 #   ``as.dist`` / ``as.matrix`` on fixed inputs, asserted bit-for-bit. Strict
 #   (0-ulp) on macOS where hea and R share Apple libm; a few-ulp tolerance off
-#   macOS (the glibc/numpy libm floor — same rationale as ``test_rs_parity``).
+#   macOS (the glibc/numpy libm floor — same rationale as test_rs.py).
 # * **Live-R differential** (skipped without ``Rscript``): random matrices, all
 #   six metrics, compared to ``stats::dist`` on this machine.
 #
@@ -5281,9 +5648,10 @@ def _assert_eq(got, exp):
 
 
 def _assert_tol(got, exp):
-    """Tolerance compare for BLAS/LAPACK-bound results (mahalanobis): R and numpy
-    use different BLAS builds, so ``solve``/matmul drift ~1 ulp even on one
-    machine — not 0-ulp like the pure-arithmetic ``dist`` kernels."""
+    """Tolerance compare for BLAS-bound results (mahalanobis): its product
+    goes through the platform's BLAS, which rounds differently from one
+    machine to another — not 0-ulp like the pure-arithmetic ``dist``
+    kernels."""
     np.testing.assert_allclose(
         np.asarray(got, float), np.asarray(exp, float), rtol=1e-12, equal_nan=True
     )
@@ -5448,6 +5816,19 @@ def test_mahalanobis_vector_input():
     _assert_tol(
         mahalanobis(np.array([4.0, 3.0]), _MCENTER, _MCOV), [1.5714285714285712]
     )
+
+
+def test_mahalanobis_center_recycles_as_sweep():
+    # sweep(x, 2L, center) fills array(center, c(ncol, nrow)), so a short
+    # center keeps cycling from row to row, with a warning when its length
+    # does not divide ncol(x)
+    x3 = np.column_stack([_MX, _MX[:, 0]])
+    cov3 = np.diag([2.0, 1.0, 3.0])
+    _assert_tol(mahalanobis(_MX, 2.0, _MCOV), mahalanobis(_MX, [2.0, 2.0], _MCOV))
+    with pytest.warns(UserWarning, match="STATS does not recycle exactly"):
+        got = mahalanobis(x3, [1.0, 2.0], cov3)
+    swept = x3 - np.array([[1.0, 2.0, 1.0], [2.0, 1.0, 2.0]] * 2)
+    _assert_tol(got, mahalanobis(swept, False, cov3))
 
 
 @pytest.mark.skipif(not have_rscript(), reason="Rscript not on PATH (install R)")
@@ -6219,22 +6600,19 @@ def rv(tmp_path_factory):
     return vals
 
 
-def _fr(x):
-    v = 100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2
-    g = np.array(
-        [-400 * x[0] * (x[1] - x[0] ** 2) - 2 * (1 - x[0]), 200 * (x[1] - x[0] ** 2)]
-    )
-    return float(v), g
-
-
 def _frv(x):
-    return float(100 * (x[1] - x[0] ** 2) ** 2 + (1 - x[0]) ** 2)
+    # R's x^2 is x*x (R_POW's special case); Python's ** 2 is pow().
+    t, u = x[1] - x[0] * x[0], 1 - x[0]
+    return float(100 * (t * t) + u * u)
 
 
 def _grv(x):
-    return np.array(
-        [-400 * x[0] * (x[1] - x[0] ** 2) - 2 * (1 - x[0]), 200 * (x[1] - x[0] ** 2)]
-    )
+    t = x[1] - x[0] * x[0]
+    return np.array([-400 * x[0] * t - 2 * (1 - x[0]), 200 * t])
+
+
+def _fr(x):
+    return _frv(x), _grv(x)
 
 
 def test_nlm_rosenbrock_default_bitexact_vs_r(rv):

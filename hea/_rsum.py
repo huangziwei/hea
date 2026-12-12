@@ -100,13 +100,37 @@ def r_sum(x) -> float:
     return float(_ld_sum(x))
 
 
+def r_prod(x) -> float:
+    """R's ``prod(x)`` for a double vector or matrix (summary.c ``rprod``):
+    the elements in R's (column-major) order multiplied left to right into
+    an ``LDOUBLE`` starting at 1, then ``Inf`` past ``DBL_MAX``, ``-Inf``
+    past ``-DBL_MAX``, else the double."""
+    x = np.asarray(x, dtype=float).ravel(order="F")
+    if _LD_IS_DOUBLE:
+        s = 1.0
+        for v in x.tolist():
+            s *= v
+        return s
+    acc = np.longdouble(1.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        for v in x:
+            acc = acc * np.longdouble(v)
+    big = np.longdouble(np.finfo(float).max)
+    if acc > big:
+        return math.inf
+    if acc < -big:
+        return -math.inf
+    return float(acc)
+
+
 def r_mean(x) -> float:
     """``real_mean`` (R summary.c), the body of ``mean.default`` for a double
     vector: the in-order sum divided by n, then the in-order sum of the
     residuals from it, divided by n, added back. If the first sum overflows,
     each term is divided by n (in double) before summing, and the residual
-    correction is accumulated pre-divided too. n = 0 gives NaN, as in R."""
-    xd = np.asarray(x, dtype=float).ravel()
+    correction is accumulated pre-divided too. n = 0 gives NaN, as in R. A
+    matrix is read in R's column-major order."""
+    xd = np.asarray(x, dtype=float).ravel(order="F")
     n = xd.size
     xl = xd.astype(np.longdouble)
     with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
@@ -347,8 +371,119 @@ def _pairwise_body(xx, yy, cor: bool, sd_0: list) -> float:
         return _clamp(float(sm))
 
 
-def r_corcov(x, y=None, use: str = "everything", cor: bool = False):
-    """stats' C ``corcov`` (cov.c) for Pearson's ``cov``/``cor``/``var``:
+def _kendall_sum(xx, yy) -> float:
+    """cov.c's Kendall cross sum: ``sign(xx[k] - xx[n1]) * sign(yy[k] -
+    yy[n1])`` over every ordered pair of rows, each unordered pair twice.
+    A sum of integers, exact in any order; an infinite difference's NaN
+    carries through."""
+    n = xx.size
+    s = 0.0
+    step = max(1, (1 << 22) // max(n, 1))
+    with np.errstate(invalid="ignore"):
+        for a in range(0, n, step):
+            dx = np.sign(xx[a : a + step, None] - xx[None, :])
+            dy = np.sign(yy[a : a + step, None] - yy[None, :])
+            s += float((dx * dy).sum())
+    return s
+
+
+def _kendall_unequal(xx) -> float:
+    """``COV_SDEV``'s Kendall count: the ordered pairs of rows whose values
+    differ (``sign(. - .)^2``)."""
+    n = xx.size
+    c = 0
+    step = max(1, (1 << 22) // max(n, 1))
+    for a in range(0, n, step):
+        c += int(np.count_nonzero(xx[a : a + step, None] != xx[None, :]))
+    return float(c)
+
+
+def _cov_kendall(X, Y, rows, ans, cor: bool, sd_0: list) -> None:
+    """The Kendall branches of ``cov_complete1``/``cov_complete2`` (``rows``
+    the complete rows) and ``cov_na_1``/``cov_na_2`` (``rows`` None: every
+    row, a column with NA giving NA). With ``y`` absent the standard
+    deviations are ``sqrt`` of the diagonal sums and the diagonal is 1, NA
+    columns included; with ``y`` they are ``SQRTL`` of each column's count
+    of unequal pairs."""
+    n = X.shape[0]
+    if (n if rows is None else int(rows.sum())) <= 1:
+        ans[:] = NA_REAL
+        return
+    if rows is not None:
+        X = X[rows]
+        Y = None if Y is None else Y[rows]
+        has_x = np.zeros(X.shape[1], dtype=bool)
+        has_y = None if Y is None else np.zeros(Y.shape[1], dtype=bool)
+    else:
+        has_x = np.isnan(X).any(axis=0)
+        has_y = None if Y is None else np.isnan(Y).any(axis=0)
+    ncx = X.shape[1]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if Y is None:
+            for i in range(ncx):
+                for j in range(i + 1):
+                    if has_x[i] or has_x[j]:
+                        ans[i, j] = ans[j, i] = NA_REAL
+                    else:
+                        ans[i, j] = ans[j, i] = _kendall_sum(X[:, i], X[:, j])
+            if cor:
+                xm = [NA_REAL if has_x[i] else math.sqrt(ans[i, i]) for i in range(ncx)]
+                for i in range(ncx):
+                    if not has_x[i]:
+                        for j in range(i):
+                            if xm[i] == 0 or xm[j] == 0:
+                                sd_0[0] = True
+                                ans[i, j] = ans[j, i] = NA_REAL
+                            else:
+                                v = _clamp(ans[i, j] / (xm[i] * xm[j]))
+                                ans[i, j] = ans[j, i] = v
+                    ans[i, i] = 1.0
+            return
+        ncy = Y.shape[1]
+        for i in range(ncx):
+            for j in range(ncy):
+                if has_x[i] or has_y[j]:
+                    ans[i, j] = NA_REAL
+                else:
+                    ans[i, j] = _kendall_sum(X[:, i], Y[:, j])
+        if cor:
+            xm = [_r_sqrt(_kendall_unequal(X[:, i])) for i in range(ncx)]
+            ym = [_r_sqrt(_kendall_unequal(Y[:, j])) for j in range(ncy)]
+            for i in range(ncx):
+                if has_x[i]:
+                    continue
+                for j in range(ncy):
+                    if has_y[j]:
+                        continue
+                    if xm[i] == 0.0 or ym[j] == 0.0:
+                        sd_0[0] = True
+                        ans[i, j] = NA_REAL
+                    else:
+                        ans[i, j] = _clamp(ans[i, j] / (xm[i] * ym[j]))
+
+
+def _pairwise_kendall(xx, yy, cor: bool, sd_0: list) -> float:
+    """``COV_PAIRWISE_BODY``'s Kendall branch: each unordered pair of the
+    rows where neither is NA once, so half the ordered sums."""
+    ok = ~(np.isnan(xx) | np.isnan(yy))
+    if int(ok.sum()) < 2:
+        return NA_REAL
+    xs, ys = xx[ok], yy[ok]
+    sm = _kendall_sum(xs, ys) / 2
+    if not cor:
+        return sm
+    xsd = _kendall_unequal(xs) / 2
+    ysd = _kendall_unequal(ys) / 2
+    if xsd == 0.0 or ysd == 0.0:
+        sd_0[0] = True
+        return NA_REAL
+    return _clamp(sm / (_r_sqrt(xsd) * _r_sqrt(ysd)))
+
+
+def r_corcov(
+    x, y=None, use: str = "everything", cor: bool = False, kendall: bool = False
+):
+    """stats' C ``corcov`` (cov.c) for ``cov``/``cor``/``var``:
     ``x`` a vector or an n-by-p matrix, ``y`` ``None`` or the same with n
     rows, ``use`` partially matched as R's ``pmatch`` does. ``"everything"``
     propagates a column's NA (``cov_na_1``/``cov_na_2``); ``"all.obs"``,
@@ -359,9 +494,10 @@ def r_corcov(x, y=None, use: str = "everything", cor: bool = False):
     except on the pairwise path. ``cor`` divides by the standard deviations
     (with ``y = None``, the square roots of the covariance diagonal, whose
     entries are then 1 even for a column with NA) and clamps to [-1, 1];
-    a zero standard deviation gives NA and R's warning. Returns the
-    ``ncx``-by-``ncy`` matrix when ``x`` or ``y`` is one, else the flat
-    vector R returns."""
+    a zero standard deviation gives NA and R's warning. ``kendall`` takes
+    cov.c's Kendall branches: sums of sign products over pairs of rows in
+    place of cross products about the means. Returns the ``ncx``-by-``ncy``
+    matrix when ``x`` or ``y`` is one, else the flat vector R returns."""
     import warnings
 
     X = np.asarray(x, dtype=float)
@@ -396,22 +532,27 @@ def r_corcov(x, y=None, use: str = "everything", cor: bool = False):
     ans = np.empty((ncx, ncy))
     sd_0 = [False]
     if everything:
-        _cov_na(X, Y, ans, cor, sd_0)
+        if kendall:
+            _cov_kendall(X, Y, None, ans, cor, sd_0)
+        else:
+            _cov_na(X, Y, ans, cor, sd_0)
     elif not pair:
         ind = ~np.isnan(X).any(axis=1)
         if Y is not None:
             ind &= ~np.isnan(Y).any(axis=1)
         if na_fail and not ind.all():
             raise ValueError("missing observations in cov/cor")
-        _cov_complete(X, Y, ind, ans, cor, sd_0)
+        if kendall:
+            _cov_kendall(X, Y, ind, ans, cor, sd_0)
+        else:
+            _cov_complete(X, Y, ind, ans, cor, sd_0)
         if empty_err and not ind.any():
             raise ValueError("no complete element pairs")
     else:
+        body = _pairwise_kendall if kendall else _pairwise_body
         for i in range(ncx):
             for j in range(i + 1 if Y is None else ncy):
-                ans[i, j] = _pairwise_body(
-                    X[:, i], (X if Y is None else Y)[:, j], cor, sd_0
-                )
+                ans[i, j] = body(X[:, i], (X if Y is None else Y)[:, j], cor, sd_0)
                 if Y is None:
                     ans[j, i] = ans[i, j]
     if sd_0[0]:

@@ -64,7 +64,7 @@ def test_is_pl_dataframe_subclass(df):
 
 def test_helpers_live_under_sub_namespaces():
     """hea has no polars/tidyverse names at top level — everything lives in
-    a sub-module. Detailed namespace contract is in test_polars_superset.py;
+    a sub-module. Detailed namespace contract is in the polars-surface tests below;
     this is the smoke check that the imports we already made above resolve
     to the same objects."""
     assert hea.tidy.desc is desc
@@ -3361,6 +3361,45 @@ def test_headerless_read_csv_uses_readr_names(tmp_path):
     assert hea.io.read_csv(str(p), col_names=False).columns == ["X1", "X2", "X3"]
     assert hea.io.read_csv(str(p)).columns == ["a", "b", "c"]
     assert hea.io.read_csv(str(p), col_names=["p", "q", "r"]).columns == ["p", "q", "r"]
+
+
+def test_read_csv_parses_doubles_as_readr(tmp_path):
+    """A double column reads as vroom's ``bsd_strtod`` reads it: 18
+    significant digits, the exponent clamped to 307, nulls kept; the same
+    from a path, from text and with a decimal comma."""
+    text = "x,y\n1.5e400,1\n5e-324,\n0.1234567890123456789,3\n"
+    p = tmp_path / "x.csv"
+    p.write_text(text)
+    want = [1.5e308, 5e-307, 0.12345678901234568]
+    for df in (hea.io.read_csv(str(p)), hea.io.read_csv(text)):
+        assert df["x"].to_list() == want
+        assert df["y"].to_list() == [1, None, 3]
+    q = tmp_path / "c.csv"
+    q.write_text("x;y\n1,5e2;a\n2,25;b\n")
+    d = hea.io.read_csv(str(q), separator=";", decimal_comma=True)
+    assert d["x"].to_list() == [150.0, 2.25]
+    with pytest.warns(UserWarning, match="1 field"):
+        d = hea.io.read_csv("x\n1.5\nInfinity\n", schema_overrides={"x": pl.Float64})
+    assert d["x"].to_list() == [1.5, None]
+
+
+def test_readr_readers_keep_readrs_defaults(tmp_path):
+    """readr's defaults over polars: ``""`` and ``"NA"`` missing, fields
+    trimmed outside and inside quotes, whitespace lines and comments
+    dropped; ``read_tsv`` splits at tabs, ``read_delim`` keeps padding and
+    guesses the delimiter, the same from a path as from text."""
+    text = 'x, y\n1.5, "NA"\n  \nNA, " b "\n# c\n2,c # tail\n'
+    p = tmp_path / "x.csv"
+    p.write_text(text)
+    for d in (hea.io.read_csv(text, comment="#"), hea.io.read_csv(str(p), comment="#")):
+        assert d.columns == ["x", "y"]
+        assert d["x"].to_list() == [1.5, None, 2.0]
+        assert d["y"].to_list() == [None, "b", "c"]
+    assert hea.io.read_csv("x\n1\n\n2\n\n")["x"].to_list() == [1, 2]
+    assert hea.io.read_csv("x, y\n1, a \n", trim_ws=False).columns == ["x", " y"]
+    assert hea.io.read_tsv("a\tb\n1\t x \n").row(0) == (1, "x")
+    assert hea.io.read_delim("a|b\n1| x \n", "|").row(0) == (1, " x ")
+    assert hea.io.read_delim("a;b\n1;x\n2;y\n").columns == ["a", "b"]
 
 
 def test_lazy_group_by_order_matches_eager():

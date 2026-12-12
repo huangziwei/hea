@@ -8,5 +8,8 @@
       "levels": ["control", "thiouracil", "thyroxine"],
       "ordered": false
     }
+  },
+  "storage": {
+    "wt": "double"
   }
 }

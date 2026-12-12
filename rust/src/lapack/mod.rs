@@ -1,6 +1,7 @@
 //! R's bundled LAPACK 3.12.1 (`src/modules/lapack/dlapack.f`): the routines
 //! behind mgcv's tridiagonal eigensolver (`mgcv_trisymeig`, i.e. `dstedc`)
-//! and base R's `eigen(symmetric = TRUE)` (`La_rs`, i.e. `dsyevr`).
+//! and base R's `eigen` (`La_rs`, i.e. `dsyevr`, for a symmetric matrix;
+//! `La_rg`, i.e. `dgeev`, for a general one).
 //!
 //! Each routine is the Fortran statement by statement. Arrays are raw
 //! pointers to their first element, indexed from 1 in column-major order
@@ -51,13 +52,17 @@ pub(crate) mod auxiliary;
 pub(crate) mod bdsqr;
 pub(crate) mod blas;
 pub(crate) mod chol;
+pub(crate) mod gecon;
+pub(crate) mod geev;
 pub(crate) mod gesdd;
+pub(crate) mod hseqr;
 pub(crate) mod larrv;
 pub(crate) mod lasd;
 pub(crate) mod lasq;
 pub(crate) mod lu;
 pub(crate) mod ormtr;
 pub(crate) mod qr;
+pub(crate) mod stebz;
 pub(crate) mod stedc;
 pub(crate) mod stemr;
 pub(crate) mod steqr;

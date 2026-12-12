@@ -36,5 +36,8 @@
       "levels": ["1", "2", "3", "4"],
       "ordered": true
     }
+  },
+  "storage": {
+    "disease": "double"
   }
 }

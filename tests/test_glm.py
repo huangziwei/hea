@@ -21,7 +21,7 @@ Sections (top → bottom):
    binomial, Quasi family.
 
 Anova / AIC / BIC / drop1 — anything that exercises ``hea.compare`` —
-lives in ``test_compare.py`` instead, alongside the lm and gam
+lives in ``test_R.py`` instead, alongside the lm and gam
 dispatch paths.
 """
 
@@ -592,10 +592,14 @@ def test_factor_response_binomial_enum_respects_declared_order():
     np.testing.assert_allclose(m_ab._bhat_arr, -m_ba._bhat_arr, atol=1e-10)
 
 
-def test_factor_response_binomial_rejects_three_level():
-    d = pl.DataFrame({"y": ["a", "b", "c", "a", "b", "c"], "x": [1.0, 2, 3, 4, 5, 6]})
-    with pytest.raises(ValueError, match="2 levels"):
-        glm("y ~ x", d, family=Binomial())
+def test_factor_response_binomial_three_levels_first_is_failure():
+    """binomInitialize's ``y != levels(y)[1]``: any further level is success."""
+    d = pl.DataFrame({"y": ["a", "b", "c", "a", "c", "b"], "x": [1.0, 2, 3, 4, 5, 6]})
+    m = glm("y ~ x", d, family=Binomial())
+    d01 = d.with_columns((pl.col("y") != "a").cast(pl.Float64).alias("y"))
+    np.testing.assert_array_equal(
+        m._bhat_arr, glm("y ~ x", d01, family=Binomial())._bhat_arr
+    )
 
 
 def test_factor_response_binomial_drops_unused_enum_levels():

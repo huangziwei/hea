@@ -8,5 +8,8 @@
       "levels": ["I", "II", "IIIN", "IIIM", "IV", "V"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

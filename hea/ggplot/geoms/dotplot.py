@@ -32,6 +32,7 @@ from .._util import (
     lwd_points,
     user_stacklevel,
 )
+from ..aes import FromTheme
 from .geom import Geom
 
 _STACKDIRS = ("up", "down", "center", "centerwhole")
@@ -104,11 +105,11 @@ class GeomDotplot(Geom):
     key_glyph: str = "dotplot"
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "fill": "black",
+            "colour": FromTheme("colour %||% ink"),
+            "fill": FromTheme("fill %||% ink"),
             "alpha": None,
-            "stroke": 1.0,
-            "linetype": 1,
+            "stroke": FromTheme("borderwidth * 2"),
+            "linetype": FromTheme("linetype"),
             "weight": 1.0,
             "width": 0.9,
         }

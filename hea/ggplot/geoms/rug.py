@@ -16,6 +16,7 @@ from matplotlib.transforms import IdentityTransform
 from ...plot._util import CAPSTYLE
 from .._unit import Unit, unit
 from .._util import border_gp, column_list, fill_rgba, remove_missing, stop_input_type
+from ..aes import FromTheme
 from .geom import Geom
 
 
@@ -62,9 +63,9 @@ class GeomRug(Geom):
 
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )

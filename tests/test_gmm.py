@@ -22,13 +22,13 @@ from hea.formula import materialize_bars
 from hea.models.gmm import (
     NelderMead,
     _deriv12,
+    _glmer_pred,
     _glmm_devfun_factory,
     _GlmResponse,
     _internal_glmer_wrk_iter,
     _nlopt_compute_rescaling,
     _nlopt_default_step,
     _nlopt_ln_bobyqa,
-    _PredState,
     _pwrss_update,
     csc_array,
     gmm,
@@ -207,12 +207,12 @@ def test_bates_1_4_dyestuff_fm01_ML_profile_confint(fm01ML_profile):
 
     ci99 = pr.confint(level=0.99).to_dict(as_series=False)
     assert ci99["parameter"] == [".sig01", ".sigma", "(Intercept)"]
-    np.testing.assert_allclose(ci99["0.5%"], [0.0, 35.5632, 1465.874], atol=2e-3)
-    np.testing.assert_allclose(ci99["99.5%"], [113.6877, 75.6680, 1589.126], atol=2e-3)
+    np.testing.assert_allclose(ci99["0.5 %"], [0.0, 35.5632, 1465.874], atol=2e-3)
+    np.testing.assert_allclose(ci99["99.5 %"], [113.6877, 75.6680, 1589.126], atol=2e-3)
 
     ci95 = pr.confint(level=0.95).to_dict(as_series=False)
-    np.testing.assert_allclose(ci95["2.5%"], [12.1985, 38.2300, 1486.452], atol=2e-3)
-    np.testing.assert_allclose(ci95["97.5%"], [84.0631, 67.6577, 1568.548], atol=2e-3)
+    np.testing.assert_allclose(ci95["2.5 %"], [12.1985, 38.2300, 1486.452], atol=2e-3)
+    np.testing.assert_allclose(ci95["97.5 %"], [84.0631, 67.6577, 1568.548], atol=2e-3)
 
 
 def test_bates_1_4_dyestuff_fm01_ML_plot_fig17(fm01ML_profile):
@@ -546,8 +546,9 @@ def test_bates_2_1_penicillin_fm03_REML():
 
 
 def test_bates_2_6_penicillin_fm03_ML_profile_pairs(fm03ML_profile):
-    """plot_pairs (Bates Fig 2.6): each profile row carries the full
-    optimum, traces are pinned to lme4 ``profile(fm03ML)`` output.
+    """plot_pairs (Bates Fig 2.6): each profile row holds every parameter,
+    the traces agree with lme4's ``profile(fm03ML)``, and the pairs plot is
+    laid out as ``splom``'s.
     """
     import matplotlib
 
@@ -596,12 +597,10 @@ def test_bates_2_6_penicillin_fm03_ML_profile_pairs(fm03ML_profile):
         for col, ref in refs.items():
             np.testing.assert_allclose(float(sp[col](sig02)), ref, atol=1e-2)
 
-    # Render and check the splom layout (Bates Fig 2.6 / lme4 splom.thpr):
-    # origin at lower-left so the diagonal runs from the bottom-left cell
-    # (.sig01) to the top-right cell ((Intercept)). Cells *above* the
-    # display diagonal (display_row + display_col < n-1) are v-space; cells
-    # *below* (display_row + display_col > n-1) are ζ-space, axis-clamped
-    # to ±1.05·√χ²₂(0.99).
+    # The splom layout (lme4's splom.thpr): the diagonal runs from the
+    # bottom-left panel (.sig01) to the top-right one ((Intercept)); the
+    # panels above it are on the parameters' scales, the ones below in ζ
+    # coordinates within ±1.07·√χ²₂(0.99).
     from scipy.stats import chi2 as _chi2
 
     fig = pr.plot_pairs()
@@ -611,13 +610,14 @@ def test_bates_2_6_penicillin_fm03_ML_profile_pairs(fm03ML_profile):
     assert diag_labels == ["(Intercept)", ".sigma", ".sig02", ".sig01"]
     mlev = float(np.sqrt(_chi2.ppf(0.99, 2)))
     ax_zeta = fig.axes[3 * 4 + 1]
-    np.testing.assert_allclose(ax_zeta.get_xlim(), (-1.05 * mlev, 1.05 * mlev))
-    np.testing.assert_allclose(ax_zeta.get_ylim(), (-1.05 * mlev, 1.05 * mlev))
+    np.testing.assert_allclose(ax_zeta.get_xlim(), (-1.07 * mlev, 1.07 * mlev))
+    np.testing.assert_allclose(ax_zeta.get_ylim(), (-1.07 * mlev, 1.07 * mlev))
 
 
 def test_bates_2_7_penicillin_fm03_ML_profile_pairs_log(fm03ML_profile):
-    """plot_pairs(transform="log") (Bates Fig 2.7): the log-scale variant
-    of the splom, R's ``splom(log(profile(fm03)))``.
+    """plot_pairs(transform="log") (Bates Fig 2.7) is R's
+    ``splom(log(profile(fm03)))``: the standard deviations become
+    ``.lsig01``, ``.lsig02`` and ``.lsigma`` on the log scale.
     """
     import matplotlib
 
@@ -632,20 +632,21 @@ def test_bates_2_7_penicillin_fm03_ML_profile_pairs_log(fm03ML_profile):
 
     diag_axes = [fig.axes[r * n + (n - 1 - r)] for r in range(n)]
     diag_labels = [ax.texts[0].get_text() for ax in diag_axes]
-    assert diag_labels == ["(Intercept)", "log(.sigma)", "log(.sig02)", "log(.sig01)"]
+    assert diag_labels == ["(Intercept)", ".lsigma", ".lsig02", ".lsig01"]
 
     mlev = float(np.sqrt(_chi2.ppf(0.99, 2)))
     ax_zeta = fig.axes[3 * n + 1]
-    np.testing.assert_allclose(ax_zeta.get_xlim(), (-1.05 * mlev, 1.05 * mlev))
-    np.testing.assert_allclose(ax_zeta.get_ylim(), (-1.05 * mlev, 1.05 * mlev))
+    np.testing.assert_allclose(ax_zeta.get_xlim(), (-1.07 * mlev, 1.07 * mlev))
+    np.testing.assert_allclose(ax_zeta.get_ylim(), (-1.07 * mlev, 1.07 * mlev))
 
+    # lattice's panel scales in R's splom(log(profile(fm03ML))).
     r_ref = {
-        ".sig01": (-0.601424, 0.377905),
-        ".sig02": (-0.114746, 1.797648),
-        ".sigma": (-0.785579, -0.383550),
-        "(Intercept)": (19.565139, 26.379308),
+        ".lsig01": (-0.669977, 0.446458),
+        ".lsig02": (-0.248614, 1.931515),
+        ".lsigma": (-0.813721, -0.355408),
+        "(Intercept)": (19.088147, 26.856300),
     }
-    col_names = [".sig01", ".sig02", ".sigma"]  # cols 0..2 in display
+    col_names = [".lsig01", ".lsig02", ".lsigma"]
     for c, name in enumerate(col_names):
         ax = fig.axes[0 * n + c]
         np.testing.assert_allclose(ax.get_xlim(), r_ref[name], atol=1e-3)
@@ -1011,14 +1012,15 @@ def test_lmm_weights_refitML_matches_lme4(sleepstudy_data):
 
 
 def test_lmm_weights_profile_confint(sleepstudy_data):
-    """Weighted ML profile: every profiled deviance carries the same
-    ``-log|W|`` as the fit's, so zeta is zero at θ̂ and the variance-component
-    intervals match lme4's. lme4 2.0.1's own fixed-effect rows for a weighted
-    fit are non-monotonic (it warns so) and collapse to a sliver around β̂;
-    hea's are checked against the Wald half-width instead."""
+    """Weighted ML profile: every profiled deviance weights the residuals,
+    X and Z as the fit's does, so ζ is zero at the optimum and the
+    variance-component intervals match lme4's. lme4 2.0.1's fixed-effect
+    profile of a weighted fit leaves X and Z unweighted, so its rows are
+    non-monotonic (it warns so) and collapse to a sliver around β̂; hea's
+    are checked against the Wald half-width instead."""
     m = gmm(_SLEEP_F, sleepstudy_data, REML=False, weights=_W)
     ci = m.confint(method="profile")
-    lo, hi = ci["2.5%"].to_numpy(), ci["97.5%"].to_numpy()
+    lo, hi = ci["2.5 %"].to_numpy(), ci["97.5 %"].to_numpy()
     np.testing.assert_allclose(np.c_[lo[:4], hi[:4]], _W_CI_ML_VC, rtol=0, atol=2e-3)
     beta = np.asarray(m._beta, dtype=float).ravel()
     half_wald = 1.959963984540054 * np.sqrt(np.diag(m._vcov_beta_arr))
@@ -1549,77 +1551,70 @@ def test_simulate_newparams_newdata_bit_exact(sleepstudy_data):
     )
 
 
-def test_profile_vector_bar_matches_lme4(sleepstudy_data):
-    """#24: profile() supports vector bars (1+x|g) — the component SDs and the
-    correlation are profiled on the sd/cor scale (a constrained re-optimization
-    of the relative-Cholesky θ); confint matches lme4 2.0.1 across every
-    parameter. Plus the maxpts / which / signames / prof_scale tuning args."""
+def test_profile_vector_bar(sleepstudy_data):
+    """profile() of a correlated (1 + Days | Subject) bar: the bar's standard
+    deviations, then their correlation, σ and β. ``which`` keeps the
+    selected parameters with their bounds; ``signames=False`` and
+    ``prof_scale="varcov"`` give lme4's ``sd_``/``cor_`` and
+    ``var_``/``cov_`` names; on that scale some refits fail, warned as in
+    lme4."""
     fm = gmm(_SLEEP_F, sleepstudy_data, REML=True)
-    ci = fm.confint(method="profile")
-    d = {
-        r["parameter"]: (list(r.values())[1], list(r.values())[2])
-        for r in ci.iter_rows(named=True)
-    }
-    np.testing.assert_allclose(d[".sig01"], [14.3815, 37.7160], atol=2e-2)  # sd_int
-    np.testing.assert_allclose(d[".sig02"], [3.8012, 8.7534], atol=2e-2)  # sd_Days
-    np.testing.assert_allclose(d[".sig03"], [-0.4815, 0.6850], atol=2e-2)  # cor
-    np.testing.assert_allclose(d[".sigma"], [22.8983, 28.8580], atol=2e-2)
-    np.testing.assert_allclose(d["(Intercept)"], [237.6807, 265.1295], atol=2e-2)
-    np.testing.assert_allclose(d["Days"], [7.3587, 13.5759], atol=2e-2)
-    assert [
-        r["parameter"]
-        for r in fm.profile(which=["Days"], maxpts=60).confint().iter_rows(named=True)
-    ] == ["Days"]
-    assert [s[0] for s in fm._variance_component_specs(signames=False)] == [
-        "sd_(Intercept)|Subject",
-        "sd_Days|Subject",
-        "cor_Days.(Intercept)|Subject",
+    ci = fm.confint(method="profile", quiet=True)
+    assert ci.columns == ["parameter", "2.5 %", "97.5 %"]
+    np.testing.assert_allclose(
+        ci["2.5 %"],
+        [14.381386, 3.801163, -0.481501, 22.898267, 237.680695, 7.358653],
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        ci["97.5 %"],
+        [37.716560, 8.753385, 0.684986, 28.857997, 265.129515, 13.575919],
+        atol=1e-6,
+    )
+    pr = fm.profile(which=["Days", "cor_Days.(Intercept)|Subject"], signames=False)
+    assert list(pr.backward) == ["cor_Days.(Intercept)|Subject", "Days"]
+    assert (pr.lower, pr.upper) == ([-1.0], [1.0])
+    with pytest.warns(UserWarning, match="NAs detected in profiling"):
+        vc = fm.profile(prof_scale="varcov", which="theta_", signames=False)
+    assert list(vc.backward) == [
+        "var_(Intercept)|Subject",
+        "var_Days|Subject",
+        "cov_Days.(Intercept)|Subject",
+        "sigma",
     ]
-    vc = {
-        r["parameter"]: (list(r.values())[1], list(r.values())[2])
-        for r in fm.profile(prof_scale="varcov", which=[".sigma", ".sig01"])
-        .confint()
-        .iter_rows(named=True)
-    }
-    np.testing.assert_allclose(vc[".sigma"], [524.331, 832.784], atol=3)  # σ²
-    np.testing.assert_allclose(vc[".sig01"], [207.007, 1422.500], atol=3)  # var_int
+    assert vc.lower == [0.0, 0.0, -math.inf, 0.0]
 
 
-def test_confint_oldnames_signames_zeta():
-    """#23: confint oldNames/signames relabel the variance components to the
-    descriptive sd_…/sigma names (same CI values as .sig0i); zeta overrides the
-    ±Φ⁻¹((1+level)/2) cutoff. Pinned to lme4 2.0.1 (Dyestuff)."""
-    import polars as pl
-
+def test_confint_signames_oldnames_zeta(capsys):
+    """confint(method="profile") says it is computing unless ``quiet``;
+    ``signames=False`` relabels the variance components; ``oldNames`` warns
+    that it is deprecated and stands for ``signames``. One ``zeta`` gives the
+    backward spline's value there and, as lme4 does, the upper bound of the
+    variance parameter at the same position (NaN past them)."""
     dy = gmm("Yield ~ 1 + (1|Batch)", load_dataset("lme4", "Dyestuff"), REML=True)
-    default = dy.confint(method="profile")
+    default = dy.confint()
+    assert capsys.readouterr().err == "Computing profile confidence intervals ...\n"
     assert default["parameter"].to_list() == [".sig01", ".sigma", "(Intercept)"]
-    new = dy.confint(method="profile", oldNames=False)
+    with pytest.warns(UserWarning, match="'oldNames' is deprecated"):
+        new = dy.confint(quiet=True, oldNames=False)
+    assert capsys.readouterr().err == ""
     assert new["parameter"].to_list() == [
         "sd_(Intercept)|Batch",
         "sigma",
         "(Intercept)",
     ]
-    np.testing.assert_allclose(  # same CI, only relabeled
-        new.select(new.columns[1:]).to_numpy(),
-        default.select(default.columns[1:]).to_numpy(),
-        atol=1e-6,
-    )
-    d = {
-        r["parameter"]: tuple(list(r.values())[1:])
-        for r in default.iter_rows(named=True)
-    }
-    np.testing.assert_allclose(d[".sig01"], [12.19853, 84.06305], atol=2e-2)
-    np.testing.assert_allclose(d[".sigma"], [38.22998, 67.65770], atol=2e-2)
-    np.testing.assert_allclose(d["(Intercept)"], [1486.4515, 1568.5485], atol=2e-2)
-    z1 = dy.confint(method="profile", zeta=1.0)
-    zc = z1.filter(pl.col("parameter") == "(Intercept)").row(0)[1:]
-    assert zc[0] > d["(Intercept)"][0] and zc[1] < d["(Intercept)"][1]
+    assert new.select(new.columns[1:]).equals(default.select(default.columns[1:]))
+    z = dy.confint(quiet=True, zeta=1.0)
+    assert z.columns == ["parameter", "[,1]", "[,2]"]
+    assert z["[,2]"][0] == z["[,2]"][1] == math.inf and math.isnan(z["[,2]"][2])
+    assert np.all(z["[,1]"].to_numpy() > default["2.5 %"].to_numpy())
+    assert np.all(z["[,1]"].to_numpy() < default["97.5 %"].to_numpy())
 
 
 def test_na_exclude_padding_and_varcorr_alignment(sleepstudy_data):
-    """#18 polish: na.action='na.exclude' pads fitted()/residuals() back to the
-    full model-frame length with NaN at the dropped rows (R's napredict/naresid);
+    """#18 polish: na.action='na.exclude' pads fitted()/residuals()/predict()
+    back to the full model-frame length with NA at the dropped rows (R's
+    napredict/naresid);
     the VarCorr / RE-table Std.Dev. column right-aligns so decimals line up
     (lme4's print layout)."""
     import re
@@ -1640,6 +1635,12 @@ def test_na_exclude_padding_and_varcorr_alignment(sleepstudy_data):
     assert len(fv) == 180 and np.isnan(fv[5]) and np.isfinite(fv[[0, 1, 2, 6]]).all()
     assert len(rs) == 180 and np.isnan(rs[5]) and np.isfinite(rs[[0, 1, 2, 6]]).all()
     assert len(R.fitted(gmm(_SLEEP_F, d_na))) == 179  # na.omit: unpadded
+    # predict without newdata pads as napredict with the fit's na.action,
+    # whose class an explicit na_action replaces
+    assert [m.predict(na_action=a).height for a in (None, "na.omit")] == [180, 179]
+    p = m.predict(se_fit=True)
+    assert p.height == 180 and np.isnan(p["se.fit"][5])
+    assert gmm(_SLEEP_F, d_na).predict(na_action="na.exclude").height == 180
     fm = gmm(_SLEEP_F, sleepstudy_data, REML=True)
     lines = repr(fm.VarCorr()).split("\n")
     dot_cols = []
@@ -1650,20 +1651,20 @@ def test_na_exclude_padding_and_varcorr_alignment(sleepstudy_data):
     assert len(dot_cols) == 3 and len(set(dot_cols)) == 1  # all . at one column
 
 
-def test_confint_boot_scale_vcov_and_cosmetic_args(fm01ML):
-    """#23: boot_scale='vcov' reports variance components squared (= sdcor²);
-    zeta= raises; quiet/oldNames/signames are accepted (no-op labels)."""
-    m = fm01ML  # Dyestuff, scalar bar
-    sd = m._boot_profile_stat("sdcor")
-    vc = m._boot_profile_stat("vcov")
-    assert np.isclose(vc[".sig01"], sd[".sig01"] ** 2)
-    assert np.isclose(vc[".sigma"], sd[".sigma"] ** 2)
-    assert np.isclose(vc["(Intercept)"], sd["(Intercept)"])  # fixef unscaled
-    w = m.confint(method="Wald", quiet=True, oldNames=False, signames=False)
-    assert w.height > 0 and "sd_(Intercept)|Batch" in w["parameter"].to_list()
-    ci = m.confint(method="boot", boot_scale="vcov", nsim=25, seed=1)
-    bounds = ci.select(ci.columns[1:]).to_numpy().astype(float)
-    assert ci.height == 3 and np.isfinite(bounds).all()
+def test_confint_boot_scale_and_wald_parm(fm01ML):
+    """confint(method="boot")'s statistic is lme4's ``bootFun``: the
+    refit's standard deviations (variances with ``boot_scale="vcov"``), σ
+    and β under the profile names. Wald rows follow ``parm`` in its order,
+    the variance components NaN."""
+    m = fm01ML
+    sd = m.confint(method="boot", nsim=25, seed=1, quiet=True)
+    vc = m.confint(method="boot", boot_scale="vcov", nsim=25, seed=1, quiet=True)
+    assert sd["parameter"].to_list() == [".sig01", ".sigma", "(Intercept)"]
+    np.testing.assert_allclose(vc["97.5 %"][:2], sd["97.5 %"][:2] ** 2, rtol=0.05)
+    assert vc["97.5 %"][2] == sd["97.5 %"][2]
+    w = m.confint(method="Wald", parm=[2, 0], signames=False)
+    assert w["parameter"].to_list() == ["(Intercept)", "sd_(Intercept)|Batch"]
+    assert math.isnan(w["2.5 %"][1]) and np.isfinite(w["2.5 %"][0])
 
 
 def test_simulate_bootMer_re_form_preserve_bit_exact(fm01ML):
@@ -1761,6 +1762,53 @@ def test_influence_family_matches_lme4(sleepstudy_data):
         atol=1e-6,
     )
     np.testing.assert_allclose(R.cooks_distance(infg), infg.cooks_distance())
+
+
+def test_merMod_influence_paths_by_model_kind(sleepstudy_data):
+    """A GLMM's hat-matrix diagnostics run with lme4's warning, rstudent
+    taking ``rstudent.glmerMod``'s Pearson form; ``rstandard`` has no LMM
+    method; an LMM's Pearson residuals carry ``sqrt(w)``; ``predict``
+    defaults to the link scale; a fit without fixed effects is ML; the joint
+    covariance keeps both terms on one factor."""
+    from hea import R
+    from hea import data as hea_data
+
+    gm = gmm(
+        "cbind(incidence, size - incidence) ~ period + (1 | herd)",
+        hea_data("cbpp", "lme4"),
+        family=Binomial(),
+    )
+    with pytest.warns(UserWarning, match="hat matrix may not make sense"):
+        h = gm.hatvalues()
+    hat_warn = pytest.warns(UserWarning, match="hat matrix may not make sense")
+    nan_warn = pytest.warns(RuntimeWarning, match="NaNs produced")
+    with hat_warn, nan_warn:  # cbpp's leverages pass 1
+        rs = gm.rstudent()
+    with np.errstate(invalid="ignore"):
+        want = gm.residuals_of("pearson") / np.sqrt(1.0 - h)
+    np.testing.assert_array_equal(rs, want)
+    hat_warn = pytest.warns(UserWarning, match="hat matrix may not make sense")
+    nan_warn = pytest.warns(RuntimeWarning, match="NaNs produced")
+    with hat_warn, nan_warn:
+        np.testing.assert_array_equal(R.rstandard(gm), rs)
+    np.testing.assert_array_equal(gm.predict()["fit"].to_numpy(), gm.eta)
+    assert gm.vcov(full=True).shape == (gm.q + gm.p, gm.q + gm.p)
+    with pytest.raises(TypeError, match="no applicable method for 'rstandard'"):
+        R.rstandard(gmm(_SLEEP_F, sleepstudy_data))
+    w = np.resize([0.5, 1.0, 2.0], 180)
+    mw = gmm(_SLEEP_F, sleepstudy_data, weights=w)
+    np.testing.assert_array_equal(
+        mw.residuals_of("pearson"), np.sqrt(w) * mw.residuals_of("response")
+    )
+    m0 = gmm("Yield ~ 0 + (1 | Batch)", load_dataset("lme4", "Dyestuff"))
+    assert not m0.isREML() and m0.hatvalues().shape == (30,)
+    with pytest.raises(ValueError, match="'a' is 0-diml"):
+        m0.vcov(full=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the two terms' split is not identified
+        m2 = gmm("Reaction ~ Days + (1 | Subject) + (1 | Subject)", sleepstudy_data)
+    v2 = m2.vcov(full=True)  # R's dimnames repeat; every column is kept
+    assert v2.shape == (38, 38) and v2.columns[18] == "Subject.308.(Intercept).1"
 
 
 def test_chol_permutation_is_applied_before_triangular_solves(fm04ML):
@@ -2115,7 +2163,7 @@ def test_gmm_offset_matches_y_minus_offset():
 #
 # Covers the ``_GlmResponse`` private class — verifying its mutators and
 # pure-compute methods match the documented formulas, plus a single R-oracle
-# cross-check — and the PIRLS inner loop (_PredState,
+# cross-check — and the PIRLS inner loop (_glmer_pred,
 # _internal_glmer_wrk_iter, _pwrss_update) against ``lme4::glmer``.
 
 
@@ -2135,9 +2183,9 @@ def test_gaussian_identity_passes_through():
     np.testing.assert_allclose(r.wt_res, [0.5, 0.5, 0.5, 0.5])
     assert r.wrss == pytest.approx(1.0)
 
-    np.testing.assert_allclose(r.working_residuals(), [0.5, 0.5, 0.5, 0.5])
-    np.testing.assert_allclose(r.working_response(), [1.0, 2.0, 3.0, 4.0])
-    np.testing.assert_allclose(r.weighted_working_response(), [1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_allclose(r.wrk_resids(), [0.5, 0.5, 0.5, 0.5])
+    np.testing.assert_allclose(r.wrk_resp(), [1.0, 2.0, 3.0, 4.0])
+    np.testing.assert_allclose(r.wt_wrk_resp(), [1.0, 2.0, 3.0, 4.0])
 
     np.testing.assert_allclose(r.deviance(), 4 * 0.25)
 
@@ -2164,7 +2212,7 @@ def test_poisson_log_at_saturated_eta():
     np.testing.assert_allclose(r.deviance_residuals(), np.zeros(5), atol=1e-12)
     assert r.deviance() == pytest.approx(0.0, abs=1e-12)
 
-    np.testing.assert_allclose(r.working_response(), eta)
+    np.testing.assert_allclose(r.wrk_resp(), eta)
 
 
 def test_binomial_logit_proportion_input():
@@ -2253,7 +2301,7 @@ def test_offset_shifts_eta_only():
     np.testing.assert_allclose(r.mu, y, atol=1e-12)
     np.testing.assert_allclose(r.eta, np.log(y))
 
-    np.testing.assert_allclose(r.working_response(), np.log(y) - offset)
+    np.testing.assert_allclose(r.wrk_resp(), np.log(y) - offset)
 
 
 def test_poisson_glm_state_matches_R():
@@ -2332,7 +2380,7 @@ def test_poisson_glm_state_matches_R():
     r.update_weights()
 
     np.testing.assert_allclose(r.mu, mu_r, atol=1e-12)
-    np.testing.assert_allclose(r.working_residuals(), wrk_resids_r, atol=1e-12)
+    np.testing.assert_allclose(r.wrk_resids(), wrk_resids_r, atol=1e-12)
 
     np.testing.assert_allclose(
         np.sign(y - mu_r) * np.sqrt(r.deviance_residuals()),
@@ -2346,7 +2394,7 @@ def test_poisson_glm_state_matches_R():
 
 def _build_design_pieces(formula: str, data: pl.DataFrame):
     """Helper: parse formula, build X and ReTerms manually (bypassing the
-    full prepare_design pipeline so the test focuses on _PredState math)."""
+    full prepare_design pipeline so the test focuses on the PIRLS math)."""
     from hea.formula import prepare_design
 
     design = prepare_design(formula, data)
@@ -2358,7 +2406,7 @@ def _build_design_pieces(formula: str, data: pl.DataFrame):
 
 
 def test_predstate_basic_state_shape():
-    """_PredState should initialize all fields to consistent shapes."""
+    """The predictor module should initialize all fields to consistent shapes."""
     rng = np.random.default_rng(42)
     n, p, q = 30, 3, 5
     X = rng.standard_normal((n, p))
@@ -2376,7 +2424,7 @@ def test_predstate_basic_state_shape():
         cnms={"g": ["(Intercept)"]},
         Gp=[0, q],
     )
-    state = _PredState(X, Z_sp, re_terms)
+    state = _glmer_pred(X, Z_sp, re_terms)
     assert state.n == n
     assert state.p == p
     assert state.q == q
@@ -2493,7 +2541,7 @@ def test_pirls_one_iter_matches_lme4_RglmerWrkIter():
         }
     )
     X, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ x + (1|g)", df)
-    state = _PredState(X, Z_sp, re_terms)
+    state = _glmer_pred(X, Z_sp, re_terms)
     state.set_theta(np.array([fixed_theta]))
     resp = _GlmResponse(Poisson(), y_arr, etastart=lp0_r)
 
@@ -2526,7 +2574,7 @@ def test_pirls_u_only_keeps_beta_at_zero():
     )
     X, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ x + (1|g)", df)
 
-    state = _PredState(X, Z_sp, re_terms)
+    state = _glmer_pred(X, Z_sp, re_terms)
     state.set_theta(np.array([1.0]))  # identity Λ
     resp = _GlmResponse(Poisson(), y_arr)
 
@@ -2555,7 +2603,7 @@ def test_pwrss_update_step_halving_recovers_from_overstep():
     )
     X, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ x + (1|g)", df)
 
-    state = _PredState(X, Z_sp, re_terms)
+    state = _glmer_pred(X, Z_sp, re_terms)
     state.set_theta(np.array([1.0]))
     resp = _GlmResponse(Poisson(), y_arr)
 
@@ -2610,7 +2658,7 @@ def test_devfun_stage0_matches_lme4_poisson():
     theta_hat = _GLMER_DEVFUN_POISSON_REF["theta"]
 
     X, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ x + (1|g)", df)
-    pred = _PredState(X, Z_sp, re_terms)
+    pred = _glmer_pred(X, Z_sp, re_terms)
     resp = _GlmResponse(Poisson(), y_arr)
     _pwrss_update(pred, resp, u_only=False, tol=1e-7, maxit=100)
 
@@ -2630,7 +2678,7 @@ def test_devfun_stage1_matches_lme4_poisson():
     beta_hat = _GLMER_DEVFUN_POISSON_REF["beta"]
 
     X, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ x + (1|g)", df)
-    pred = _PredState(X, Z_sp, re_terms)
+    pred = _glmer_pred(X, Z_sp, re_terms)
     resp = _GlmResponse(Poisson(), y_arr)
 
     _pwrss_update(pred, resp, u_only=False, tol=1e-7, maxit=100)
@@ -2650,7 +2698,7 @@ def test_devfun_factory_pure_function_property():
     """Calling devfun(θ) twice with the same arg must give the same value."""
     df = _synthetic_poisson_grouped(seed=42)
     X, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ x + (1|g)", df)
-    pred = _PredState(X, Z_sp, re_terms)
+    pred = _glmer_pred(X, Z_sp, re_terms)
     resp = _GlmResponse(Poisson(), y_arr)
     _pwrss_update(pred, resp, u_only=False, tol=1e-7, maxit=100)
 
@@ -2674,7 +2722,7 @@ def test_devfun_stage1_with_empty_fixef_slice():
 
     _, y_arr, Z_sp, re_terms, _ = _build_design_pieces("y ~ 0 + (1|g)", df)
     X = np.zeros((df.height, 0), dtype=float)
-    pred = _PredState(X, Z_sp, re_terms)
+    pred = _glmer_pred(X, Z_sp, re_terms)
     resp = _GlmResponse(Poisson(), y_arr)
     _pwrss_update(pred, resp, u_only=False, tol=1e-7, maxit=100)
 
@@ -4180,7 +4228,8 @@ def test_glmer_predict_se_fit_link_matches_lme4_poisson():
     df = _synthetic_poisson_grouped(seed=2026)
     m = gmm("y ~ x + (1|g)", df, family=PoissonFamily())
 
-    p = m.predict(type="link", se_fit=True)
+    with pytest.warns(UserWarning, match="se.fit computation uses an approximation"):
+        p = m.predict(type="link", se_fit=True)
     np.testing.assert_allclose(
         p["fit"].to_numpy(),
         _GLMER_PREDICT_POISSON_REF["fit_link"],
@@ -4203,7 +4252,8 @@ def test_glmer_predict_se_fit_response_matches_lme4_poisson():
     df = _synthetic_poisson_grouped(seed=2026)
     m = gmm("y ~ x + (1|g)", df, family=PoissonFamily())
 
-    p = m.predict(type="response", se_fit=True)
+    with pytest.warns(UserWarning, match="se.fit computation uses an approximation"):
+        p = m.predict(type="response", se_fit=True)
     np.testing.assert_allclose(
         p["fit"].to_numpy(),
         _GLMER_PREDICT_POISSON_REF["fit_response"],
@@ -4703,6 +4753,33 @@ def test_gmm_prefit_checks_pass_for_well_posed_model():
     assert m.theta.shape == (1,)
 
 
+def test_gmm_prefit_rank_z_is_the_sparse_qr_rank():
+    """check.nobs.vs.rankZ's rank is rankMatrix(method = "qr"): a structurally
+    deficient Z is padded with a warning, a numerically deficient one counts
+    |diag(R)| above the tolerance, and a non-finite diag(R) (rank NA) stops."""
+    from scipy.sparse import csc_array
+
+    from hea.models.gmm import _check_zrank, _rank_matrix_qr
+
+    a = np.zeros((6, 3))
+    a[:, 0] = [1, 2, 0, 1, 0, 3]
+    a[:, 2] = [0, 1, 4, 0, 2, 0]
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        assert _rank_matrix_qr(csc_array(a)) == 2
+    assert any("additional 1 row" in str(w.message) for w in rec)
+    b = np.column_stack([a[:, 0], a[:, 2], a[:, 0] + a[:, 2]])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _rank_matrix_qr(csc_array(b)) == 2
+    z = csc_array(np.array([[1.0, 0.0], [np.nan, 1.0], [0.0, 1.0]]))
+    with (
+        pytest.warns(UserWarning, match="finite diag"),
+        pytest.raises(ValueError, match="rank\\(Z\\) is NA"),
+    ):
+        _check_zrank(z, 3, {"check.nobs.vs.rankZ": "warning"})
+
+
 # ----------------------------------------------------------------------
 # 8.16 — autoscale + checkScaleX (modular.R:128-158 / 442-453).
 # ----------------------------------------------------------------------
@@ -5062,8 +5139,8 @@ def test_confint_parm_filter_and_unknown_method():
 
 
 def test_confint_profile_glmm_unknown_scale_raises():
-    """11.2 — profiling a non-fixed-scale GLMM (Gamma) raises lme4's exact
-    message (profile.R:74-75)."""
+    """Profiling a GLMM whose family has a scale (Gamma) raises lme4's
+    message."""
     rng = np.random.default_rng(0)
     g = np.repeat(np.arange(8), 6)
     y = rng.gamma(2.0, 2.0, size=48) + 0.1
@@ -5076,11 +5153,9 @@ def test_confint_profile_glmm_unknown_scale_raises():
 
 
 def test_confint_profile_glmm_scale_known_matches_lme4_cbpp():
-    """11.1 — scale-known GLMM profile CIs. cbpp binomial ``(1|herd)``: the
-    constrained-Laplace profile (pin one param, re-optimise the rest over the
-    Stage-1 ``[θ,β]`` devfun) matches lme4's ``confint(method="profile")`` to
-    ~1e-3 (the profile-spline-inversion floor).
-    """
+    """cbpp's binomial ``(1|herd)`` fit, as proportions with the herd sizes
+    as weights: the profile confidence intervals of the variance parameter
+    and the fixed effects are lme4's ``confint(method="profile")``."""
     d = load_dataset("lme4", "cbpp")
     df = d.with_columns((pl.col("incidence") / pl.col("size")).alias("yp"))
     size = df["size"].to_numpy().astype(float)
@@ -5090,15 +5165,15 @@ def test_confint_profile_glmm_scale_known_matches_lme4_cbpp():
     def row(p):
         return ci.filter(pl.col("parameter") == p).row(0)[1:]
 
-    np.testing.assert_allclose(row(".sig01"), [0.3460704968, 1.0998887415], atol=2e-3)
+    np.testing.assert_allclose(row(".sig01"), [0.3460704968, 1.0998887415], atol=1e-6)
     np.testing.assert_allclose(
-        row("(Intercept)"), [-1.9011888852, -0.9477681542], atol=2e-3
+        row("(Intercept)"), [-1.9011888852, -0.9477681542], atol=1e-6
     )
     np.testing.assert_allclose(
-        row("period2"), [-1.6168537016, -0.4077095870], atol=2e-3
+        row("period2"), [-1.6168537016, -0.4077095870], atol=1e-6
     )
     np.testing.assert_allclose(
-        row("period4"), [-2.5008377491, -0.8006870282], atol=2e-3
+        row("period4"), [-2.5008377491, -0.8006870282], atol=1e-6
     )
 
 
@@ -5461,9 +5536,7 @@ def test_lme4_nelder_mead_reads_control_as_r_does(monkeypatch):
     out = G._lme4_nelder_mead(
         lambda p: float(np.sum((p - 1.0) ** 2)),
         np.array([0.5, 0.5]),
-        -np.inf,
-        np.inf,
-        {"maxfun": 5000, "FtolAbs": 1e-9, "XtolRel": 1e-10},
+        control={"maxfun": 5000, "FtolAbs": 1e-9, "XtolRel": 1e-10},
     )
     assert seen["maxeval"] == 5000
     assert seen["ftol_abs"] == 1e-9
@@ -5602,7 +5675,9 @@ def test_gmm_offset_arg_length_mismatch_errors():
     from hea.models.gmm import gmm
 
     df = _synthetic_poisson_grouped(seed=2026)
-    with pytest.raises(ValueError, match="offset= must have length"):
+    with pytest.raises(
+        ValueError, match=r"variable lengths differ \(found for '\(offset\)'\)"
+    ):
         gmm("y ~ x + (1|g)", df, family=Poisson(), offset=np.zeros(df.height + 1))
 
 
@@ -5622,6 +5697,83 @@ def test_gmm_subset_bool_mask_matches_pre_filter():
         atol=1e-12,
         rtol=1e-12,
     )
+
+
+def test_glmer_cbind_response_is_the_proportion_with_trials_as_weights():
+    """``cbind(successes, failures)`` fits as lme4's ``binomial()$initialize``
+    makes it: the proportion, weighted by the trials, with ``n`` in the AIC;
+    simulate returns (successes, failures) rows, which refit takes back."""
+    from hea import data as hea_data
+    from hea.family import Binomial, Poisson
+    from hea.models.gmm import gmm
+    from hea.R.model_generics import refit
+
+    cb = hea_data("cbpp")
+    f = "cbind(incidence, size - incidence) ~ period + (1 | herd)"
+    m = gmm(f, cb, family=Binomial())
+    size = cb["size"].to_numpy().astype(float)
+    m_prop = gmm(
+        "incidence / size ~ period + (1 | herd)", cb, family=Binomial(), weights=size
+    )
+    np.testing.assert_array_equal(m.theta, m_prop.theta)
+    np.testing.assert_array_equal(m._beta, m_prop._beta)
+    np.testing.assert_array_equal(m.prior_weights, size)
+    assert m.AIC == m_prop.AIC
+    assert "Formula: cbind(incidence, size - incidence) ~ period + (1 | herd)" in (
+        repr(m)
+    )
+    s = m.simulate(nsim=2, seed=101)
+    assert s.dtypes == [pl.Array(pl.Float64, 2)] * 2
+    counts = s["sim_1"].to_numpy()
+    np.testing.assert_array_equal(counts.sum(axis=1), size)
+    r = refit(m, s[:, :1])
+    assert np.all(np.isfinite(r._beta)) and r.prior_weights.tolist() == size.tolist()
+    with pytest.raises(ValueError, match="can't handle matrix-valued responses"):
+        gmm(f, cb, family=Poisson())
+
+
+def test_glmer_factor_response_simulates_its_levels():
+    """A factor response simulates as a factor of its levels (lme4's
+    ``binomial_simfun``), which refit takes back as level codes."""
+    from hea.family import Binomial
+    from hea.models.gmm import gmm
+    from hea.R.model_generics import refit
+
+    df = _synthetic_poisson_grouped(seed=2026)
+    yf = np.where(df["y"].to_numpy() > 1, "yes", "no")
+    d = df.with_columns(pl.Series("yf", yf, dtype=pl.Enum(["no", "yes"])))
+    m = gmm("yf ~ x + (1|g)", d, family=Binomial())
+    s = m.simulate(nsim=2, seed=3)
+    assert s.dtypes == [pl.Enum(["no", "yes"])] * 2
+    codes = (s["sim_1"] == "yes").cast(pl.Float64).to_numpy()
+    np.testing.assert_array_equal(refit(m, s["sim_1"])._beta, refit(m, codes)._beta)
+
+
+def test_gmm_weights_follow_the_rows_na_action_drops():
+    """``weights=`` and ``offset=`` are model-frame variables: the rows
+    na.omit drops leave them too, and an NA in them drops the row."""
+    from hea.family import Poisson
+    from hea.models.gmm import gmm
+
+    df = _synthetic_poisson_grouped(seed=2026)
+    w = np.linspace(0.5, 2.0, df.height)
+    x = df["x"].to_numpy().copy()
+    x[3] = np.nan
+    w_na = w.copy()
+    w_na[7] = np.nan
+    keep = np.ones(df.height, dtype=bool)
+    keep[[3, 7]] = False
+    m_na = gmm(
+        "y ~ x + (1|g)",
+        df.with_columns(pl.Series("x", x)),
+        family=Poisson(),
+        weights=w_na,
+    )
+    m_pre = gmm(
+        "y ~ x + (1|g)", df.filter(pl.Series(keep)), family=Poisson(), weights=w[keep]
+    )
+    np.testing.assert_array_equal(m_na.theta, m_pre.theta)
+    np.testing.assert_array_equal(m_na._beta, m_pre._beta)
 
 
 def test_gmm_subset_positive_int_indices_keep():
@@ -6503,9 +6655,10 @@ def test_gmm_refitML_lmm_refits_by_ml():
 
 
 def test_gmm_refit_newresp_and_validation():
-    """refit() re-fits; refit(newresp=) swaps the response (idempotent on the
-    original y, different on a perturbed one); bad type / length / non-gmm
-    raise."""
+    """refit() re-optimizes from the fitted state, landing near the fit
+    (lme4's refit restarts Nelder_Mead from (θ, β) with its default steps, so
+    not on the same point); refit(newresp=) with the fit's own response is
+    refit(), a perturbed one moves θ; bad type / length / non-gmm raise."""
     from hea.family import Poisson
     from hea.models.gmm import gmm
     from hea.models.lm import lm
@@ -6514,9 +6667,9 @@ def test_gmm_refit_newresp_and_validation():
     df = _synthetic_poisson_grouped(seed=2026)
     m = gmm("y ~ x + (1|g)", df, family=Poisson())
     y0 = df["y"].to_numpy().astype(float)
-    np.testing.assert_allclose(refit(m, y0).theta, m.theta, atol=1e-8)
-    np.testing.assert_allclose(refit(m).theta, m.theta, atol=1e-8)
-    assert not np.allclose(refit(m, y0 + 2.0).theta, m.theta)
+    np.testing.assert_array_equal(refit(m, y0).theta, refit(m).theta)
+    np.testing.assert_allclose(refit(m).theta, m.theta, rtol=5e-3)
+    assert not np.allclose(refit(m, y0 + 2.0).theta, m.theta, rtol=0.1)
     with pytest.raises(TypeError):
         refit(lm("y ~ x", df))
     with pytest.raises(ValueError, match="length"):
@@ -6658,8 +6811,8 @@ def test_nelder_mead_infeasible_x0_raises():
 
 
 def test_nelder_mead_zero_xstep_raises():
-    """xstep must be nonzero in every coordinate."""
-    with pytest.raises(ValueError, match="must be nonzero"):
+    """A zero step leaves a vertex on x0: the simplex cannot be built."""
+    with pytest.raises(ValueError, match="cannot generate feasible simplex"):
         NelderMead(
             lb=np.array([0.0]),
             ub=np.array([1.0]),

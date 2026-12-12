@@ -3,10 +3,7 @@
 * :class:`NamedVector` — R's named-numeric-vector return shape; used by
   :func:`hea.R.sample`, :func:`hea.R.tapply` / :func:`hea.R.sapply`,
   :func:`hea.R.coef`, and the eager ``hea.R.rep`` flattening path.
-* ``_fmt`` / ``_fmt_pval`` / ``_as_array`` — number formatters that
-  drive :class:`hea.R.HTest` / :class:`hea.R.AnovaTable` ``__repr__`` and
-  the eager hypothesis-test helpers; also used by ``hea.R.cut`` for its
-  auto-generated ``"(a,b]"`` labels.
+* ``_as_array`` — a Series or sequence as a double array.
 * ``_caller_names`` — frame-walk that recovers caller-bound variable
   names for the multi-model :func:`hea.R.AIC` / :func:`hea.R.BIC` and
   :func:`hea.R.anova` row labels.
@@ -23,28 +20,6 @@ import numpy as np
 import polars as pl
 
 from .._rfma import _R_FMA, _rfma, _rfma_vec  # noqa: F401
-
-
-def _fmt(x) -> str:
-    if x is None:
-        return ""
-    if isinstance(x, (int, np.integer)):
-        return str(int(x))
-    fx = float(x)
-    if not np.isfinite(fx):
-        return str(fx)
-    ax = abs(fx)
-    if ax != 0 and (ax < 1e-4 or ax >= 1e5):
-        return f"{fx:.5g}"
-    return f"{fx:.5g}"
-
-
-def _fmt_pval(p: float) -> str:
-    if p is None:
-        return ""
-    if p < 2.2e-16:
-        return "< 2.2e-16"
-    return _fmt(p)
 
 
 def _as_array(x) -> np.ndarray:

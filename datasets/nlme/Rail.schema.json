@@ -4,5 +4,8 @@
       "levels": ["2", "5", "1", "6", "3", "4"],
       "ordered": true
     }
+  },
+  "storage": {
+    "travel": "double"
   }
 }

@@ -16,7 +16,7 @@ from typing import ClassVar
 import numpy as np
 import polars as pl
 
-from ..aes import split_layer_kwargs
+from ..aes import FromTheme, split_layer_kwargs
 from ..coords.flip import after_coord, before_coord
 from .geom import Geom
 
@@ -62,9 +62,9 @@ class GeomHline(Geom):
     check_constant_aes: ClassVar[bool] = False
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )
@@ -98,9 +98,9 @@ class GeomVline(Geom):
     check_constant_aes: ClassVar[bool] = False
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )
@@ -134,9 +134,9 @@ class GeomAbline(Geom):
     check_constant_aes: ClassVar[bool] = False
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )

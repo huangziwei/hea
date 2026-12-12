@@ -257,16 +257,7 @@ fn seq_int(from: f64, to: f64, lout: usize) -> Vec<f64> {
 /// R's `cos` as R code calls it (arithmetic.c's `Rcos` through
 /// `math1_ari`): 1 at 0, `1 - x*x*0.5` below `(12 eps)^(1/4)`.
 fn r_cos(x: f64) -> f64 {
-    if x.is_nan() {
-        return x;
-    }
-    if x == 0.0 {
-        return 1.0;
-    }
-    if x.abs() < (12.0 * f64::EPSILON).sqrt().sqrt() {
-        return 1.0 - x * x * 0.5;
-    }
-    x.cos()
+    crate::nmath::util::r_math1(3, x)
 }
 
 /// `density.default`'s kernel (0 gaussian, 1 epanechnikov, 2 rectangular,

@@ -295,8 +295,7 @@ class glm:
             f_blk = _eval_atom(f_parsed.lhs.args[1], data)
             s = s_blk.values.flatten().astype(float)
             f = f_blk.values.flatten().astype(float)
-            if np.any(s < 0) or np.any(f < 0):
-                raise ValueError("negative counts in cbind() response")
+            # binomInitialize's two-column branch: y1/n, 0 where n is 0
             if np.any(np.abs(s - np.rint(s)) > 0.001) or np.any(
                 np.abs(f - np.rint(f)) > 0.001
             ):
@@ -305,8 +304,8 @@ class glm:
                 warnings.warn("non-integer counts in a binomial glm!", stacklevel=2)
             tot = s + f
             with np.errstate(divide="ignore", invalid="ignore"):
-                p = np.where(tot > 0, s / tot, 0.0)
-            p = np.where(np.isnan(tot), np.nan, p)
+                p = s / tot
+            p[tot == 0] = 0.0
             data = data.with_columns(
                 pl.Series("_hea_cbind_p", p),
                 pl.Series("_hea_cbind_n", tot),

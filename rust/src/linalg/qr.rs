@@ -5,29 +5,6 @@ use rayon::prelude::*;
 
 use crate::ralign::RVec;
 
-pub(crate) fn dnrm2(v: &[f64]) -> f64 {
-    let mut scale = 0.0_f64;
-    let mut ssq = 1.0_f64;
-    for &xi in v {
-        if xi != 0.0 {
-            let absxi = xi.abs();
-            if scale < absxi {
-                let r = scale / absxi;
-                ssq = 1.0 + ssq * r * r;
-                scale = absxi;
-            } else {
-                let r = absxi / scale;
-                ssq += r * r;
-            }
-        }
-    }
-    if scale == 0.0 {
-        0.0
-    } else {
-        scale * ssq.sqrt()
-    }
-}
-
 /// The BLAS calls `dqrdc2.f` and `dqrsl.f` make (`dnrm2`, `ddot`, `daxpy`),
 /// issued to the vendor library R's BLAS is, on sub-vectors at the
 /// addresses the Fortran uses, and the norm downdate `1 - q**2` as one
@@ -62,7 +39,28 @@ mod rblas {
 /// Portable stand-ins for the BLAS calls when no vendor BLAS is linked.
 #[cfg(not(vendor_blas))]
 mod rblas {
-    pub(super) use super::dnrm2 as nrm2;
+    pub(super) fn nrm2(v: &[f64]) -> f64 {
+        let mut scale = 0.0_f64;
+        let mut ssq = 1.0_f64;
+        for &xi in v {
+            if xi != 0.0 {
+                let absxi = xi.abs();
+                if scale < absxi {
+                    let r = scale / absxi;
+                    ssq = 1.0 + ssq * r * r;
+                    scale = absxi;
+                } else {
+                    let r = absxi / scale;
+                    ssq += r * r;
+                }
+            }
+        }
+        if scale == 0.0 {
+            0.0
+        } else {
+            scale * ssq.sqrt()
+        }
+    }
 
     pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()

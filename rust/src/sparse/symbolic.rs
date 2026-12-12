@@ -486,6 +486,166 @@ pub fn transpose_unsym(a: &Sparse, values: bool, perm: Option<&[i64]>) -> Sparse
     }
 }
 
+/// [`transpose_unsym`]'s placement for a pattern: the column pointers and
+/// row indices of `C = A(p,:)'` (`A'` without `perm`), and for each entry of
+/// `C` the index of the entry of `A` it holds.
+pub fn transpose_pattern(
+    nrow: usize,
+    ncol: usize,
+    ap: &[i64],
+    ai: &[i64],
+    perm: Option<&[i64]>,
+) -> (Vec<i64>, Vec<i64>, Vec<usize>) {
+    let anz = ap[ncol] as usize;
+    let mut wi = vec![0i64; nrow];
+    for j in 0..ncol {
+        for p in ap[j] as usize..ap[j + 1] as usize {
+            wi[ai[p] as usize] += 1;
+        }
+    }
+    let mut cp = vec![0i64; nrow + 1];
+    let mut s = 0i64;
+    for i in 0..nrow {
+        let r = perm.map_or(i, |pm| pm[i] as usize);
+        cp[i] = s;
+        s += wi[r];
+    }
+    cp[nrow] = s;
+    for i in 0..nrow {
+        let r = perm.map_or(i, |pm| pm[i] as usize);
+        wi[r] = cp[i];
+    }
+    let mut ci = vec![0i64; anz];
+    let mut src = vec![0usize; anz];
+    for j in 0..ncol {
+        for p in ap[j] as usize..ap[j + 1] as usize {
+            let i = ai[p] as usize;
+            let pc = wi[i] as usize;
+            wi[i] += 1;
+            ci[pc] = j as i64;
+            src[pc] = p;
+        }
+    }
+    (cp, ci, src)
+}
+
+/// The operands `cholmod_factorize` builds from an unsymmetric `A` for a
+/// factor with a given ordering: `F = A(p,:)'`, and `S = F'`, or `S = A`
+/// itself under the natural ordering (`cholmod_factorize.c:201-250`,
+/// `:304-375`). Both are copies of `A`'s values, so for a pattern that does
+/// not change between factorizations the placement is computed once and each
+/// factorization fills `S` and `F` by gathering, with the values
+/// [`transpose_unsym`] would place.
+pub struct UnsymTranspose {
+    nrow: usize,
+    ncol: usize,
+    natural: bool,
+    perm: Vec<i64>,
+    f_p: Vec<i64>,
+    f_i: Vec<i64>,
+    f_src: Vec<usize>,
+    f_x: Vec<f64>,
+    s_p: Vec<i64>,
+    s_i: Vec<i64>,
+    s_src: Vec<usize>,
+    s_x: Vec<f64>,
+}
+
+impl UnsymTranspose {
+    /// The placement for `a`'s pattern under `ordering` and `perm`.
+    pub fn new(a: &Sparse, ordering: Ordering, perm: &[i64]) -> Self {
+        let natural = matches!(ordering, Ordering::Natural);
+        let (f_p, f_i, f_src) =
+            transpose_pattern(a.nrow, a.n, &a.p, &a.i, (!natural).then_some(perm));
+        let (s_p, s_i, s_src) = if natural {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let (sp, si, from_f) = transpose_pattern(a.n, a.nrow, &f_p, &f_i, None);
+            let s_src = from_f.iter().map(|&k| f_src[k]).collect();
+            (sp, si, s_src)
+        };
+        let (f_x, s_x) = (vec![0.0f64; f_src.len()], vec![0.0f64; s_src.len()]);
+        UnsymTranspose {
+            nrow: a.nrow,
+            ncol: a.n,
+            natural,
+            perm: if natural { Vec::new() } else { perm.to_vec() },
+            f_p,
+            f_i,
+            f_src,
+            f_x,
+            s_p,
+            s_i,
+            s_src,
+            s_x,
+        }
+    }
+
+    /// Whether the placement was built for a matrix of `a`'s shape and entry
+    /// count and a factor with this ordering and permutation. The pattern
+    /// itself is the caller's to keep fixed.
+    pub fn fits(&self, a: &Sparse, ordering: Ordering, perm: &[i64]) -> bool {
+        self.nrow == a.nrow
+            && self.ncol == a.n
+            && self.f_src.len() == a.p[a.n] as usize
+            && self.natural == matches!(ordering, Ordering::Natural)
+            && (self.natural || self.perm == perm)
+    }
+
+    /// Gathers `a`'s values into `S` and `F`.
+    pub fn fill(&mut self, a: &Sparse) {
+        let ax = &a.x[..];
+        for (d, &k) in self.f_x.iter_mut().zip(&self.f_src) {
+            *d = ax[k];
+        }
+        if !self.natural {
+            for (d, &k) in self.s_x.iter_mut().zip(&self.s_src) {
+                *d = ax[k];
+            }
+        }
+    }
+
+    /// `S` and `F` as the last [`Self::fill`] left them (`S` is `a` under the
+    /// natural ordering).
+    pub fn operands<'s>(&'s self, a: &'s Sparse) -> (Sparse<'s>, Sparse<'s>) {
+        let ax = &a.x[..];
+        let f = Sparse {
+            nrow: self.ncol,
+            n: self.nrow,
+            p: Cow::Borrowed(&self.f_p),
+            i: Cow::Borrowed(&self.f_i),
+            x: Cow::Borrowed(&self.f_x),
+            numeric: true,
+            stype: 0,
+            sorted: true,
+        };
+        let s = if self.natural {
+            Sparse {
+                nrow: a.nrow,
+                n: a.n,
+                p: Cow::Borrowed(&a.p),
+                i: Cow::Borrowed(&a.i),
+                x: Cow::Borrowed(ax),
+                numeric: a.numeric,
+                stype: a.stype,
+                sorted: a.sorted,
+            }
+        } else {
+            Sparse {
+                nrow: self.nrow,
+                n: self.ncol,
+                p: Cow::Borrowed(&self.s_p),
+                i: Cow::Borrowed(&self.s_i),
+                x: Cow::Borrowed(&self.s_x),
+                numeric: true,
+                stype: 0,
+                sorted: true,
+            }
+        };
+        (s, f)
+    }
+}
+
 /* ========================================================================= */
 /* === cholmod_etree ======================================================= */
 /* ========================================================================= */

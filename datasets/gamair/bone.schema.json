@@ -4,5 +4,9 @@
       "levels": ["allo", "auto"],
       "ordered": false
     }
+  },
+  "storage": {
+    "t": "double",
+    "d": "double"
   }
 }

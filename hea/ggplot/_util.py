@@ -1302,21 +1302,29 @@ def _r_num(v) -> str:
     return str(int(v)) if v == int(v) else repr(v)
 
 
+class AsIs(str):
+    """base's ``I()`` of an argument name: ggplot2's checks print it as
+    it is, where a plain name is put in backticks."""
+
+
 def check_length(x, length=(), arg: str = "x", *, min=0, max=math.inf) -> None:
     """ggplot2's ``check_length``: ``x``'s length is one of ``length``
     ("`x` must be a vector of length 2, not length 1."), or, when none are
-    given, within ``[min, max]``."""
+    given, within ``[min, max]`` ("``x`` must be a vector with a length
+    between 1 and 2, not length 3.", the name in backticks twice as R's
+    format has it). An :class:`AsIs` ``arg`` is printed as it is."""
     n = len(_r_vector(x)[1] or [])
     lengths = [int(v) for v in np.atleast_1d(np.asarray(length, dtype=float))]
     if n in lengths:
         return
+    name = arg if isinstance(arg, AsIs) else f"`{arg}`"
     if lengths:
         what = "a vector of length " + oxford_comma(lengths)
         if len(lengths) == 1:
             what = {0: "an empty vector", 1: "a scalar of length 1"}.get(
                 lengths[0], what
             )
-        raise ValueError(f"`{arg}` must be {what}, not length {n}.")
+        raise ValueError(f"{name} must be {what}, not length {n}.")
     lo, hi = np.fmax(np.sort(np.array([min, max], dtype=float)), 0.0)
     if min <= n <= max:
         return
@@ -1329,7 +1337,7 @@ def check_length(x, length=(), arg: str = "x", *, min=0, max=math.inf) -> None:
         what = f"at least length {_r_num(lo)}"
     if lo == 0:
         what = f"at most length {_r_num(hi)}"
-    raise ValueError(f"`{arg}` must be a {kind} with {what}, not length {n}.")
+    raise ValueError(f"`{name}` must be a {kind} with {what}, not length {n}.")
 
 
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")

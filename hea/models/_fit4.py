@@ -16,6 +16,7 @@ import numpy as np
 
 from .._dispatch import rs_fn
 from .._rlinalg import r_matprod, r_matprod_safe
+from .._rmath1 import r_exp
 from .._rsum import r_rowsums, r_sum
 from . import _gdi
 from ._fit3 import _f, _mv, _quad, _rows
@@ -157,7 +158,7 @@ def gam_fit4(
     scale = float(scale)
     scale_known = scale > 0
     if not scale_known:
-        scale = math.exp(sp[-1])
+        scale = r_exp(sp[-1])
         sp = sp[:-1]
     x = np.asarray(x, dtype=float)
     y = np.asarray(y, dtype=float)
@@ -356,7 +357,7 @@ def gam_fit4(
             scale1 = family_scale if family_scale is not None else scale
             theta = _estimate_theta(family, y, mu, scale=scale1, wt=weights, tol=1e-7)
             if family_scale is not None and family_scale < 0:
-                scale = math.exp(theta[n_th])
+                scale = r_exp(theta[n_th])
                 theta = theta[:n_th]
             family.set_theta(theta)
         dd = _dd(family, y, mu, weights, theta, 0)
@@ -433,7 +434,7 @@ def gam_fit4(
             "Es": _f(Eb),
             "rS": np.concatenate([_f(r) for r in rS]) if rS else zero,
             "U1": _f(U1),
-            "sp": np.exp(sp) if nSp else zero,
+            "sp": r_exp(sp) if nSp else zero,
             "theta": _f(theta) if nth else zero,
             "z": _f(z),
             "w": _f(w),

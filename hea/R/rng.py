@@ -38,7 +38,6 @@ import math
 import warnings
 
 import numpy as np
-from scipy.linalg.lapack import dpstrf
 
 from .._dispatch import rs as _rs_mod
 from .._rpow import _r_pow_di
@@ -215,23 +214,25 @@ def _revsort(a: np.ndarray, ib: np.ndarray) -> None:
 
 
 def _mroot_chol(V: np.ndarray) -> np.ndarray:
-    """``mgcv::mroot(V, rank=ncol(V), method="chol")`` — a pivoted-Cholesky
-    matrix square root ``R`` (p×p) with ``R @ R.T == V``.
-    """
+    """mgcv's ``mroot(V, rank = ncol(V), method = "chol")``: R's
+    ``chol(V, pivot = TRUE, tol = 0)`` (:func:`hea._rlinalg.r_chol`) with the
+    block past its rank zeroed, its columns put back in the original order
+    (``L[, order(attr(L, "pivot"))]``) and transposed, so ``R R' = V``.
+    ``V`` must be symmetric to ``all.equal``."""
+    from .._rlinalg import r_chol
+    from .._rsum import r_all_equal
+
     V = np.asarray(V, dtype=float)
     if V.ndim != 2 or V.shape[0] != V.shape[1]:
         raise ValueError("V must be a square matrix")
-    p = V.shape[1]
-    c, piv, rank, info = dpstrf(V, lower=0, tol=0.0)
-    if info < 0:
-        raise ValueError(f"dpstrf: illegal argument {-info}")
-    U = np.triu(c[:p, :p])
-    r = int(rank)
+    if not r_all_equal(V, V.T):
+        raise ValueError("Supplied matrix not symmetric")
+    L, piv, r = r_chol(V, pivot=True, tol=0.0)
+    p = L.shape[1]
     if r < p:
-        U[r:p, r:p] = 0.0  # mroot: zero the trailing block
-    oo = np.argsort(piv, kind="stable")  # order(attr(L, "pivot")), 0-based
-    Lp = U[:, oo]  # un-pivot columns: t(Lp) Lp == V
-    return Lp.T.copy()  # t(L[1:rank,]) with rank == ncol(V)
+        L[r:p, r:p] = 0.0
+    L = L[:, np.argsort(piv, kind="stable")]
+    return np.ascontiguousarray(L[:p, :].T)
 
 
 _M_LN_SQRT_2PI = 0.918938533204672741780329736406
@@ -1525,8 +1526,10 @@ class RMersenneTwister:
         or an ``n×p`` matrix, returning ``(n, p)``. The ``p*n`` standard
         normals are drawn with bit-exact :meth:`rnorm` in R's column-major
         ``matrix(rnorm(p*n), ...)`` order, so ``set.seed(k)`` reproduces R's
-        draws. The trailing ``R @ Z`` GEMM matches R to machine precision only
-        (BLAS associativity), which downstream quantiles/rounding absorb."""
+        draws, and multiplied by the root as R's ``%*%`` does
+        (:func:`hea._rlinalg.r_matprod`)."""
+        from .._rlinalg import r_matprod
+
         V = np.asarray(V, dtype=float)
         p = V.shape[1]
         R = _mroot_chol(V)
@@ -1536,10 +1539,10 @@ class RMersenneTwister:
         if mu.ndim == 2:
             if mu.shape != (n, p):
                 raise ValueError("mu dimensions wrong")
-            return z.reshape((n, p), order="F") @ R.T + mu
+            return r_matprod(z.reshape((n, p), order="F"), R.T) + mu
         if mu.shape[0] != p:
             raise ValueError("mu dimensions wrong")
-        out = (R @ z.reshape((p, n), order="F") + mu[:, None]).T
+        out = (r_matprod(R, z.reshape((p, n), order="F")) + mu[:, None]).T
         return out.ravel() if n == 1 else out
 
 

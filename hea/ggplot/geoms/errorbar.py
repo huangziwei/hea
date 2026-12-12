@@ -30,6 +30,7 @@ from .._util import (
     switch_orientation,
     to_series,
 )
+from ..aes import FromTheme
 from ..coords.flip import after_coord, before_coord
 from .geom import Geom
 from .segment import segment_draw_panel
@@ -56,9 +57,9 @@ class GeomLinerange(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )
@@ -120,9 +121,9 @@ class GeomErrorbar(GeomLinerange):
     key_glyph: str = "path"
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "width": 0.9,
             "alpha": None,
         }
@@ -243,14 +244,14 @@ class GeomPointrange(GeomLinerange):
     rename_size: ClassVar[bool] = False
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "size": 0.5,
-            "linewidth": 0.5,
-            "linetype": 1,
-            "shape": 19,
-            "fill": None,
+            "colour": FromTheme("colour %||% ink"),
+            "size": FromTheme("pointsize / 3"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
+            "shape": FromTheme("pointshape"),
+            "fill": FromTheme("fill %||% NA"),
             "alpha": None,
-            "stroke": 1.0,
+            "stroke": FromTheme("borderwidth * 2"),
         }
     )
     required_aes: tuple = ("x", "y", "ymin|xmin", "ymax|xmax")
@@ -309,10 +310,10 @@ class GeomCrossbar(GeomErrorbar):
 
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "fill": None,
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "fill": FromTheme("fill %||% NA"),
+            "linewidth": FromTheme("borderwidth"),
+            "linetype": FromTheme("bordertype"),
             "alpha": None,
         }
     )

@@ -14,7 +14,8 @@ import numpy as np
 import polars as pl
 
 from .._util import has_flipped_aes
-from .geom import Geom, mix
+from ..aes import FromTheme
+from .geom import Geom
 from .path import GeomLine, draw_path
 from .ribbon import GeomRibbon
 
@@ -24,10 +25,10 @@ class GeomSmooth(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "#3366FF",  # ggplot2 default smooth colour
-            "fill": mix(0.6),
-            "linewidth": 1.0,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% accent"),
+            "fill": FromTheme("fill %||% col_mix(ink, paper, 0.6)"),
+            "linewidth": FromTheme("2 * linewidth"),
+            "linetype": FromTheme("linetype"),
             "weight": 1.0,
             "alpha": 0.4,
         }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..aes import FromTheme
 from .path import GeomPath
 from .polygon import GeomPolygon
 
@@ -18,9 +19,9 @@ class GeomDensity2d(GeomPath):
 
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "#3366FF",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% accent"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )

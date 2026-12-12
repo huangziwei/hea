@@ -9,9 +9,9 @@
 //! in the vendor BLAS they call.
 
 use super::auxiliary::{dlacpy, dlascl_g, dlaset};
-use super::blas::{daxpy, dcopy, dgemm, dgemv, dger, dscal, dtrmm};
+use super::blas::{dcopy, dgemm, dgemv, dscal, dtrmm};
 use super::lasd::dbdsdc;
-use super::ormtr::{dlarf1f_left, dlarfb_lfc, dlarft_fc, dormqr_l};
+use super::ormtr::{dlarf1f_left, dlarf1f_right, dlarfb_lfc, dlarft_fc, dormqr_l};
 use super::sytrd::dlarfg;
 use super::{lsame, PREC, SAFMIN};
 
@@ -24,88 +24,6 @@ const NX: i32 = 128;
 const NBMAX: i32 = 64;
 const LDT: i32 = NBMAX + 1;
 const TSIZE: i32 = LDT * NBMAX;
-
-/// `ILADLR`: the last non-zero row of the `m`-by-`n` matrix `a`.
-unsafe fn iladlr(m: i32, n: i32, a: *const f64, lda: i32) -> i32 {
-    if m == 0 {
-        return m;
-    }
-    if m!(a, lda, m, 1) != 0.0 || m!(a, lda, m, n) != 0.0 {
-        return m;
-    }
-    let mut r = 0;
-    for j in 1..=n {
-        let mut i = m;
-        while i >= 1 && m!(a, lda, i, j) == 0.0 {
-            i -= 1;
-        }
-        r = r.max(i);
-    }
-    r
-}
-
-/// `DLARF1F` with `SIDE = 'R'`: `C := C H` for `H = I - tau v v'`, `v(1)`
-/// taken as 1 and never read.
-#[allow(clippy::too_many_arguments)]
-unsafe fn dlarf1f_right(
-    m: i32,
-    n: i32,
-    v: *const f64,
-    incv: i32,
-    tau: f64,
-    c: *mut f64,
-    ldc: i32,
-    work: *mut f64,
-) {
-    let mut lastv = 1;
-    let mut lastc = 0;
-    if tau != 0.0 {
-        lastv = n;
-        let mut i = if incv > 0 { 1 + (lastv - 1) * incv } else { 1 };
-        while lastv > 1 && v!(v, i) == 0.0 {
-            lastv -= 1;
-            i -= incv;
-        }
-        lastc = iladlr(m, lastv, c, ldc);
-    }
-    if lastc == 0 {
-        return;
-    }
-    if lastv == 1 {
-        dscal(lastc, 1.0 - tau, c, 1);
-    } else {
-        // w(1:lastc,1) := C(1:lastc,2:lastv) * v(2:lastv,1)
-        dgemv(
-            b'N',
-            lastc,
-            lastv - 1,
-            1.0,
-            pm!(c, ldc, 1, 2),
-            ldc,
-            pv!(v, 1 + incv),
-            incv,
-            0.0,
-            work,
-            1,
-        );
-        // w(1:lastc,1) += C(1:lastc,1)
-        daxpy(lastc, 1.0, c, 1, work, 1);
-        // C(1:lastc,1) := C(...) - tau * w(1:lastc,1)
-        daxpy(lastc, -tau, work, 1, c, 1);
-        // C(1:lastc,2:lastv) := C(...) - tau * w(1:lastc,1) * v(2:lastv)**T
-        dger(
-            lastc,
-            lastv - 1,
-            -tau,
-            work,
-            1,
-            pv!(v, 1 + incv),
-            incv,
-            pm!(c, ldc, 1, 2),
-            ldc,
-        );
-    }
-}
 
 /// `DLARFT` with `DIRECT = 'F'`, `STOREV = 'R'` (LAPACK 3.12's recursive
 /// form): the upper triangular `T` of the block reflector `H = I - V' T V`
@@ -1726,7 +1644,7 @@ pub(crate) unsafe fn dgebrd(
 
 /// `DLANGE('M', ...)`: the largest absolute entry of `a` (a NaN entry is
 /// returned as the norm).
-unsafe fn dlange_m(m: i32, n: i32, a: *const f64, lda: i32) -> f64 {
+pub(crate) unsafe fn dlange_m(m: i32, n: i32, a: *const f64, lda: i32) -> f64 {
     if m.min(n) == 0 {
         return 0.0;
     }

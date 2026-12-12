@@ -1619,6 +1619,7 @@ def test_bam_parapen_matches_mgcv():
     threads _sl_setup as its own front block on the parametric columns.
     Pins: mgcv 1.9-4 bam(method="fREML"), set.seed(11) frame, n=400.
     """
+    from hea.models.gam import _total_penalty_space
     from hea.R.rng import RGenerator
 
     g = RGenerator(11)
@@ -1641,7 +1642,8 @@ def test_bam_parapen_matches_mgcv():
         method="fREML",
         paraPen={"x1": {"S": np.array([[1.0]])}},
     )
-    assert m._Mp == 3  # x1 leaves the null space
+    # x1 leaves the null space
+    assert _total_penalty_space(m._slots, m.p)[1].shape[1] == 3
     assert [s.block.label for s in m._slots] == ["x1", "s(x0)"]
     np.testing.assert_allclose(
         np.asarray(m.sp), [3.784527815, 0.08479036464], rtol=1e-4
@@ -1843,16 +1845,17 @@ def test_bam_id_by_factor_matches_mgcv():
 
 def test_bam_id_fixed_sp_takes_working_length():
     """sp= supplies the *working* parameters (mgcv semantics): one value drives
-    both linked penalties. Length must be n_work (=1), not n_slots (=2). With
-    every parameter fixed none is estimated: ``sp`` is empty and ``full.sp``
-    holds the linked values, as mgcv reports them."""
+    both linked penalties, and a longer vector keeps its first entries
+    (``sp[1:ncol(L)]``, mgcv.r:1410). With every parameter fixed none is
+    estimated: ``sp`` is empty and ``full.sp`` holds the linked values, as
+    mgcv reports them."""
     d = _bam_id_data()
     m = hea.models.bam("y ~ s(x0, id=1) + s(x1, id=1)", d, sp=[2.0])
     assert len(m.sp) == 0 and len(m._slots) == 2
     np.testing.assert_allclose(np.exp(m._rho_hat), [2.0, 2.0], rtol=1e-12)
     np.testing.assert_allclose(m.full_sp, [2.0, 2.0], rtol=1e-12)
-    with pytest.raises(ValueError, match="length 1"):
-        hea.models.bam("y ~ s(x0, id=1) + s(x1, id=1)", d, sp=[2.0, 3.0])
+    m2 = hea.models.bam("y ~ s(x0, id=1) + s(x1, id=1)", d, sp=[2.0, 3.0])
+    np.testing.assert_array_equal(m2.full_sp, m.full_sp)
 
 
 def test_bam_id_singleton_is_noop():
@@ -2129,11 +2132,7 @@ def _method_probe_frame(n: int = 300) -> pl.DataFrame:
 
 def _bam_score(m):
     """The optimized criterion on mgcv's gcv.ubre scale (V units)."""
-    if m.method in ("REML", "P-REML"):
-        return m.REML_criterion / 2.0
-    if m.method in ("ML", "P-ML"):
-        return m.ML_criterion / 2.0
-    return m.GCV_score
+    return m._print_score()[1]
 
 
 def test_bam_method_gaussian_preml_pml_ml_match_mgcv():
@@ -2236,13 +2235,13 @@ def test_bam_method_poisson_collapse_and_ml():
     df = _method_probe_frame()
     m_r = hea.models.bam("yp ~ s(x0) + s(x1)", df, family=Poisson(), method="REML")
     m_pr = hea.models.bam("yp ~ s(x0) + s(x1)", df, family=Poisson(), method="P-REML")
-    assert m_pr.method == "REML"
+    assert m_pr.method == "P-REML"  # bam reports the method as given
     assert np.array_equal(m_pr.sp, m_r.sp)
     assert m_pr.REML_criterion == m_r.REML_criterion
 
     m_ml = hea.models.bam("yp ~ s(x0) + s(x1)", df, family=Poisson(), method="ML")
     m_pml = hea.models.bam("yp ~ s(x0) + s(x1)", df, family=Poisson(), method="P-ML")
-    assert m_pml.method == "ML"
+    assert m_pml.method == "P-ML"
     assert np.array_equal(m_pml.sp, m_ml.sp)
     assert float(m_ml.sp[0]) == pytest.approx(3.487136668, rel=1e-6)
     assert float(m_ml.sp[1]) == pytest.approx(8.65489401, rel=1e-6)
@@ -2316,9 +2315,7 @@ def test_bam_gacv_fixed_sp_score_matches_mgcv():
 
 
 def test_bam_gcv_nongaussian_regression():
-    """Regression: bam(non-Gaussian, method='GCV.Cp') used to crash with a
-    broadcast error — `_gcv_grad_pieces` read the response family's
-    length-n dW/dη against the p×p reduced design. The sp search is the
+    """bam(non-Gaussian, method='GCV.Cp'): the sp search is the
     ``magic`` port on the reduced (R, f) — mgcv's actual GCV.Cp rail
     (bam.r:1220/1678), UBRE at known scale — re-seeded from
     ``initial.sp(qrx$R)`` per PIRLS iteration; the reported score/scale
@@ -3000,7 +2997,7 @@ def test_bam_general_discrete_fit5_matches_dense_rail():
 
     m = _gaulss_bam_fit()
     X = m._md.X
-    lpi, slots, p, Mp = m.lpi, m._slots, m.p, m._Mp
+    lpi, slots, p, Mp = m.lpi, m._slots, m.p, m._g5["Mp"]
     fam = m.family
     yv = m._y_arr
     Xf = design_full_X(m._discrete_design)
@@ -3231,7 +3228,7 @@ def test_bam_general_discrete_family_fit5_rail(kind):
 
     m = _dgf_fit(kind)
     X = m._md.X
-    lpi, slots, p, Mp = m.lpi, m._slots, m.p, m._Mp
+    lpi, slots, p, Mp = m.lpi, m._slots, m.p, m._g5["Mp"]
     fam = m.family
     yv = m._y_arr
     Xf = design_full_X(m._discrete_design)
@@ -3511,11 +3508,10 @@ def test_bam_cc_discrete_matches_mgcv():
 
 def test_bam_general_discrete_efs_and_fixed_sp():
     """The non-default optimizer surfaces of the discrete general rail:
-    optimizer=("efs",) opt-in reproduces the extended-Fellner-Schall
-    endpoint (the pre-BFGS pin), fixed sp= runs a single deriv-0 fit
-    (was a latent deriv-2 refit crash before the DiscreteX derivs cap
-    in estimate_gam), and the optimizer argument is validated on both
-    rails."""
+    optimizer=("efs",) reproduces the extended-Fellner-Schall endpoint,
+    fixed sp= runs a single deriv-0 fit (estimate_gam caps a DiscreteX
+    fit's derivative order at 1, as gamlss.gH does), and the optimizer
+    argument is validated on both rails."""
     from hea.family import gaulss
 
     d = _gaulss_frame()
@@ -4272,22 +4268,6 @@ def test_bam_report_matches_mgcv(case):
     _assert_bam_report(
         _bam_report_fit(case), case, PINNED_ARITHMETIC, _OFF_BAM, _OFF_BAM_SP
     )
-
-
-@pytest.mark.parametrize(
-    "case", [c for c in _BAM_REPORT_CASES if not c.endswith(("fREML", "GCV.Cp"))]
-)
-def test_bam_report_python_refit(case, monkeypatch):
-    """Where the compressed refit does not go through the gam.fit3 port
-    (``_fit3_args_compressed`` declines it, as for a design that keeps a
-    subset of its columns), bam's compressed refits run on hea's own outer
-    Newton, and the report it assembles from them (the score's
-    log-likelihood swap, the AR1 terms, a known scale, the working
-    problem's scale estimate and outer Hessian) is still mgcv's."""
-    monkeypatch.setattr(hea.models.bam, "_fit3_args_compressed", lambda self, m: None)
-    m = _bam_report_fit(case)
-    assert m._g3 is None
-    _assert_bam_report(m, case, False, _OFF_BAM, _OFF_BAM_SP)
 
 
 # ---------------------------------------------------------------------------

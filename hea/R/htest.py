@@ -19,6 +19,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import polars as pl
 
+from .._dispatch import rs_fn
+from .._rbase import r_max, r_min
 from .._rformat import (
     NA_REAL,
     r_as_character_double,
@@ -31,13 +33,14 @@ from .._rformat import (
     r_strwrap,
 )
 from .._rlinalg import r_crossprod
-from .._rpow import _r_pow_di, _r_pow_scalar, _rpow_int
+from .._rmath1 import r_atanh, r_exp, r_expm1, r_log1p, r_tanh
+from .._rpow import _r_div, _r_pow_di, _r_pow_scalar, _rpow_int
+from .._rquantile import r_median
 from .._rsum import (
-    _clamp,
-    _r_sqrt,
     r_all_equal_msg,
     r_colsums,
     r_corcov,
+    r_cumsum,
     r_mean,
     r_rowsums,
     r_sum,
@@ -47,7 +50,11 @@ from .._rsum import (
 from . import _fexact
 from . import distributions as _dist
 from . import nmath as _nm
-from ._shared import _as_array, _fmt, _fmt_pval, _rfma
+from ._shared import _as_array, _rfma
+from .car import AnovaTable, anova_lm
+
+_rs_dpermdist1 = rs_fn("dpermdist1")
+_rs_dpermdist2 = rs_fn("dpermdist2")
 
 
 def _avg_rank(a) -> np.ndarray:
@@ -70,16 +77,19 @@ def _avg_rank(a) -> np.ndarray:
 class HTest:
     """R's ``htest`` class as a Python dataclass.
 
-    The fields are the list elements of R's object: ``method``,
+    The fields are the list elements of R's object: ``method`` (a string,
+    or R's character vector as a list of strings, each wrapped apart),
     ``statistic``, ``parameter`` and ``estimate`` as ``{name: value}``
     (R's named vectors), ``p_value``, ``conf_int`` with its
     ``conf_level`` attribute, ``null_value`` as ``{name: value}``,
-    ``alternative`` (``None`` where R's test has none), ``data_name`` and,
-    for a t-test, ``stderr``. ``None`` or an empty dict is R's ``NULL``. :meth:`print` and ``repr``
-    write ``stats:::print.htest``.
+    ``alternative`` (``None`` where R's test has none), ``data_name``; for
+    a t-test ``stderr``, and for ``chisq.test`` the ``observed`` and
+    ``expected`` counts and the Pearson ``residuals`` and standardized
+    ``stdres``. ``None`` or an empty dict is R's ``NULL``. :meth:`print`
+    and ``repr`` write ``stats:::print.htest``.
     """
 
-    method: str
+    method: str | list[str]
     statistic: dict = field(default_factory=dict)
     parameter: dict = field(default_factory=dict)
     p_value: float | None = None
@@ -90,12 +100,22 @@ class HTest:
     data_name: str = ""
     conf_level: float = 0.95
     stderr: float | None = None
+    observed: np.ndarray | None = None
+    expected: np.ndarray | None = None
+    residuals: np.ndarray | None = None
+    stdres: np.ndarray | None = None
 
     def _print_text(self, digits: int = 7, prefix: str = "\t") -> str:
         """``print.htest(x, digits, prefix)``."""
         width = int(0.9 * 80)  # strwrap's default, 0.9 * getOption("width")
         out = "\n"
-        out += r_cat([prefix + ln for ln in r_strwrap(self.method, width)], sep="\n")
+        methods = [self.method] if isinstance(self.method, str) else self.method
+        lines = []
+        for m in methods:
+            # strwrap gives an element without words a bare "", no prefix
+            wrapped = r_strwrap(m, width)
+            lines += [""] if wrapped == [""] else [prefix + ln for ln in wrapped]
+        out += r_cat(lines, sep="\n")
         out += "\n"
         out += f"data:  {self.data_name}\n"
         items = []
@@ -150,38 +170,6 @@ class HTest:
 
     def __repr__(self) -> str:
         return self._print_text().removesuffix("\n")
-
-
-@dataclass
-class AnovaTable:
-    """R-style ``Anova`` / ``anova`` table (Type-II by default for ``aov``).
-
-    Stored as a list of rows (term, df, sum_sq, mean_sq, F, p) plus a
-    Residuals row. ``__repr__`` formats it close to R's printout.
-    """
-
-    response: str
-    rows: list  # list of dicts: term, df, sum_sq, mean_sq, F, p
-    residual_df: int
-    residual_ss: float
-    type: str = "II"
-
-    def __repr__(self) -> str:
-        out = [
-            f"Anova Table (Type {self.type} tests)",
-            "",
-            f"Response: {self.response}",
-            f"{'':<12}{'Sum Sq':>10}{'Df':>4}{'F value':>10}{'Pr(>F)':>12}",
-        ]
-        for r in self.rows:
-            out.append(
-                f"{r['term']:<12}{_fmt(r['sum_sq']):>10}{r['df']:>4}"
-                f"{_fmt(r['F']):>10}{_fmt_pval(r['p']):>12}"
-            )
-        out.append(
-            f"{'Residuals':<12}{_fmt(self.residual_ss):>10}{self.residual_df:>4}"
-        )
-        return "\n".join(out)
 
 
 def rank(x):
@@ -426,6 +414,8 @@ def _dpermdist1(scores) -> list:
     """One-sample permutation density (permdist.c ``dpermdist1``): density of
     the sum of the positive elements over all sign-flips, for integer
     ``scores``. Returns the density over ``0 .. sum(scores)``."""
+    if _rs_dpermdist1 is not None:
+        return _rs_dpermdist1([int(v) for v in scores])
     n = len(scores)
     sum_a = int(sum(scores))
     dH = [0.0] * (sum_a + 1)
@@ -438,7 +428,11 @@ def _dpermdist1(scores) -> list:
             dH[i] += dH[i - sk]
     msum = 0.0
     for i in range(sum_a + 1):
+        if not math.isfinite(dH[i]):
+            raise ValueError("overflow error: cannot compute exact distribution")
         msum += dH[i]
+    if not math.isfinite(msum) or msum == 0.0:
+        raise ValueError("overflow error: cannot compute exact distribution")
     return [v / msum for v in dH]
 
 
@@ -446,6 +440,8 @@ def _dpermdist2(scores, m: int) -> list:
     """Two-sample permutation density (permdist.c ``dpermdist2``): density of
     ``sum(scores[first m])`` over all splits, for sorted integer ``scores``.
     Returns the density over the support ``min(scores) .. sum(scores)``."""
+    if _rs_dpermdist2 is not None:
+        return _rs_dpermdist2([int(v) for v in scores], int(m))
     n = len(scores)
     sum_a = m
     sum_b = 0
@@ -470,63 +466,96 @@ def _dpermdist2(scores, m: int) -> list:
     ret = [dH[idx + j] for j in range(sum_b)]
     msum = 0.0  # naive sequential double (C's `double msum`); not Python sum()
     for v in ret:
+        if not math.isfinite(v):
+            raise ValueError("overflow error; cannot compute exact distribution")
         msum += v
+    if not math.isfinite(msum) or msum == 0.0:
+        raise ValueError("overflow error; cannot compute exact distribution")
     return [v / msum for v in ret]
+
+
+def _rank_scores(z) -> tuple[int, list]:
+    """``f <- 2 - all(z == floor(z))`` and ``sort(as.integer(f * z))``, after
+    the rank-vector check of ``.dsignrank`` / ``.dwilcox``."""
+    z = np.asarray(z, dtype=float)
+    if not np.all(2 * z == np.floor(2 * z)) or np.any(z < 1):
+        raise ValueError("'z' is not a rank vector")
+    f = 2 - int(np.all(z == np.floor(z)))
+    return f, np.sort((f * z).astype(np.int64)).tolist()
+
+
+def _match_density(d, xv) -> np.ndarray:
+    """``ifelse(is.na(w), 0, d[w])`` with ``w`` the 0-based position where
+    ``xv`` matches ``0:(length(d) - 1)`` exactly."""
+    d = np.asarray(d, dtype=float)
+    xv = np.asarray(xv, dtype=float)
+    ok = (xv == np.floor(xv)) & (xv >= 0) & (xv < d.size)
+    out = np.zeros(xv.size)
+    out[ok] = d[xv[ok].astype(np.int64)]
+    return out
 
 
 def _dsignrank_z(s, z) -> np.ndarray:
     """R's internal ``.dsignrank(s, n, z)`` — signed-rank density on support
     ``s`` given the rank vector ``z`` (ties/zeroes present)."""
-    z = np.asarray(z, dtype=float)
-    f = 2 - int(np.all(z == np.floor(z)))  # 1 if integer ranks, else 2
-    scores = np.sort((f * z).astype(np.int64)).tolist()
-    d = _dpermdist1(scores)
-    out = np.zeros(len(s))
-    xv = f * np.asarray(s, dtype=float)
-    for idx, val in enumerate(xv):
-        iv = round(val)
-        if abs(val - iv) < 1e-9 and 0 <= iv < len(d):
-            out[idx] = d[iv]
-    return out
+    f, scores = _rank_scores(z)
+    return _match_density(_dpermdist1(scores), f * np.asarray(s, dtype=float))
 
 
-def _psignrank_z(q, n, z, lower_tail=True) -> float:
-    """R's internal ``.psignrank(q, n, z)`` — signed-rank CDF with ties."""
+def _signrank_support(n, z) -> np.ndarray:
+    """``.psignrank``'s support of V: ``0:(n(n+1)/2)``, halves when a score
+    is not whole."""
+    if np.all(z == np.floor(z)):
+        return np.arange(0, int(n * (n + 1) / 2) + 1, dtype=float)
+    return np.arange(0, int(n * (n + 1)) + 1, dtype=float) / 2.0
+
+
+def _psignrank_z(q, n, z, lower_tail=True, cache=None) -> float:
+    """R's internal ``.psignrank(q, n, z)`` — signed-rank CDF with ties.
+    ``cache`` (a dict) keeps each density by its sorted ranks, which is all
+    it depends on, for callers that evaluate it at many ``q``."""
     if z is None:
         return float(_nm.psignrank(q, n, lower_tail, False))
-    if np.all(z == np.floor(z)):
-        s = np.arange(0, int(n * (n + 1) / 2) + 1, dtype=float)
-    else:
-        s = np.arange(0, int(n * (n + 1)) + 1, dtype=float) / 2.0
-    d = _dsignrank_z(s, z)
+    z = np.asarray(z, dtype=float)
+    key = (n, np.sort(z).tobytes()) if cache is not None else None
+    sd = cache.get(key) if cache is not None else None
+    if sd is None:
+        s = _signrank_support(n, z)
+        sd = (s, _dsignrank_z(s, z))
+        if cache is not None:
+            cache[key] = sd
+    s, d = sd
     y = r_sum(d[s < q + 1e-8])
     return y if lower_tail else 1.0 - y
 
 
 def _dwilcox_z(s, m, n, z) -> np.ndarray:
     """R's internal ``.dwilcox(s, m, n, z)`` — rank-sum density with ties."""
-    z = np.asarray(z, dtype=float)
-    f = 2 - int(np.all(z == np.floor(z)))
-    scores = np.sort((f * z).astype(np.int64)).tolist()
+    if len(z) != m + n:
+        raise ValueError("length(z) == m + n is not TRUE")
+    f, scores = _rank_scores(z)
     d = _dpermdist2(scores, int(m))
-    out = np.zeros(len(s))
-    xv = f * (np.asarray(s, dtype=float) + m * (m + 1) / 2.0)
-    for idx, val in enumerate(xv):
-        iv = round(val)
-        if abs(val - iv) < 1e-9 and 1 <= iv <= len(d):
-            out[idx] = d[iv - 1]
-    return out
+    return _match_density(d, f * (np.asarray(s, dtype=float) + m * (m + 1) / 2.0) - 1)
 
 
-def _pwilcox_z(q, m, n, z, lower_tail=True) -> float:
-    """R's internal ``.pwilcox(q, m, n, z)`` — rank-sum CDF with ties."""
+def _pwilcox_z(q, m, n, z, lower_tail=True, cache=None) -> float:
+    """R's internal ``.pwilcox(q, m, n, z)`` — rank-sum CDF with ties;
+    ``cache`` as in :func:`_psignrank_z`. Without ties it is stats'
+    ``pwilcox``, which frees nmath's cache on exit."""
     if z is None:
-        return float(_nm.pwilcox(q, m, n, lower_tail, False))
-    if np.all(z == np.floor(z)):
-        s = np.arange(0, int(m * n) + 1, dtype=float)
-    else:
-        s = np.arange(0, int(2 * m * n) + 1, dtype=float) / 2.0
-    d = _dwilcox_z(s, m, n, z)
+        return float(_dist.pwilcox(q, m, n, lower_tail, False))
+    z = np.asarray(z, dtype=float)
+    key = (m, n, np.sort(z).tobytes()) if cache is not None else None
+    sd = cache.get(key) if cache is not None else None
+    if sd is None:
+        if np.all(z == np.floor(z)):
+            s = np.arange(0, int(m * n) + 1, dtype=float)
+        else:
+            s = np.arange(0, int(2 * m * n) + 1, dtype=float) / 2.0
+        sd = (s, _dwilcox_z(s, m, n, z))
+        if cache is not None:
+            cache[key] = sd
+    s, d = sd
     y = r_sum(d[s < q + 1e-8])
     return y if lower_tail else 1.0 - y
 
@@ -551,25 +580,44 @@ def wilcox_test(
     alternative: str = "two.sided",
     exact: bool | None = None,
     correct=True,
+    conf_int: bool = False,
+    conf_level: float = 0.95,
+    tol_root: float = 1e-4,
+    digits_rank: float = math.inf,
 ) -> HTest:
     """R's ``wilcox.test`` — Wilcoxon signed-rank / rank-sum test.
 
-    Faithful port of ``wilcox.test.default``: statistic (``V`` signed-rank /
-    ``W`` rank-sum) and p-value are bit-exact to R. The p-value uses R's default
-    **exact** distribution for small samples (``exact = (n < 50)``, resp.
-    ``n.x < 50 && n.y < 50``) via the ported nmath ``psignrank``/``pwilcox``;
-    with ties or zeroes it uses the exact permutation distribution
-    (Streitberg-Röhmel, ``src/permdist.c``). Otherwise it uses R's
-    continuity-corrected normal approximation with the tie-corrected variance.
+    Port of R 4.6.0's ``wilcox.test.default``: the statistic (``V``
+    signed-rank, ``W`` rank-sum) and the p-value from the exact
+    distribution for small samples (``exact = (n < 50)``, resp. ``n.x < 50
+    && n.y < 50``) through nmath's ``psignrank``/``pwilcox``, or with ties
+    or zeroes the exact permutation distribution (Streitberg-Röhmel,
+    ``permdist.c``); otherwise R's normal approximation with the
+    tie-corrected variance.
 
-    ``correct`` follows R: ``True`` (default) applies the continuity correction,
-    ``False`` disables it, and an integer 0..3 selects the Edgeworth-expansion
-    order for the asymptotic tail.
+    ``correct`` follows R: ``True`` (default) applies the continuity
+    correction, ``False`` disables it, and an integer 0..3 selects the
+    Edgeworth-expansion order for the asymptotic tail. ``digits_rank``
+    rounds the data to that many significant digits before ranking.
 
-    Note: ``conf.int`` (the Hodges-Lehmann estimate / exact CI) is not computed.
+    ``conf_int`` adds R's interval for the location (shift) at
+    ``conf_level`` and its estimate: exact, the order statistics of the
+    Walsh averages (differences) at the null quantiles, or with ties the
+    permutation distribution scanned over them, with the Hodges-Lehmann
+    estimate and the level achieved; asymptotic, the roots of the normal
+    approximation found by ``uniroot`` to ``tol_root``.
     """
     if alternative not in ("two.sided", "less", "greater"):
         raise ValueError(f"wilcox_test(): unknown alternative {alternative!r}")
+    if np.ndim(mu) != 0 or not math.isfinite(float(mu)):
+        raise ValueError("'mu' must be a single number")
+    if conf_int and not (
+        np.ndim(conf_level) == 0
+        and math.isfinite(float(conf_level))
+        and 0 < conf_level < 1
+    ):
+        raise ValueError("'conf.level' must be a single number between 0 and 1")
+    mu = float(mu)
     icorrect = _wilcox_correct_level(correct)
     x = _as_array(x)
 
@@ -593,6 +641,7 @@ def wilcox_test(
     if len(x) < 1:
         raise ValueError("not enough (non-missing) 'x' observations")
 
+    cint = None
     if y is None:  # one-sample / paired: Wilcoxon signed-rank
         method = "Wilcoxon signed rank test"
         n = float(len(x))
@@ -600,13 +649,13 @@ def wilcox_test(
         xm = x - mu
         if use_exact:
             zero = np.any(xm == 0)
-            r = _avg_rank(np.abs(xm))
+            r = _avg_rank(np.abs(_signif_rank(xm, digits_rank)))
             ties = len(np.unique(r)) != len(r)
-            V = float(np.sum(r[xm > 0]))
+            V = r_sum(r[xm > 0])
             z = r[xm != 0] if (ties or zero) else None
             method = "Wilcoxon signed rank exact test"
             if alternative == "two.sided":
-                m = (float(np.sum(z)) / 2.0) if z is not None else n * (n + 1) / 4
+                m = (r_sum(z) / 2.0) if z is not None else n * (n + 1) / 4
                 p = (
                     _psignrank_z(V - 0.25, n, z, lower_tail=False)
                     if V > m
@@ -617,31 +666,29 @@ def wilcox_test(
                 pval = _psignrank_z(V - 0.25, n, z, lower_tail=False)
             else:  # less
                 pval = _psignrank_z(V, n, z)
+            if conf_int:
+                cint = _wilcox_one_cint_exact(x, n, z, alternative, conf_level)
         else:
             zero = np.any(xm == 0)
+            nz = n
             if zero:
                 xm = xm[xm != 0]
-                n = float(len(xm))
-            r = _avg_rank(np.abs(xm))
+                nz = float(len(xm))
+            r = _avg_rank(np.abs(_signif_rank(xm, digits_rank)))
             ties = len(np.unique(r)) != len(r)
-            V = float(np.sum(r[xm > 0]))
-            mean = n * (n + 1) / 4.0
-            nties = np.unique(r, return_counts=True)[1].astype(float)
-            sigma = math.sqrt(
-                n * (n + 1) * (2 * n + 1) / 24.0
-                - r_sum(_rpow_int(nties, 3) - nties) / 48.0
-            )
+            V = r_sum(r[xm > 0])
+            mean = nz * (nz + 1) / 4.0
+            sigma = math.sqrt(nz * (nz + 1) * (2 * nz + 1) / 24.0 - _ties_sum(r) / 48.0)
             ic = 0 if (icorrect > 0 and (ties or zero)) else icorrect
             pval = _wilcox_pval_asymp(V - mean, sigma, alternative, ic, n=n)
             if icorrect >= 0:
                 method += " with continuity correction"
-        return HTest(
-            method=method,
-            statistic={"V": V},
-            p_value=float(pval),
-            null_value={null_name: float(mu)},
-            alternative=alternative,
-            data_name=data_name,
+            if conf_int:
+                cint = _wilcox_one_cint_asymp(
+                    x, n, alternative, conf_level, icorrect >= 0, tol_root, digits_rank
+                )
+        return _wilcox_result(
+            method, {"V": V}, pval, null_name, mu, alternative, data_name, cint
         )
 
     if len(y) < 1:
@@ -650,44 +697,430 @@ def wilcox_test(
     n_x = float(len(x))
     n_y = float(len(y))
     use_exact = ((n_x < 50) and (n_y < 50)) if exact is None else exact
-    r = _avg_rank(np.concatenate([x - mu, y]))
+    r = _avg_rank(_signif_rank(np.concatenate([x - mu, y]), digits_rank))
     ties = len(np.unique(r)) != len(r)
-    W = float(np.sum(r[: len(x)]) - n_x * (n_x + 1) / 2.0)
+    W = r_sum(r[: len(x)]) - n_x * (n_x + 1) / 2.0
     if use_exact:
         z = r if ties else None
         method = "Wilcoxon rank sum exact test"
         if alternative == "two.sided":
+            cache: dict = {}
             pval = min(
-                2.0 * _pwilcox_z(W, n_x, n_y, z),
-                2.0 * _pwilcox_z(W - 0.25, n_x, n_y, z, lower_tail=False),
+                2.0 * _pwilcox_z(W, n_x, n_y, z, cache=cache),
+                2.0 * _pwilcox_z(W - 0.25, n_x, n_y, z, lower_tail=False, cache=cache),
                 1.0,
             )
         elif alternative == "greater":
             pval = _pwilcox_z(W - 0.25, n_x, n_y, z, lower_tail=False)
         else:  # less
             pval = _pwilcox_z(W, n_x, n_y, z)
+        if conf_int:
+            cint = _wilcox_two_cint_exact(x, y, n_x, n_y, z, alternative, conf_level)
     else:
         mean = n_x * n_y / 2.0
-        nties = np.unique(r, return_counts=True)[1].astype(float)
         sigma = math.sqrt(
             (n_x * n_y / 12.0)
-            * (
-                (n_x + n_y + 1)
-                - r_sum(_rpow_int(nties, 3) - nties) / ((n_x + n_y) * (n_x + n_y - 1))
-            )
+            * ((n_x + n_y + 1) - _ties_sum(r) / ((n_x + n_y) * (n_x + n_y - 1)))
         )
         ic = 0 if (icorrect > 0 and ties) else icorrect
         pval = _wilcox_pval_asymp(W - mean, sigma, alternative, ic, m=n_x, n=n_y)
         if icorrect >= 0:
             method += " with continuity correction"
-    return HTest(
+        if conf_int:
+            cint = _wilcox_two_cint_asymp(
+                x,
+                y,
+                n_x,
+                n_y,
+                alternative,
+                conf_level,
+                icorrect >= 0,
+                tol_root,
+                digits_rank,
+            )
+    return _wilcox_result(
+        method, {"W": W}, pval, null_name, mu, alternative, data_name, cint
+    )
+
+
+def _wilcox_result(method, stat, pval, null_name, mu, alternative, data_name, cint):
+    """The ``htest`` list, with ``c(RVAL, CINT)``'s interval, its level and
+    the estimate when ``cint`` is given."""
+    out = HTest(
         method=method,
-        statistic={"W": W},
+        statistic=stat,
         p_value=float(pval),
-        null_value={null_name: float(mu)},
+        null_value={null_name: mu},
         alternative=alternative,
         data_name=data_name,
     )
+    if cint is not None:
+        out.conf_int, out.conf_level, out.estimate = cint
+    return out
+
+
+def _signif_rank(v: np.ndarray, digits_rank: float) -> np.ndarray:
+    """``if(is.finite(digits.rank)) signif(x, digits.rank) else x``."""
+    if not math.isfinite(digits_rank):
+        return v
+    return np.array([_nm.fprec(float(t), digits_rank) for t in v], dtype=float)
+
+
+def _ties_sum(r: np.ndarray) -> float:
+    """``sum(NTIES^3 - NTIES)`` for ``NTIES <- table(r)``."""
+    nties = np.unique(r, return_counts=True)[1].astype(float)
+    return r_sum(_rpow_int(nties, 3) - nties)
+
+
+def _r_at(v: np.ndarray, k) -> float | None:
+    """``v[k]`` for a whole double ``k``: NA past the end, ``None`` for
+    R's empty ``v[0]``."""
+    k = math.trunc(k)
+    if k < 1:
+        return None
+    return float(v[k - 1]) if k <= v.size else NA_REAL
+
+
+def _r_mid(a: float | None, b: float | None) -> float | None:
+    """``(a + b) / 2`` where an empty operand makes the result empty."""
+    return None if a is None or b is None else (a + b) / 2
+
+
+def _r_true(v: float, test) -> bool:
+    """``if (test(v))``: a NaN ``v`` is R's NA condition, an error."""
+    if math.isnan(v):
+        raise ValueError("missing value where TRUE/FALSE needed")
+    return test(v)
+
+
+def _r_sort_drop_na(v: np.ndarray) -> np.ndarray:
+    """``sort(v)``: increasing, NA and NaN left out, equal values (``-0``
+    and ``0``) in their order, as R's radix sort leaves them."""
+    return np.sort(v[~np.isnan(v)], kind="stable")
+
+
+def _cint_lower(diffs, ptail, alpha, toler):
+    """wilcox.test.R's ``lower(alpha)``: the smallest ``diffs[k]`` past
+    which the upper tail at the midpoint exceeds ``alpha``, and the tail
+    achieved before it. ``ptail`` takes ``None`` for R's empty vector and
+    gives NaN for an NA shift."""
+    n_d = diffs.size
+    alpha = alpha + toler
+    pi = 0.0
+    mu = -math.inf
+    first = _r_at(diffs, 1)
+    if _r_true(ptail(None if first is None else first - 1, False), lambda p: p > alpha):
+        return mu, pi
+    for k in range(1, n_d):
+        p = ptail(_r_mid(_r_at(diffs, k), _r_at(diffs, k + 1)), False)
+        if _r_true(p, lambda v: v > alpha):
+            mu = _r_at(diffs, k)
+            break
+        pi = p
+    if not math.isfinite(mu):
+        mu = _r_at(diffs, n_d)
+    return mu, pi
+
+
+def _cint_upper(diffs, ptail, alpha, toler):
+    """wilcox.test.R's ``upper(alpha)``, the mirror of :func:`_cint_lower`
+    from the top. ``seq(n.d - 1L, 1L)`` counts up through 0 and 1 when
+    ``n.d`` is 1."""
+    n_d = diffs.size
+    alpha = alpha + toler
+    pi = 0.0
+    mu = math.inf
+    last = _r_at(diffs, n_d)
+    if _r_true(ptail(None if last is None else last + 1), lambda p: p > alpha):
+        return mu, pi
+    for k in range(n_d - 1, 0, -1) if n_d >= 2 else range(n_d - 1, 2):
+        p = ptail(_r_mid(_r_at(diffs, k), _r_at(diffs, k + 1)))
+        if _r_true(p, lambda v: v > alpha):
+            mu = _r_at(diffs, k + 1)
+            break
+        pi = p
+    if not math.isfinite(mu):
+        mu = _r_at(diffs, 1)
+    return mu, pi
+
+
+def _cint_scan(diffs, ptail, alternative, alpha, toler):
+    """The tied branch of the exact intervals: the interval and the
+    achieved ``alpha``."""
+    if alternative == "two.sided":
+        lo, lp = _cint_lower(diffs, ptail, alpha / 2, toler)
+        hi, up = _cint_upper(diffs, ptail, alpha / 2, toler)
+        return (lo, hi), lp + up
+    if alternative == "greater":
+        lo, lp = _cint_lower(diffs, ptail, alpha, toler)
+        return (lo, math.inf), lp
+    hi, up = _cint_upper(diffs, ptail, alpha, toler)
+    return (-math.inf, hi), up
+
+
+def _cint_quantile(diffs, alternative, alpha, toler, qdist, pdist, total):
+    """The untied branch of the exact intervals: the order statistics of
+    ``diffs`` at the quantiles ``qdist`` of the null distribution ``pdist``
+    (``total`` its largest value), and the achieved ``alpha``."""
+    a = alpha / 2 if alternative == "two.sided" else alpha
+    qu = qdist(a)
+    if pdist(qu) <= a + toler:
+        qu = qu + 1
+    if qu == 0:
+        return (-math.inf, math.inf), 0.0
+    ql = total - qu
+    tail = pdist(math.trunc(qu) - 1)
+    if alternative == "two.sided":
+        return (_r_at(diffs, qu), _r_at(diffs, ql + 1)), 2 * tail
+    if alternative == "greater":
+        return (_r_at(diffs, qu), math.inf), tail
+    return (-math.inf, _r_at(diffs, ql + 1)), tail
+
+
+def _wilcox_one_cint_exact(x, n, z, alternative, conf_level):
+    """``.wilcox_test_one_cint_exact``: the interval from the Walsh averages
+    (``qsignrank`` without ties or zeroes, the permutation distribution
+    scanned over them otherwise), its achieved level, and the
+    Hodges-Lehmann estimate ``median(diffs)``."""
+    alpha = 1 - conf_level
+    i, j = np.triu_indices(x.size)
+    diffs = _r_sort_drop_na(x[i] + x[j]) / 2
+    toler = 10 * _nm._DBL_EPSILON
+    if z is None:
+        ci, achieved = _cint_quantile(
+            diffs,
+            alternative,
+            alpha,
+            toler,
+            lambda a: _nm.qsignrank(a, n),
+            lambda q: _nm.psignrank(q, n),
+            n * (n + 1) / 2,
+        )
+    else:
+        cache: dict = {}
+
+        def ptail(mu, lower=True):
+            if mu is not None and math.isnan(mu):
+                return math.nan
+            xm = x[:0] if mu is None else x - mu
+            zz = _avg_rank(np.abs(xm))
+            v = r_sum(zz[xm > 0])
+            return _psignrank_z(v, n, zz, lower_tail=lower, cache=cache)
+
+        ci, achieved = _cint_scan(diffs, ptail, alternative, alpha, toler)
+    return ci, 1 - achieved, {"(pseudo)median": r_median(diffs)}
+
+
+def _wilcox_two_cint_exact(x, y, n_x, n_y, z, alternative, conf_level):
+    """``.wilcox_test_two_cint_exact``: as :func:`_wilcox_one_cint_exact`
+    over the differences ``x[i] - y[j]`` with stats' ``qwilcox``/``pwilcox``,
+    each freeing nmath's cache on exit: a cache left by a larger ``(m, n)``
+    is reused, unrefilled, for a smaller one."""
+    alpha = 1 - conf_level
+    diffs = _r_sort_drop_na(np.subtract.outer(x, y).ravel(order="F"))
+    toler = 10 * _nm._DBL_EPSILON
+    if z is None:
+        ci, achieved = _cint_quantile(
+            diffs,
+            alternative,
+            alpha,
+            toler,
+            lambda a: _dist.qwilcox(a, n_x, n_y),
+            lambda q: _dist.pwilcox(q, n_x, n_y),
+            n_x * n_y,
+        )
+    else:
+        cache: dict = {}
+        nx = x.size
+
+        def ptail(mu, lower=True):
+            if mu is not None and math.isnan(mu):
+                return math.nan
+            zz = _avg_rank(np.concatenate([x[:0] if mu is None else x - mu, y]))
+            w = r_sum(zz[:nx]) - n_x * (n_x + 1) / 2
+            if lower:
+                return _pwilcox_z(w, n_x, n_y, zz, cache=cache)
+            return _pwilcox_z(w - 0.25, n_x, n_y, zz, lower_tail=False, cache=cache)
+
+        ci, achieved = _cint_scan(diffs, ptail, alternative, alpha, toler)
+    return ci, 1 - achieved, {"difference in location": r_median(diffs)}
+
+
+def _r_or(a: float, b: float, test_a, test_b) -> bool:
+    """R's ``test_a(a) || test_b(b)`` with NA for a NaN operand."""
+    ta = None if math.isnan(a) else test_a(a)
+    if ta:
+        return True
+    tb = None if math.isnan(b) else test_b(b)
+    if tb:
+        return True
+    if ta is None or tb is None:
+        raise ValueError("missing value where TRUE/FALSE needed")
+    return False
+
+
+def _wilcox_one_cint_asymp(
+    x, n, alternative, conf_level, correct, tol_root, digits_rank
+):
+    """``.wilcox_test_one_cint_asymp``: the limits where the normal
+    approximation of the signed-rank statistic of ``x - d`` (zeroes
+    dropped) reaches the quantiles, found by ``uniroot`` between ``min(x)``
+    and ``max(x)``, ``alpha`` doubled until they are within reach; the
+    estimate is the root without continuity correction."""
+    alpha = 1 - conf_level
+    state = {"correct": correct}
+    mumin = mumax = math.nan
+    w_min = w_max = math.nan
+    if n > 0:
+        mumin = r_min(x)
+        mumax = r_max(x)
+
+        def W(d):
+            xd = x - d
+            xd = xd[xd != 0]
+            nx = float(xd.size)
+            dr = _avg_rank(np.abs(_signif_rank(xd, digits_rank)))
+            zd = r_sum(dr[xd > 0]) - nx * (nx + 1) / 4
+            sigma = math.sqrt(nx * (nx + 1) * (2 * nx + 1) / 24 - _ties_sum(dr) / 48)
+            if sigma == 0:
+                warnings.warn(
+                    "cannot compute confidence interval when all observations "
+                    "are zero or tied",
+                    stacklevel=2,
+                )
+            corr = _wilcox_sign_half(zd, alternative) if state["correct"] else 0.0
+            return _r_div(zd - corr, sigma)
+
+        w_min = W(mumin)
+        w_max = W(mumax) if math.isfinite(w_min) else NA_REAL
+    if n == 0 or not math.isfinite(w_max):
+        ci = (
+            -math.inf if alternative == "less" else math.nan,
+            math.inf if alternative == "greater" else math.nan,
+        )
+        return ci, 0.0, {"midrange": (mumin + mumax) / 2}
+
+    def root(zq):
+        return _nm.uniroot(
+            lambda d: W(d) - zq,
+            mumin,
+            mumax,
+            tol=tol_root,
+            f_lower=w_min - zq,
+            f_upper=w_max - zq,
+        )
+
+    def qn(p, lower=True):
+        return _nm.qnorm5(p, 0.0, 1.0, lower, False)
+
+    def unreachable():
+        return alpha >= 1 or 1 - conf_level < alpha * 0.75
+
+    level = conf_level
+    if alternative == "two.sided":
+        while _r_or(
+            w_min - qn(alpha / 2, False),
+            w_max - qn(alpha / 2),
+            lambda v: v < 0,
+            lambda v: v > 0,
+        ):
+            alpha = alpha * 2
+        if unreachable():
+            level = 1 - min(1.0, alpha)
+            warnings.warn("requested conf.level not achievable", stacklevel=2)
+        if alpha < 1:
+            ci = (root(qn(alpha / 2, False)), root(qn(alpha / 2)))
+        else:
+            ci = (r_median(x), r_median(x))
+    elif alternative == "greater":
+        while _r_true(w_min - qn(alpha, False), lambda v: v < 0):
+            alpha = alpha * 2
+        if unreachable():
+            level = 1 - min(1.0, alpha)
+            warnings.warn("requested conf.level not achievable", stacklevel=2)
+        ci = (root(qn(alpha, False)) if alpha < 1 else r_median(x), math.inf)
+    else:
+        while _r_true(w_max - qn(alpha / 2), lambda v: v > 0):
+            alpha = alpha * 2
+        if unreachable():
+            level = 1 - min(1.0, alpha)
+            warnings.warn("requested conf.level not achievable", stacklevel=2)
+        ci = (-math.inf, root(qn(alpha)) if alpha < 1 else r_median(x))
+    state["correct"] = False
+    est = _nm.uniroot(W, mumin, mumax, tol=tol_root)
+    return ci, level, {"(pseudo)median": est}
+
+
+def _wilcox_two_cint_asymp(
+    x, y, n_x, n_y, alternative, conf_level, correct, tol_root, digits_rank
+):
+    """``.wilcox_test_two_cint_asymp``: the limits where the normal
+    approximation of the rank-sum statistic of ``x - d`` against ``y``
+    reaches the quantiles, by ``uniroot`` between ``min(x) - max(y)`` and
+    ``max(x) - min(y)`` (an end when the root lies beyond it); the estimate
+    is the root without continuity correction."""
+    alpha = 1 - conf_level
+    mumin = r_min(x) - r_max(y)
+    mumax = r_max(x) - r_min(y)
+    state = {"correct": correct}
+    nx = x.size
+
+    def W(d):
+        dr = _avg_rank(_signif_rank(np.concatenate([x - d, y]), digits_rank))
+        dz = r_sum(dr[:nx]) - n_x * (n_x + 1) / 2 - n_x * n_y / 2
+        corr = _wilcox_sign_half(dz, alternative) if state["correct"] else 0.0
+        sigma = math.sqrt(
+            (n_x * n_y / 12)
+            * ((n_x + n_y + 1) - _ties_sum(dr) / ((n_x + n_y) * (n_x + n_y - 1)))
+        )
+        if sigma == 0:
+            warnings.warn(
+                "cannot compute confidence interval when all observations are tied",
+                stacklevel=2,
+            )
+        return _r_div(dz - corr, sigma)
+
+    w_min = W(mumin)
+    w_max = W(mumax)
+
+    def root(zq):
+        f_lower = w_min - zq
+        if f_lower <= 0:
+            return mumin
+        f_upper = w_max - zq
+        if f_upper >= 0:
+            return mumax
+        return _nm.uniroot(
+            lambda d: W(d) - zq,
+            mumin,
+            mumax,
+            tol=tol_root,
+            f_lower=f_lower,
+            f_upper=f_upper,
+        )
+
+    def qn(p, lower=True):
+        return _nm.qnorm5(p, 0.0, 1.0, lower, False)
+
+    if alternative == "two.sided":
+        ci = (root(qn(alpha / 2, False)), root(qn(alpha / 2)))
+    elif alternative == "greater":
+        ci = (root(qn(alpha, False)), math.inf)
+    else:
+        ci = (-math.inf, root(qn(alpha)))
+    state["correct"] = False
+    est = _nm.uniroot(W, mumin, mumax, tol=tol_root)
+    return ci, conf_level, {"difference in location": est}
+
+
+def _wilcox_sign_half(z: float, alternative: str) -> float:
+    """The continuity correction: ``sign(z) * 0.5`` two-sided, ``0.5``
+    for ``"greater"``, ``-0.5`` for ``"less"``."""
+    if alternative == "two.sided":
+        if math.isnan(z):
+            return z
+        return 0.5 if z > 0 else (-0.5 if z < 0 else 0.0)
+    return 0.5 if alternative == "greater" else -0.5
 
 
 def _wilcox_pval_asymp(zdiff, sigma, alternative, icorrect, *, n, m=None):
@@ -871,28 +1304,9 @@ def _pkendall(q, n):
 
 def _r_cor_kendall(x: np.ndarray, y: np.ndarray) -> float:
     """``cor(x, y, method = "kendall")`` for two vectors without NA:
-    ``cor``'s ``rank`` of each, then cov.c's ``cov_na_2`` Kendall branch.
-    The sum over all ordered pairs of ``sign(dx) * sign(dy)`` is divided by
-    the product of the ``SQRTL`` of each vector's count of unequal ordered
-    pairs and clamped to [-1, 1]. A vector with no unequal pair gives NA
-    with R's warning. The sums are integers, exact in any order."""
-    rx = _avg_rank(x)
-    ry = _avg_rank(y)
-    n = rx.size
-    s = cx = cy = 0
-    step = max(1, (1 << 22) // max(n, 1))
-    for a in range(0, n, step):
-        dx = np.sign(rx[a : a + step, None] - rx[None, :])
-        dy = np.sign(ry[a : a + step, None] - ry[None, :])
-        s += int((dx * dy).sum())
-        cx += int(np.count_nonzero(dx))
-        cy += int(np.count_nonzero(dy))
-    xm = _r_sqrt(cx)
-    ym = _r_sqrt(cy)
-    if xm == 0.0 or ym == 0.0:
-        warnings.warn("the standard deviation is zero", RuntimeWarning, stacklevel=3)
-        return NA_REAL
-    return _clamp(float(s) / (xm * ym))
+    ``cor``'s ``rank`` of each, then cov.c's ``cov_na_2`` Kendall branch
+    (a vector with no unequal pair gives NA with R's warning)."""
+    return float(r_corcov(_avg_rank(x), _avg_rank(y), cor=True, kendall=True)[0])
 
 
 def cor_test(
@@ -943,7 +1357,7 @@ def cor_test(
         if n > 3:
             if not (math.isfinite(conf_level) and 0 <= conf_level <= 1):
                 raise ValueError("'conf.level' must be a single number between 0 and 1")
-            z = math.atanh(r)
+            z = r_atanh(r)
             sigma = 1 / math.sqrt(n - 3)
             if alternative == "less":
                 cint = (-math.inf, z + sigma * float(_dist.qnorm(conf_level)))
@@ -952,7 +1366,7 @@ def cor_test(
             else:
                 q = float(_dist.qnorm((1 + conf_level) / 2))
                 cint = (z + -sigma * q, z + sigma * q)
-            conf_int = (math.tanh(cint[0]), math.tanh(cint[1]))
+            conf_int = (r_tanh(cint[0]), r_tanh(cint[1]))
         if alternative == "less":
             pval = float(_dist.pt(stat, df))
         elif alternative == "greater":
@@ -1380,6 +1794,9 @@ def chisq_test(
         sr = r_rowsums(xa)
         sc = r_colsums(xa)
         E = np.outer(sr, sc) / n
+        # the cell residual variance, Agresti (2007) (2.9), through outer()
+        r_, c_ = sr[:, None], sc[None, :]
+        V = c_ * r_ * (n - r_) * (n - c_) / _r_pow_scalar(n, 3.0)
         if simulate_p_value and np.all(sr > 0) and np.all(sc > 0):
             method += sim_meth
             tmp = _chisq_sim(sr, sc, int(B), E, _dist._r_rng())
@@ -1420,6 +1837,7 @@ def chisq_test(
                 raise ValueError("probabilities must sum to 1.")
         method = "Chi-squared test for given probabilities"
         E = n * pv
+        V = n * pv * (1 - pv)
         d = xa - E
         stat = r_sum(d * d / E)
         if simulate_p_value:
@@ -1447,6 +1865,10 @@ def chisq_test(
         p_value=float(pval),
         alternative=None,
         data_name=dname,
+        observed=xa,
+        expected=E,
+        residuals=(xa - E) / np.sqrt(E),
+        stdres=(xa - E) / np.sqrt(V),
     )
 
 
@@ -1683,7 +2105,7 @@ def fisher_test(
 
     def dnhyper(ncp):
         d = logdc + math.log(ncp) * support
-        d = np.exp(d - np.max(d))
+        d = r_exp(d - np.max(d))
         return d / r_sum(d)
 
     def mnhyper(ncp):
@@ -2380,7 +2802,7 @@ def _pkolmogorov_one_exact(q, n, lower_tail=True):
     """One-sided one-sample exact Kolmogorov (Birnbaum-Tingey 1951)."""
     jmax = math.floor(n * (1 - q))
     terms = [
-        math.exp(
+        r_exp(
             _nm.lchoose(n, j)
             + (n - j) * math.log(1 - q - j / n)
             + (j - 1) * math.log(q + j / n)
@@ -2406,7 +2828,7 @@ def _pkolmogorov(q, size, two_sided=True, exact=True, lower_tail=True):
         return _pkolmogorov_one_exact(q, size, lower_tail)
     if two_sided:
         return _ks_K2l(math.sqrt(size) * q, lower_tail, 1e-6)
-    p = math.exp((-2 * size) * (q * q))
+    p = r_exp((-2 * size) * (q * q))
     return (1 - p) if lower_tail else p
 
 
@@ -2508,7 +2930,7 @@ def _psmirnov(q, n_x, n_y, w_combined, alternative, exact, lower_tail=True):
     if not exact:  # asymptotic
         if two:
             return _ks_K2l(math.sqrt(n) * q, lower_tail, 1e-6)
-        ret = -math.expm1((-2 * n) * (q * q))  # R: -expm1(- 2 * n * q^2)
+        ret = -r_expm1((-2 * n) * (q * q))  # R: -expm1(- 2 * n * q^2)
         return ret if lower_tail else 1 - ret
     m_, nn = int(n_x), int(n_y)
     if alternative == "less":
@@ -2556,9 +2978,9 @@ def _psmirnov_asymp_r(q, n_x, n_y, alternative, lower_tail, log_p):
     if alternative == "two.sided":
         ret = _ks_K2l(math.sqrt(n) * q, lower_tail, 1e-6)
         return math.log(ret) if log_p else ret
-    ret = -math.expm1((-2 * n) * (q * q))  # R: -expm1(-2 n q^2)
+    ret = -r_expm1((-2 * n) * (q * q))  # R: -expm1(-2 n q^2)
     if log_p:
-        return math.log(ret) if lower_tail else math.log1p(-ret)
+        return math.log(ret) if lower_tail else r_log1p(-ret)
     return ret if lower_tail else 1 - ret
 
 
@@ -2595,7 +3017,7 @@ def _psmirnov_ecdf(dsim, q, lower_tail, log_p):
     thr = q - math.sqrt(_DBL_EPS)
     r = float(np.count_nonzero(dsim <= thr)) / dsim.size
     if log_p:
-        return math.log(r) if lower_tail else math.log1p(-r)
+        return math.log(r) if lower_tail else r_log1p(-r)
     return r if lower_tail else 1 - r
 
 
@@ -3060,7 +3482,7 @@ def mood_test(x, y, alternative: str = "two.sided") -> HTest:
         u = np.unique(z)  # sort(unique(z))
         a = np.bincount(np.searchsorted(u, x), minlength=len(u)).astype(float)
         t = np.bincount(np.searchsorted(u, z), minlength=len(u)).astype(float)
-        p = np.cumsum((np.arange(1, N + 1) - (N + 1) / 2) ** 2)
+        p = r_cumsum((np.arange(1, N + 1) - (N + 1) / 2) ** 2)
         ct = np.cumsum(t)
         v = v - (m * n) / (180 * N * (N - 1)) * r_sum(
             t * (t**2 - 1) * (t**2 - 4 + 15 * (N - 2 * ct + t) ** 2)
@@ -3315,21 +3737,82 @@ def _pansari(q, m: int, n: int) -> float:
     return p / c
 
 
+def _qansari(p: float, m: int, n: int) -> float:
+    """Exact Ansari-Bradley quantile — ``ansari.c`` ``qansari``: the first
+    ``q`` from 0 at which the running sum of ``cansari(q) / c`` reaches
+    ``p``."""
+    if p < 0 or p > 1:
+        raise ValueError("probabilities outside [0,1] in qansari()")
+    lo = (m + 1) * (m + 1) // 4
+    up = lo + m * n // 2
+    if p == 0:
+        return float(lo)
+    if p == 1:
+        return float(up)
+    memo: dict = {}
+    c = _nm.choose(m + n, m)
+    acc = 0.0
+    q = 0
+    while True:
+        acc += _cansari(q, m, n, memo) / c
+        if acc >= p:
+            break
+        q += 1
+    return float(q)
+
+
+def _ansari_normalize(s, r, ties, m, n, N):
+    """ansari.test.R's ``normalize``: the AB statistic ``s`` standardized
+    by Conover's no-ties mean and variance, or with ties by the mean and
+    ``m n var(a) / N`` of the mid-rank scores ``a``."""
+    even = (N % 2) == 0
+    if not ties:
+        z = s - (m * (N + 2) / 4 if even else m * (N + 1) ** 2 / (4 * N))
+        sigma = (
+            math.sqrt((m * n * (N + 2) * (N - 2)) / (48 * (N - 1)))
+            if even
+            else math.sqrt((m * n * (N + 1) * (3 + N**2)) / (48 * N**2))
+        )
+    else:
+        a = np.minimum(r, N - r + 1)
+        z = s - m * r_mean(a)
+        sigma = math.sqrt(m * n * r_var(a) / N)
+    return _r_div(z, sigma)
+
+
 def ansari_test(
-    x, y, alternative: str = "two.sided", exact: bool | None = None
+    x,
+    y,
+    alternative: str = "two.sided",
+    exact: bool | None = None,
+    conf_int: bool = False,
+    conf_level: float = 0.95,
 ) -> HTest:
     """R's ``ansari.test`` — Ansari-Bradley two-sample test of scale.
 
-    Faithful port of ``ansari.test.R`` (p-value only; ``conf.int`` is not
-    computed). The AB statistic is the sum of the folded mid-ranks of ``x``.
-    Without ties and with ``exact`` (default when both sizes < 50), the
-    p-value uses the exact distribution (``ansari.c`` recursion, ported to
-    :func:`_cansari`/:func:`_pansari`); otherwise the normal approximation
-    (Conover no-ties variance, or the mid-rank variance with ties). Bit-exact
-    to R.
+    Port of ``ansari.test.R``. The AB statistic is the sum of the folded
+    mid-ranks of ``x``. Without ties and with ``exact`` (default when both
+    sizes < 50), the p-value uses the exact distribution (``ansari.c``'s
+    recursion, :func:`_cansari`/:func:`_pansari`); otherwise the normal
+    approximation (Conover's no-ties variance, or the mid-rank variance
+    with ties).
+
+    ``conf_int`` adds R's interval for the ratio of scales at
+    ``conf_level`` and its estimate: exact, from the statistic at the
+    midpoints between the sorted non-negative ratios ``x[i] / y[j]`` and
+    ``qansari``; otherwise the roots of the normal approximation by
+    ``uniroot``. Where R 4.6.0 stops on an undefined object (exact with
+    ties: ``cint``; no non-negative ratio: ``absigma``), the result has no
+    interval, or an NA one, after R's warnings.
     """
     if alternative not in ("two.sided", "less", "greater"):
         raise ValueError(f"ansari_test(): unknown alternative {alternative!r}")
+    if conf_int and not (
+        np.ndim(conf_level) == 0
+        and math.isfinite(float(conf_level))
+        and 0 < conf_level < 1
+    ):
+        raise ValueError("'conf.level' must be a single number between 0 and 1")
     x = _as_array(x).astype(float)
     y = _as_array(y).astype(float)
     x = x[~np.isnan(x)]  # complete.cases
@@ -3348,6 +3831,7 @@ def ansari_test(
     if exact is None:
         exact = (m < 50) and (n < 50)
 
+    cint = estimate = None
     if exact and not ties:
         si = round(stat)
         if alternative == "two.sided":
@@ -3361,29 +3845,31 @@ def ansari_test(
             pval = 1 - _pansari(si - 1, m, n)
         else:  # greater
             pval = _pansari(si, m, n)
+        if conf_int:
+            cint, estimate = _ansari_cint_exact(x, y, m, n, alternative, conf_level)
     else:
-        even = (N % 2) == 0
-        if not ties:
-            z = stat - (m * (N + 2) / 4 if even else m * (N + 1) ** 2 / (4 * N))
-            sigma = (
-                math.sqrt((m * n * (N + 2) * (N - 2)) / (48 * (N - 1)))
-                if even
-                else math.sqrt((m * n * (N + 1) * (3 + N**2)) / (48 * N**2))
-            )
-        else:
-            z = stat - m * r_mean(ab)
-            sigma = math.sqrt(m * n * r_var(ab) / N)
-        p = float(_dist.pnorm(z / sigma))
+        p = float(_dist.pnorm(_ansari_normalize(stat, r, ties, m, n, N)))
         if alternative == "two.sided":
             pval = 2 * min(p, 1 - p)
         elif alternative == "less":
             pval = 1 - p
         else:
             pval = p
+        if conf_int and not exact:
+            got = _ansari_cint_asymp(x, y, m, n, alternative, conf_level)
+            if got is None:
+                conf_int = False
+            else:
+                cint, estimate = got
         if exact and ties:
-            warnings.warn("cannot compute exact p-value with ties")
+            warnings.warn("cannot compute exact p-value with ties", stacklevel=2)
+            if conf_int:
+                warnings.warn(
+                    "cannot compute exact confidence interval with ties", stacklevel=2
+                )
+                conf_int = False
 
-    return HTest(
+    out = HTest(
         method="Ansari-Bradley test",
         statistic={"AB": float(stat)},
         p_value=float(pval),
@@ -3391,6 +3877,149 @@ def ansari_test(
         alternative=alternative,
         data_name="x and y",
     )
+    if conf_int:
+        out.conf_int = cint
+        out.conf_level = conf_level
+        out.estimate = {"ratio of scales": estimate}
+    return out
+
+
+def _ansari_cint_exact(x, y, m, n, alternative, conf_level):
+    """The exact branch's interval and estimate: the statistic ``ab`` of
+    ``x / sigma`` at the midpoints between the sorted non-negative ratios
+    (past the last by 1%), read against ``qansari``; the estimate is the
+    mean of the ratios on either side of the median."""
+    N = m + n
+    alpha = 1 - conf_level
+    xs = np.sort(x, kind="stable")
+    ys = np.sort(y, kind="stable")
+
+    def ab(sig):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            rab = _avg_rank(np.concatenate([xs / sig, ys]))
+        return r_sum(np.minimum(rab, N - rab + 1)[:m])
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.divide.outer(xs, ys)
+    flat = ratio.ravel(order="F")
+    sigma = np.sort(flat[flat >= 0], kind="stable")
+    if sigma.size < 1:
+        warnings.warn("cannot compute confidence set, returning NA", stacklevel=3)
+        return (NA_REAL, NA_REAL), NA_REAL
+    steps = sigma + np.append(np.diff(sigma) / 2, sigma[-1] * 1.01)
+    absigma = np.array([ab(sg) for sg in steps])
+
+    def first_min_sigma(d, pick):
+        """``pick(sigma[which(d == min(d, na.rm = TRUE))])``, R's ``min``
+        and ``max`` of nothing being Inf and -Inf."""
+        ok = ~np.isnan(d)
+        sel = sigma[d == d[ok].min()] if ok.any() else sigma[:0]
+        if sel.size == 0:
+            return math.inf if pick is np.min else -math.inf
+        return pick(sel)
+
+    def cci(alpha):
+        u = absigma - _qansari(alpha / 2, m, n)
+        lo = absigma - _qansari(1 - alpha / 2, m, n)
+        if not np.any((u >= 0) | np.isnan(u)) or not np.any((lo > 0) | np.isnan(lo)):
+            warnings.warn(
+                "samples differ in location: cannot compute confidence set, "
+                "returning NA",
+                stacklevel=4,
+            )
+            return (NA_REAL, NA_REAL)
+        u = np.where(u < 0, np.nan, u)
+        uci = first_min_sigma(u, np.min)
+        lo = np.where(lo <= 0, np.nan, lo)
+        lci = first_min_sigma(lo, np.max)
+        if uci > lci:
+            lo = absigma - _qansari(alpha / 2, m, n)
+            u = absigma - _qansari(1 - alpha / 2, m, n)
+            u = np.where(u < 0, np.nan, u)
+            uci = first_min_sigma(u, np.min)
+            lo = np.where(lo <= 0, np.nan, lo)
+            lci = first_min_sigma(lo, np.max)
+        return (float(uci), float(lci))
+
+    if alternative == "two.sided":
+        cint = cci(alpha)
+    elif alternative == "greater":
+        cint = (cci(alpha * 2)[0], math.inf)
+    else:
+        cint = (0.0, cci(alpha * 2)[1])
+    u = absigma - _qansari(0.5, m, n)
+    sgr = sigma[u <= 0]
+    sle = sigma[u > 0]
+    sgr = r_max(sgr) if sgr.size else NA_REAL
+    sle = r_min(sle) if sle.size else NA_REAL
+    if math.isnan(sgr) or math.isnan(sle):
+        return cint, NA_REAL
+    return cint, r_mean(np.array([sle, sgr]))
+
+
+def _ansari_cint_asymp(x, y, m, n, alternative, conf_level):
+    """The normal branch's interval and estimate: ``uniroot`` of the
+    standardized statistic of ``x / sigma`` against the quantiles, between
+    the extreme ratios of the positive and of the negative values. ``None``
+    where R drops the interval (an infinite ratio)."""
+    N = m + n
+    alpha = 1 - conf_level
+
+    def ab2(sig, zq):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r = _avg_rank(np.concatenate([x / sig, y]))
+        s = r_sum(np.minimum(r, N - r + 1)[:m])
+        ties = len(np.unique(r)) != len(r)
+        return _ansari_normalize(s, r, ties, m, n, N) - zq
+
+    ends = []
+    xp, yp = x[x > 0], y[y > 0]
+    if xp.size and yp.size:
+        ends += [r_min(xp) / r_max(yp), r_max(xp) / r_min(yp)]
+    xn, yn = x[x <= 0], y[y < 0]
+    if xn.size and yn.size:
+        ends += [r_min(xn) / r_max(yn), r_max(xn) / r_min(yn)]
+    if any(math.isinf(v) for v in ends):
+        warnings.warn(
+            "cannot compute asymptotic confidence set or estimator", stacklevel=3
+        )
+        return None
+    lo, hi = r_min(ends), r_max(ends)
+
+    def qn(p, lower=True):
+        return _nm.qnorm5(p, 0.0, 1.0, lower, False)
+
+    def root(zq):
+        return _nm.uniroot(
+            lambda sg: ab2(sg, zq), r_min([lo, hi]), r_max([lo, hi]), tol=1e-4
+        )
+
+    def ccia(alpha):
+        statu = ab2(lo, qn(alpha / 2))
+        statl = ab2(hi, qn(alpha / 2, False))
+        if _r_or(statu, statl, lambda v: v > 0, lambda v: v < 0):
+            warnings.warn(
+                "samples differ in location: cannot compute confidence set, "
+                "returning NA",
+                stacklevel=4,
+            )
+            return (NA_REAL, NA_REAL)
+        u = root(qn(alpha / 2))
+        lw = root(qn(alpha / 2, False))
+        return (min(u, lw), max(u, lw))
+
+    if alternative == "two.sided":
+        cint = ccia(alpha)
+    elif alternative == "greater":
+        cint = (ccia(alpha * 2)[0], math.inf)
+    else:
+        cint = (0.0, ccia(alpha * 2)[1])
+    statu = ab2(lo, 0.0)
+    statl = ab2(hi, 0.0)
+    if _r_or(statu, statl, lambda v: v > 0, lambda v: v < 0):
+        warnings.warn("cannot compute estimate, returning NA", stacklevel=3)
+        return cint, NA_REAL
+    return cint, root(0.0)
 
 
 def _d2x2xk(K: int, m, n, t):
@@ -3418,23 +4047,47 @@ def _d2x2xk(K: int, m, n, t):
     return np.array([c[K][j] / total for j in range(length + 1)])
 
 
-def _mh_table_from_factors(x, y, z):
-    """Build the ``I×J×K`` count array R's ``table(x, y, z)`` produces from
-    parallel factor vectors (levels sorted ascending)."""
-    x = np.asarray(x)
-    y = np.asarray(y)
-    z = np.asarray(z)
-    xl, yl, zl = np.unique(x), np.unique(y), np.unique(z)
-    arr = np.zeros((len(xl), len(yl), len(zl)))
-    xi = {v: i for i, v in enumerate(xl)}
-    yi = {v: i for i, v in enumerate(yl)}
-    zi = {v: i for i, v in enumerate(zl)}
-    for a, b, c in zip(x, y, z):
-        arr[xi[a], yi[b], zi[c]] += 1
-    return arr
+def _mh_input(x, y, z) -> tuple[np.ndarray, str]:
+    """mantelhaen.test.R's input: an array must be 3-dimensional, without
+    NA, each dimension at least 2; otherwise ``y`` and ``z`` must be given,
+    as long as ``x``, and the complete cases are tabulated as
+    ``table(factor(x), factor(y), z)``, ``x`` and ``y`` with at least two
+    levels. The table and the data name."""
+    if np.ndim(x) >= 2:
+        arr = np.asarray(x, dtype=float)
+        if arr.ndim != 3:
+            raise ValueError("'x' must be a 3-dimensional array")
+        if np.isnan(arr).any():
+            raise ValueError("NAs are not allowed")
+        if any(d < 2 for d in arr.shape):
+            raise ValueError("each dimension in table must be >= 2")
+        return arr, "x"
+    if y is None:
+        raise ValueError("if 'x' is not an array, 'y' must be given")
+    if z is None:
+        raise ValueError("if 'x' is not an array, 'z' must be given")
+    sx, sy, sz = _as_series(x), _as_series(y), _as_series(z)
+    if not len(sx) == len(sy) == len(sz):
+        raise ValueError("'x', 'y', and 'z' must have the same length")
+    ok = pl.Series(~(_is_na(sx) | _is_na(sy) | _is_na(sz)))
+    cx, nx = _r_factor_codes(sx.filter(ok), keep_unused=False)
+    cy, ny = _r_factor_codes(sy.filter(ok), keep_unused=False)
+    if nx < 2 or ny < 2:
+        raise ValueError("'x' and 'y' must have at least 2 levels")
+    cz, nz = _r_factor_codes(sz.filter(ok), keep_unused=True)
+    arr = np.zeros((nx, ny, nz))
+    np.add.at(arr, (cx, cy, cz), 1.0)
+    return arr, "x and y and z"
 
 
-def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
+def _mh_stratum_sums(arr: np.ndarray) -> np.ndarray:
+    """``apply(x, 3L, sum)``: each stratum's cells summed in R's
+    column-major order."""
+    nr, nc, ns = arr.shape
+    return r_colsums(arr.reshape(nr * nc, ns, order="F"))
+
+
+def _mantelhaen_exact(arr, ns, alternative, conf_level, data_name) -> HTest:
     """Exact conditional 2×2×k test (``mantelhaen.test.R`` ``exact`` branch):
     the common-odds-ratio p-value, MLE and CI from the product-hypergeometric
     density (:func:`_d2x2xk`) inverted with the ported ``uniroot`` — mirrors
@@ -3455,7 +4108,7 @@ def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
         if ncp == 1.0:
             return dc
         d = logdc + math.log(ncp) * support
-        d = np.exp(d - np.max(d))
+        d = r_exp(d - np.max(d))
         return d / r_sum(d)
 
     def mn_(ncp):
@@ -3536,7 +4189,7 @@ def _mantelhaen_exact(arr, ns, alternative, conf_level) -> HTest:
         null_value={"common odds ratio": 1.0},
         alternative=alternative,
         conf_level=conf_level,
-        data_name="x",
+        data_name=data_name,
     )
 
 
@@ -3562,24 +4215,23 @@ def mantelhaen_test(
     product-hypergeometric density (:func:`_d2x2xk`) — S, p-value, MLE odds
     ratio and CI all bit-exact.
     """
-    if y is not None or z is not None:
-        arr = _mh_table_from_factors(x, y, z).astype(float)
-    else:
-        arr = np.asarray(x, dtype=float)
-    if arr.ndim != 3:
-        raise ValueError("'x' must be a 3-dimensional array")
-    if np.any(np.asarray(arr.shape) < 2):
-        raise ValueError("each dimension in table must be >= 2")
-    if np.any(arr.sum(axis=(0, 1)) < 2):
+    arr, data_name = _mh_input(x, y, z)
+    if np.any(_mh_stratum_sums(arr) < 2):
         raise ValueError("sample size in each stratum must be > 1")
     nr, nc, ns = arr.shape
 
     if nr == 2 and nc == 2:
+        if alternative not in ("two.sided", "less", "greater"):
+            raise ValueError(f"mantelhaen_test(): unknown alternative {alternative!r}")
+        if np.ndim(conf_level) != 0 or not (
+            math.isfinite(float(conf_level)) and 0 <= conf_level <= 1
+        ):
+            raise ValueError("'conf.level' must be a single number between 0 and 1")
         if exact:
-            return _mantelhaen_exact(arr, ns, alternative, conf_level)
+            return _mantelhaen_exact(arr, ns, alternative, conf_level, data_name)
         s_x = arr.sum(axis=1)  # (2, K): row totals per stratum
         s_y = arr.sum(axis=0)  # (2, K): col totals per stratum
-        n = arr.sum(axis=(0, 1))  # (K,): stratum totals
+        n = _mh_stratum_sums(arr)
         DELTA = r_sum(arr[0, 0, :] - s_x[0, :] * s_y[0, :] / n)
         YATES = 0.5 if (correct and abs(DELTA) >= 0.5) else 0.0
         denom = r_sum(s_x[0, :] * s_x[1, :] * s_y[0, :] * s_y[1, :] / (n**2 * (n - 1)))
@@ -3608,15 +4260,15 @@ def mantelhaen_test(
         )
         qn = _dist.qnorm
         if alternative == "less":
-            ci = (0.0, estimate * math.exp(float(qn(conf_level)) * sd))
+            ci = (0.0, estimate * r_exp(float(qn(conf_level)) * sd))
         elif alternative == "greater":
             ci = (
-                estimate * math.exp(float(qn(conf_level, lower_tail=False)) * sd),
+                estimate * r_exp(float(qn(conf_level, lower_tail=False)) * sd),
                 float("inf"),
             )
         else:
             q = float(qn((1 - conf_level) / 2))
-            ci = (estimate * math.exp(q * sd), estimate * math.exp(-q * sd))
+            ci = (estimate * r_exp(q * sd), estimate * r_exp(-q * sd))
         return HTest(
             method=method,
             statistic={"Mantel-Haenszel X-squared": float(stat)},
@@ -3627,7 +4279,7 @@ def mantelhaen_test(
             null_value={"common odds ratio": 1.0},
             alternative=alternative,
             conf_level=conf_level,
-            data_name="x",
+            data_name=data_name,
         )
 
     df = (nr - 1) * (nc - 1)
@@ -3653,7 +4305,7 @@ def mantelhaen_test(
         parameter={"df": int(df)},
         p_value=pval,
         alternative=None,
-        data_name="x",
+        data_name=data_name,
     )
 
 
@@ -4153,51 +4805,16 @@ def power_anova_test(
     )
 
 
-def aov(formula: str, data: pl.DataFrame, *, type: str = "II") -> AnovaTable:
-    """R's ``aov`` followed by ``car::Anova(..., type='II')``.
-
-    Computes Type-II sums of squares by dropping one top-level term at a
-    time and comparing ``ΔRSS``. Works for either form the notebook uses:
-    factor formulas (``value ~ group``) or explicit-dummy formulas
-    (``value ~ 1 + group_b + group_c``) — both go through ``hea.lm``,
-    so the term grouping comes from the formula's own ``term_labels``.
-    """
+def aov(
+    formula: str,
+    data: pl.DataFrame,
+    *,
+    type: str | int = "II",
+    singular_ok: bool | None = None,
+) -> AnovaTable:
+    """``car::Anova(lm(formula, data), type, singular.ok)``: Type II (or
+    III) tests of each term of the linear model, as car 3.1-5's
+    ``Anova.lm`` computes and prints them (:func:`hea.R.car.anova_lm`)."""
     from ..models.lm import lm
 
-    fit = lm(formula, data)
-    term_labels = list(fit._expanded.term_labels)
-    rss_full = float(fit.rss)
-    df_full = int(fit.df_residuals)
-
-    lhs = formula.split("~", 1)[0]
-    rows = []
-    for term in term_labels:
-        kept = [t for t in term_labels if t != term]
-        reduced_rhs = " + ".join(["1"] + kept) if kept else "1"
-        sub_formula = f"{lhs} ~ {reduced_rhs}"
-        sub = lm(sub_formula, data)
-        ss = float(sub.rss - rss_full)
-        df_term = int(sub.df_residuals - df_full)
-        F = (ss / df_term) / (rss_full / df_full) if df_term > 0 else None
-        p = (
-            float(_dist.pf(F, df_term, df_full, lower_tail=False))
-            if F is not None
-            else None
-        )
-        rows.append(
-            {
-                "term": term,
-                "df": df_term,
-                "sum_sq": ss,
-                "mean_sq": ss / df_term if df_term else None,
-                "F": F,
-                "p": p,
-            }
-        )
-    return AnovaTable(
-        response=fit.y.name,
-        rows=rows,
-        residual_df=df_full,
-        residual_ss=rss_full,
-        type=type,
-    )
+    return anova_lm(lm(formula, data), type=type, singular_ok=singular_ok)

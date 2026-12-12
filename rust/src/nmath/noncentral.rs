@@ -940,7 +940,7 @@ pub(crate) fn dnf_scalar(x: f64, df1: f64, df2: f64, ncp: f64, give_log: bool) -
         let f = 1.0 + ncp / df1;
         let z = dgamma_scalar(1.0 / x / f, df2 / 2.0, 2.0 / df2, give_log);
         return if give_log {
-            z - 2.0 * x.ln() - f.ln()
+            rfma(-2.0, x.ln(), z) - f.ln()
         } else {
             z / (x * x) / f
         };
@@ -948,7 +948,7 @@ pub(crate) fn dnf_scalar(x: f64, df1: f64, df2: f64, ncp: f64, give_log: bool) -
     let y = (df1 / df2) * x;
     let z = dnbeta_scalar(y / (1.0 + y), df1 / 2.0, df2 / 2.0, ncp, give_log);
     if give_log {
-        z + df1.ln() - df2.ln() - 2.0 * y.ln_1p()
+        rfma(-2.0, y.ln_1p(), z + df1.ln() - df2.ln())
     } else {
         z * (df1 / df2) / (1.0 + y) / (1.0 + y)
     }

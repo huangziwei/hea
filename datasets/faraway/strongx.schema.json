@@ -1,0 +1,7 @@
+{
+  "storage": {
+    "momentum": "double",
+    "crossx": "double",
+    "sd": "double"
+  }
+}

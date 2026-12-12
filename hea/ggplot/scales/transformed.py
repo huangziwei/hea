@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..._libm import libm_tanh
+from ..._rmath1 import r_asin, r_asinh, r_exp, r_expm1, r_log1p, r_sin, r_sinh
 from ..._rpow import _r_pow_scalar
 from ...R.vector import _seq_by, _seq_colon, _seq_default_length_out
 from ._breaks import extended_breaks
@@ -234,8 +235,8 @@ def transform_asn() -> Trans:
     """scales' ``transform_asn``: the arc-sine square root, on [0, 1]."""
     return _FunTrans(
         "asn",
-        lambda x: 2 * np.arcsin(np.sqrt(x)),
-        lambda x: np.sin(x / 2) ** 2,
+        lambda x: 2 * r_asin(np.sqrt(x)),
+        lambda x: r_sin(x / 2) ** 2,
         domain=(0.0, 1.0),
     )
 
@@ -262,7 +263,7 @@ def transform_boxcox(p: float, offset: float = 0) -> Trans:
             return np.log(x + offset)
 
         def inv(x):
-            return np.exp(x) - offset
+            return r_exp(x) - offset
 
     else:
 
@@ -294,7 +295,7 @@ def transform_modulus(p: float, offset: float = 1) -> Trans:
             return np.sign(x) * np.log(np.abs(x) + offset)
 
         def inv(x):
-            return np.sign(x) * (np.exp(np.abs(x)) - offset)
+            return np.sign(x) * (r_exp(np.abs(x)) - offset)
 
     else:
 
@@ -325,7 +326,7 @@ def transform_yj(p: float) -> Trans:
 
     eps = 1e-7
     if abs(p) < eps:
-        trans_pos, inv_pos = np.log1p, np.expm1
+        trans_pos, inv_pos = r_log1p, r_expm1
     else:
 
         def trans_pos(x):
@@ -337,10 +338,10 @@ def transform_yj(p: float) -> Trans:
     if abs(2 - p) < eps:
 
         def trans_neg(x):
-            return -np.log1p(-x)
+            return -r_log1p(-x)
 
         def inv_neg(x):
-            return 1 - np.exp(-x)
+            return 1 - r_exp(-x)
 
     else:
 
@@ -392,8 +393,8 @@ def transform_pseudo_log(sigma: float = 1, base: float = math.e) -> Trans:
     linear near 0."""
     return _FunTrans(
         "pseudo_log",
-        lambda x: np.arcsinh(x / (2 * sigma)) / np.log(base),
-        lambda x: 2 * sigma * np.sinh(x * np.log(base)),
+        lambda x: r_asinh(x / (2 * sigma)) / np.log(base),
+        lambda x: 2 * sigma * r_sinh(x * np.log(base)),
     )
 
 

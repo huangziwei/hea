@@ -1,0 +1,9 @@
+{
+  "storage": {
+    "happy": "double",
+    "money": "double",
+    "sex": "double",
+    "love": "double",
+    "work": "double"
+  }
+}

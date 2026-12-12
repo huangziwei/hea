@@ -52,7 +52,7 @@ from hea.models.gam import gam_control
 #    ``vis(view) == predict(grid)``: the method just calls predict on a
 #    regular grid over two view variables, with all other variables
 #    held at their typical (median / modal) value. The predict
-#    end-to-end vs mgcv comparison lives in ``test_smooths.py``; here
+#    end-to-end vs mgcv comparison lives in ``test_formula.py``; here
 #    we check grid construction, dtype handling, SE pipeline,
 #    ``too_far`` masking, and factor-axis support.
 #
@@ -543,11 +543,14 @@ def test_pirls_init_canonical_inverse_gaussian():
     # coincide at the optimum (FOC); for ML they don't.
     assert m._log_phi_hat is not None
     assert np.isfinite(m._log_phi_hat)
-    np.testing.assert_allclose(m.scale, m._fletcher_scale, atol=0.0)
-    assert np.isfinite(m._pearson_scale)
+    res = y - m.fitted
+    V = m.family.variance(m.fitted)
+    pearson = float(np.sum(res**2 / V)) / m.df_residuals
+    s_bar = max(-0.9, float(np.mean(m.family.dvar(m.fitted) * res / V)))
+    np.testing.assert_allclose(m.scale, pearson / (1.0 + s_bar), rtol=1e-12)
     assert m.sigma_squared > 0
     np.testing.assert_allclose(m.sigma_squared, 0.821638681219, rtol=5e-6)
-    np.testing.assert_allclose(m._pearson_scale, 0.781145231711, rtol=5e-6)
+    np.testing.assert_allclose(pearson, 0.781145231711, rtol=5e-6)
     intercept = m.bhat["(Intercept)"][0]
     assert 0.40 < intercept < 0.80
 
@@ -636,20 +639,6 @@ def test_gaussian_residual_identities_and_aic_self_consistency():
     np.testing.assert_allclose(m.AIC, -2.0 * m.logLik + 2.0 * m.npar, atol=1e-10)
     with pytest.raises(ValueError):
         m.residuals_of("partial")
-
-
-def test_reml_finite_for_trees_gamma_log():
-    """Sanity: for the converged Gamma(log) fit, `_reml` returns a
-    finite value at the hea-current sp. φ̂ is a joint outer variable, so
-    this checks the formula is wired up correctly."""
-    from hea.family import Gamma
-    from hea.models import gam
-
-    d = load_dataset("R", "trees")
-    m = gam("Volume ~ s(Height) + s(Girth)", d, family=Gamma(link="log"), method="REML")
-    log_phi = float(np.log(m.scale))
-    v = m._reml(m._rho_hat, log_phi)
-    assert np.isfinite(v)
 
 
 def test_kcheck_mcycle_matches_mgcv():
@@ -1364,8 +1353,7 @@ def test_select_true_binomial_summary_matches_mgcv():
     for m_idx, (label, edf_t, refdf_t, chisq_t, pv_t) in enumerate(targets):
         a, bcol = m._block_col_ranges[m_idx]
         beta_b = m._beta[a:bcol]
-        Vp_b = m.Vp[a:bcol, a:bcol]
-        stat, pval, ref_df = m._re_test(m_idx, beta_b, Vp_b)
+        stat, pval, ref_df = m._re_test(m_idx, beta_b)
         _allclose(float(m.edf[a:bcol].sum()), edf_t, atol=1e-3, name=f"edf[{label}]")
         assert int(ref_df) == refdf_t, f"Ref.df[{label}]: {ref_df} vs {refdf_t}"
         _allclose(stat, chisq_t, atol=5e-3, name=f"Chi.sq[{label}]")
@@ -1447,8 +1435,8 @@ def test_method_validation():
         gam("accel ~ s(times)", d, method="bogus")
     with pytest.raises(NotImplementedError, match="NCV"):
         gam("accel ~ s(times)", d, method="NCV")
-    for m in ("GACV.Cp", "P-REML", "P-ML"):
-        assert gam("accel ~ s(times)", d, method=m).method in (m, "REML", "ML")
+    for m, label in (("GACV.Cp", "GACV"), ("P-REML", "P-REML"), ("P-ML", "P-ML")):
+        assert gam("accel ~ s(times)", d, method=m).method == label
 
 
 def _simulate_compound_poisson_gamma(rng, n, p_true=1.5, phi_true=1.0):
@@ -2183,13 +2171,13 @@ def test_id_tensor_smooths_match_mgcv():
 
 def test_id_fixed_sp_takes_working_length():
     """``sp=`` supplies the *working* parameters (mgcv semantics): one
-    value drives both linked penalties. mgcv reference at sp=2.0:
-    sum(edf)=14.594997."""
+    value drives both linked penalties, and a longer vector keeps its
+    first entries (``sp[1:ncol(L)]``, mgcv.r:1410)."""
     d = _id_linked_data()
     m = gam("y ~ s(x0, bs='cr', id=1) + s(x1, bs='cr', id=1)", d, sp=[2.0])
     np.testing.assert_allclose(m.edf_total, 14.3473868864, rtol=1e-5)
-    with pytest.raises(ValueError, match="length 1"):
-        gam("y ~ s(x0, bs='cr', id=1) + s(x1, bs='cr', id=1)", d, sp=[2.0, 3.0])
+    m2 = gam("y ~ s(x0, bs='cr', id=1) + s(x1, bs='cr', id=1)", d, sp=[2.0, 3.0])
+    np.testing.assert_array_equal(m2.full_sp, m.full_sp)
 
 
 def test_id_singleton_is_noop():
@@ -2525,22 +2513,6 @@ def test_tw_reml_scale_and_vc_match_mgcv():
     np.testing.assert_allclose(m.edf2_total, 7.45509931, rtol=0, atol=1e-6)
 
 
-def test_tw_db_dtheta_column_matches_finite_differences():
-    df = _tw_24_data()
-    m = gam("y ~ s(x)", df, family=tw(), method="REML")
-    fit = m._fit_given_rho(m._rho_hat)
-    analytic = m._db_dtheta_fam(fit)[:, 0]
-    th0 = float(m.family.get_theta()[0])
-    delta = 1e-5
-    m.family.set_theta(np.array([th0 + delta]))
-    b_plus = m._fit_given_rho(m._rho_hat).beta
-    m.family.set_theta(np.array([th0 - delta]))
-    b_minus = m._fit_given_rho(m._rho_hat).beta
-    m.family.set_theta(np.array([th0]))
-    fd = (b_plus - b_minus) / (2 * delta)
-    np.testing.assert_allclose(analytic, fd, rtol=5e-3, atol=1e-6)
-
-
 def test_tw_ml_projected_gradient_matches_mgcv():
     df = _tw_24_data()
     m = gam("y ~ s(x)", df, family=tw(), method="ML")
@@ -2795,33 +2767,6 @@ def test_extreme_fixed_sp_tensor_criterion_matches_mgcv():
     m2 = gam("y ~ te(x1, x2, k=5)", df, method="REML")
     np.testing.assert_allclose(m2.REML_criterion / 2, 118.9165697700, rtol=0, atol=1e-6)
     np.testing.assert_allclose(m2.sp, [0.124003427, 121.697916], rtol=1e-4)
-
-
-def test_pls_qr_negative_weight_correction_is_exact():
-    rng = np.random.default_rng(8)
-    n, p = 60, 5
-    X = rng.normal(size=(n, p))
-    z = rng.normal(size=n)
-    w = rng.uniform(0.2, 2.0, n)
-    w[:6] = -rng.uniform(0.01, 0.05, 6)  # mildly negative rows: A stays PD
-    E = np.diag(rng.uniform(0.5, 2.0, p))  # S = E'E
-
-    from hea.models.gam import _pls_qr
-
-    beta, R, log_det, ok = _pls_qr(X, {"g": None, "o": None}, w, z, E)
-    assert ok
-    A = X.T @ (w[:, None] * X) + E.T @ E
-    np.testing.assert_allclose(R.T @ R, A, rtol=0, atol=1e-10)
-    np.testing.assert_allclose(A @ beta, X.T @ (w * z), rtol=0, atol=1e-10)
-    np.testing.assert_allclose(log_det, np.linalg.slogdet(A)[1], rtol=0, atol=1e-10)
-    assert np.all(np.diag(R) > 0)  # unique Cholesky normalization
-
-    w_bad = w.copy()
-    w_bad[:20] = -5.0
-    A_bad = X.T @ (w_bad[:, None] * X) + E.T @ E
-    assert np.linalg.eigvalsh(A_bad).min() < 0
-    *_, ok_bad = _pls_qr(X, {"g": None, "o": None}, w_bad, z, E)
-    assert not ok_bad
 
 
 def test_single_sp_matches_mgcv():
@@ -3312,7 +3257,7 @@ def test_cbind_intake_validation():
     with pytest.raises(ValueError, match="exactly two"):
         gam("cbind(succ, fail, x) ~ s(x)", d, family=Binomial(), method="REML")
     neg = d.with_columns((pl.col("succ") - 100.0).alias("succ_n"))
-    with pytest.raises(ValueError, match="negative counts"):
+    with pytest.raises(ValueError, match=r"Value 1\.07143 out of range \(0, 1\)"):
         gam("cbind(succ_n, fail) ~ s(x)", neg, family=Binomial(), method="REML")
     frac = d.with_columns((pl.col("succ") + 0.4).alias("succ_f"))
     with pytest.warns(UserWarning, match="non-integer counts"):
@@ -3324,7 +3269,7 @@ def test_cbind_intake_validation():
 
     with pytest.raises(ValueError, match="family=Binomial"):
         bam("cbind(succ, fail) ~ s(x)", d, family=Poisson())
-    with pytest.raises(ValueError, match="negative counts"):
+    with pytest.raises(ValueError, match=r"Value 1\.07143 out of range \(0, 1\)"):
         bam("cbind(succ_n, fail) ~ s(x)", neg, family=Binomial())
 
 
@@ -3701,8 +3646,10 @@ def test_mixed_sp_validation():
     # mgcv's exact error for a wrong-length per-smooth sp (mgcv.r:1426).
     with pytest.raises(ValueError, match="incorrect number of smoothing"):
         gam("y ~ s(x, sp=c(1, 2)) + s(z)", df, method="REML")
-    with pytest.raises(ValueError, match="sp must have length"):
-        gam("y ~ s(x) + s(z)", df, sp=np.array([1.0]), method="REML")
+    # a short sp is ignored, with mgcv's warning (mgcv.r:1400-1403)
+    with pytest.warns(UserWarning, match="too short - ignored"):
+        short = gam("y ~ s(x) + s(z)", df, sp=np.array([1.0]), method="REML")
+    assert short.sp.size == 2
     with pytest.raises(ValueError, match="must be numeric"):
         gam("y ~ s(x, sp='a') + s(z)", df, method="REML")
     m = gam("y ~ s(x, sp=2) + s(z, sp=0.5)", df, method="REML")
@@ -3908,15 +3855,14 @@ def test_pirls_start_values_validation():
         gam("y ~ s(x)", df, method="REML", etastart=np.zeros(3))
     with pytest.raises(ValueError, match="mustart must have length"):
         gam("y ~ s(x)", df, method="REML", mustart=np.zeros(3))
-    # Unrecoverable starting values: R's intended refusal
-    # (gam.fit3.r:292) — mgcv itself dies with an obscure "missing
-    # value where TRUE/FALSE needed" there (verified live).
+    # invalid starting values: initial.spg's weights are NaN and
+    # initial.sp's while condition stops, as mgcv's does
     d2 = df.with_columns((pl.col("ycnt") + 0.5).alias("ygam"))
     import warnings
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        with pytest.raises(ValueError, match="valid starting values"):
+        with pytest.raises(ValueError, match="missing value where TRUE/FALSE needed"):
             gam(
                 "ygam ~ s(x)",
                 d2,
@@ -4247,6 +4193,12 @@ def test_multi_formula_lpmatrix_and_offsets():
     assert md3.n_lp == 3 and md3.p == md3.lpi[2][-1] + 1
     assert md3.nsdf == [1, 1, 2]
 
+    # numbers alone on the lhs: the last column (w) joins both predictors
+    md4 = _prepare_multi_design(["y ~ s(x)", "~ s(z)", "1 + 2 ~ w - 1"], df)
+    assert md4.n_lp == 2 and md4.lpi.overlap
+    assert [ix[-1] for ix in md4.lpi] == [md4.p - 1, md4.p - 1]
+    assert md4.column_names[-1] == "w.2"
+
 
 def test_multi_formula_validation_and_gam_guard():
     from hea.models.gam import _prepare_multi_design
@@ -4256,7 +4208,7 @@ def test_multi_formula_validation_and_gam_guard():
         _prepare_multi_design(["y ~ s(x)"], df)
     with pytest.raises(ValueError, match="response"):
         _prepare_multi_design(["~ s(x)", "~ s(z)"], df)
-    with pytest.raises(NotImplementedError, match="shared-term"):
+    with pytest.raises(ValueError, match="linear predictor labels out of range"):
         _prepare_multi_design(["y ~ s(x)", "1 + 2 ~ s(z)"], df)
     with pytest.raises(NotImplementedError, match="general family"):
         gam(["y ~ s(x)", "~ s(z)"], df, method="REML")
@@ -4550,22 +4502,6 @@ def test_pterms_dropped_term_is_nan_like_mgcv():
     assert np.isnan(rows[2][2]) and np.isnan(rows[2][3])
 
 
-def test_pls_rank_drop_alias_twin_canonical_on_any_blas():
-    from hea.models.gam import _pls_rank_drop
-
-    rng = np.random.default_rng(0)
-    X = rng.standard_normal((40, 6))
-    X[:, 3] = X[:, 1]  # exact duplicate
-    rank, drop, _ = _pls_rank_drop(X, [], 6)
-    assert rank == 5 and list(drop) == [3]
-    X[:, 3] = -X[:, 1]  # exact negated alias
-    rank, drop, _ = _pls_rank_drop(X, [], 6)
-    assert rank == 5 and list(drop) == [3]
-    X[:, 5] = X[:, 1]  # three-way: keep first only
-    rank, drop, _ = _pls_rank_drop(X, [], 6)
-    assert rank == 4 and list(drop) == [3, 5]
-
-
 def _fit5_fixture():
     from hea.R.rng import RGenerator
 
@@ -4587,19 +4523,13 @@ def _fit5_run(formulas, lsp, deriv=2):
         _prepare_multi_design,
         _sl_initial_repara,
         _sl_setup,
-        _sym_rank,
+        _total_penalty_space,
     )
 
     md = _prepare_multi_design(formulas, _fit5_fixture())
     sl = _sl_setup(md.slots, md.p)
     X = _sl_initial_repara(sl, md.X, both_sides=False)
-    Mp = sum(md.nsdf)
-    for b, (a, bc) in zip(md.blocks, md.block_col_ranges):
-        k = bc - a
-        if not b.S:
-            Mp += k
-            continue
-        Mp += k - _sym_rank(np.sum([np.asarray(s, dtype=float) for s in b.S], axis=0))
+    Mp = _total_penalty_space(md.slots, md.p)[1].shape[1]
     fit = _gam_fit5(
         X,
         md.y,
@@ -4786,32 +4716,6 @@ def test_newton_fit_error_reaches_the_caller(fail_on):
     assert FailsAtFourthOrder.calls == fail_on
 
 
-def test_newton_first_fit_error_reaches_the_caller_without_gam_fit3(monkeypatch):
-    # The same on the route that scores through the fit and score callables
-    # (no gam.fit3 arguments): the first fit's error is the one raised, and
-    # the fit is not attempted again.
-    import sys
-
-    from hea.family import Poisson
-
-    G = sys.modules["hea.models.gam"]
-    real = G.gam._fit_given_rho
-    seen = []
-
-    def fails_once(self, *a, **kw):
-        seen.append(1)
-        if len(seen) == 1:
-            raise FloatingPointError("first fit failed")
-        return real(self, *a, **kw)
-
-    monkeypatch.setattr(G.gam, "_fit3_args", lambda self, sp, method: None)
-    monkeypatch.setattr(G.gam, "_fit_given_rho", fails_once)
-    df = _fit5_fixture().with_columns(pl.col("y").abs().round().alias("cnt"))
-    with pytest.raises(FloatingPointError, match="first fit failed"):
-        gam("cnt ~ s(x)", df, family=Poisson(), method="REML")
-    assert len(seen) == 1
-
-
 def test_gaulss_free_fit_through_gam_matches_mgcv():
     from hea.family import gaulss
 
@@ -4972,7 +4876,7 @@ def test_fit5_fully_penalized_summary_matches_mgcv():
     # levels in order of appearance where R's factor() sorts them, so the
     # random effect's columns are a permutation of R's and the fit agrees
     # with R's to rounding rather than bit for bit (with R's level order it
-    # is bit for bit, tests/test_gam_fit5_r_parity.py); the pins are R's
+    # is bit for bit); the pins are R's
     # printed values.
     # R: gam(list(y ~ ..., ~ 1), family=gaulss(), method="REML",
     # knots=list(x=c(0, 2*pi)), control=gam.control(epsilon=1e-10,
@@ -5154,17 +5058,13 @@ def test_gaulss_fixed_sp_through_gam_matches_mgcv():
 
 
 def test_multilp_parametric_collinearity_matches_mgcv_olid():
-    # mgcv's `olid` (mgcv.r:863-919, called from gam.setup.list) drops
-    # unidentifiable UNPENALIZED columns across a multi-formula design,
-    # then zero-pads coef on output. Its only trigger reachable through
-    # hea's front end is within-formula parametric collinearity (the
-    # shared-block trigger needs the '1+2~s(x)' common-term syntax, which
-    # hea rejects with NotImplementedError); hea handles the reachable
-    # case through the structural rank-drop (pivoted-QR detect + drop +
-    # zero-fill — the same surgery mgcv's pls_fit1/gdi.c does at fit
-    # level). Receipt vs mgcv 1.9-4 on gaulss with xdup = 2·x in LP1:
-    # same coef count, xdup coefficient EXACTLY 0, REML to all printed
-    # digits (311.964723261).
+    # Parametric collinearity inside one formula, with no shared terms:
+    # mgcv's `olid` runs only when formulas share terms (gam.setup.list,
+    # mgcv.r:1052), so the aliased column stays in the model matrix and
+    # gam.fit5 drops it (its pivoted-QR rank check, gam.fit4.r:1172-1199,
+    # the coefficient zero-filled on output). Receipt vs mgcv 1.9-4 on
+    # gaulss with xdup = 2·x in LP1: same coef count, xdup coefficient
+    # EXACTLY 0, REML to all printed digits (311.964723261).
     from hea.family import gaulss
     from hea.R.rng import RGenerator
 
@@ -5326,8 +5226,7 @@ def test_optimizer_knob_efs_and_validation():
     # gam.outer's "unknown outer optimization method." (mgcv.r:
     # 1643-1644), efs forcing method="REML" (mgcv.r:1914), and the
     # available.derivs==1 coercion skipped when efs is requested
-    # (mgcv.r:1907). nlm/optim pins: test_nlm_optim_* below; bfgs pins:
-    # tests/test_gam_bfgs_r_parity.py.
+    # (mgcv.r:1907). nlm/optim pins: test_nlm_optim_* below.
     from hea.family import gaulss
 
     df = _fit5_fixture()
@@ -7761,7 +7660,7 @@ def test_gam_min_sp_matches_mgcv():
 
     m0 = gam("y ~ s(x,k=10) + s(z,k=10)", d, method="REML")
     m1 = gam("y ~ s(x,k=10) + s(z,k=10)", d, method="REML", min_sp=[0.05, 0.5])
-    assert m1._Mp == m0._Mp
+    assert m1._g3["Mp"] == m0._g3["Mp"]
     assert m1._UrS is not None and len(m1._UrS) == 3  # 2 S-roots + 1 H-root
     assert m1.sp[0] < 1e-5
     np.testing.assert_allclose(m1.sp[1], 1.298407176, rtol=1e-4)
@@ -7833,7 +7732,7 @@ def test_gam_parapen_matches_mgcv():
         method="REML",
         paraPen={"x1": {"S": np.array([[1.0]])}},
     )
-    assert mA._Mp == 3
+    assert mA._g3["Mp"] == 3
     assert len(mA._slots) == 2
     assert [s.block.label for s in mA._slots] == ["x1", "s(x0)"]
     np.testing.assert_allclose(
@@ -7857,7 +7756,7 @@ def test_gam_parapen_matches_mgcv():
     fac = np.array([str(1 + (i % 3)) for i in range(n)])
     df = pl.DataFrame({"y": y, "x0": x0, "fac": fac})
     mF = gam("y ~ s(x0) + fac", df, method="REML", paraPen={"fac": {"S": np.eye(2)}})
-    assert mF._Mp == 2  # both fac dummies penalized
+    assert mF._g3["Mp"] == 2  # both fac dummies penalized
     np.testing.assert_allclose(
         np.asarray(mF.sp), [534210.5834, 0.07204428643], rtol=1e-3
     )
@@ -7927,7 +7826,7 @@ def test_gam_fit_false_and_G_reuse():
     m = gam("y ~ s(x,k=10) + s(z,k=10)", d, method="REML")
     G = gam("y ~ s(x,k=10) + s(z,k=10)", d, method="REML", fit=False)
     assert G._is_prefit
-    assert G._Mp == m._Mp and len(G._slots) == len(m._slots)
+    assert len(G._slots) == len(m._slots)
     assert G._X_full.shape == m._X_full.shape
     m2 = gam(None, None, G=G)
     assert not m2._is_prefit
@@ -9103,7 +9002,7 @@ def test_s_matrix_arg_by_matches_mgcv():
 
 def test_te_matrix_arg_by_matches_mgcv():
     """Anisotropic 2-D matrix-arg te(Lag, Xc, by=Stim) — the distributed-lag /
-    spatiotemporal RF model (was NotImplementedError). Per-margin smoothing,
+    spatiotemporal RF model. Per-margin smoothing,
     no centering constraint (21 = 1 + 5·4 coefs). predict() reproduces the
     in-sample fit through the BasisSpec replay (raw → by → row-sum → no
     absorb). Free + fixed-sp pins, mgcv 1.9-4."""
@@ -9603,11 +9502,7 @@ def test_softplus_poisson_gam_matches_mgcv():
 
 def _score_of(b):
     """The optimized smoothness criterion (mgcv's b$gcv.ubre), whatever it is."""
-    if b.method in ("REML", "P-REML"):
-        return b.REML_criterion / 2.0
-    if b.method in ("ML", "P-ML"):
-        return b.ML_criterion / 2.0
-    return b.GCV_score
+    return b._print_score()[1]
 
 
 def test_preml_pml_gacv_gaussian_match_mgcv():
@@ -9718,7 +9613,8 @@ def test_preml_pml_gacv_fixed_tweedie_match_mgcv():
     }
     for method, (sp_t, edf_t, sc_t, score_t) in pins.items():
         b = gam("Volume ~ s(Girth, k=8)", d, family=Tweedie(p=1.5), method=method)
-        assert b.method == method  # not coerced — fixed Tweedie
+        # not coerced to REML — fixed Tweedie; GACV.Cp reports its criterion
+        assert b.method == ("GACV" if method == "GACV.Cp" else method)
         assert float(b.sp[0]) == pytest.approx(sp_t, rel=2e-3)
         assert float(b.edf_total) == pytest.approx(edf_t, rel=1e-4)
         assert float(b.sigma_squared) == pytest.approx(sc_t, rel=1e-4)
@@ -10256,9 +10152,7 @@ def test_bcg_through_gam_matches_mgcv():
 
 def test_bcg_uncensored_matches_mgcv():
     """1-column response ⇒ all-uncensored Box-Cox regression. This path
-    has Deta3 ≡ 0 (gaussian-like uncensored case) with free θ — the
-    needs_w=False + θ-rows corner that used to crash `_reml_hessian`
-    (unbound K)."""
+    has Deta3 ≡ 0 (gaussian-like uncensored case) with free θ."""
     from hea.family import bcg
 
     df = _bcg_probe_frame()

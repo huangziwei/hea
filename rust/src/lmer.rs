@@ -32,16 +32,16 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use rayon::prelude::*;
 
 use crate::nmath::util::rfma;
-use crate::sparse::py::CholFactor;
+use crate::sparse::py::{CholFactor, UnsymCache};
 use crate::sparse::solve::{ReachSolve, Sys};
 use crate::sparse::super_solve::{super_solve, SuperSolveWork};
-use crate::sparse::symbolic::Sparse;
+use crate::sparse::symbolic::{transpose_pattern, Sparse};
 
 /* Eigen 3.4's GEBP blocking for `double` in a scalar build. */
 const L1: usize = 16 * 1024;
@@ -141,6 +141,85 @@ fn gebp_acc(a: &[f64], b: &[f64], split: bool) -> f64 {
     }
 }
 
+/// [`gebp_acc`] for `R` outputs against the same column `b`, each in its
+/// own registers and formed exactly as `gebp_acc` forms it; side by side the
+/// `R` sums run as independent chains.
+#[inline(always)]
+fn gebp_acc_n<const R: usize>(a: [&[f64]; R], b: &[f64], split: bool) -> [f64; R] {
+    let n = b.len();
+    let a = a.map(|r| &r[..n]);
+    let mut c = [0.0f64; R];
+    if split {
+        let pk = n & !7;
+        let mut d = [0.0f64; R];
+        let mut k = 0;
+        while k < pk {
+            for r in 0..R {
+                c[r] += a[r][k] * b[k];
+                d[r] += a[r][k + 1] * b[k + 1];
+            }
+            k += 2;
+        }
+        for r in 0..R {
+            c[r] += d[r];
+        }
+        for k in pk..n {
+            for r in 0..R {
+                c[r] += a[r][k] * b[k];
+            }
+        }
+    } else {
+        for k in 0..n {
+            for r in 0..R {
+                c[r] += a[r][k] * b[k];
+            }
+        }
+    }
+    c
+}
+
+/// [`gebp_acc`] of each of `rows` (the column-major `a`'s columns over
+/// `k2..k2 + akc`) against `b`, four at a time, handing each to `emit` with
+/// its row.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn gebp_acc_rows(
+    a: &[f64],
+    lda: usize,
+    k2: usize,
+    akc: usize,
+    rows: Range<usize>,
+    b: &[f64],
+    split: bool,
+    mut emit: impl FnMut(usize, f64),
+) {
+    let col = |i: usize| &a[i * lda + k2..i * lda + k2 + akc];
+    let mut i = rows.start;
+    while rows.end - i >= 4 {
+        let v = gebp_acc_n::<4>([col(i), col(i + 1), col(i + 2), col(i + 3)], b, split);
+        for (r, x) in v.into_iter().enumerate() {
+            emit(i + r, x);
+        }
+        i += 4;
+    }
+    match rows.end - i {
+        3 => {
+            let v = gebp_acc_n::<3>([col(i), col(i + 1), col(i + 2)], b, split);
+            for (r, x) in v.into_iter().enumerate() {
+                emit(i + r, x);
+            }
+        }
+        2 => {
+            let v = gebp_acc_n::<2>([col(i), col(i + 1)], b, split);
+            for (r, x) in v.into_iter().enumerate() {
+                emit(i + r, x);
+            }
+        }
+        1 => emit(i, gebp_acc(col(i), b, split)),
+        _ => {}
+    }
+}
+
 /// `gebp_kernel` on rows `rows` by columns `cols` of the column-major result
 /// `out` (leading dimension `ldo`), both operands columns `k2..k2+akc` of the
 /// column-major `a`: `out = acc * alpha + out`, `traits.acc`'s `pmadd`.
@@ -159,10 +238,18 @@ fn gebp(
     let packet_cols4 = (cols.len() / 4) * 4;
     for (jj, j) in cols.enumerate() {
         let b = &a[j * lda + k2..j * lda + k2 + akc];
-        for i in rows.clone() {
-            let acc = gebp_acc(&a[i * lda + k2..i * lda + k2 + akc], b, jj < packet_cols4);
-            out[i + j * ldo] = acc * alpha + out[i + j * ldo];
-        }
+        gebp_acc_rows(
+            a,
+            lda,
+            k2,
+            akc,
+            rows.clone(),
+            b,
+            jj < packet_cols4,
+            |i, acc| {
+                out[i + j * ldo] = acc * alpha + out[i + j * ldo];
+            },
+        );
     }
 }
 
@@ -171,7 +258,7 @@ fn gebp(
 /// product<..., Upper>` with `selfadjoint_product_selector`'s blocking, the
 /// diagonal blocks through `tribb_kernel`'s zeroed buffer. Only the upper
 /// triangle of `out` is touched.
-fn rank_update_upper(
+pub(crate) fn rank_update_upper(
     out: &mut [f64],
     size: usize,
     a: &[f64],
@@ -202,10 +289,10 @@ fn rank_update_upper(
                 let packet_cols4 = (bs / 4) * 4;
                 for jj in 0..bs {
                     let b = &a[(c0 + jj) * lda + k2..(c0 + jj) * lda + k2 + akc];
-                    for ii in 0..=jj {
-                        let r = &a[(c0 + ii) * lda + k2..(c0 + ii) * lda + k2 + akc];
-                        buf[ii + jj * TRI_BLOCK] = gebp_acc(r, b, jj < packet_cols4) * alpha + 0.0;
-                    }
+                    let split = jj < packet_cols4;
+                    gebp_acc_rows(a, lda, k2, akc, c0..c0 + jj + 1, b, split, |i, acc| {
+                        buf[(i - c0) + jj * TRI_BLOCK] = acc * alpha + 0.0;
+                    });
                 }
                 for j1 in 0..bs {
                     for i1 in 0..=j1 {
@@ -263,10 +350,10 @@ fn rank_update_lower(
                 let packet_cols4 = (bs / 4) * 4;
                 for jj in 0..bs {
                     let b = &a[(c0 + jj) * lda + k2..(c0 + jj) * lda + k2 + akc];
-                    for ii in jj..bs {
-                        let r = &a[(c0 + ii) * lda + k2..(c0 + ii) * lda + k2 + akc];
-                        buf[ii + jj * TRI_BLOCK] = gebp_acc(r, b, jj < packet_cols4) * alpha + 0.0;
-                    }
+                    let split = jj < packet_cols4;
+                    gebp_acc_rows(a, lda, k2, akc, c0 + jj..c0 + bs, b, split, |i, acc| {
+                        buf[(i - c0) + jj * TRI_BLOCK] = acc * alpha + 0.0;
+                    });
                 }
                 for j1 in 0..bs {
                     for i1 in j1..bs {
@@ -304,6 +391,28 @@ fn trsm_gebp(
         split,
     );
     other[r + j * p] -= acc;
+}
+
+/// `merPredD::unsc()`: `tcrossprod(RXi)` with `RXi = RX.matrixU().solve(I)`
+/// for the `LLT` factor `rx` (lower triangle, column-major `p`-by-`p`): the
+/// unscaled covariance of the fixed effects, the lower triangle from Eigen's
+/// `rankUpdate` mirrored to the upper, column-major.
+pub(crate) fn unsc(rx: &[f64], p: usize) -> Vec<f64> {
+    let rxi = trsm_upper_inverse(rx, p);
+    let mut rows = vec![0.0f64; p * p];
+    for i in 0..p {
+        for k in 0..p {
+            rows[k + i * p] = rxi[i + k * p];
+        }
+    }
+    let mut out = vec![0.0f64; p * p];
+    rank_update_lower(&mut out, p, p, &rows, p, p, 1.0);
+    for j in 0..p {
+        for i in 0..j {
+            out[i + j * p] = out[j + i * p];
+        }
+    }
+    out
 }
 
 /// `RX.matrixU().solve(MatrixXd::Identity(p, p))` for the `LLT` factor `L`
@@ -383,9 +492,11 @@ fn trsm_upper_inverse(l: &[f64], p: usize) -> Vec<f64> {
 
 /// `general_matrix_vector_product<..., ColMajor, ...>::run` with scalar
 /// packets: per block of columns, `res[i] = (sum_j A(i,j) x[j]) * alpha +
-/// res[i]`, the sum a multiply and an add per term from zero.
+/// res[i]`, the sum a multiply and an add per term from zero. The block's
+/// sums are kept for all rows at once and swept a column at a time, which
+/// gives every row the same terms in the same order as summing it alone.
 #[allow(clippy::too_many_arguments)]
-fn gemv_col(
+pub(crate) fn gemv_col(
     rows: usize,
     cols: usize,
     a: &[f64],
@@ -397,6 +508,7 @@ fn gemv_col(
     if cols == 0 {
         return;
     }
+    let rows = rows.min(res.len());
     let block_cols = if cols < 128 {
         cols
     } else if lda * 8 < 32000 {
@@ -404,14 +516,17 @@ fn gemv_col(
     } else {
         4
     };
+    let mut acc = vec![0.0f64; rows];
     let mut j2 = 0;
     while j2 < cols {
         let jend = (j2 + block_cols).min(cols);
-        for (i, r) in res.iter_mut().enumerate().take(rows) {
-            let mut c = 0.0f64;
-            for j in j2..jend {
-                c += a[i + j * lda] * x[j];
+        acc.iter_mut().for_each(|c| *c = 0.0);
+        for (j, &xj) in x.iter().enumerate().take(jend).skip(j2) {
+            for (c, &v) in acc.iter_mut().zip(&a[j * lda..j * lda + rows]) {
+                *c += v * xj;
             }
+        }
+        for (r, &c) in res.iter_mut().zip(&acc) {
             *r = c * alpha + *r;
         }
         j2 += block_cols;
@@ -422,7 +537,7 @@ fn gemv_col(
 /// ...>::run` for the column-major `rows`-by-`cols` `m`: output `c` is
 /// column `c`'s sum of `M(i,c) x[i]`, a multiply and an add per term from
 /// zero, and `res[c] += alpha*cc0` is one fused statement.
-fn gemv_row_t(
+pub(crate) fn gemv_row_t(
     rows: usize,
     cols: usize,
     m: &[f64],
@@ -431,14 +546,55 @@ fn gemv_row_t(
     res: &mut [f64],
     alpha: f64,
 ) {
-    for (c, r) in res.iter_mut().enumerate().take(cols) {
-        let col = &m[c * ldm..c * ldm + rows];
-        let mut s = 0.0f64;
-        for (v, xi) in col.iter().zip(x) {
-            s += v * xi;
+    let cols = cols.min(res.len());
+    let len = rows.min(x.len());
+    let mut c = 0;
+    while cols - c >= 4 {
+        let s = column_dots::<4>(m, ldm, c, len, x);
+        for (r, v) in res[c..c + 4].iter_mut().zip(s) {
+            *r = rfma(alpha, v, *r);
         }
-        *r = rfma(alpha, s, *r);
+        c += 4;
     }
+    let rest = &mut res[c..cols];
+    match rest.len() {
+        3 => {
+            for (r, v) in rest.iter_mut().zip(column_dots::<3>(m, ldm, c, len, x)) {
+                *r = rfma(alpha, v, *r);
+            }
+        }
+        2 => {
+            for (r, v) in rest.iter_mut().zip(column_dots::<2>(m, ldm, c, len, x)) {
+                *r = rfma(alpha, v, *r);
+            }
+        }
+        1 => {
+            for (r, v) in rest.iter_mut().zip(column_dots::<1>(m, ldm, c, len, x)) {
+                *r = rfma(alpha, v, *r);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// [`gemv_row_t`]'s sums for columns `c0..c0 + R`, each from zero over
+/// `i` in order, side by side as independent chains.
+#[inline(always)]
+fn column_dots<const R: usize>(
+    m: &[f64],
+    ldm: usize,
+    c0: usize,
+    len: usize,
+    x: &[f64],
+) -> [f64; R] {
+    let col: [&[f64]; R] = core::array::from_fn(|r| &m[(c0 + r) * ldm..(c0 + r) * ldm + len]);
+    let mut s = [0.0f64; R];
+    for (i, &xi) in x[..len].iter().enumerate() {
+        for r in 0..R {
+            s[r] += col[r][i] * xi;
+        }
+    }
+    s
 }
 
 /// `llt_inplace<double, Lower>::unblocked` on the `n`-by-`n` block that
@@ -587,7 +743,7 @@ fn trsm_right_upper(other: &mut [f64], ldo: usize, rows: usize, t: &[f64], size:
 /// `size / 8` rounded down to a multiple of 16 (between 8 and 128) the
 /// diagonal block unblocked, `A21` through the right triangular solve against
 /// `A11'`, and `A22` downdated by `A21 A21'`.
-fn llt_blocked(m: &mut [f64], size: usize) -> Result<(), usize> {
+pub(crate) fn llt_blocked(m: &mut [f64], size: usize) -> Result<(), usize> {
     if size < 32 {
         return llt_unblocked(m, size, size);
     }
@@ -622,7 +778,7 @@ fn llt_blocked(m: &mut [f64], size: usize) -> Result<(), usize> {
 
 /// `triangular_solve_vector<OnTheLeft, Lower, ColMajor>`, `matrixL().solve`:
 /// panels of eight, the rest of each panel's columns by GEMV with `alpha` -1.
-fn trsv_lower(l: &[f64], size: usize, r: &mut [f64]) {
+pub(crate) fn trsv_lower(l: &[f64], size: usize, r: &mut [f64]) {
     let mut pi = 0;
     while pi < size {
         let apw = PANEL.min(size - pi);
@@ -656,7 +812,7 @@ fn trsv_lower(l: &[f64], size: usize, r: &mut [f64]) {
 /// `triangular_solve_vector<OnTheLeft, Upper, RowMajor>` on `L'`,
 /// `matrixU().solveInPlace`: panels of eight from the bottom, the rows above
 /// the solved tail by row-major GEMV with `alpha` -1.
-fn trsv_upper_of_lower(l: &[f64], size: usize, r: &mut [f64]) {
+pub(crate) fn trsv_upper_of_lower(l: &[f64], size: usize, r: &mut [f64]) {
     let mut pi = size;
     while pi > 0 {
         let apw = PANEL.min(pi);
@@ -692,7 +848,7 @@ fn trsv_upper_of_lower(l: &[f64], size: usize, r: &mut [f64]) {
 }
 
 /// `squaredNorm()`: the first square, then each square added in order.
-fn sum_sq(v: &[f64]) -> f64 {
+pub(crate) fn sum_sq(v: &[f64]) -> f64 {
     match v.split_first() {
         None => 0.0,
         Some((&first, rest)) => {
@@ -701,6 +857,137 @@ fn sum_sq(v: &[f64]) -> f64 {
                 s += x * x;
             }
             s
+        }
+    }
+}
+
+/// `merPredD::updateLamtUt`: `LamtUt[i, j] += Lambdat[i, k] * Ut[k, j]`
+/// fused, walking `LamtUt`'s column forward from its start for every entry of
+/// `Ut`'s column; `LamtUt` has `lu_p.len() - 1` columns.
+#[allow(clippy::too_many_arguments)]
+/// `LamtUt`'s pattern by rows: for row `i`, the columns of its entries in
+/// ascending order and each entry's index into `LamtUt`'s values.
+pub(crate) struct LamtUtRows {
+    rp: Vec<i64>,
+    rj: Vec<i64>,
+    src: Vec<usize>,
+}
+
+impl LamtUtRows {
+    pub(crate) fn new(q: usize, n: usize, lu_p: &[i64], lu_i: &[i64]) -> Self {
+        let (rp, rj, src) = transpose_pattern(q, n, lu_p, lu_i, None);
+        LamtUtRows { rp, rj, src }
+    }
+}
+
+/// Columns `c0..c0 + W` of `LamtUt * V` into `out` (`q`-by-`p`,
+/// column-major), each element summed in a register over its row's entries.
+fn rows_times<const W: usize>(
+    rows: &LamtUtRows,
+    q: usize,
+    n: usize,
+    c0: usize,
+    lu_x: &[f64],
+    v: &[f64],
+    out: &mut [f64],
+) {
+    for i in 0..q {
+        let mut acc = [0.0f64; W];
+        for t in rows.rp[i] as usize..rows.rp[i + 1] as usize {
+            let x = lu_x[rows.src[t]];
+            let j = rows.rj[t] as usize;
+            for (c, a) in acc.iter_mut().enumerate() {
+                *a = rfma(x, 1.0 * v[j + (c0 + c) * n], *a);
+            }
+        }
+        for (c, a) in acc.iter().enumerate() {
+            out[i + (c0 + c) * q] = *a;
+        }
+    }
+}
+
+/// `LamtUt * V` (`q`-by-`p`, column-major) as Eigen's
+/// `sparse_time_dense_product_impl` forms `d_RZX`, and with `p = 1` as it
+/// forms `d_Utr`: each element accumulates `LamtUt(i, j) * V(j, c)` from
+/// zero over `j` in ascending order, one fused multiply-add each. Summing
+/// each element in a register by rows keeps that order; Eigen's column
+/// sweep instead updates the same row of the result for consecutive `j`, a
+/// chain through memory.
+pub(crate) fn lamtut_times_dense(
+    rows: &LamtUtRows,
+    q: usize,
+    n: usize,
+    p: usize,
+    lu_x: &[f64],
+    v: &[f64],
+) -> Vec<f64> {
+    let mut out = vec![0.0f64; q * p];
+    let mut c0 = 0;
+    while p - c0 >= 4 {
+        rows_times::<4>(rows, q, n, c0, lu_x, v, &mut out);
+        c0 += 4;
+    }
+    match p - c0 {
+        3 => rows_times::<3>(rows, q, n, c0, lu_x, v, &mut out),
+        2 => rows_times::<2>(rows, q, n, c0, lu_x, v, &mut out),
+        1 => rows_times::<1>(rows, q, n, c0, lu_x, v, &mut out),
+        _ => {}
+    }
+    out
+}
+
+/// `updateLamtUt`'s placement: for each product `Lambdat(i, k) * Ut(k, j)`
+/// in the order it adds them (`j`, then `Ut`'s entries in column `j`, then
+/// `Lambdat`'s in column `k`), the index of the entry `(i, j)` of `LamtUt`,
+/// found by the same merge of row indices. The patterns are fixed for a fit,
+/// so this runs once.
+pub(crate) fn lamtut_targets(
+    lu_p: &[i64],
+    lu_i: &[i64],
+    zt_p: &[i64],
+    zt_i: &[i64],
+    lt_p: &[i64],
+    lt_i: &[i64],
+) -> Result<Vec<usize>, String> {
+    let mut targets = Vec::new();
+    for j in 0..lu_p.len().saturating_sub(1) {
+        let (lo, hi) = (lu_p[j] as usize, lu_p[j + 1] as usize);
+        for &k in &zt_i[zt_p[j] as usize..zt_p[j + 1] as usize] {
+            let k = k as usize;
+            let mut prd = lo;
+            for &i in &lt_i[lt_p[k] as usize..lt_p[k + 1] as usize] {
+                while prd < hi && lu_i[prd] != i {
+                    prd += 1;
+                }
+                if prd == hi {
+                    return Err("logic error in updateLamtUt".into());
+                }
+                targets.push(prd);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// `updateLamtUt`: `LamtUt = Lambdat * Ut` on the fixed pattern, each
+/// product added to its entry with one fused multiply-add in
+/// [`lamtut_targets`]' order.
+pub(crate) fn fill_lamtut(
+    lu_x: &mut [f64],
+    targets: &[usize],
+    zt_i: &[i64],
+    ut_x: &[f64],
+    lt_p: &[i64],
+    lt_x: &[f64],
+) {
+    lu_x.iter_mut().for_each(|v| *v = 0.0);
+    let mut m = 0;
+    for (&k, &y) in zt_i.iter().zip(ut_x) {
+        let k = k as usize;
+        for &l in &lt_x[lt_p[k] as usize..lt_p[k + 1] as usize] {
+            let prd = targets[m];
+            m += 1;
+            lu_x[prd] = rfma(l, y, lu_x[prd]);
         }
     }
 }
@@ -744,6 +1031,12 @@ pub struct LmerDev {
     wrss: f64,
     sqrl: f64,
     factor: Py<CholFactor>,
+    /// What each factorization of `LamtUt` reuses from the first.
+    tcache: UnsymCache,
+    /// `LamtUt`'s pattern by rows.
+    rows: LamtUtRows,
+    /// Where each product of `updateLamtUt` lands in `LamtUt`.
+    targets: Vec<usize>,
 }
 
 impl LmerDev {
@@ -776,29 +1069,15 @@ impl LmerDev {
         sum_sq(wtres)
     }
 
-    /// `merPredD::updateLamtUt`: `LamtUt[i, j] += Lambdat[i, k] * Ut[k, j]`
-    /// fused, walking `LamtUt`'s column forward from its start for every entry
-    /// of `Ut`'s column.
     fn update_lamtut(&mut self) -> Result<(), String> {
-        self.lu_x.iter_mut().for_each(|v| *v = 0.0);
-        for j in 0..self.n {
-            let (lo, hi) = (self.lu_p[j] as usize, self.lu_p[j + 1] as usize);
-            for pk in self.zt_p[j] as usize..self.zt_p[j + 1] as usize {
-                let y = self.ut_x[pk];
-                let k = self.zt_i[pk] as usize;
-                let mut prd = lo;
-                for pl in self.lt_p[k] as usize..self.lt_p[k + 1] as usize {
-                    let i = self.lt_i[pl];
-                    while prd < hi && self.lu_i[prd] != i {
-                        prd += 1;
-                    }
-                    if prd == hi {
-                        return Err("logic error in updateLamtUt".into());
-                    }
-                    self.lu_x[prd] = rfma(self.lt_x[pl], y, self.lu_x[prd]);
-                }
-            }
-        }
+        fill_lamtut(
+            &mut self.lu_x,
+            &self.targets,
+            &self.zt_i,
+            &self.ut_x,
+            &self.lt_p,
+            &self.lt_x,
+        );
         Ok(())
     }
 
@@ -826,21 +1105,11 @@ impl LmerDev {
             stype: 0,
             sorted: true,
         };
-        factor.factorize_matrix(&a, 1.0)?;
+        factor.factorize_unsym(&a, 1.0, &mut self.tcache)?;
         self.ldl2 = factor.ldet_a();
 
         /* updateDecomp: RZX = LamtUt * V, then the P and L solves */
-        let mut rzx = vec![0.0f64; q * p];
-        for c in 0..p {
-            let col = &mut rzx[c * q..(c + 1) * q];
-            for j in 0..n {
-                let rhs_j = 1.0 * self.v[j + c * n];
-                for k in self.lu_p[j] as usize..self.lu_p[j + 1] as usize {
-                    let i = self.lu_i[k] as usize;
-                    col[i] = rfma(self.lu_x[k], rhs_j, col[i]);
-                }
-            }
-        }
+        let mut rzx = lamtut_times_dense(&self.rows, q, n, p, &self.lu_x, &self.v);
         if p > 0 {
             let mut t = vec![0.0f64; q * p];
             factor.solve_into(Sys::P, &rzx, p, &mut t)?;
@@ -876,14 +1145,7 @@ impl LmerDev {
             gemv_row_t(n, p, &self.v, n, &wt, &mut vtr, 1.0);
             (wt, vtr)
         };
-        let mut utr = vec![0.0f64; q];
-        for (j, &w) in wtres0.iter().enumerate() {
-            let rhs_j = 1.0 * w;
-            for k in self.lu_p[j] as usize..self.lu_p[j + 1] as usize {
-                let i = self.lu_i[k] as usize;
-                utr[i] = rfma(self.lu_x[k], rhs_j, utr[i]);
-            }
-        }
+        let utr = lamtut_times_dense(&self.rows, q, n, 1, &self.lu_x, &wtres0);
 
         /* solve() */
         let delu0: Vec<f64> = utr.iter().map(|&v| v - 0.0).collect();
@@ -993,6 +1255,9 @@ impl LmerDev {
             return Err(bad("Zt, LamtUt and Lind must match n and Lambdat"));
         }
         let nz_lu = *lu_p.last().unwrap_or(&0) as usize;
+        let rows = LamtUtRows::new(q, n, &lu_p, &lu_i);
+        let targets = lamtut_targets(&lu_p, &lu_i, &zt_p, &zt_i, &lt_p, &lt_i)
+            .map_err(PyValueError::new_err)?;
         if factor.borrow(py).order_n() != q {
             return Err(bad("the factor's order must be q"));
         }
@@ -1061,6 +1326,9 @@ impl LmerDev {
             wrss: 0.0,
             sqrl: 0.0,
             factor,
+            tcache: UnsymCache::default(),
+            rows,
+            targets,
         };
         let mut mu = vec![0.0f64; n];
         let mut wt = vec![0.0f64; n];
@@ -1090,6 +1358,32 @@ impl LmerDev {
     #[setter]
     fn set_reml(&mut self, reml: usize) {
         self.reml = reml;
+    }
+
+    /// The offset the linear predictor adds, `lmResp::offset`.
+    #[getter]
+    fn offset(&self, py: Python<'_>) -> Py<PyArray1<f64>> {
+        self.offset.clone().into_pyarray(py).unbind()
+    }
+
+    /// `lmResp::setOffset`: replaces the offset, and with it the residual at
+    /// `linPred(0)` (the offset alone) that `dev` starts each solve from.
+    #[setter]
+    fn set_offset(&mut self, offset: PyReadonlyArray1<'_, f64>) -> PyResult<()> {
+        let o = offset.as_slice()?;
+        if o.len() != self.offset.len() {
+            return Err(PyValueError::new_err("setOffset: Size mismatch"));
+        }
+        self.offset.copy_from_slice(o);
+        let (n, p) = (self.wtres0.len(), self.vtr0.len());
+        let mut mu = vec![0.0f64; n];
+        let mut wt = vec![0.0f64; n];
+        self.lin_pred_mu(0.0, &mut mu, &mut wt);
+        let mut vtr = vec![0.0f64; p];
+        gemv_row_t(n, p, &self.v, n, &wt, &mut vtr, 1.0);
+        self.wtres0 = wt;
+        self.vtr0 = vtr;
+        Ok(())
     }
 
     #[getter]
@@ -1165,25 +1459,9 @@ impl LmerDev {
         self.rx.clone().into_pyarray(py).unbind()
     }
 
-    /// `merPredD::unsc()`: `tcrossprod(RXi)` with `RXi = RX.matrixU().solve(I)`,
-    /// the unscaled covariance of the fixed effects, column-major `p`-by-`p`.
+    /// `merPredD::unsc()` ([`unsc`]), column-major `p`-by-`p`.
     fn unsc(&self, py: Python<'_>) -> Py<PyArray1<f64>> {
-        let p = self.p;
-        let rxi = trsm_upper_inverse(&self.rx, p);
-        let mut rows = vec![0.0f64; p * p];
-        for i in 0..p {
-            for k in 0..p {
-                rows[k + i * p] = rxi[i + k * p];
-            }
-        }
-        let mut out = vec![0.0f64; p * p];
-        rank_update_lower(&mut out, p, p, &rows, p, p, 1.0);
-        for j in 0..p {
-            for i in 0..j {
-                out[i + j * p] = out[j + i * p];
-            }
-        }
-        out.into_pyarray(py).unbind()
+        unsc(&self.rx, self.p).into_pyarray(py).unbind()
     }
 
     /// `LamtUt`'s values on its pattern.
@@ -1483,9 +1761,141 @@ fn gemm_entry(
     out
 }
 
+/// The structural product `Lambdat %*% Ut` in compressed columns: for each
+/// column of `Zt`, the sorted union of the row indices of the `Lambdat`
+/// columns its rows name. `q` is the number of rows of both.
+pub(crate) fn lamtut_pattern_impl(
+    lt_p: &[i64],
+    lt_i: &[i64],
+    zt_p: &[i64],
+    zt_i: &[i64],
+    q: usize,
+) -> Result<(Vec<i64>, Vec<i64>), String> {
+    let n = zt_p.len().checked_sub(1).ok_or("zt_p is empty")?;
+    if lt_p.len() != q + 1 {
+        return Err(format!(
+            "lt_p has length {}, expected q + 1 = {}",
+            lt_p.len(),
+            q + 1
+        ));
+    }
+    let mut mark = vec![usize::MAX; q];
+    let mut lu_p = Vec::with_capacity(n + 1);
+    let mut lu_i: Vec<i64> = Vec::with_capacity(zt_i.len());
+    lu_p.push(0i64);
+    for j in 0..n {
+        let start = lu_i.len();
+        let (a, b) = (zt_p[j] as usize, zt_p[j + 1] as usize);
+        for &k in zt_i.get(a..b).ok_or("zt_p out of range")? {
+            let k = usize::try_from(k)
+                .ok()
+                .filter(|&k| k < q)
+                .ok_or("zt_i out of range")?;
+            let (c, d) = (lt_p[k] as usize, lt_p[k + 1] as usize);
+            for &r in lt_i.get(c..d).ok_or("lt_p out of range")? {
+                let ru = usize::try_from(r)
+                    .ok()
+                    .filter(|&r| r < q)
+                    .ok_or("lt_i out of range")?;
+                if mark[ru] != j {
+                    mark[ru] = j;
+                    lu_i.push(r);
+                }
+            }
+        }
+        lu_i[start..].sort_unstable();
+        lu_p.push(lu_i.len() as i64);
+    }
+    Ok((lu_p, lu_i))
+}
+
+#[pyfunction]
+#[pyo3(signature = (lt_p, lt_i, zt_p, zt_i, q))]
+fn lamtut_pattern<'py>(
+    py: Python<'py>,
+    lt_p: PyReadonlyArray1<'_, i64>,
+    lt_i: PyReadonlyArray1<'_, i64>,
+    zt_p: PyReadonlyArray1<'_, i64>,
+    zt_i: PyReadonlyArray1<'_, i64>,
+    q: usize,
+) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>)> {
+    let (lt_p, lt_i) = (lt_p.as_slice()?, lt_i.as_slice()?);
+    let (zt_p, zt_i) = (zt_p.as_slice()?, zt_i.as_slice()?);
+    let (lu_p, lu_i) = py
+        .allow_threads(|| lamtut_pattern_impl(lt_p, lt_i, zt_p, zt_i, q))
+        .map_err(|e| PyValueError::new_err(format!("lamtut_pattern: {e}")))?;
+    Ok((lu_p.into_pyarray(py), lu_i.into_pyarray(py)))
+}
+
+/// lme4's `quad.tdiag(M, x)`, `rowSums(tcrossprod(x, M) * x)`, for the CSR
+/// `x` with each row's columns ascending and the symmetric `M`, `n` by `n`
+/// and row-major, of `vcov_full` with its stored `pattern`. `cholmod_ssmult`
+/// forms `T = x M'` entry by entry, folding `x[r, k] * M[k, j]` over the
+/// ascending `k` that both store with multiply-adds from zero; `rowSums` of
+/// the elementwise product adds each row's stored `T[r, j] * x[r, j]`,
+/// rounded, in column order from zero. Only those entries of `T` are formed.
+fn quad_tdiag_impl(
+    m: &[f64],
+    pattern: &[bool],
+    n: usize,
+    xp: &[i64],
+    xj: &[i64],
+    xv: &[f64],
+) -> Vec<f64> {
+    let nrow = xp.len().saturating_sub(1);
+    let mut out = vec![0.0f64; nrow];
+    for (r, o) in out.iter_mut().enumerate() {
+        let (lo, hi) = (xp[r] as usize, xp[r + 1] as usize);
+        let (cols, z) = (&xj[lo..hi], &xv[lo..hi]);
+        let mut acc = 0.0f64;
+        for (&j, &za) in cols.iter().zip(z) {
+            let j = j as usize;
+            let mut t = 0.0f64;
+            for (&k, &zb) in cols.iter().zip(z) {
+                let pos = k as usize * n + j;
+                if pattern[pos] {
+                    t = rfma(zb, m[pos], t);
+                }
+            }
+            acc += t * za;
+        }
+        *o = acc;
+    }
+    out
+}
+
+#[pyfunction]
+fn quad_tdiag<'py>(
+    py: Python<'py>,
+    m: PyReadonlyArray2<'py, f64>,
+    pattern: PyReadonlyArray2<'py, bool>,
+    indptr: PyReadonlyArray1<'py, i64>,
+    indices: PyReadonlyArray1<'py, i64>,
+    data: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    let n = m.shape()[0];
+    if m.shape()[1] != n || pattern.shape() != m.shape() {
+        return Err(PyValueError::new_err(
+            "quad_tdiag: M and its pattern must be n by n",
+        ));
+    }
+    let (mv, pv) = (m.as_slice()?, pattern.as_slice()?);
+    let (xp, xj, xv) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
+    if xj.len() != xv.len()
+        || xp.last().is_some_and(|&e| e as usize > xj.len())
+        || xj.iter().any(|&j| j < 0 || j as usize >= n)
+    {
+        return Err(PyValueError::new_err("quad_tdiag: inconsistent CSR arrays"));
+    }
+    let out = py.allow_threads(|| quad_tdiag_impl(mv, pv, n, xp, xj, xv));
+    Ok(out.into_pyarray(py))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<LmerDev>()?;
     m.add_function(wrap_pyfunction!(lmer_cond_var, m)?)?;
+    m.add_function(wrap_pyfunction!(lamtut_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(quad_tdiag, m)?)?;
     Ok(())
 }
 

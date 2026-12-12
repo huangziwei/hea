@@ -12,5 +12,11 @@
       "levels": ["small", "medium", "large"],
       "ordered": false
     }
+  },
+  "storage": {
+    "height": "integer",
+    "weight": "integer",
+    "waist": "integer",
+    "hip": "integer"
   }
 }

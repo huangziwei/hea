@@ -20,6 +20,7 @@ left-aligned, and the columns are split into blocks that fit
 from __future__ import annotations
 
 import math
+import re
 import struct
 import warnings
 
@@ -301,11 +302,24 @@ def _index_width(n: int) -> int:
 
 def _label_width(s) -> int:
     """``Rstrlen`` of a label with no quoting, ``<NA>``'s width for NA."""
-    return _NA_WIDTH_NOQUOTE if s is None else len(s)
+    from ._rlocale import rstrwid
+
+    return _NA_WIDTH_NOQUOTE if s is None else rstrwid(s)
+
+
+def _row_title(rn, rlabw: int) -> str:
+    """printarray.c's ``Rprintf("%*s", -rlabw, rn)``: the row dimnames name
+    as it is, padded on the right to ``rlabw`` bytes (C's ``printf`` counts
+    bytes, so a title with wide characters is padded short), or ``rlabw``
+    spaces when there is none."""
+    if rn is None:
+        return " " * rlabw
+    return rn + " " * max(rlabw - len(rn.encode("utf-8")), 0)
 
 
 def _label_text(s) -> str:
-    return "<NA>" if s is None else s
+    """``EncodeString`` of a label with no quoting, ``<NA>`` for NA."""
+    return "<NA>" if s is None else r_encode_string(s, "")
 
 
 def r_print_matrix(
@@ -353,7 +367,7 @@ def r_print_matrix(
         rlabw = _index_width(r + 1) + 3
     lbloff = 0
     if row_title is not None:
-        rnw = len(row_title)
+        rnw = _label_width(row_title)
         lbloff = _R_MIN_LBLOFF if rnw < rlabw + _R_MIN_LBLOFF else rnw - rlabw
         rlabw += lbloff
     w = [0] * c_pr
@@ -367,10 +381,7 @@ def r_print_matrix(
     def row_lab_header() -> None:
         if col_title is not None:
             out.append(" " * rlabw + col_title + "\n")
-        if row_title is not None:
-            out.append(row_title.ljust(rlabw))
-        else:
-            out.append(" " * rlabw)
+        out.append(_row_title(row_title, rlabw))
 
     def row_label(i: int) -> None:
         if rl is not None:
@@ -463,17 +474,48 @@ def r_is_valid_name(name: str) -> bool:
     return name not in _R_KEYWORDS
 
 
-_R_ESCAPES = {
-    "\a": "\\a",
-    "\b": "\\b",
-    "\f": "\\f",
-    "\n": "\\n",
-    "\r": "\\r",
-    "\t": "\\t",
-    "\v": "\\v",
-    "\\": "\\\\",
-    '"': '\\"',
+_C_ESCAPES = {
+    "\a": "a",
+    "\b": "b",
+    "\f": "f",
+    "\n": "n",
+    "\r": "r",
+    "\t": "t",
+    "\v": "v",
+    "\0": "0",
 }
+
+
+def r_encode_string(text: str, quote: str = '"') -> str:
+    """printutils.c ``EncodeString`` of a string in a UTF-8 locale, ``quote``
+    around it (none when empty): a backslash doubled; the quote character,
+    when it is one of ``'``, ``"`` or `````, escaped; other ASCII control
+    characters as their C escapes or three octal digits; any other
+    character kept when R's ``iswprint`` holds, else as ``\\uxxxx`` or
+    ``\\U{xxxxxx}``."""
+    from ._rlocale import iswprint
+
+    out = [quote]
+    for ch in text:
+        k = ord(ch)
+        if 0x20 <= k < 0x7F and iswprint(ch):
+            if ch == "\\":
+                out.append("\\\\")
+            elif ch in "'\"`" and ch == quote:
+                out.append("\\" + ch)
+            else:
+                out.append(ch)
+        elif k < 0x80:
+            esc = _C_ESCAPES.get(ch)
+            out.append("\\" + esc if esc is not None else f"\\{k:03o}")
+        elif iswprint(ch):
+            out.append(ch)
+        elif k > 0xFFFF:
+            out.append(f"\\U{{{k:06x}}}")
+        else:
+            out.append(f"\\u{k:04x}")
+    out.append(quote)
+    return "".join(out)
 
 
 def r_deparse_scalar(v) -> str:
@@ -487,8 +529,7 @@ def r_deparse_scalar(v) -> str:
         return "TRUE" if v else "FALSE"
     if isinstance(v, (int, float, np.integer, np.floating)):
         return r_as_character_double(float(v))
-    s = str(v)
-    return '"' + "".join(_R_ESCAPES.get(ch, ch) for ch in s) + '"'
+    return r_encode_string(str(v))
 
 
 def r_dput_call(fname: str, args) -> list[str]:
@@ -558,6 +599,155 @@ def r_format_num(
     return [encode_real0(v, w, d, e) for v in xs.tolist()]
 
 
+def r_drop0trailing(xs: list[str]) -> list[str]:
+    """``prettyNum(x, drop0trailing = TRUE)`` (format.R) of formatted
+    numbers: each splits at its decimal point; when any part after a point
+    holds an ``e``, those parts lose only an all-zero exponent (``e+00``)
+    and the others their trailing zeros, else every part loses its
+    trailing zeros; a point with nothing left after it goes."""
+    before: list[str] = []
+    after: list[str | None] = []
+    for t in xs:
+        parts = t.split(".")
+        if len(parts) > 2:
+            parts = [".".join(parts[:-1]), parts[-1]]
+        before.append(parts[0])
+        after.append(parts[1] if len(parts) == 2 else None)
+    idx = [i for i, a in enumerate(after) if a is not None]
+    has_e = {i for i in idx if "e" in after[i]}
+    for i in idx:
+        if has_e and i in has_e:
+            after[i] = re.sub(r"e[+-]0+$", "", after[i])
+        else:
+            after[i] = re.sub(r"0+$", "", after[i])
+    return [b if not a else f"{b}.{a}" for b, a in zip(before, after, strict=True)]
+
+
+def r_str(
+    x,
+    mode: str,
+    *,
+    names: list[str] | None = None,
+    attrs=(),
+    vec_len: float | None = None,
+    nest_lev: int = 0,
+    indent_str: str | None = None,
+    width: int = 80,
+    nchar_max: int = 128,
+    digits_d: int = 3,
+) -> str:
+    """What utils' ``str.default`` (str.R) writes for an atomic vector under
+    the default ``strOptions()``. ``mode`` is ``"num"`` (``x`` floats),
+    ``"logi"`` (booleans, ``None`` for NA) or ``"chr"`` (strings, ``None``
+    for NA); ``names`` makes it ``Named`` and its ``names`` an attribute;
+    ``attrs`` are further attributes, ``(name, character vector)`` pairs in
+    their order. ``vec_len`` is the argument as passed, ``None`` when
+    missing (its default is 4); attributes are shown by the same function
+    one level deeper with ``vec_len`` passed. A number shows at
+    ``digits_d`` significant digits, trimmed and with trailing zeros
+    dropped (``formatNum``); a string as ``encodeString`` quotes it, cut
+    at ``nchar_max`` columns of display width (``strtrim``,
+    ``maybe_truncate``)."""
+    from ._rlocale import strtrim, wcswidth
+    from .R.nmath import fprec
+
+    xs = list(x)
+    le = len(xs)
+    if indent_str is None:
+        indent_str = "..".join([" "] * max(0, nest_lev + 1))
+    v_len = 4 if vec_len is None else vec_len
+    le_str = f"[1:{le}]" if le > 0 else "(0)"
+    std_attr = {"names"}
+    mod = mode
+    if names is not None:
+        mod = "Named " + mod
+        std_attr = set()
+    str1 = " " + mod if le == 1 else " " + mod + (" " if le > 0 else "") + le_str
+
+    def maybe_truncate(vals, quote):
+        ch = quote + "| __truncated__"
+        lrg = [t is not None and wcswidth(t) > nchar_max for t in vals]
+        if not any(lrg):
+            return vals
+        if nchar_max <= len(ch):
+            raise ValueError(f"'nchar.max = {nchar_max}' is too small")
+        out = []
+        for t, big in zip(vals, lrg, strict=True):
+            if big:
+                tr = strtrim(t, nchar_max - len(ch))
+                if tr != t and tr + quote != t:
+                    t = tr + ch
+            out.append(t)
+        return out
+
+    if mode == "chr":
+        max_len = max(100, width // 3 + 1, *(() if vec_len is None else (vec_len,)))
+        if le > max_len:
+            xs = xs[: int(max_len)]
+            le = len(xs)
+        enc = [
+            None if t is None else r_encode_string(strtrim(t, nchar_max)) for t in xs
+        ]
+        if le > 0:
+            enc = maybe_truncate(enc, '"')
+        if vec_len is None:
+            lim = width - (4 + 5 * nest_lev + wcswidth(str1))
+            total = count = 0
+            for t in enc:
+                total += 1 + (2 if t is None else wcswidth(t))
+                count += total < lim
+            v_len = max(1, count)
+        else:
+            v_len = round(v_len)
+        ile = min(le, v_len)
+        body = " ".join("NA" if t is None else t for t in enc[:ile])
+    else:
+        if mode == "logi":
+            v_len = 1.5 * v_len
+            fmt = ["NA" if v is None else ("TRUE" if v else "FALSE") for v in xs]
+        else:
+            iv_len = round(2.5 * v_len)
+            ob = [v for v in (xs[:iv_len] if le > iv_len else xs) if not math.isnan(v)]
+            ao = [abs(v) for v in ob]
+            if (
+                all(a > 1e-10 or a == 0 for a in ao)
+                and all(a < 1e10 or a == 0 for a in ao)
+                and all(
+                    abs(o - fprec(o, digits_d)) <= 9e-16 * a
+                    for o, a in zip(ob, ao, strict=True)
+                )
+            ):
+                v_len = iv_len
+            else:
+                v_len = round(1.25 * v_len)
+            fmt = None
+        ile = int(min(v_len, le))
+        shown = (
+            fmt[:ile]
+            if fmt is not None
+            else r_drop0trailing(r_format_num(xs[:ile], digits=digits_d, trim=True))
+        )
+        body = maybe_truncate([" ".join(shown)], "")[0]
+    out = [str1, " ", body, " ..." if le > v_len else "", "\n"]
+    attr_list = ([("names", names)] if names is not None else []) + list(attrs)
+    for nm, val in attr_list:
+        if nm not in std_attr:
+            out.append(f'{indent_str}- attr(*, "{nm}")=')
+            out.append(
+                r_str(
+                    val,
+                    "chr",
+                    vec_len=4 if vec_len is None else vec_len,
+                    nest_lev=nest_lev + 1,
+                    indent_str=indent_str + " ..",
+                    width=width,
+                    nchar_max=nchar_max,
+                    digits_d=digits_d,
+                )
+            )
+    return "".join(out)
+
+
 def r_zapsmall(x, digits: int = 7) -> np.ndarray:
     """``zapsmall(x, digits)``: ``round(x, max(0, digits - log10(m)))`` with
     ``m`` the largest ``|x|`` over the non-NA entries (``digits`` itself when
@@ -579,21 +769,27 @@ def r_zapsmall(x, digits: int = 7) -> np.ndarray:
 
 
 def _encode_string(s, w: int, quote: bool, right: bool) -> str:
-    """printutils.c ``EncodeString`` of an ASCII string in ``w`` columns:
-    quoted when ``quote``, NA as ``NA`` quoted and ``<NA>`` not, padded on
-    the left when ``right`` and on the right otherwise."""
+    """printutils.c ``EncodeString`` of a string in ``w`` columns: escaped
+    (:func:`r_encode_string`), quoted when ``quote``, NA as ``NA`` quoted and
+    ``<NA>`` not, padded by display width on the left when ``right`` and on
+    the right otherwise."""
     if s is None:
         t = "NA" if quote else "<NA>"
+        i = len(t)
     else:
-        t = f'"{s}"' if quote else s
-    return t.rjust(w) if right else t.ljust(w)
+        t = r_encode_string(s, '"' if quote else "")
+        i = _string_width(s, quote)
+    pad = " " * max(w - i, 0)
+    return pad + t if right else t + pad
 
 
 def _string_width(s, quote: bool) -> int:
     """formatString's width of one element (``Rstrlen``, plus the quotes)."""
+    from ._rlocale import rstrwid
+
     if s is None:
         return _NA_WIDTH if quote else _NA_WIDTH_NOQUOTE
-    return len(s) + (2 if quote else 0)
+    return rstrwid(s, '"' if quote else "") + (2 if quote else 0)
 
 
 def r_print_vector(x, *, digits: int = 7, gap: int = 1, width: int = 80) -> str:
@@ -772,7 +968,7 @@ def r_print_string_matrix(
     )
     lbloff = 0
     if row_title is not None:
-        rnw = len(row_title)
+        rnw = _label_width(row_title)
         lbloff = _R_MIN_LBLOFF if rnw < rlabw + _R_MIN_LBLOFF else rnw - rlabw
         rlabw += lbloff
     w = []
@@ -784,7 +980,7 @@ def r_print_string_matrix(
     def row_lab_header() -> None:
         if col_title is not None:
             out.append(" " * rlabw + col_title + "\n")
-        out.append(row_title.ljust(rlabw) if row_title is not None else " " * rlabw)
+        out.append(_row_title(row_title, rlabw))
 
     def row_label(i: int) -> None:
         if rl is not None:

@@ -59,6 +59,7 @@ from ..formula import (
     _source_var_order,
     deparse,
     expand,
+    map_call_args,
     parse,
 )
 from .linalg import dqrdc2, dqrsl, r_vector_like
@@ -222,11 +223,7 @@ def _subst_dot(node, repl):
     if isinstance(node, BinOp):
         return BinOp(node.op, _subst_dot(node.left, repl), _subst_dot(node.right, repl))
     if isinstance(node, Call):
-        return Call(
-            node.fn,
-            [_subst_dot(a, repl) for a in node.args],
-            {k: _subst_dot(v, repl) for k, v in node.kwargs.items()},
-        )
+        return map_call_args(node, lambda a: _subst_dot(a, repl))
     if isinstance(node, Paren):
         return Paren(_subst_dot(node.expr, repl))
     if isinstance(node, Subscript):
@@ -294,7 +291,7 @@ def _offset_variables(node) -> list[str]:
             walk(n.right)
         elif isinstance(n, BinOp) and n.op == "^":
             walk(n.left)
-        elif isinstance(n, Call) and n.fn == "offset":
+        elif isinstance(n, Call) and n.ns is None and n.fn == "offset":
             d = _deparse(n)
             if d not in out:
                 out.append(d)

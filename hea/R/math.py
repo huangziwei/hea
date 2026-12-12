@@ -4,7 +4,9 @@ character-vector constants ``LETTERS`` / ``letters`` / ``pi``.
 Every function dispatches on input type via :func:`_elementwise`: polars
 ``Expr`` / ``Series`` get the matching polars method, scalars / lists /
 ndarrays go through numpy — preserving R's "math functions vectorize over
-containers" semantics.
+containers" semantics. ``exp``, ``expm1``, ``log1p`` and the trigonometric
+functions are R's (``math1_ari`` and its wrappers, :mod:`hea._rmath1`) for
+every input: a polars column goes through them as an array, its nulls kept.
 
 ``abs`` and ``round`` are defined here as module attributes but **not**
 exported through ``from hea.R import *`` (they collide with Python
@@ -17,6 +19,18 @@ from __future__ import annotations
 
 import numpy as np
 import polars as pl
+
+from .._rmath1 import (
+    r_acos,
+    r_asin,
+    r_atan,
+    r_cos,
+    r_exp,
+    r_expm1,
+    r_log1p,
+    r_sin,
+    r_tan,
+)
 
 pi = float(np.pi)
 
@@ -31,6 +45,24 @@ def _elementwise(x, fn_expr, fn_np):
     return fn_np(x)
 
 
+def _math1_series(s: pl.Series, fn) -> pl.Series:
+    f = s.cast(pl.Float64)
+    out = pl.Series(s.name, fn(f.to_numpy()), dtype=pl.Float64)
+    if f.null_count():
+        out = out.scatter(np.flatnonzero(f.is_null().to_numpy()), None)
+    return out
+
+
+def _math1(x, fn):
+    """R's one-argument function ``fn`` over ``x``; a polars column as an
+    array of doubles, NA (null) where it was."""
+    if isinstance(x, pl.Expr):
+        return x.map_batches(lambda s: _math1_series(s, fn), return_dtype=pl.Float64)
+    if isinstance(x, pl.Series):
+        return _math1_series(x, fn)
+    return fn(x)
+
+
 def sqrt(x):
     """R: elementwise square root."""
     return _elementwise(x, lambda v: v.sqrt(), np.sqrt)
@@ -38,7 +70,7 @@ def sqrt(x):
 
 def exp(x):
     """R: elementwise e^x."""
-    return _elementwise(x, lambda v: v.exp(), np.exp)
+    return _math1(x, r_exp)
 
 
 def log(x, base=None):
@@ -74,12 +106,12 @@ def log10(x):
 
 def log1p(x):
     """R: ``log(1 + x)``, accurate for small ``x``."""
-    return _elementwise(x, lambda v: (v + 1).log(), np.log1p)
+    return _math1(x, r_log1p)
 
 
 def expm1(x):
     """R: ``exp(x) - 1``, accurate for small ``x``."""
-    return _elementwise(x, lambda v: v.exp() - 1, np.expm1)
+    return _math1(x, r_expm1)
 
 
 def abs(x):
@@ -93,27 +125,27 @@ def sign(x):
 
 
 def sin(x):
-    return _elementwise(x, lambda v: v.sin(), np.sin)
+    return _math1(x, r_sin)
 
 
 def cos(x):
-    return _elementwise(x, lambda v: v.cos(), np.cos)
+    return _math1(x, r_cos)
 
 
 def tan(x):
-    return _elementwise(x, lambda v: v.tan(), np.tan)
+    return _math1(x, r_tan)
 
 
 def asin(x):
-    return _elementwise(x, lambda v: v.arcsin(), np.arcsin)
+    return _math1(x, r_asin)
 
 
 def acos(x):
-    return _elementwise(x, lambda v: v.arccos(), np.arccos)
+    return _math1(x, r_acos)
 
 
 def atan(x):
-    return _elementwise(x, lambda v: v.arctan(), np.arctan)
+    return _math1(x, r_atan)
 
 
 def atan2(y, x):

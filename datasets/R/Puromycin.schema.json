@@ -4,5 +4,8 @@
       "levels": ["treated", "untreated"],
       "ordered": false
     }
+  },
+  "storage": {
+    "rate": "double"
   }
 }

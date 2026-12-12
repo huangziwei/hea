@@ -16,6 +16,7 @@ import numpy as np
 
 from .._dispatch import rs_fn
 from .._rlinalg import r_matprod, r_matprod_safe
+from .._rmath1 import r_exp
 from .._rpow import _r_pow_scalar
 from .._rsum import r_mean, r_sum
 from . import _gdi
@@ -111,7 +112,7 @@ def gam_fit3(
     scale_known = scale > 0
     sp = np.asarray(sp, dtype=float).ravel().copy()
     if not scale_known and score_type in ("REML", "ML", "EFS"):
-        scale = math.exp(sp[-1])
+        scale = r_exp(sp[-1])
         sp = sp[:-1]
     if deriv not in (0, 1, 2):
         raise ValueError("unsupported order of differentiation requested of gam.fit3")
@@ -405,7 +406,7 @@ def gam_fit3(
             "E": _f(Sr),
             "Eb": _f(Eb),
             "rS": np.concatenate([_f(r) for r in rS]) if rS else np.zeros(1),
-            "sp": np.exp(sp) if nSp else np.zeros(1),
+            "sp": r_exp(sp) if nSp else np.zeros(1),
             "z": _f(z),
             "w": _f(w),
             "wf": _f(wf),
@@ -798,9 +799,9 @@ def vb_corr(R, L, lsp0, S, off, rho, Vr, nth=0, scale_est=False):
         lsp0 = np.zeros(rho.size) if L is None else np.zeros(L.shape[0])
     lsp0 = np.asarray(lsp0, dtype=float)
     if L is None:
-        lam = np.exp(rho + lsp0[: rho.size])
+        lam = r_exp(rho + lsp0[: rho.size])
     else:
-        lam = np.exp(r_matprod(L, rho.reshape(-1, 1))[:, 0] + lsp0[: L.shape[0]])
+        lam = r_exp(r_matprod(L, rho.reshape(-1, 1))[:, 0] + lsp0[: L.shape[0]])
     H = r_crossprod(R)
     for i in range(M):
         a = int(off[i])
@@ -1043,11 +1044,11 @@ def efsudr3(g3, lsp, family, *, lspmax=15.0, efs_tol=0.1) -> dict:
         fit_scale = fit["scale.est"]
         if fit4 and estimate_scale:
             # an extended family's scale corrected for edf (gam.fit4.r:869)
-            edf = q - r_sum(trVS * np.exp(lsp[spi]))
+            edf = q - r_sum(trVS * r_exp(lsp[spi]))
             fit_scale = fit_scale * n / (n - edf)
         with np.errstate(divide="ignore", invalid="ignore"):
             a = np.maximum(
-                0, np.asarray(fit["ldetS1"], dtype=float) * np.exp(-lsp[spi]) - trVS
+                0, np.asarray(fit["ldetS1"], dtype=float) * r_exp(-lsp[spi]) - trVS
             )
             phi = fit_scale if estimate_scale else g3["scale"]
             r = a / np.maximum(0, bSb) * phi
@@ -1103,7 +1104,7 @@ def efsudr3(g3, lsp, family, *, lspmax=15.0, efs_tol=0.1) -> dict:
             ):
                 break
             old_dev = fit["deviance"]
-    fit["sp"] = np.exp(lsp)
+    fit["sp"] = r_exp(lsp)
     fit["lsp"] = lsp
     fit["iter"] = it
     fit["outer.info"] = {

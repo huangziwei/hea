@@ -31,6 +31,11 @@ darwin/arm64 — where it was probed empirically via ``ctypes`` against
 * ``_daxpy`` — Accelerate fuses ``y + a*x`` per element (probed: fma
   matches, plain does not); mirrored via ``_rfma`` (fused on arm64,
   plain on x86-64, matching R-as-built per arch).
+* ``_dasum`` — Accelerate is sequential for n ≤ 3, reorders the sum at
+  n = 4 and from five terms on rounds by whether its operand starts on a
+  16-byte boundary (probed at every 8-byte offset: period two doubles), so
+  where the BLAS is Accelerate a contiguous operand goes to Accelerate's
+  ``dasum_`` where it lies, as ``_ddot``'s does.
 * ``_dnrm2`` — Accelerate matches ``sqrt(seq-dot)`` for n ≤ 2; n ≥ 3
   unidentified (used only inside secant-update *skip comparisons* on
   R's nlm path, where a 1-ulp norm difference is measure-zero). The
@@ -77,6 +82,20 @@ def _accelerate_ddot():
 
 
 _ACCEL_DDOT = _accelerate_ddot()
+
+
+def _accelerate_dasum():
+    """Accelerate's Fortran ``dasum_``, the routine R's ``dasum`` reaches on
+    darwin, when the extension's BLAS is Accelerate; ``None`` otherwise."""
+    if not ACCELERATE:
+        return None
+    from .._rblas import blas_fn
+
+    p = ctypes.c_void_p
+    return blas_fn("dasum", ctypes.c_double, p, p, p)
+
+
+_ACCEL_DASUM = _accelerate_dasum()
 
 
 def _ddot(n, dx, dy, ox=0, oy=0):
@@ -212,10 +231,18 @@ def _dpofa(a, n):
 
 
 def _dasum(n, dx, ox=0):
-    """``dasum``: the sum of ``|dx[ox:ox+n]|`` accumulated left to right,
-    which is the reference BLAS order (its unrolled loop adds in sequence).
-    Accelerate's reduction order for this kernel has not been probed, so on
-    darwin/arm64 the result can differ from R's in the last bit."""
+    """R-linked ``dasum``: the sum of ``|dx[ox:ox+n]|``. Where the BLAS is
+    Accelerate and the operand is a contiguous float64 array, Accelerate's
+    own call on it where it lies (its result depends on the operand's
+    address; see module docstring); otherwise accumulated left to right,
+    the reference BLAS order (its unrolled loop adds in sequence)."""
+    if n > 0 and _ACCEL_DASUM is not None:
+        x = dx[ox : ox + n]
+        if isinstance(x, np.ndarray) and x.dtype == np.float64 and x.strides == (8,):
+            nn, one = ctypes.c_int(n), ctypes.c_int(1)
+            return float(
+                _ACCEL_DASUM(ctypes.byref(nn), x.ctypes.data, ctypes.byref(one))
+            )
     s = 0.0
     for i in range(n):
         s += abs(float(dx[ox + i]))
@@ -228,7 +255,16 @@ def _dtrco(t, n, job):
     otherwise upper), returned as ``rcond``. It solves ``t'y = e`` with the
     signs of ``e`` chosen for local growth, then ``t z = y``, rescaling to
     avoid overflow, and reports ``‖z‖₁ / (‖t‖₁ ‖y‖₁)``. The products folded
-    into a sum are fused through ``_rfma``, as gfortran contracts them."""
+    into a sum are fused through ``_rfma``, as gfortran contracts them.
+    ``t`` is copied and ``z`` allocated where R puts a new double vector
+    (:func:`hea.R.linalg.r_vector_like`): ``.Fortran`` copies the referenced
+    matrix and passes ``kappa``'s fresh ``double(p)`` as it lies, and
+    Accelerate's ``dasum`` rounds by its operand's address."""
+    from .linalg import r_vector_like
+
+    src = np.asarray(t, dtype=np.float64)
+    t = r_vector_like(src.shape)
+    t[...] = src
     lower = job == 0
     tnorm = 0.0
     for j in range(1, n + 1):
@@ -238,7 +274,7 @@ def _dtrco(t, n, job):
 
     # solve trans(t)*y = e
     ek = 1.0
-    z = [0.0] * n
+    z = r_vector_like(n)
     for kk in range(1, n + 1):
         k = n + 1 - kk if lower else kk
         km = k - 1

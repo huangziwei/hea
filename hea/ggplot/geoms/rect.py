@@ -36,7 +36,8 @@ from .._util import (
     is_mapped_discrete,
     resolution,
 )
-from .geom import Geom, mix
+from ..aes import FromTheme
+from .geom import Geom
 
 
 def resolve_rect(lo=None, hi=None, center=None, length=None, *, fun: str, type: str):
@@ -68,10 +69,10 @@ class GeomRect(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": None,
-            "fill": mix(0.35),
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% NA"),
+            "fill": FromTheme("fill %||% col_mix(ink, paper, 0.35)"),
+            "linewidth": FromTheme("borderwidth"),
+            "linetype": FromTheme("bordertype"),
             "alpha": None,
         }
     )
@@ -185,10 +186,10 @@ class GeomTile(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "fill": mix(0.2),
-            "colour": None,
-            "linewidth": 0.2,
-            "linetype": 1,
+            "fill": FromTheme("fill %||% col_mix(ink, paper, 0.2)"),
+            "colour": FromTheme("colour %||% NA"),
+            "linewidth": FromTheme("0.4 * borderwidth"),
+            "linetype": FromTheme("bordertype"),
             "alpha": None,
             "width": 1.0,
             "height": 1.0,
@@ -242,7 +243,7 @@ class GeomRaster(Geom):
 
     default_aes: dict = field(
         default_factory=lambda: {
-            "fill": mix(0.2),
+            "fill": FromTheme("fill %||% col_mix(ink, paper, 0.2)"),
             "alpha": None,
         }
     )

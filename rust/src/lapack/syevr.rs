@@ -1,10 +1,12 @@
 //! `DSYEVR` for `RANGE = 'A'`, `UPLO = 'L'`: all eigenvalues and,
 //! optionally, eigenvectors of a symmetric matrix, as R's `La_rs` calls it
 //! for `eigen(symmetric = TRUE)`: `DSYTRD`, then `DSTEMR` (`DSTERF` without
-//! vectors) and `DORMTR`.
+//! vectors) and `DORMTR`, falling back to `DSTEBZ` and `DSTEIN` when the
+//! first fails.
 
 use super::blas::{dcopy, dscal, dswap};
 use super::ormtr::dormtr_lln;
+use super::stebz::{dstebz_all, dstein};
 use super::stemr::dstemr_all;
 use super::steqr::dsterf;
 use super::sytrd::{dlansy_m_lower, dsytrd_lower};
@@ -24,8 +26,8 @@ pub(crate) fn dsyevr_lwork(n: i32) -> (usize, usize) {
 /// `DSYEVR('V' or 'N', 'A', 'L', ...)` with `abstol = 0`: eigenvalues
 /// ascending into `w` and, when `wantz`, the eigenvectors into `z`. `a` is
 /// overwritten. `work`/`iwork` hold [`dsyevr_lwork`] entries. Returns
-/// `(m, INFO)`; a nonzero `INFO` from `DSTEMR` is returned as such (LAPACK
-/// then falls back to `DSTEBZ`/`DSTEIN`).
+/// `(m, INFO)`: `INFO` is `DSTEBZ`'s (without vectors) or `DSTEIN`'s when
+/// the fallback ran, negative when `DSTEIN` rejected its arguments.
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn dsyevr_all_lower(
     wantz: bool,
@@ -102,7 +104,7 @@ pub(crate) unsafe fn dsyevr_all_lower(
     );
 
     // If all eigenvalues are desired then call DSTERF or DSTEMR and DORMTR.
-    let info;
+    let mut info;
     if !wantz {
         dcopy(n, pv!(work, indd), 1, w, 1);
         dcopy(n - 1, pv!(work, inde), 1, pv!(work, indee), 1);
@@ -145,15 +147,70 @@ pub(crate) unsafe fn dsyevr_all_lower(
             );
         }
     }
-    if info != 0 {
-        return (m, info);
+    if info == 0 {
+        // Everything worked; skip DSTEBZ/DSTEIN.
+        m = n;
+    } else {
+        // DSTEMR or DSTERF failed: DSTEBZ and, if eigenvectors are
+        // desired, DSTEIN on the untouched tridiagonal form.
+        let indibl = 1;
+        let indisp = indibl + n;
+        let indifl = indisp + n;
+        let indiwo = indifl + n;
+        let (mm, _nsplit, inf) = dstebz_all(
+            wantz,
+            n,
+            0.0,
+            pv!(work, indd),
+            pv!(work, inde),
+            w,
+            pv!(iwork, indibl),
+            pv!(iwork, indisp),
+            pv!(work, indwk),
+            pv!(iwork, indiwo),
+        );
+        m = mm;
+        info = inf;
+        if wantz {
+            info = dstein(
+                n,
+                pv!(work, indd),
+                pv!(work, inde),
+                m,
+                w,
+                pv!(iwork, indibl),
+                pv!(iwork, indisp),
+                z,
+                ldz,
+                pv!(work, indwk),
+                pv!(iwork, indiwo),
+                pv!(iwork, indifl),
+            );
+            if info < 0 {
+                return (m, info);
+            }
+
+            // Apply orthogonal matrix used in reduction to tridiagonal form.
+            let indwkn = inde;
+            let llwrkn = lwork - indwkn + 1;
+            dormtr_lln(
+                n,
+                m,
+                a,
+                lda,
+                pv!(work, indtau),
+                z,
+                ldz,
+                pv!(work, indwkn),
+                llwrkn,
+            );
+        }
     }
-    // Everything worked.
-    m = n;
 
     // If matrix was scaled, then rescale eigenvalues appropriately.
     if iscale == 1 {
-        dscal(m, 1.0 / sigma, w, 1);
+        let imax = if info == 0 { m } else { info - 1 };
+        dscal(imax, 1.0 / sigma, w, 1);
     }
 
     // If eigenvalues are not in order, then sort them, along with
@@ -175,5 +232,5 @@ pub(crate) unsafe fn dsyevr_all_lower(
             }
         }
     }
-    (m, 0)
+    (m, info)
 }

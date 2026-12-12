@@ -27,6 +27,11 @@
 //! them. A threaded BLAS supplies it, so this path issues upstream's call
 //! sequence unsplit.
 //!
+//! A factor with [`super::super_numeric::SuperFactor::r_blas`] set issues that
+//! sequence at every size, whatever [`MIN_FLOPS`] says, with each `dpotrf`
+//! taken from R's reference LAPACK ([`potrf_l_reference`]): R's CHOLMOD makes
+//! exactly those calls, its BLAS being this library on macOS.
+//!
 //! # Which library, per platform
 //!
 //! | target | library | why |
@@ -424,6 +429,83 @@ pub fn trsm_rlt(m: usize, n: usize, x: &mut [f64], ld: usize) {
     }
 }
 
+/// `B := B L^{-T}` — `dtrsm ("R", "L", "C", "N", m, n, 1.0, a, lda, b, ldb)`
+/// on separate `a` and `b`.
+pub fn trsm_rlc(m: usize, n: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
+    trsm_rl(b'C', m, n, a, lda, b, ldb);
+}
+
+/// `B := B L^{-1}` — `dtrsm ("R", "L", "N", "N", m, n, 1.0, a, lda, b, ldb)`.
+pub fn trsm_rln(m: usize, n: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
+    trsm_rl(b'N', m, n, a, lda, b, ldb);
+}
+
+fn trsm_rl(trans: u8, m: usize, n: usize, a: &[f64], lda: usize, b: &mut [f64], ldb: usize) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    let (mi, ni) = (m as c_int, n as c_int);
+    let (ldai, ldbi) = (lda as c_int, ldb as c_int);
+    let one = 1.0f64;
+    /* SAFETY: `a` is `n`-by-`n` at `lda` and `b` is `m`-by-`n` at `ldb`, both
+     * bounded by the caller; they are separate allocations. */
+    unsafe {
+        dtrsm_(
+            &ch(b'R'),
+            &ch(b'L'),
+            &ch(trans),
+            &ch(b'N'),
+            &mi,
+            &ni,
+            &one,
+            a.as_ptr(),
+            &ldai,
+            b.as_mut_ptr(),
+            &ldbi,
+        );
+    }
+}
+
+/// `C := C - A B'` — `dgemm ("N", "C", m, n, k, -1.0, a, lda, b, ldb, 1.0, c,
+/// ldc)`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_nt_sub(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f64],
+    lda: usize,
+    b: &[f64],
+    ldb: usize,
+    c: &mut [f64],
+    ldc: usize,
+) {
+    if m == 0 || n == 0 {
+        return;
+    }
+    let (mi, ni, ki) = (m as c_int, n as c_int, k as c_int);
+    let (ldai, ldbi, ldci) = (lda as c_int, ldb as c_int, ldc as c_int);
+    let (minus_one, one) = (-1.0f64, 1.0f64);
+    /* SAFETY: as `gemm_nt`; `c` is `&mut` where `a` and `b` are shared. */
+    unsafe {
+        dgemm_(
+            &ch(b'N'),
+            &ch(b'C'),
+            &mi,
+            &ni,
+            &ki,
+            &minus_one,
+            a.as_ptr(),
+            &ldai,
+            b.as_ptr(),
+            &ldbi,
+            &one,
+            c.as_mut_ptr(),
+            &ldci,
+        );
+    }
+}
+
 pub fn potrf_l(n: usize, a: &mut [f64], lda: usize) -> i64 {
     if n == 0 {
         return 0;
@@ -436,6 +518,20 @@ pub fn potrf_l(n: usize, a: &mut [f64], lda: usize) -> i64 {
         dpotrf_(&ch(b'L'), &ni, a.as_mut_ptr(), &ldai, &mut info);
     }
     info as i64
+}
+
+/// [`potrf_l`] as R's CHOLMOD resolves it: `dpotrf ("L")` from R's bundled
+/// reference LAPACK ([`crate::lapack::chol::dpotrf_l`]), whose `dsyrk`,
+/// `dgemm` and `dtrsm` go to this same vendor library, where [`potrf_l`]
+/// takes the vendor's own `dpotrf`.
+pub fn potrf_l_reference(n: usize, a: &mut [f64], lda: usize) -> i64 {
+    if n == 0 {
+        return 0;
+    }
+    debug_assert!(a.len() >= (n - 1) * lda + n);
+    /* SAFETY: `a` is the caller's `n`-by-`n` block at `lda`, as in
+     * `potrf_l`; the port reads and writes only that block. */
+    unsafe { crate::lapack::chol::dpotrf_l(n as c_int, a.as_mut_ptr(), lda as c_int) as i64 }
 }
 
 /* ========================================================================= */

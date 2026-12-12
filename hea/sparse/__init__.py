@@ -20,6 +20,9 @@ same ``scipy-openblas32`` binary numpy and scipy already carry, vendored into
 the wheel so nothing is needed from the system. Calls too small to be worth the
 vendor's dispatch stay on hea's own portable kernels, which is worth 8–22% of
 the CPU on a sparse factorization made of many small supernodes.
+``cho_factor(..., r_blas=True)`` sends those to the vendor too, and takes
+``dpotrf`` from R's reference LAPACK, which is what R's CHOLMOD does, so that a
+supernodal factor equals the Matrix package's (and lme4's) in every bit.
 :func:`build_info` reports which backend a given build has::
 
     >>> from hea.sparse import build_info
@@ -122,6 +125,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.sparse import csc_array, issparse
 
+from hea._dispatch import HAVE_RS as _HAVE_RS
 from hea._rs import CholFactor as _CholFactor
 from hea._rs import build_info as _build_info
 from hea.sparse.lsq import lsmr, lsqr
@@ -172,6 +176,10 @@ def build_info() -> dict:
 
 
 SYSTEMS = ("A", "LDLt", "LD", "DLt", "L", "Lt", "D", "P", "Pt")
+
+# Doubles in one dense block of right-hand sides in :meth:`Factor.spsolve`
+# (32 MiB).
+_SPSOLVE_BLOCK = 1 << 22
 
 
 class CholmodError(Exception):
@@ -245,6 +253,7 @@ class Factor:
         use_ll=True,
         supernodal=None,
         sym_kind=None,
+        r_blas=False,
     ):
         sym_kind = _parse_sym_kind(sym_kind)
         nrow, ncol, indptr, indices, data = _as_csc(A, sym_kind)
@@ -264,6 +273,7 @@ class Factor:
             order,
             bool(use_ll),
             supernodal,
+            bool(r_blas),
         )
         self._check()
 
@@ -335,6 +345,50 @@ class Factor:
         x = self._F.solve(np.ravel(b2, order="F"), nrhs, system)
         x = x.reshape((self._n, nrhs), order="F")
         return x[:, 0] if flat else x
+
+    def spsolve(self, B, system="A"):
+        """``cholmod_spsolve``: :meth:`solve` for a sparse ``B``, returned as
+        a CSC array with the solution's exact zeros dropped and each column's
+        rows ascending — Matrix's ``solve(<CHMfactor>, <dgCMatrix>, system)``.
+
+        CHOLMOD scatters four columns of ``B`` into a dense block, solves it
+        and gathers the block back, and on a supernodal factor this does the
+        same. A simplicial factor solves every column alike, so its blocks
+        are wider, and its ``"L"`` system runs each column on the
+        elimination-tree ancestors of its rows alone: the same chain steps as
+        the block solve, the same bits in every nonzero, at a cost set by the
+        solution's nonzeros rather than by ``n`` per column.
+        """
+        B = csc_array(B)
+        if B.ndim != 2 or B.shape[0] != self._n:
+            raise ValueError(f"B has {B.shape[0]} rows, expected n = {self._n}")
+        if not B.has_canonical_format:
+            B = B.copy()
+            B.sum_duplicates()
+        nrow, nrhs = B.shape
+        if system == "L" and not self.is_super and _HAVE_RS:
+            xp, xi, xx = self._F.spsolve_l(
+                B.indptr.astype(np.int64),
+                B.indices.astype(np.int64),
+                np.asarray(B.data, dtype=np.float64),
+            )
+            return csc_array((xx, xi, xp), shape=(nrow, nrhs))
+        step = 4 if self.is_super else max(4, _SPSOLVE_BLOCK // max(nrow, 1))
+        data, rows, counts = [np.zeros(0)], [np.zeros(0, dtype=np.int64)], []
+        for j0 in range(0, nrhs, step):
+            j1 = min(nrhs, j0 + step)
+            X = self.solve(B[:, j0:j1].toarray(), system=system)
+            Xt = X.reshape(nrow, j1 - j0).T
+            keep = Xt != 0
+            rows.append(np.nonzero(keep)[1])
+            data.append(Xt[keep])
+            counts.append(keep.sum(axis=1))
+        indptr = np.zeros(nrhs + 1, dtype=np.int64)
+        if counts:
+            np.cumsum(np.concatenate(counts), out=indptr[1:])
+        return csc_array(
+            (np.concatenate(data), np.concatenate(rows), indptr), shape=(nrow, nrhs)
+        )
 
     def half_log_det(self) -> float:
         """``½ log|det A|``."""
@@ -507,6 +561,7 @@ def cho_factor(
     use_ll=True,
     supernodal=None,
     sym_kind=None,
+    r_blas=False,
 ) -> Factor:
     """Factorize ``beta*I + A`` and return a reusable :class:`Factor`.
 
@@ -572,6 +627,15 @@ def cho_factor(
     pivot but an ``LDL'`` only on a zero one
     (``t_cholmod_rowfac_worker.c:424``), so the two forms disagree about what
     "not positive definite" means. Pass ``use_ll=False`` for the ``LDL'``.
+
+    ``r_blas`` makes a supernodal factor reproduce R's CHOLMOD (the Matrix
+    package's, so lme4's) to the bit, in its factorizations and its solves:
+    every dense call goes to the platform BLAS whatever its size, as one
+    call where hea would split it, and each ``dpotrf`` is R's bundled
+    reference LAPACK over that BLAS rather than the platform's own. On
+    macOS R's BLAS is Accelerate, the platform BLAS here. The cost is the
+    small calls hea's own kernels would otherwise take; a build with no
+    platform BLAS ignores it.
     """
     return Factor(
         A,
@@ -581,6 +645,7 @@ def cho_factor(
         use_ll=use_ll,
         supernodal=supernodal,
         sym_kind=sym_kind,
+        r_blas=r_blas,
     )
 
 

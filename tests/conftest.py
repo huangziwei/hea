@@ -186,9 +186,8 @@ _current_ordered_cols: "set[str]" = set()
 
 
 def load_dataset(pkg: str, name: str) -> pl.DataFrame:
-    """Test-side dataset loader. Delegates to ``hea.data`` (which
-    routes to ``rdatasets`` when covered, bundled CSV otherwise) and caches
-    the result so repeated fixture loads are cheap.
+    """Test-side dataset loader. Delegates to ``hea.data`` and caches the
+    result so repeated fixture loads are cheap.
     """
     from hea import data as _data
 

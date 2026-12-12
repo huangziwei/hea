@@ -1,0 +1,8 @@
+{
+  "storage": {
+    "Air.Flow": "double",
+    "Water.Temp": "double",
+    "Acid.Conc.": "double",
+    "stack.loss": "double"
+  }
+}

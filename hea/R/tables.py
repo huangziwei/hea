@@ -15,35 +15,46 @@ import polars as pl
 def table(x, y=None, *, dnn=None):
     """R: ``table()`` — 1- or 2-way frequency table.
 
-    1-way: returns a 2-column DataFrame ``(value, n)`` sorted by value.
-    2-way: returns a wide DataFrame whose first column is the row label
-    (named ``""`` by default; pass ``dnn=("row", "col")`` for R-style
-    dimension names) and remaining columns are the levels of ``y``.
+    Each argument is a factor as ``table`` makes it: a factor keeps its
+    levels, unused ones included; anything else is ``factor(a, exclude =
+    c(NA, NaN))``, its distinct values in R's order (numbers increasing,
+    strings in R's collation, ``FALSE`` before ``TRUE``). Every level is
+    counted, zeros included; NA and NaN are not (R's ``useNA = "no"``).
 
-    Nulls are dropped (R's ``useNA="no"`` default).
+    1-way: a 2-column DataFrame ``(value, n)`` in level order. 2-way: a
+    wide DataFrame whose first column is the row level (named ``""`` by
+    default; pass ``dnn=("row", "col")`` for R-style dimension names) and
+    whose remaining columns are the levels of ``y``.
     """
-    if y is None:
-        s = pl.Series(x).drop_nulls().cast(pl.Utf8)
-        out = pl.DataFrame({"value": s}).group_by("value").len(name="n").sort("value")
-        if dnn is not None:
-            out = out.rename({"value": str(dnn[0])})
-        return out
+    from .htest import _as_series, _r_factor
 
-    df = pl.DataFrame(
-        {
-            "__x__": pl.Series(x).cast(pl.Utf8),
-            "__y__": pl.Series(y).cast(pl.Utf8),
-        }
-    ).drop_nulls()
-    counts = df.group_by(["__x__", "__y__"]).len(name="n")
-    pivot = (
-        counts.pivot(values="n", index="__x__", on="__y__").fill_null(0).sort("__x__")
-    )
-    label_col = "__x__"
-    other_cols = sorted(c for c in pivot.columns if c != label_col)
-    pivot = pivot.select([label_col, *other_cols])
-    new_label = str(dnn[0]) if dnn is not None else ""
-    return pivot.rename({label_col: new_label})
+    cx, lx = _r_factor(_as_series(x), keep_unused=True)
+    lx = [_level_text(v) for v in lx]
+    if y is None:
+        n = np.bincount(cx[cx >= 0], minlength=len(lx))
+        name = "value" if dnn is None else str(dnn[0])
+        return pl.DataFrame(
+            {name: pl.Series(lx, dtype=pl.Utf8), "n": pl.Series(n, dtype=pl.UInt32)}
+        )
+    cy, ly = _r_factor(_as_series(y), keep_unused=True)
+    if len(cy) != len(cx):
+        raise ValueError("all arguments must have the same length")
+    ly = [_level_text(v) for v in ly]
+    ok = (cx >= 0) & (cy >= 0)
+    counts = np.zeros((len(lx), len(ly)), dtype=np.int64)
+    np.add.at(counts, (cx[ok], cy[ok]), 1)
+    label = "" if dnn is None else str(dnn[0])
+    cols = {label: pl.Series(lx, dtype=pl.Utf8)}
+    for j, lv in enumerate(ly):
+        cols[lv] = pl.Series(counts[:, j], dtype=pl.UInt32)
+    return pl.DataFrame(cols)
+
+
+def _level_text(v) -> str:
+    """A level as ``as.character`` writes it."""
+    if isinstance(v, (bool, np.bool_)):
+        return "TRUE" if v else "FALSE"
+    return str(v)
 
 
 def xtabs(formula: str, data: pl.DataFrame):
@@ -64,26 +75,43 @@ def xtabs(formula: str, data: pl.DataFrame):
         if len(cols) == 2:
             return table(data[cols[0]], data[cols[1]], dnn=(cols[0], cols[1]))
         raise NotImplementedError("xtabs(): 3+ way tables not supported")
-    base = pl.DataFrame._from_pydf(data._df) if hasattr(data, "_df") else data
-    if len(cols) == 1:
-        return (
-            base.group_by(cols[0])
-            .agg(pl.col(lhs).sum())
-            .sort(cols[0])
-            .rename({lhs: "n"})
-        )
-    if len(cols) == 2:
-        wide = (
-            base.group_by(cols)
-            .agg(pl.col(lhs).sum().alias("__w__"))
-            .pivot(values="__w__", index=cols[0], on=cols[1])
-            .fill_null(0)
-            .sort(cols[0])
-        )
-        label_col = cols[0]
-        other_cols = sorted(c for c in wide.columns if c != label_col)
-        return wide.select([label_col, *other_cols])
-    raise NotImplementedError("xtabs(): 3+ way weighted tables not supported")
+    if len(cols) > 2:
+        raise NotImplementedError("xtabs(): 3+ way weighted tables not supported")
+    return _xtabs_weighted(data[lhs], [data[c] for c in cols], cols)
+
+
+def _xtabs_weighted(w: pl.Series, by: list, names: list[str]) -> pl.DataFrame:
+    """xtabs.R's ``tapply(y, by, sum, default = 0L)``: each cell of the
+    factors ``by`` (as :func:`table` makes them) sums its weights in the
+    order they come, an empty cell is 0, an NA weight makes its cell NA,
+    and a row whose factor is NA is in no cell. An integer weight sums as
+    an integer."""
+    from .._rsum import r_sum
+    from .htest import _as_series, _r_factor
+
+    parts = [_r_factor(_as_series(b), keep_unused=True) for b in by]
+    levels = [[_level_text(v) for v in lv] for _, lv in parts]
+    shape = tuple(len(lv) for lv in levels)
+    if w.dtype.is_integer() and w.null_count() == 0:
+        wv = w.to_numpy().astype(np.int64)
+    else:
+        wv = w.cast(pl.Float64).to_numpy()
+    ok = np.logical_and.reduce([codes >= 0 for codes, _ in parts])
+    cell = np.ravel_multi_index(tuple(codes[ok] for codes, _ in parts), shape)
+    vals = wv[ok]
+    sums = np.zeros(int(np.prod(shape)), dtype=wv.dtype)
+    order = np.argsort(cell, kind="stable")
+    for idx in np.split(order, np.flatnonzero(np.diff(cell[order])) + 1):
+        if idx.size:
+            v = vals[idx]
+            sums[cell[idx[0]]] = v.sum() if v.dtype.kind == "i" else r_sum(v)
+    sums = sums.reshape(shape)
+    if len(by) == 1:
+        return pl.DataFrame({names[0]: pl.Series(levels[0], dtype=pl.Utf8), "n": sums})
+    out = {names[0]: pl.Series(levels[0], dtype=pl.Utf8)}
+    for j, lv in enumerate(levels[1]):
+        out[lv] = sums[:, j]
+    return pl.DataFrame(out)
 
 
 def prop_table(tbl, margin=None):

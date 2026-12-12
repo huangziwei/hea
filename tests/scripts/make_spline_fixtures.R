@@ -1,4 +1,4 @@
-## R's B-spline results on fixed inputs, for tests/test_rsplines.py:
+## R's B-spline results on fixed inputs, for tests/test_formula.py:
 ## splines::splineDesign (values, derivatives, outer.ok, repeated knots),
 ## splines::bs()/ns() with explicit knots and x beyond the boundary knots,
 ## and mgcv's smoothCon/PredictMat for the B-spline classes (ps, cp, ad).

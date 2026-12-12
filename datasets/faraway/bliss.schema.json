@@ -1,0 +1,6 @@
+{
+  "storage": {
+    "dead": "double",
+    "alive": "double"
+  }
+}

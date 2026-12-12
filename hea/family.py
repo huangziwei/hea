@@ -32,7 +32,6 @@ import warnings
 
 import numpy as np
 import polars as pl
-from scipy.linalg import solve_triangular
 from scipy.special import (
     expit,
     logit,
@@ -42,7 +41,7 @@ from scipy.special import (
 )
 
 from ._dispatch import rs_fn as _rs_fn
-from ._libm import libm_lgamma, libm_tanh
+from ._libm import libm_lgamma
 from ._rfma import _mgcv_strict8_dot, _rfma, _rfma_dot, _rfma_vec
 from ._rformat import NA_REAL, r_as_character_double, r_format_num
 from ._rlinalg import (
@@ -62,8 +61,9 @@ from ._rlinalg import (
     r_qr_qy_lapack,
     r_qr_R,
     r_rowsums_xvx,
+    r_solve,
 )
-from ._rmath1 import r_exp
+from ._rmath1 import r_asinh, r_cosh, r_exp, r_expm1, r_log1p, r_sinh, r_tanh
 from ._rpow import _rpow, _rpow_ew, _rpow_int, r_pmax
 from ._rsum import (
     r_all_equal,
@@ -236,10 +236,10 @@ class LogLink(Link):
             return np.log(np.asarray(mu, dtype=float))
 
     def linkinv(self, eta):
-        return np.maximum(np.exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
+        return np.maximum(r_exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
 
     def mu_eta(self, eta):
-        return np.maximum(np.exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
+        return np.maximum(r_exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
 
     def d2link(self, mu):
         return -1.0 / _rpow_int(np.asarray(mu, dtype=float), 2)
@@ -427,7 +427,14 @@ class LogitLink(Link):
     name = "logit"
 
     def link(self, mu):
+        # stats C ``logit_link`` (family.c:59-71): ``x_d_omx`` stops at the
+        # first value outside [0, 1]; NaN passes through.
         mu = np.asarray(mu, dtype=float)
+        bad = (mu < 0.0) | (mu > 1.0)
+        if bad.any():
+            raise ValueError(
+                f"Value {float(mu.ravel()[bad.ravel()][0]):g} out of range (0, 1)"
+            )
         return np.log(mu / (1.0 - mu))
 
     def linkinv(self, eta):
@@ -621,27 +628,27 @@ class CloglogLink(Link):
     def linkinv(self, eta):
         eps = np.finfo(float).eps
         eta = np.asarray(eta, dtype=float)
-        return np.clip(-np.expm1(-np.exp(eta)), eps, 1.0 - eps)
+        return np.clip(-r_expm1(-r_exp(eta)), eps, 1.0 - eps)
 
     def mu_eta(self, eta):
         eps = np.finfo(float).eps
         eta = np.minimum(np.asarray(eta, dtype=float), 700.0)
-        return np.maximum(np.exp(eta) * np.exp(-np.exp(eta)), eps)
+        return np.maximum(r_exp(eta) * r_exp(-r_exp(eta)), eps)
 
     def d2link(self, mu):
         mu = np.asarray(mu, dtype=float)
-        l1m = np.log1p(-mu)
+        l1m = r_log1p(-mu)
         return -1.0 / ((1.0 - mu) ** 2 * l1m) * (1.0 + 1.0 / l1m)
 
     def d3link(self, mu):
         mu = np.asarray(mu, dtype=float)
-        l1m = np.log1p(-mu)
+        l1m = r_log1p(-mu)
         mu3 = _rpow_int(1.0 - mu, 3)
         return (-2.0 - 3.0 * l1m - 2.0 * _rpow_int(l1m, 2)) / mu3 / _rpow_int(l1m, 3)
 
     def d4link(self, mu):
         mu = np.asarray(mu, dtype=float)
-        l1m = np.log1p(-mu)
+        l1m = r_log1p(-mu)
         mu4 = _rpow_int(1.0 - mu, 4)
         return (
             (-12.0 - 11.0 * l1m - 6.0 * _rpow_int(l1m, 2) - 6.0 / l1m)
@@ -653,15 +660,15 @@ class CloglogLink(Link):
     # g'=−1/(l1m·(1−μ)) ⇒ g2g=−l1m−1, g3g=l1m(2·l1m+3)+2,
     # g4g=−l1m(l1m(6·l1m+11)+12)−6.
     def g2g(self, mu):
-        l1m = np.log1p(-np.asarray(mu, dtype=float))
+        l1m = r_log1p(-np.asarray(mu, dtype=float))
         return -l1m - 1.0
 
     def g3g(self, mu):
-        l1m = np.log1p(-np.asarray(mu, dtype=float))
+        l1m = r_log1p(-np.asarray(mu, dtype=float))
         return l1m * (2.0 * l1m + 3.0) + 2.0
 
     def g4g(self, mu):
-        l1m = np.log1p(-np.asarray(mu, dtype=float))
+        l1m = r_log1p(-np.asarray(mu, dtype=float))
         return -l1m * (l1m * (6.0 * l1m + 11.0) + 12.0) - 6.0
 
 
@@ -721,7 +728,7 @@ class SoftplusLink(Link):
 
     def link(self, mu):
         mu = np.maximum(np.asarray(mu, dtype=float), np.finfo(float).eps)
-        return np.log(np.expm1(mu))
+        return np.log(r_expm1(mu))
 
     def linkinv(self, eta):
         return np.maximum(
@@ -733,8 +740,8 @@ class SoftplusLink(Link):
 
     def _u_s(self, mu):
         mu = np.maximum(np.asarray(mu, dtype=float), np.finfo(float).eps)
-        u = np.exp(-mu)
-        s = -np.expm1(-mu)  # 1 − e^{−μ}, accurate as μ→0⁺
+        u = r_exp(-mu)
+        s = -r_expm1(-mu)  # 1 − e^{−μ}, accurate as μ→0⁺
         return u, s
 
     def d2link(self, mu):
@@ -932,7 +939,7 @@ class Family:
             "and implement Dd() to use the extended-family Newton path."
         )
 
-    def dDeta(self, y, mu, wt, theta, level: int = 0, dd: dict | None = None) -> dict:
+    def dDeta(self, y, mu, wt, theta, level: int = 0) -> dict:
         """Convert ``Dd`` (μ-space derivatives) to η-space via the link
         chain rule. Mirrors mgcv ``dDeta`` (R/efam.r). For identity link
         it copies ``Dmu → Deta``, ``Dmu2 → Deta2``, ...; for non-identity
@@ -942,12 +949,8 @@ class Family:
         Returns a dict with at minimum ``Deta``, ``Deta2``, ``EDeta2``
         (level 0). ``Deta.Deta2 = Dmu/(Dmu2·μ_η - Dmu·g2g)`` is the
         Newton-step working-response numerator that bam's PIRLS reads.
-
-        ``dd`` lets a caller pass a precomputed ``Dd`` table (≥ ``level``) to
-        share the per-obs deviance derivatives with raw-``Dd`` consumers (the
-        gam.fit4 ``_Dd``/``_dDeta`` caches) instead of recomputing them.
         """
-        r = dd if dd is not None else self.Dd(y, mu, theta, wt, level=level)
+        r = self.Dd(y, mu, theta, wt, level=level)
         link = self.link
         if link.name == "identity":
             # Unguarded divisions as in mgcv (gam.fit4.r:17-19): vanishing
@@ -1498,33 +1501,22 @@ class Binomial(Family):
         return bool(np.all(np.isfinite(mu)) and np.all(mu > 0) and np.all(mu < 1))
 
     def aic(self, y, mu, dev, wt, n, theta=None):
+        # binomial()$aic (family.R): m the trials when any exceeds 1, else
+        # the weights; -2*sum(ifelse(m > 0, wt/m, 0) * dbinom(round(m*y),
+        # round(m), mu, log = TRUE)). ``n`` is the trials only as a vector
+        # matching ``y``; callers that pass the observation count have none.
+        from .R.distributions import dbinom
+
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
         n_arr = None if n is None else np.asarray(n, dtype=float)
-        if (
-            n_arr is not None
-            and n_arr.ndim == 1
-            and n_arr.shape == y.shape
-            and np.any(n_arr > 1.0)
-        ):
-            good = n_arr > 0
-            weight = np.where(good, wt / np.where(good, n_arr, 1.0), 0.0)
-            s_arr = np.rint(np.where(good, n_arr * y, 0.0))
-            size = np.rint(n_arr)
-            logp = _dbinom_raw_disp(s_arr, size, mu, 1.0 - mu, True)
-            terms = np.where(good & np.isfinite(logp), weight * logp, 0.0)
-            return -2.0 * float(np.cumsum(terms)[-1])
-        m = np.rint(wt)
-        good = m > 0
-        if not np.any(good):
-            return 0.0
-        s_arr = np.rint(np.where(good, m * y, 0.0))
-        weight = np.where(good, wt / np.where(good, m, 1.0), 0.0)
-        logp = _dbinom_raw_disp(s_arr, m, mu, 1.0 - mu, True)
-        terms = weight * logp
-        terms = np.where(good & np.isfinite(logp), terms, 0.0)
-        return -2.0 * float(np.cumsum(terms)[-1])
+        trials = n_arr is not None and n_arr.ndim == 1 and n_arr.shape == y.shape
+        m = n_arr if trials and np.any(n_arr > 1.0) else wt
+        with np.errstate(divide="ignore", invalid="ignore"):
+            weight = np.where(np.isnan(m), np.nan, np.where(m > 0, wt / m, 0.0))
+        logp = np.asarray(dbinom(np.rint(m * y), np.rint(m), mu, log=True))
+        return -2.0 * r_sum(weight * logp)
 
     def ls(self, y, wt, scale, n=None):
         # mgcv: ls = -binomial$aic(y, n, y, w, 0) / 2; scale-known.
@@ -2284,7 +2276,7 @@ def _ld_tweedie_work(
     # p(θ) and its θ-derivatives, the ±θ-stable branches
     # (gam.fit3.r:2849-2858)
     pos = theta > 0
-    eth = np.exp(-np.abs(theta))
+    eth = r_exp(-np.abs(theta))
     p = np.where(pos, (b + a * eth) / (1.0 + eth), (b * eth + a) / (eth + 1.0))
     d1eth = 1.0 + eth
     d3 = d1eth * d1eth * d1eth
@@ -2295,7 +2287,7 @@ def _ld_tweedie_work(
         ((a - b) * eth + (b - a) * (eth * eth)) / d3,
         ((a - b) * (eth * eth) + (b - a) * eth) / d3,
     )
-    phi = np.exp(rho)
+    phi = r_exp(rho)
 
     ld = np.zeros((n, 10))
 
@@ -2430,9 +2422,7 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
     ones = np.ones_like(y)
 
     def _ld_sums(t):
-        ld = _ld_tweedie_work(
-            y, np.exp(t[0]) * ones, t[1] * ones, t[2] * ones, a=a, b=b
-        )
+        ld = _ld_tweedie_work(y, r_exp(t[0]) * ones, t[1] * ones, t[2] * ones, a=a, b=b)
         return r_colsums(ld)
 
     lds = _ld_sums(th)
@@ -2450,7 +2440,7 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
         else:
             n_stall = 0
         gmag_prev = gmag
-        g[0] = g[0] * np.exp(th[0])  # work on log scale for mu
+        g[0] = g[0] * r_exp(th[0])  # work on log scale for mu
         H = np.zeros((3, 3))  # mu, th, rh
         H[0, 0] = lds[7]
         H[1, 1] = lds[4]
@@ -2458,8 +2448,8 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
         H[0, 1] = H[1, 0] = lds[8]
         H[0, 2] = H[2, 0] = lds[9]
         H[1, 2] = H[2, 1] = lds[5]
-        H[:, 0] = H[:, 0] * np.exp(th[0])
-        H[0, 1:] = H[0, 1:] * np.exp(th[0])
+        H[:, 0] = H[:, 0] * r_exp(th[0])
+        H[0, 1:] = H[0, 1:] * r_exp(th[0])
         ev, V = r_eigen_sym(H)
         tol = float(np.max(np.abs(ev))) * 1e-7
         ev[ev > -tol] = -tol
@@ -2485,10 +2475,10 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
             break
     t2 = th[1]
     if t2 > 0:
-        p = (b + a * np.exp(-t2)) / (1.0 + np.exp(-t2))
+        p = (b + a * r_exp(-t2)) / (1.0 + r_exp(-t2))
     else:
-        p = (b * np.exp(t2) + a) / (np.exp(t2) + 1.0)
-    return float(np.exp(th[0])), float(p), float(np.exp(th[2]))
+        p = (b * r_exp(t2) + a) / (r_exp(t2) + 1.0)
+    return float(r_exp(th[0])), float(p), float(r_exp(th[2]))
 
 
 def _shash_log1pexp(x):
@@ -2501,9 +2491,9 @@ def _shash_log1pexp(x):
     m1 = x <= -37.0
     m2 = (x > -37.0) & (x <= 18.0)
     m3 = (x > 18.0) & (x <= 33.3)
-    out[m1] = np.exp(x[m1])
-    out[m2] = np.log1p(np.exp(x[m2]))
-    out[m3] = x[m3] + np.exp(-x[m3])
+    out[m1] = r_exp(x[m1])
+    out[m2] = r_log1p(r_exp(x[m2]))
+    out[m3] = x[m3] + r_exp(-x[m3])
     return out
 
 
@@ -2537,7 +2527,7 @@ def _ax2m1_div_x2m2_sq(x, m1, m2, a=1.0):
 
 
 def _sech(x):
-    return 1.0 / np.cosh(x)
+    return 1.0 / r_cosh(x)
 
 
 def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
@@ -2552,13 +2542,13 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
     are None below the requesting deriv level.
     """
     y = np.asarray(y, dtype=float)
-    sig = np.exp(tau)
-    delta = np.exp(phi)
+    sig = r_exp(tau)
+    delta = r_exp(phi)
     z = (y - mu) / (sig * delta)
-    dTasMe = delta * np.arcsinh(z) - eps
+    dTasMe = delta * r_asinh(z) - eps
     g = -dTasMe
-    CC = np.cosh(dTasMe)
-    SS = np.sinh(dTasMe)
+    CC = r_cosh(dTasMe)
+    SS = r_sinh(dTasMe)
     l0 = (
         -tau
         - 0.5 * np.log(2.0 * math.pi)
@@ -2571,13 +2561,13 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         return l0, None, None, None, None
     zsd = z * sig * delta
     sSp1 = _sqrt_x2pm(z, 1.0)
-    asinhZ = np.arcsinh(z)
-    De = libm_tanh(g) - 0.5 * np.sinh(2.0 * g)
+    asinhZ = r_asinh(z)
+    De = r_tanh(g) - 0.5 * r_sinh(2.0 * g)
     Dm = 1.0 / (delta * sig * sSp1) * (delta * (De) + z / sSp1)
     Dt = zsd * Dm - 1.0
     Dp = Dt + 1.0 - delta * asinhZ * De - 2.0 * phi_pen * phi
     L1 = np.column_stack([Dm, Dt, De, Dp])
-    Dme = (_sech(g) ** 2 - np.cosh(2.0 * g)) / (sig * sSp1)
+    Dme = (_sech(g) ** 2 - r_cosh(2.0 * g)) / (sig * sSp1)
     Dte = zsd * Dme
     pw_sSp1_3 = _rpow_int(sSp1, 3)
     Dmm = (
@@ -2586,7 +2576,7 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         + _ax2m1_div_x2m2_sq(z, -1.0, 1.0) / (delta * sig * delta * sig)
     )
     Dmt = zsd * Dmm - Dm
-    Dee = -2.0 * np.cosh(g) ** 2 + _sech(g) ** 2 + 1.0
+    Dee = -2.0 * r_cosh(g) ** 2 + _sech(g) ** 2 + 1.0
     Dtt = zsd * Dmt
     Dep = Dte - delta * asinhZ * Dee
     Dmp = Dmt + De / (sig * sSp1) - delta * asinhZ * Dme
@@ -2595,7 +2585,7 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
     L2 = np.column_stack([Dmm, Dmt, Dme, Dmp, Dtt, Dte, Dtp, Dee, Dep, Dpp])
     L3 = L4 = None
     if deriv > 1:
-        Deee = -2.0 * (np.sinh(2.0 * g) + _sech(g) ** 2 * libm_tanh(g))
+        Deee = -2.0 * (r_sinh(2.0 * g) + _sech(g) ** 2 * r_tanh(g))
         Dmee = Deee / (sig * sSp1)
         Dmme = Dmee / (sig * sSp1) + z * Dee / (sig * sig * delta * pw_sSp1_3)
         Dmmm = (
@@ -2670,13 +2660,13 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         t = tau
         p = phi
         e = eps
-        exp1 = math.exp(1.0)
+        exp1 = r_exp(1.0)
         aaa1 = -t
         aaa2 = y - m
         pw_exp1_p = _rpow_ew(exp1, p)
-        aaa3 = pw_exp1_p * np.arcsinh(_rpow_ew(exp1, (aaa1 - p)) * aaa2) - e
-        abb8 = np.cosh(aaa3)
-        abb9 = np.sinh(aaa3)
+        aaa3 = pw_exp1_p * r_asinh(_rpow_ew(exp1, (aaa1 - p)) * aaa2) - e
+        abb8 = r_cosh(aaa3)
+        abb9 = r_sinh(aaa3)
         abb1 = _rpow_ew(exp1, ((-2.0 * t) - 2.0 * p))
         abb3 = aaa2**2
         pw_exp1_t = _rpow_ew(exp1, t)
@@ -2704,7 +2694,7 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         pw_aaa2_3 = _rpow_int(aaa2, 3)
         ajj15 = pw_aaa2_3
         ann05 = pw_exp1_p
-        ann06 = np.arcsinh(_rpow_ew(exp1, abb5) * aaa2)
+        ann06 = r_asinh(_rpow_ew(exp1, abb5) * aaa2)
         aoo09 = -aaa2 / (pw_exp1_t * agg15)
         app02 = -2.0 * t
         pw_exp1_app02m2p = _rpow_ew(exp1, (app02 - 2.0 * p))
@@ -3971,9 +3961,9 @@ class tw(Tweedie):
         th = float(theta)
         a, b = self.a, self.b
         if th > 0:
-            e = math.exp(-th)
+            e = r_exp(-th)
             return (b + a * e) / (1.0 + e)
-        e = math.exp(th)
+        e = r_exp(th)
         return (b * e + a) / (e + 1.0)
 
     def dev_resids(self, y, mu, wt, theta=None):
@@ -3999,10 +3989,10 @@ class tw(Tweedie):
         th = float(self.theta)
         a, b = self.a, self.b
         if th > 0:
-            e = math.exp(-th)
+            e = r_exp(-th)
             d = 1.0 + e
             return e * (b - a) / (d * d)
-        e = math.exp(th)
+        e = r_exp(th)
         d = e + 1.0
         return e * (b - a) / (d * d)
 
@@ -4012,12 +4002,12 @@ class tw(Tweedie):
         th = float(self.theta)
         a, b = self.a, self.b
         if th > 0:
-            e = math.exp(-th)
+            e = r_exp(-th)
             d = e + 1.0
-            return ((a - b) * e + (b - a) * math.exp(-2.0 * th)) / (d * d * d)
-        e = math.exp(th)
+            return ((a - b) * e + (b - a) * r_exp(-2.0 * th)) / (d * d * d)
+        e = r_exp(th)
         d = e + 1.0
-        return ((a - b) * math.exp(2.0 * th) + (b - a) * e) / (d * d * d)
+        return ((a - b) * r_exp(2.0 * th) + (b - a) * e) / (d * d * d)
 
     def set_theta(self, theta) -> None:
         """Update θ (and the implied ``p``). Accepts a scalar or a 1-element
@@ -4059,9 +4049,9 @@ class tw(Tweedie):
         )
         a, b = self.a, self.b
         p = (
-            (b + a * math.exp(-th)) / (1.0 + math.exp(-th))
+            (b + a * r_exp(-th)) / (1.0 + r_exp(-th))
             if th > 0
-            else (b * math.exp(th) + a) / (math.exp(th) + 1.0)
+            else (b * r_exp(th) + a) / (r_exp(th) + 1.0)
         )
         wt = np.asarray(wt, dtype=float)
         phi = float(dev) / r_sum(wt)
@@ -4077,10 +4067,9 @@ class tw(Tweedie):
 
         and ``LSTH1 = Ls[, c(4, 2)]``.
 
-        ``lsth2`` feeds the analytic θ rows/cols of the REML Hessian
-        (gam.py ``_reml_hessian``): the ``−2·lsth2/γ`` ``ls2`` block for
-        θ-θ and the ``−2·lsth2[θ,logφ]/γ`` cross for θ-log φ, matching
-        mgcv's gam.fit4.r:746,757.
+        ``lsth2`` gives gam.fit4's θ rows and columns of the REML Hessian:
+        the ``−2·lsth2/γ`` ``ls2`` block for θ-θ and the
+        ``−2·lsth2[θ,logφ]/γ`` cross for θ-log φ (gam.fit4.r:746,757).
         """
         saved = None
         if theta is not None:
@@ -4124,17 +4113,17 @@ class tw(Tweedie):
         th = float(np.asarray(theta, dtype=float).ravel()[0])
         a, b = self.a, self.b
         if th > 0:
-            p = (b + a * np.exp(-th)) / (1 + np.exp(-th))
-            d1 = 1 + np.exp(-th)
-            dpth1 = np.exp(-th) * (b - a) / (d1 * d1)
-            d2 = np.exp(-th) + 1
-            dpth2 = ((a - b) * np.exp(-th) + (b - a) * np.exp(-2 * th)) / (d2 * d2 * d2)
+            p = (b + a * r_exp(-th)) / (1 + r_exp(-th))
+            d1 = 1 + r_exp(-th)
+            dpth1 = r_exp(-th) * (b - a) / (d1 * d1)
+            d2 = r_exp(-th) + 1
+            dpth2 = ((a - b) * r_exp(-th) + (b - a) * r_exp(-2 * th)) / (d2 * d2 * d2)
         else:
-            p = (b * np.exp(th) + a) / (np.exp(th) + 1)
-            d1 = np.exp(th) + 1
-            dpth1 = np.exp(th) * (b - a) / (d1 * d1)
-            d2 = np.exp(th) + 1
-            dpth2 = ((a - b) * np.exp(2 * th) + (b - a) * np.exp(th)) / (d2 * d2 * d2)
+            p = (b * r_exp(th) + a) / (r_exp(th) + 1)
+            d1 = r_exp(th) + 1
+            dpth1 = r_exp(th) * (b - a) / (d1 * d1)
+            d2 = r_exp(th) + 1
+            dpth2 = ((a - b) * r_exp(2 * th) + (b - a) * r_exp(th)) / (d2 * d2 * d2)
         mu1p = _rpow(mu, 1 - p)
         mup = _rpow(mu, p)
         mupm1 = _rpow(mu, -1 - p)
@@ -4323,7 +4312,7 @@ class Scat(Family):
         Mirrors mgcv ``getTheta(trans=)``.
         """
         if trans:
-            out = np.exp(self._theta).copy()
+            out = r_exp(self._theta).copy()
             out[0] += self._min_df
             return out
         return self._theta.copy()
@@ -4333,8 +4322,8 @@ class Scat(Family):
         return self._min_df
 
     def variance(self, mu):
-        nu = np.float64(np.exp(self._theta[0]) + self._min_df)
-        sig = np.float64(np.exp(self._theta[1]))
+        nu = np.float64(r_exp(self._theta[0]) + self._min_df)
+        sig = np.float64(r_exp(self._theta[1]))
         return np.full(np.shape(mu), sig * sig * nu / max(nu - 2.0, 1e-10), dtype=float)
 
     def dvar(self, mu):
@@ -4349,12 +4338,12 @@ class Scat(Family):
     def dev_resids(self, y, mu, wt, theta=None):
         # mgcv: wt * (ν+1) * log1p((1/ν) * ((y-μ)/σ)²)  (efam.r:3609-3614)
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        nu = np.float64(np.exp(th[0]) + self._min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + self._min_df)
+        sig = np.float64(r_exp(th[1]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
-        return wt * (nu + 1.0) * np.log1p((1.0 / nu) * ((y - mu) / sig) ** 2)
+        return wt * (nu + 1.0) * r_log1p((1.0 / nu) * ((y - mu) / sig) ** 2)
 
     def initialize(self, y, wt):
         y = np.asarray(y, dtype=float)
@@ -4372,8 +4361,8 @@ class Scat(Family):
         #                          + (ν+1)·log1p(((y-μ)/σ)²/ν)/2 ]
         # (efam.r:3690-3697)
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        nu = np.float64(np.exp(th[0]) + self._min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + self._min_df)
+        sig = np.float64(r_exp(th[1]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4381,7 +4370,7 @@ class Scat(Family):
             -_r_lgamma((nu + 1.0) / 2.0)
             + _r_lgamma(nu / 2.0)
             + np.log(sig * np.sqrt(np.pi * nu))
-            + (nu + 1.0) * np.log1p(((y - mu) / sig) ** 2 / nu) / 2.0
+            + (nu + 1.0) * r_log1p(((y - mu) / sig) ** 2 / nu) / 2.0
         )
         return 2.0 * r_sum(term * wt)
 
@@ -4404,8 +4393,8 @@ class Scat(Family):
         w = np.asarray(wt, dtype=float)
         if w.size == 1:
             w = np.full(y.shape, float(w))
-        nu = np.float64(np.exp(th[0]) + self._min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + self._min_df)
+        sig = np.float64(r_exp(th[1]))
         nu2 = nu - self._min_df  # = exp(th[0])
         nu2nu = nu2 / nu
         nu12 = (nu + 1.0) / 2.0
@@ -4449,8 +4438,8 @@ class Scat(Family):
         """
         y = np.asarray(y, dtype=float)
         wt = np.asarray(wt, dtype=float)
-        nu = np.float64(np.exp(self._theta[0]) + self._min_df)
-        sig = np.float64(np.exp(self._theta[1]))
+        nu = np.float64(r_exp(self._theta[0]) + self._min_df)
+        sig = np.float64(r_exp(self._theta[1]))
         term = (
             _nmath._lgammafn(float((nu + 1.0) / 2.0))
             - _nmath._lgammafn(float(nu / 2.0))
@@ -4464,8 +4453,8 @@ class Scat(Family):
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
         min_df = self._min_df
         th = np.asarray(theta, dtype=float)
-        nu = np.float64(np.exp(th[0]) + min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + min_df)
+        sig = np.float64(r_exp(th[1]))
         nu1 = nu + 1.0
         nu2 = nu - min_df
         y = np.asarray(y, dtype=float)
@@ -4519,9 +4508,7 @@ class Scat(Family):
             Dmu2th[:, 1] = 4.0 * w * (-nu1nusig2a + ff1 * 5.0 - 4.0 * ff1 * f1ym)
             EDmu3 = np.zeros(n, dtype=float)
             EDmu2th[:, 0] = (
-                4.0
-                / (sig * sig * ((nu + 3.0) * (nu + 3.0)))
-                * np.float64(np.exp(th[0]))
+                4.0 / (sig * sig * ((nu + 3.0) * (nu + 3.0))) * np.float64(r_exp(th[0]))
             )
             EDmu2th[:, 1] = -2.0 * oo["EDmu2"]
 
@@ -4745,20 +4732,20 @@ class nb(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         if trans:
-            return np.exp(self._theta).copy()
+            return r_exp(self._theta).copy()
         return self._theta.copy()
 
     def variance(self, mu):
-        Th = float(np.exp(self._theta[0]))
+        Th = float(r_exp(self._theta[0]))
         mu = np.asarray(mu, dtype=float)
         return mu + mu * mu / Th
 
     def dvar(self, mu):
-        Th = float(np.exp(self._theta[0]))
+        Th = float(r_exp(self._theta[0]))
         return 1.0 + 2.0 * np.asarray(mu, dtype=float) / Th
 
     def d2var(self, mu):
-        Th = float(np.exp(self._theta[0]))
+        Th = float(r_exp(self._theta[0]))
         return np.full_like(np.asarray(mu, dtype=float), 2.0 / Th)
 
     def d3var(self, mu):
@@ -4768,7 +4755,7 @@ class nb(Family):
         # mgcv (efam.r:199-205): 2·wt·[y·log(max(1,y)/μ)
         #                              − (y+Θ)·log((y+Θ)/(μ+Θ))]
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        Th = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        Th = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4783,7 +4770,7 @@ class nb(Family):
 
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
         # mgcv nb()$Dd verbatim (efam.r:207-237); θ = log Θ supplied.
-        Th = float(np.exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
+        Th = float(r_exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4837,7 +4824,7 @@ class nb(Family):
         # mgcv nb()$aic (efam.r:239-246); `dev` is unused (Θ-form direct).
         # R-level lgamma is nmath lgammafn (see ls_extended note).
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        Th = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        Th = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4856,7 +4843,7 @@ class nb(Family):
         # the single θ derivative (no scale slot).
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
         th0 = float(np.asarray(th).reshape(-1)[0])
-        Th = float(np.exp(th0))
+        Th = float(r_exp(th0))
         y = np.asarray(y, dtype=float)
         w = np.asarray(wt, dtype=float)
         cache = getattr(self, "_ls_cache", None)
@@ -5183,21 +5170,21 @@ class betar(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         if trans:
-            return np.exp(self._theta).copy()
+            return r_exp(self._theta).copy()
         return self._theta.copy()
 
     def variance(self, mu):
         th = float(self._theta[0])
         mu = np.asarray(mu, dtype=float)
-        return mu * (1.0 - mu) / (1.0 + np.exp(th))
+        return mu * (1.0 - mu) / (1.0 + r_exp(th))
 
     def dvar(self, mu):
         th = float(self._theta[0])
-        return (1.0 - 2.0 * np.asarray(mu, dtype=float)) / (1.0 + np.exp(th))
+        return (1.0 - 2.0 * np.asarray(mu, dtype=float)) / (1.0 + r_exp(th))
 
     def d2var(self, mu):
         th = float(self._theta[0])
-        return np.full_like(np.asarray(mu, dtype=float), -2.0 / (1.0 + np.exp(th)))
+        return np.full_like(np.asarray(mu, dtype=float), -2.0 / (1.0 + r_exp(th)))
 
     def d3var(self, mu):
         return np.zeros_like(np.asarray(mu, dtype=float))
@@ -5206,7 +5193,7 @@ class betar(Family):
         # mgcv betar dev.resids (efam.r:3316-3324): −2logLik per datum
         # (the saturated reference is added later via saturated_ll).
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        theta = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        theta = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -5218,16 +5205,16 @@ class betar(Family):
                 -_r_lgamma(theta)
                 + _r_lgamma(muth)
                 + _r_lgamma(theta - muth)
-                - muth * (np.log(y) - np.log1p(-y))
-                - theta * np.log1p(-y)
+                - muth * (np.log(y) - r_log1p(-y))
+                - theta * r_log1p(-y)
                 + np.log(y)
-                + np.log1p(-y)
+                + r_log1p(-y)
             )
         )
 
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
         # mgcv betar()$Dd verbatim (efam.r:3326-3367); θ = log φ supplied.
-        theta = float(np.exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
+        theta = float(r_exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -5244,7 +5231,7 @@ class betar(Family):
         psi2_onemuth = _polygamma(2, onemuth)
         psi3_muth = _polygamma(3, muth)
         psi3_onemuth = _polygamma(3, onemuth)
-        log_yoney = np.log(y) - np.log1p(-y)
+        log_yoney = np.log(y) - r_log1p(-y)
         r: dict = {}
         r["Dmu"] = 2.0 * wt * theta * (psi0_muth - psi0_onemuth - log_yoney)
         r["Dmu2"] = 2.0 * wt * (theta * theta) * (psi1_muth + psi1_onemuth)
@@ -5256,7 +5243,7 @@ class betar(Family):
                 * theta
                 * (
                     -mu * log_yoney
-                    - np.log1p(-y)
+                    - r_log1p(-y)
                     + mu * psi0_muth
                     + onemu * psi0_onemuth
                     - psi0_th
@@ -5295,7 +5282,7 @@ class betar(Family):
     def aic(self, y, mu, dev, wt, n, theta=None):
         # mgcv betar()$aic (efam.r:3369-3376); `dev` unused.
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        theta = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        theta = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -5305,7 +5292,7 @@ class betar(Family):
             + _r_lgamma(muth)
             + _r_lgamma(theta - muth)
             - (muth - 1.0) * np.log(y)
-            - (theta - muth - 1.0) * np.log1p(-y)
+            - (theta - muth - 1.0) * r_log1p(-y)
         )
         return 2.0 * r_sum(term * wt)
 
@@ -5337,7 +5324,7 @@ class betar(Family):
             b = 1.0 - a
             ind = eta > 0
             expeta = np.where(
-                ind, np.exp(-np.where(ind, eta, 0.0)), np.exp(np.where(ind, 0.0, eta))
+                ind, r_exp(-np.where(ind, eta, 0.0)), r_exp(np.where(ind, 0.0, eta))
             )
             mu = np.where(
                 ind,
@@ -5351,7 +5338,7 @@ class betar(Family):
             if deriv:
                 g = (
                     phi * np.log(yy)
-                    - phi * np.log1p(-yy)
+                    - phi * r_log1p(-yy)
                     - phi * _r_digamma(mu * phi)
                     + phi * _r_digamma((1.0 - mu) * phi)
                 )
@@ -5534,7 +5521,7 @@ def _ocat_alpha_full(theta: np.ndarray) -> tuple[np.ndarray, int]:
     alpha[R] = np.inf
     alpha[1] = -1.0
     if R > 2:
-        alpha[2:R] = alpha[1] + np.cumsum(np.exp(th))
+        alpha[2:R] = alpha[1] + np.cumsum(r_exp(th))
     return alpha, R
 
 
@@ -5545,10 +5532,10 @@ def _ocat_Fdiff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     b = np.asarray(b, dtype=float)
     hb = np.ones_like(b)
     hb[b > 0] = -1.0
-    eb = np.exp(b * hb)
+    eb = r_exp(b * hb)
     ha = np.ones_like(a)
     ha[a > 0] = -1.0
-    ea = np.exp(a * ha)
+    ea = r_exp(a * ha)
     out = np.empty_like(b)
     indb = b < 0
     out[indb] = eb[indb] / (1.0 + eb[indb]) - ea[indb] / (1.0 + ea[indb])
@@ -5566,7 +5553,7 @@ def _ocat_abcd(x: np.ndarray, level: int) -> tuple:
     x = np.asarray(x, dtype=float)
     h = np.ones_like(x)
     h[x > 0] = -1.0
-    ex = np.exp(x * h)
+    ex = r_exp(x * h)
     ex1 = ex + 1.0
     ex1k = ex1**2
     aj = -ex / ex1k
@@ -5631,7 +5618,7 @@ def _ocat_Dd(y1, mu, theta, wt, level: int = 0) -> dict:
         Dmuth = np.zeros((n, R - 2))
         Dmu2th = np.zeros((n, R - 2))
         for kk in range(R - 2):
-            etk = np.exp(theta[kk])
+            etk = r_exp(theta[kk])
             ind = y1 == kk + 2
             Dth[ind, kk] = wt[ind] * Da1[ind] * etk
             Dmuth[ind, kk] = wt[ind] * Dmua1[ind] * etk
@@ -5712,19 +5699,19 @@ def _ocat_Dd(y1, mu, theta, wt, level: int = 0) -> dict:
             for kk in range(jj, R - 2):
                 i += 1
                 ind = y1 >= jj + 1
-                ar_k = np.full(n, np.exp(theta[kk]))
+                ar_k = np.full(n, r_exp(theta[kk]))
                 ar1_k = ar_k.copy()
                 ar_k[(y1 == R) | (y1 <= kk + 1)] = 0.0
                 ar1_k[y1 < kk + 3] = 0.0
-                ar_j = np.full(n, np.exp(theta[jj]))
+                ar_j = np.full(n, r_exp(theta[jj]))
                 ar1_j = ar_j.copy()
                 ar_j[(y1 == R) | (y1 <= jj + 1)] = 0.0
                 ar1_j[y1 < jj + 3] = 0.0
                 ar_kj = np.zeros(n)
                 ar1_kj = np.zeros(n)
                 if kk == jj:
-                    ar_kj[(y1 > kk + 1) & (y1 < R)] = np.exp(theta[kk])
-                    ar1_kj[y1 > kk + 2] = np.exp(theta[kk])
+                    ar_kj[(y1 > kk + 1) & (y1 < R)] = r_exp(theta[kk])
+                    ar1_kj[y1 > kk + 2] = r_exp(theta[kk])
                     Dmu3th[ind, kk] = wt[ind] * (
                         Dmu3a1[ind] * ar_k[ind] + Dmu3a0[ind] * ar1_k[ind]
                     )
@@ -5809,8 +5796,8 @@ def _ocat_prob(theta, lp, se=None) -> tuple:
         ind = x > 0
         p = np.empty(n)
         with np.errstate(over="ignore"):
-            p[ind] = 1.0 / (1.0 + np.exp(-x[ind]))
-            ex = np.exp(x[~ind])
+            p[ind] = 1.0 / (1.0 + r_exp(-x[ind]))
+            ex = r_exp(x[~ind])
         with np.errstate(invalid="ignore"):
             p[~ind] = ex / (1.0 + ex)
         prob[:, i + 1] = p
@@ -5912,7 +5899,7 @@ class ocat(Family):
         alpha = np.zeros(R - 1)
         alpha[0] = -1.0
         if R > 2:
-            alpha[1:] = alpha[0] + np.cumsum(np.exp(th))
+            alpha[1:] = alpha[0] + np.cumsum(r_exp(th))
         return alpha
 
     def dev_resids(self, y, mu, wt, theta=None):
@@ -5973,7 +5960,7 @@ class ocat(Family):
         alpha[0] = -2.0
         alpha[1] = -1.0
         if R > 2:
-            alpha[2:R] = alpha[1] + np.cumsum(np.exp(self._theta))
+            alpha[2:R] = alpha[1] + np.cumsum(r_exp(self._theta))
         alpha[R] = alpha[R - 1] + 1.0
         y1 = y0 + 1
         return (alpha[y1] + alpha[y1 - 1]) / 2.0
@@ -6066,7 +6053,7 @@ def _zip_lind(mu, theta, deriv, k=0.0):
     ``p = θ₁ + (k+e^θ₂)·μ`` and its μ/θ derivatives. Linear in μ, so
     ``p_ll = p_lll = p_llll = 0``."""
     mu = np.asarray(mu, dtype=float)
-    th2 = np.exp(theta[1])
+    th2 = r_exp(theta[1])
     n = mu.shape[0]
     r = {
         "p": theta[0] + (k + th2) * mu,
@@ -6301,11 +6288,11 @@ class ziP(Family):
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
         if trans:
-            th[1] = self._b + np.exp(th[1])
+            th[1] = self._b + r_exp(th[1])
         return th
 
     def _presence_lp(self, mu, theta):
-        return theta[0] + (self._b + np.exp(theta[1])) * np.asarray(mu, dtype=float)
+        return theta[0] + (self._b + r_exp(theta[1])) * np.asarray(mu, dtype=float)
 
     def dev_resids(self, y, mu, wt, theta=None):
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
@@ -6413,12 +6400,12 @@ class ziP(Family):
         gamma = np.asarray(gamma, dtype=float)
         th = self._theta
         with np.errstate(over="ignore", invalid="ignore"):
-            eta = th[0] + (self._b + np.exp(th[1])) * gamma
-            et = np.exp(eta)
-            p = 1.0 - np.exp(-et)
-            lam = np.exp(gamma)
+            eta = th[0] + (self._b + r_exp(th[1])) * gamma
+            et = r_exp(eta)
+            p = 1.0 - r_exp(-et)
+            lam = r_exp(gamma)
             ind = gamma < np.log(np.finfo(float).eps) / 2.0
-            mu = np.where(ind, 1.0, lam / (1.0 - np.exp(-lam)))
+            mu = np.where(ind, 1.0, lam / (1.0 - r_exp(-lam)))
         return p * mu, p, mu, lam
 
     def postproc(
@@ -6478,9 +6465,9 @@ class ziP(Family):
         if se_v is None:
             return {"fit": fv}
         with np.errstate(over="ignore", invalid="ignore"):
-            eta_p = th[0] + (self._b + np.exp(th[1])) * gamma
-            et = np.exp(eta_p)
-            dp_dg = np.exp(-et) * et * (self._b + np.exp(th[1]))
+            eta_p = th[0] + (self._b + r_exp(th[1])) * gamma
+            et = r_exp(eta_p)
+            dp_dg = r_exp(-et) * et * (self._b + r_exp(th[1]))
             dmu_dg = (lam + 1.0) * mu - mu**2
         se_fit = np.abs(dp_dg * mu + dmu_dg * p) * se_v
         return {"fit": fv, "se_fit": se_fit}
@@ -6494,15 +6481,15 @@ class ziP(Family):
         th = self._theta
         n = gamma.shape[0]
         with np.errstate(over="ignore", invalid="ignore"):
-            lam = np.exp(gamma)
+            lam = r_exp(gamma)
             finite = np.isfinite(lam)
             mlam = max(
                 float(np.max(lam[finite])) if np.any(finite) else 0.0,
                 np.finfo(float).eps ** 0.2,
             )
             lam = np.where(finite, lam, mlam)
-            eta = th[0] + (self._b + np.exp(th[1])) * gamma
-            p = 1.0 - np.exp(-np.exp(eta))
+            eta = th[0] + (self._b + r_exp(th[1])) * gamma
+            p = 1.0 - r_exp(-r_exp(eta))
         y = np.zeros(n)
         present = p > rng.uniform(size=n)
         lami = lam[present]
@@ -6549,7 +6536,7 @@ def _logexm1(x):
     xt = np.log(1.0 / np.finfo(float).eps) + 1.0
     ii = x < xt
     with np.errstate(divide="ignore", invalid="ignore"):
-        x[ii] = np.log(np.expm1(x[ii]))
+        x[ii] = np.log(r_expm1(x[ii]))
     return x
 
 
@@ -6559,7 +6546,7 @@ def _cnorm_logexp1(x):
     xt = np.log(1.0 / np.finfo(float).eps) + 1.0
     ii = x < xt
     with np.errstate(over="ignore"):
-        x[ii] = np.log(np.exp(x[ii]) + 1.0)
+        x[ii] = np.log(r_exp(x[ii]) + 1.0)
     return x
 
 
@@ -6576,7 +6563,7 @@ def _dpnorm(x0, x1, log_p=True):
     p0 = pnorm5_vec(x0, log_p=True)
     p1 = pnorm5_vec(x1, log_p=True)
     dp = p0 + _logexm1(p1 - p0)
-    return dp if log_p else np.exp(dp)
+    return dp if log_p else r_exp(dp)
 
 
 def _cnorm_ddnorm(x0, x1, a0=0.0, a1=0.0, s0=1.0, s1=1.0):
@@ -6642,19 +6629,19 @@ def _cnorm_dev_resids(y, mu, wt, theta, censor):
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
     d = np.zeros(y.shape[0])
     if iu.size:
-        d[iu] = (y[iu] - mu[iu]) ** 2 * np.exp(-2.0 * th[iu])
+        d[iu] = (y[iu] - mu[iu]) ** 2 * r_exp(-2.0 * th[iu])
     if ii.size:
         y1 = np.maximum(yat[ii], y[ii])
         y0 = np.minimum(yat[ii], y[ii])
-        ethi = np.exp(-th[ii])
+        ethi = r_exp(-th[ii])
         zz = (y1 - y0) * ethi / 2.0
         d[ii] = 2.0 * _dpnorm(-zz, zz, log_p=True) - 2.0 * _dpnorm(
             (y0 - mu[ii]) * ethi, (y1 - mu[ii]) * ethi, log_p=True
         )
     if il.size:
-        d[il] = -2.0 * pnorm5_vec((y[il] - mu[il]) * np.exp(-th[il]), log_p=True)
+        d[il] = -2.0 * pnorm5_vec((y[il] - mu[il]) * r_exp(-th[il]), log_p=True)
     if ir.size:
-        d[ir] = -2.0 * pnorm5_vec(-(y[ir] - mu[ir]) * np.exp(-th[ir]), log_p=True)
+        d[ir] = -2.0 * pnorm5_vec(-(y[ir] - mu[ir]) * r_exp(-th[ir]), log_p=True)
     return d
 
 
@@ -6672,19 +6659,19 @@ def _cnorm_aic(y, mu, wt, theta, censor):
     d = np.zeros(y.shape[0])
     iu = np.where(yat == y)[0]
     if iu.size:
-        d[iu] = -2.0 * _dnorm_log((y[iu] - mu[iu]) * np.exp(-th[iu]))
+        d[iu] = -2.0 * _dnorm_log((y[iu] - mu[iu]) * r_exp(-th[iu]))
     ii = np.where(np.isfinite(yat) & (yat != y))[0]
     if ii.size:
         y1 = np.maximum(yat[ii], y[ii])
         y0 = np.minimum(yat[ii], y[ii])
-        ethi = np.exp(-th[ii])
+        ethi = r_exp(-th[ii])
         d[ii] = -2.0 * _dpnorm((y0 - mu[ii]) * ethi, (y1 - mu[ii]) * ethi, log_p=True)
     il = np.where(yat == -np.inf)[0]
     if il.size:
-        d[il] = -2.0 * pnorm5_vec((y[il] - mu[il]) * np.exp(-th[il]), log_p=True)
+        d[il] = -2.0 * pnorm5_vec((y[il] - mu[il]) * r_exp(-th[il]), log_p=True)
     ir = np.where(yat == np.inf)[0]
     if ir.size:
-        d[ir] = -2.0 * pnorm5_vec(-(y[ir] - mu[ir]) * np.exp(-th[ir]), log_p=True)
+        d[ir] = -2.0 * pnorm5_vec(-(y[ir] - mu[ir]) * r_exp(-th[ir]), log_p=True)
     return float(r_sum(d))
 
 
@@ -6702,7 +6689,7 @@ def _cnorm_ls_val(y, wt, theta, censor):
     if ii.size:
         y1 = np.maximum(yat[ii], y[ii])
         y0 = np.minimum(yat[ii], y[ii])
-        zz = (y1 - y0) * np.exp(-th[ii]) / 2.0
+        zz = (y1 - y0) * r_exp(-th[ii]) / 2.0
         ls += float(r_sum(_dpnorm(-zz, zz, log_p=True)))
     return ls
 
@@ -6718,7 +6705,7 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
     theta = float(np.asarray(theta, dtype=float).reshape(-1)[0])
     th = theta - np.log(wt) / 2.0
     th3 = 3.0 * th
-    eth = np.exp(-th)
+    eth = r_exp(-th)
     e2th = eth * eth
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
 
@@ -6772,8 +6759,8 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
             ldzdz, szdz = _cnorm_ddnorm(
                 z0, z1, np.log(np.abs(z0)), np.log(np.abs(z1)), np.sign(z0), np.sign(z1)
             )
-            Dmui = 2.0 * sdd * np.exp(-thi + ldd - ldp)
-            Dt = 2.0 * szdz * np.exp(ldzdz - ldp)
+            Dmui = 2.0 * sdd * r_exp(-thi + ldd - ldp)
+            Dt = 2.0 * szdz * r_exp(ldzdz - ldp)
             Dmu2i = Dmui**2 / 2.0 + e2thi * Dt
             Dmu[ii] = Dmui
             Dmu2[ii] = Dmu2i
@@ -6793,9 +6780,9 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi
-                ) + 2.0 * sz2 * np.exp(ldz2 - ldp - th3i)
-                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * np.exp(ldz2 - ldp - thi)
-                Dtt = Dt**2 / 2.0 - Dt + 2.0 * sz3 * np.exp(ldz3 - ldp)
+                ) + 2.0 * sz2 * r_exp(ldz2 - ldp - th3i)
+                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * r_exp(ldz2 - ldp - thi)
+                Dtt = Dt**2 / 2.0 - Dt + 2.0 * sz3 * r_exp(ldz3 - ldp)
                 Dmu2thi = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
                 Dth[ii] = Dt
                 Dmuth[ii] = Dmt
@@ -6817,7 +6804,7 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     Dmu4[ii] = (
                         Dmu2i * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi)
                         + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                        + sa1 * np.exp(lda1 - ldp - th3i)
+                        + sa1 * r_exp(lda1 - ldp - th3i)
                     )
                     ldz4, sz4 = _cnorm_ddnorm(
                         z0, z1, np.log(_rpow_int(z0, 4)), np.log(_rpow_int(z1, 4))
@@ -6826,15 +6813,15 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                         Dmt * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0)
                         + Dmui * (3.0 * Dmu2thi - Dmui * Dmt) / 2.0
                         + e2thi * (2.0 * Dmui - Dmt)
-                        + (Dt - 10.0) * sz2 * np.exp(ldz2 - ldp - th3i)
-                        + 2.0 * sz4 * np.exp(ldz4 - ldp - th3i)
+                        + (Dt - 10.0) * sz2 * r_exp(ldz2 - ldp - th3i)
+                        + 2.0 * sz4 * r_exp(ldz4 - ldp - th3i)
                     )
                     Dth2[ii] = Dtt
                     Dmtt = (
                         (Dmt * Dt + Dmui * Dtt) / 2.0
                         - Dmt
-                        + (Dt - 6.0) * sz2 * np.exp(ldz2 - ldp - thi)
-                        + 2.0 * sz4 * np.exp(ldz4 - ldp - thi)
+                        + (Dt - 6.0) * sz2 * r_exp(ldz2 - ldp - thi)
+                        + 2.0 * sz4 * r_exp(ldz4 - ldp - thi)
                     )
                     Dmuth2[ii] = Dmtt
                     a1b = z13 * (z12 - 3.0)
@@ -6849,8 +6836,8 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     )
                     Dttt = (
                         Dtt * (Dt - 1.0)
-                        + Dt * sz3 * np.exp(ldz3 - ldp)
-                        + 2.0 * sa6 * np.exp(lda6 - ldp)
+                        + Dt * sz3 * r_exp(ldz3 - ldp)
+                        + 2.0 * sa6 * r_exp(lda6 - ldp)
                     )
                     Dmu2th2[ii] = (
                         Dmt**2 + Dmui * Dmtt + e2thi * (Dttt - 4.0 * Dtt + 4.0 * Dt)
@@ -6865,8 +6852,8 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
         with np.errstate(**_es):
             ldp = pnorm5_vec(z1, log_p=True)
             ldn = _dnorm_log(z1)
-            Dmui = 2.0 * np.exp(-thi + ldn - ldp)
-            Dt = 2.0 * np.sign(z1) * np.exp(ldn + np.log(np.abs(z1)) - ldp)
+            Dmui = 2.0 * r_exp(-thi + ldn - ldp)
+            Dt = 2.0 * np.sign(z1) * r_exp(ldn + np.log(np.abs(z1)) - ldp)
             Dmu2i = Dmui**2 / 2.0 + e2thi * Dt
             Dmu[il] = Dmui
             Dmu2[il] = Dmu2i
@@ -6875,16 +6862,16 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 z13 = z12 * z1
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi
-                ) + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
+                ) + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - thi)
+                    + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - thi)
                 )
                 Dtt = (
                     Dt**2 / 2.0
                     - Dt
-                    + 2.0 * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
+                    + 2.0 * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
                 )
                 Dmu2thi = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
                 Dth[il] = Dt
@@ -6897,30 +6884,30 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     Dmu4[il] = (
                         Dmu2i * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi)
                         + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                        + np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                        + np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                     )
                     Dmu3th[il] = (
                         Dmt * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0)
                         + Dmui * (3.0 * Dmu2thi - Dmui * Dmt) / 2.0
                         + e2thi * (2.0 * Dmui - Dmt)
-                        + (Dt - 10.0) * np.exp(ldn + np.log(z12) - ldp - th3i)
-                        + 2.0 * np.exp(ldn + np.log(z14) - ldp - th3i)
+                        + (Dt - 10.0) * r_exp(ldn + np.log(z12) - ldp - th3i)
+                        + 2.0 * r_exp(ldn + np.log(z14) - ldp - th3i)
                     )
                     Dth2[il] = Dtt
                     Dmtt = (
                         (Dmt * Dt + Dmui * Dtt) / 2.0
                         - Dmt
-                        + (Dt - 6.0) * np.exp(ldn + np.log(z12) - ldp - thi)
+                        + (Dt - 6.0) * r_exp(ldn + np.log(z12) - ldp - thi)
                         + 2.0
                         * np.sign(z14)
-                        * np.exp(ldn + np.log(np.abs(z14)) - ldp - thi)
+                        * r_exp(ldn + np.log(np.abs(z14)) - ldp - thi)
                     )
                     Dmuth2[il] = Dmtt
                     a1b = z13 * (z12 - 3.0)
                     Dttt = (
                         Dtt * (Dt - 1.0)
-                        + Dt * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
-                        + 2.0 * np.sign(a1b) * np.exp(ldn + np.log(np.abs(a1b)) - ldp)
+                        + Dt * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
+                        + 2.0 * np.sign(a1b) * r_exp(ldn + np.log(np.abs(a1b)) - ldp)
                     )
                     Dmu2th2[il] = (
                         Dmt**2 + Dmui * Dmtt + e2thi * (Dttt - 4.0 * Dtt + 4.0 * Dt)
@@ -6935,8 +6922,8 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
         with np.errstate(**_es):
             ldp = pnorm5_vec(-z0, log_p=True)
             ldn = _dnorm_log(z0)
-            Dmui = -2.0 * np.exp(-thi + ldn - ldp)
-            Dt = -2.0 * np.sign(z0) * np.exp(ldn + np.log(np.abs(z0)) - ldp)
+            Dmui = -2.0 * r_exp(-thi + ldn - ldp)
+            Dt = -2.0 * np.sign(z0) * r_exp(ldn + np.log(np.abs(z0)) - ldp)
             Dmu2i = Dmui**2 / 2.0 + e2thi * Dt
             Dmu[ir] = Dmui
             Dmu2[ir] = Dmu2i
@@ -6945,16 +6932,16 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi
-                ) - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
+                ) - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - thi)
+                    - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - thi)
                 )
                 Dtt = (
                     Dt**2 / 2.0
                     - Dt
-                    - 2.0 * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
+                    - 2.0 * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
                 )
                 Dmu2thi = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
                 Dth[ir] = Dt
@@ -6967,28 +6954,28 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     Dmu4[ir] = (
                         Dmu2i * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi)
                         + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                        - np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                        - np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                     )
                     Dmu3th[ir] = (
                         Dmt * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0)
                         + Dmui * (3.0 * Dmu2thi - Dmui * Dmt) / 2.0
                         + e2thi * (2.0 * Dmui - Dmt)
-                        - (Dt - 10.0) * np.exp(ldn + np.log(z02) - ldp - th3i)
-                        - 2.0 * np.exp(ldn + np.log(z04) - ldp - th3i)
+                        - (Dt - 10.0) * r_exp(ldn + np.log(z02) - ldp - th3i)
+                        - 2.0 * r_exp(ldn + np.log(z04) - ldp - th3i)
                     )
                     Dth2[ir] = Dtt
                     Dmtt = (
                         (Dmt * Dt + Dmui * Dtt) / 2.0
                         - Dmt
-                        - (Dt - 6.0) * np.exp(ldn + np.log(z02) - ldp - thi)
-                        - 2.0 * np.exp(ldn + np.log(z04) - ldp - thi)
+                        - (Dt - 6.0) * r_exp(ldn + np.log(z02) - ldp - thi)
+                        - 2.0 * r_exp(ldn + np.log(z04) - ldp - thi)
                     )
                     Dmuth2[ir] = Dmtt
                     a1b = z03 * (z02 - 3.0)
                     Dttt = (
                         Dtt * (Dt - 1.0)
-                        - Dt * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
-                        - 2.0 * np.sign(a1b) * np.exp(ldn + np.log(np.abs(a1b)) - ldp)
+                        - Dt * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
+                        - 2.0 * np.sign(a1b) * r_exp(ldn + np.log(np.abs(a1b)) - ldp)
                     )
                     Dmu2th2[ir] = (
                         Dmt**2 + Dmui * Dmtt + e2thi * (Dttt - 4.0 * Dtt + 4.0 * Dt)
@@ -7075,7 +7062,7 @@ class cnorm(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
-        return np.exp(th) if trans else th
+        return r_exp(th) if trans else th
 
     def set_censor(self, censor) -> None:
         """Stash the censoring bound (column 1 of the ``cbind(y, yat)``
@@ -7251,7 +7238,7 @@ def _dppois(y0, y1, mu, log_p=True):
         p[ii] = p1[ii]
         free[ii] = False
         ii = ~i1 & (y0 < 0) & free  # y0 prob is zero, y1 upper tail
-        p[ii] = np.log(1.0 - np.exp(p1[ii]))
+        p[ii] = np.log(1.0 - r_exp(p1[ii]))
         free[ii] = False
         ii = i1 & i0 & free  # both lower tail
         p[ii] = p0[ii] + _logexm1(p1[ii] - p0[ii])
@@ -7260,8 +7247,8 @@ def _dppois(y0, y1, mu, log_p=True):
         p[ii] = p1[ii] + _logexm1(p0[ii] - p1[ii])
         free[ii] = False
         ii = ~i1 & i0 & free  # p1 upper p0 lower (converse impossible)
-        p[ii] = np.log(1.0 - np.exp(p1[ii]) - np.exp(p0[ii]))
-    return p if log_p else np.exp(p)
+        p[ii] = np.log(1.0 - r_exp(p1[ii]) - r_exp(p0[ii]))
+    return p if log_p else r_exp(p)
 
 
 def _cpois_dev_resids(y, mu, censor):
@@ -7284,7 +7271,7 @@ def _cpois_dev_resids(y, mu, censor):
             y0 = np.minimum(yat[ii], y[ii])
             fy1 = np.floor(y1)
             fy0 = np.floor(y0)
-            musat = np.exp(
+            musat = r_exp(
                 (_lgammafn_arr(fy1 + 1.0) - _lgammafn_arr(fy0 + 1.0)) / (fy1 - fy0)
             )
             d[ii] = 2.0 * (_dppois(y0, y1, musat) - _dppois(y0, y1, mu[ii]))
@@ -7324,12 +7311,12 @@ def _cpois_Dd(y, mu, censor, level=0):
         miu = mu[iu]
         with np.errstate(**_es):
             lf = _cpois_dpois_log(yiu, miu)
-            f1[iu] = np.exp(_cpois_dpois_log(yiu - 1.0, miu) - lf)
-            f2[iu] = np.exp(_cpois_dpois_log(yiu - 2.0, miu) - lf)
+            f1[iu] = r_exp(_cpois_dpois_log(yiu - 1.0, miu) - lf)
+            f2[iu] = r_exp(_cpois_dpois_log(yiu - 2.0, miu) - lf)
             if level > 0:
-                f3[iu] = np.exp(_cpois_dpois_log(yiu - 3.0, miu) - lf)
+                f3[iu] = r_exp(_cpois_dpois_log(yiu - 3.0, miu) - lf)
             if level > 1:
-                f4[iu] = np.exp(_cpois_dpois_log(yiu - 4.0, miu) - lf)
+                f4[iu] = r_exp(_cpois_dpois_log(yiu - 4.0, miu) - lf)
 
     if ii.size:  # interval censored
         y0 = np.minimum(y[ii], yat[ii])
@@ -7337,12 +7324,12 @@ def _cpois_Dd(y, mu, censor, level=0):
         mii = mu[ii]
         with np.errstate(**_es):
             lg = _dppois(y0, y1, mii)
-            f1[ii] = np.exp(_dppois(y0 - 1.0, y1 - 1.0, mii) - lg)
-            f2[ii] = np.exp(_dppois(y0 - 2.0, y1 - 2.0, mii) - lg)
+            f1[ii] = r_exp(_dppois(y0 - 1.0, y1 - 1.0, mii) - lg)
+            f2[ii] = r_exp(_dppois(y0 - 2.0, y1 - 2.0, mii) - lg)
             if level > 0:
-                f3[ii] = np.exp(_dppois(y0 - 3.0, y1 - 3.0, mii) - lg)
+                f3[ii] = r_exp(_dppois(y0 - 3.0, y1 - 3.0, mii) - lg)
             if level > 1:
-                f4[ii] = np.exp(_dppois(y0 - 4.0, y1 - 4.0, mii) - lg)
+                f4[ii] = r_exp(_dppois(y0 - 4.0, y1 - 4.0, mii) - lg)
 
     for lt in (True, False):  # do left then right censoring...
         idx = il if lt else ir
@@ -7351,12 +7338,12 @@ def _cpois_Dd(y, mu, censor, level=0):
             mil = mu[idx]
             with np.errstate(**_es):
                 lf = _cpois_ppois_log(yil, mil, lt)
-                f1[idx] = np.exp(_cpois_ppois_log(yil - 1.0, mil, lt) - lf)
-                f2[idx] = np.exp(_cpois_ppois_log(yil - 2.0, mil, lt) - lf)
+                f1[idx] = r_exp(_cpois_ppois_log(yil - 1.0, mil, lt) - lf)
+                f2[idx] = r_exp(_cpois_ppois_log(yil - 2.0, mil, lt) - lf)
                 if level > 0:
-                    f3[idx] = np.exp(_cpois_ppois_log(yil - 3.0, mil, lt) - lf)
+                    f3[idx] = r_exp(_cpois_ppois_log(yil - 3.0, mil, lt) - lf)
                 if level > 1:
-                    f4[idx] = np.exp(_cpois_ppois_log(yil - 4.0, mil, lt) - lf)
+                    f4[idx] = r_exp(_cpois_ppois_log(yil - 4.0, mil, lt) - lf)
 
     r = {"Dmu": -2.0 * (f1 - 1.0), "Dmu2": -2.0 * (f2 - _rpow_int(f1, 2))}
     r["EDmu2"] = r["Dmu2"]
@@ -7414,7 +7401,7 @@ def _cpois_ls_val(y, censor):
         fy1 = np.floor(y1)
         fy0 = np.floor(y0)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            mus = np.exp(
+            mus = r_exp(
                 (_lgammafn_arr(fy1 + 1.0) - _lgammafn_arr(fy0 + 1.0)) / (fy1 - fy0)
             )
         d[ii] = _dppois(y0, y1, mus)
@@ -7576,11 +7563,11 @@ def _clog_log1pexp(x):
     result = x.copy()
     with np.errstate(over="ignore"):
         ii = x <= 37.0
-        result[ii] = np.exp(x[ii])
+        result[ii] = r_exp(x[ii])
         ii = (-37.0 < x) & (x <= 18.0)
-        result[ii] = np.log1p(np.exp(x[ii]))
+        result[ii] = r_log1p(r_exp(x[ii]))
         ii = (18.0 < x) & (x <= 33.3)
-        result[ii] = x[ii] + np.exp(-x[ii])
+        result[ii] = x[ii] + r_exp(-x[ii])
     return result
 
 
@@ -7592,9 +7579,9 @@ def _clog_log1mexp(a):
     result = np.zeros(a.shape)
     with np.errstate(divide="ignore"):
         ii = (0.0 < a) & (a <= _M_LN2_CLOG)
-        result[ii] = np.log(-np.expm1(-a[ii]))
+        result[ii] = np.log(-r_expm1(-a[ii]))
         ii = a > _M_LN2_CLOG
-        result[ii] = np.log1p(-np.exp(-a[ii]))
+        result[ii] = r_log1p(-r_exp(-a[ii]))
     return result
 
 
@@ -7608,7 +7595,7 @@ def _clog_dev_resids(y, mu, wt, theta, censor):
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
     d = np.zeros(y.shape[0])
     if iu.size:  # uncensored
-        si = np.exp(theta) / np.sqrt(wt[iu])
+        si = r_exp(theta) / np.sqrt(wt[iu])
         mui = mu[iu]
         yi = y[iu]
         d[iu] = 2.0 * (
@@ -7617,7 +7604,7 @@ def _clog_dev_resids(y, mu, wt, theta, censor):
             + 2.0 * _clog_log1pexp(-(yi - mui) / si)
         )
     if ii.size:  # interval censored
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         mui = mu[ii]
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
@@ -7633,13 +7620,13 @@ def _clog_dev_resids(y, mu, wt, theta, censor):
         )
         d[ii] = 2.0 * (lm - line)
     if il.size:  # left censored
-        si = np.exp(theta) / np.sqrt(wt[il])
+        si = r_exp(theta) / np.sqrt(wt[il])
         mui = mu[il]
         yr = y[il]
         line = -_clog_log1pexp(-(yr - mui) / si)
         d[il] = 2.0 * (0.0 - line)
     if ir.size:  # right censored
-        si = np.exp(theta) / np.sqrt(wt[ir])
+        si = r_exp(theta) / np.sqrt(wt[ir])
         mui = mu[ir]
         yl = y[ir]
         line = (-(yl - mui) / si) - _clog_log1pexp(-(yl - mui) / si)
@@ -7681,11 +7668,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
     _es = {"divide": "ignore", "invalid": "ignore", "over": "ignore"}
 
     if iu.size:  # uncensored
-        si = np.exp(theta) / np.sqrt(wt[iu])
+        si = r_exp(theta) / np.sqrt(wt[iu])
         yi = y[iu]
         mui = mu[iu]
         with np.errstate(**_es):
-            alphai = 1.0 / (2.0 + np.expm1((yi - mui) / si))
+            alphai = 1.0 / (2.0 + r_expm1((yi - mui) / si))
             Dmui = 2.0 / si * (2.0 * alphai - 1.0)
             Dmu[iu] = Dmui
             Dmu2i = 4.0 / _rpow_int(si, 2) * alphai * (1.0 - alphai)
@@ -7710,11 +7697,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
     if ii.size:  # interval censored
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         mui = mu[ii]
         with np.errstate(**_es):
-            alphai = 1.0 / (2.0 + np.expm1(-(yr - mui) / si))
-            betai = 1.0 / (2.0 + np.expm1(-(yl - mui) / si))
+            alphai = 1.0 / (2.0 + r_expm1(-(yr - mui) / si))
+            betai = 1.0 / (2.0 + r_expm1(-(yl - mui) / si))
             Dmui = 2.0 / si * (1.0 - alphai - betai)
             Dmu[ii] = Dmui
             Dmu2i = (
@@ -7735,15 +7722,15 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                     * (
                         1.0
                         / (
-                            np.expm1(-(yr - yl) / (2.0 * si))
-                            - np.expm1((yr - yl) / (2.0 * si))
+                            r_expm1(-(yr - yl) / (2.0 * si))
+                            - r_expm1((yr - yl) / (2.0 * si))
                         )
                     )
                 )
                 lth = (1.0 / si) * (
-                    -(yr - yl) * (1.0 / np.expm1((yr - yl) / si))
-                    + (yl - mui) * (1.0 / (np.expm1((mui - yl) / si) + 2.0))
-                    - (yr - mui) * (1.0 / (np.expm1((yr - mui) / si) + 2.0))
+                    -(yr - yl) * (1.0 / r_expm1((yr - yl) / si))
+                    + (yl - mui) * (1.0 / (r_expm1((mui - yl) / si) + 2.0))
+                    - (yr - mui) * (1.0 / (r_expm1((yr - mui) / si) + 2.0))
                 )
                 Dth[ii] = 2.0 * (lmth - lth)
                 Dmu3i = (
@@ -7775,25 +7762,25 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                 ) * _rpow_int(
                     1.0
                     / (
-                        np.expm1(-(yr - yl) / (2.0 * si))
-                        + -np.expm1((yr - yl) / (2.0 * si))
+                        r_expm1(-(yr - yl) / (2.0 * si))
+                        + -r_expm1((yr - yl) / (2.0 * si))
                     ),
                     2,
                 ) * (
                     2.0
-                    + np.expm1(-(yr - yl) / (2.0 * si))
-                    + np.expm1((yr - yl) / (2.0 * si))
+                    + r_expm1(-(yr - yl) / (2.0 * si))
+                    + r_expm1((yr - yl) / (2.0 * si))
                 )
                 lth2 = -lth - (1.0 / _rpow_int(si, 2)) * (
                     _rpow_int(yr - yl, 2)
-                    * (1.0 / np.expm1((yr - yl) / si))
-                    * (1.0 / -np.expm1(-(yr - yl) / si))
+                    * (1.0 / r_expm1((yr - yl) / si))
+                    * (1.0 / -r_expm1(-(yr - yl) / si))
                     + _rpow_int(yl - mui, 2)
-                    * (1.0 / (np.expm1((mui - yl) / si) + 2.0))
-                    * (1.0 / (np.expm1((yl - mui) / si) + 2.0))
+                    * (1.0 / (r_expm1((mui - yl) / si) + 2.0))
+                    * (1.0 / (r_expm1((yl - mui) / si) + 2.0))
                     + _rpow_int(yr - mui, 2)
-                    * (1.0 / (np.expm1((yr - mui) / si) + 2.0))
-                    * (1.0 / (np.expm1((mui - yr) / si) + 2.0))
+                    * (1.0 / (r_expm1((yr - mui) / si) + 2.0))
+                    * (1.0 / (r_expm1((mui - yr) / si) + 2.0))
                 )
                 Dth2[ii] = 2.0 * (lmth2 - lth2)
                 Dmuth2i = (
@@ -7844,11 +7831,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                 )
 
     if il.size:  # left censored
-        si = np.exp(theta) / np.sqrt(wt[il])
+        si = r_exp(theta) / np.sqrt(wt[il])
         yr = y[il]
         mui = mu[il]
         with np.errstate(**_es):
-            alphai = 1.0 / (2.0 + np.expm1(-(yr - mui) / si))
+            alphai = 1.0 / (2.0 + r_expm1(-(yr - mui) / si))
             Dmui = 2.0 / si * (1.0 - alphai)
             Dmu[il] = Dmui
             Dmu2i = 2.0 / _rpow_int(si, 2) * (alphai - _rpow_int(alphai, 2))
@@ -7880,11 +7867,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                 )
 
     if ir.size:  # right censored
-        si = np.exp(theta) / np.sqrt(wt[ir])
+        si = r_exp(theta) / np.sqrt(wt[ir])
         yl = y[ir]
         mui = mu[ir]
         with np.errstate(**_es):
-            betai = 1.0 / (2.0 + np.expm1(-(yl - mui) / si))
+            betai = 1.0 / (2.0 + r_expm1(-(yl - mui) / si))
             Dmui = -(2.0 / si) * betai
             Dmu[ir] = Dmui
             Dmu2i = 2.0 / _rpow_int(si, 2) * (betai - _rpow_int(betai, 2))
@@ -7944,11 +7931,11 @@ def _clog_aic(y, wt, theta, censor):
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
     a = np.zeros(y.shape[0])
     if iu.size:
-        si = np.exp(theta) / np.sqrt(wt[iu])
-        lm = -np.log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
+        si = r_exp(theta) / np.sqrt(wt[iu])
+        lm = -r_log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
         a[iu] = -2.0 * lm + 2.0 * th[iu]
     if ii.size:
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
         lm = (
@@ -7977,11 +7964,11 @@ def _clog_ls(y, wt, theta, censor):
     l1 = np.zeros(n)
     l2 = np.zeros(n)
     if iu.size:
-        si = np.exp(theta) / np.sqrt(wt[iu])
-        l0[iu] = -np.log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
+        si = r_exp(theta) / np.sqrt(wt[iu])
+        l0[iu] = -r_log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
         l1[iu] = -1.0
     if ii.size:
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
         l0[ii] = (
@@ -7994,17 +7981,16 @@ def _clog_ls(y, wt, theta, censor):
             * (1.0 / si)
             * (
                 1.0
-                / (np.expm1(-(yr - yl) / (2.0 * si)) - np.expm1((yr - yl) / (2.0 * si)))
+                / (r_expm1(-(yr - yl) / (2.0 * si)) - r_expm1((yr - yl) / (2.0 * si)))
             )
         )
         l1[ii] = lmth
         lmth2 = -lmth - (1.0 / 2.0) * _rpow_int(yr - yl, 2) * (
             1.0 / _rpow_int(si, 2)
         ) * _rpow_int(
-            1.0
-            / (np.expm1(-(yr - yl) / (2.0 * si)) + -np.expm1((yr - yl) / (2.0 * si))),
+            1.0 / (r_expm1(-(yr - yl) / (2.0 * si)) + -r_expm1((yr - yl) / (2.0 * si))),
             2,
-        ) * (2.0 + np.expm1(-(yr - yl) / (2.0 * si)) + np.expm1((yr - yl) / (2.0 * si)))
+        ) * (2.0 + r_expm1(-(yr - yl) / (2.0 * si)) + r_expm1((yr - yl) / (2.0 * si)))
         l2[ii] = lmth2
     return (_rsum(l0), _rsum(l1), l1, _rsum(l2))
 
@@ -8070,7 +8056,7 @@ class clog(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
-        return np.exp(th) if trans else th
+        return r_exp(th) if trans else th
 
     def set_censor(self, censor) -> None:
         """Stash the censoring bound (column 1 of the ``cbind(y, yat)``
@@ -8319,11 +8305,11 @@ def _bcg_dev_resids(y, mu, wt, theta, censor):
     d = np.zeros(y.shape[0])
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         if iu.size:
-            d[iu] = _rpow_int(_bcg_bc_z(y[iu], la) - mu[iu], 2) * np.exp(-2.0 * th[iu])
+            d[iu] = _rpow_int(_bcg_bc_z(y[iu], la) - mu[iu], 2) * r_exp(-2.0 * th[iu])
         if ii.size:
             y1 = np.maximum(yat[ii], y[ii])
             y0 = np.minimum(yat[ii], y[ii])
-            ethi = np.exp(-th[ii])
+            ethi = r_exp(-th[ii])
             zz = (_bcg_bc_z(y1, la) - _bcg_bc_z(y0, la)) * ethi / 2.0
             d[ii] = 2.0 * _dpnorm(-zz, zz, log_p=True) - 2.0 * _dpnorm(
                 (_bcg_bc_z(y0, la) - mu[ii]) * ethi,
@@ -8332,11 +8318,11 @@ def _bcg_dev_resids(y, mu, wt, theta, censor):
             )
         if il.size:
             d[il] = -2.0 * pnorm5_vec(
-                (_bcg_bc_z(y[il], la) - mu[il]) * np.exp(-th[il]), log_p=True
+                (_bcg_bc_z(y[il], la) - mu[il]) * r_exp(-th[il]), log_p=True
             )
         if ir.size:
             d[ir] = -2.0 * pnorm5_vec(
-                -(_bcg_bc_z(y[ir], la) - mu[ir]) * np.exp(-th[ir]), log_p=True
+                -(_bcg_bc_z(y[ir], la) - mu[ir]) * r_exp(-th[ir]), log_p=True
             )
         sgn = np.sign(_bcg_bc_z(y, la) - mu)
     return d, sgn
@@ -8356,12 +8342,12 @@ def _bcg_aic(y, mu, wt, theta, censor):
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         if iu.size:
             d[iu] = -2.0 * dnorm5_vec(
-                (_bcg_bc_z(y[iu], la) - mu[iu]) * np.exp(-th[iu]), give_log=True
+                (_bcg_bc_z(y[iu], la) - mu[iu]) * r_exp(-th[iu]), give_log=True
             )
         if ii.size:
             y1 = np.maximum(yat[ii], y[ii])
             y0 = np.minimum(yat[ii], y[ii])
-            ethi = np.exp(-th[ii])
+            ethi = r_exp(-th[ii])
             d[ii] = -2.0 * _dpnorm(
                 (_bcg_bc_z(y0, la) - mu[ii]) * ethi,
                 (_bcg_bc_z(y1, la) - mu[ii]) * ethi,
@@ -8369,11 +8355,11 @@ def _bcg_aic(y, mu, wt, theta, censor):
             )
         if il.size:
             d[il] = -2.0 * pnorm5_vec(
-                (_bcg_bc_z(y[il], la) - mu[il]) * np.exp(-th[il]), log_p=True
+                (_bcg_bc_z(y[il], la) - mu[il]) * r_exp(-th[il]), log_p=True
             )
         if ir.size:
             d[ir] = -2.0 * pnorm5_vec(
-                -(_bcg_bc_z(y[ir], la) - mu[ir]) * np.exp(-th[ir]), log_p=True
+                -(_bcg_bc_z(y[ir], la) - mu[ir]) * r_exp(-th[ir]), log_p=True
             )
     return _rsum(d)
 
@@ -8401,7 +8387,7 @@ def _bcg_ls(y, wt, theta, censor):
                     _bcg_bc_z(y1, la, ls_variant=True)
                     - _bcg_bc_z(y0, la, ls_variant=True)
                 )
-                * np.exp(-th[ii])
+                * r_exp(-th[ii])
                 / 2.0
             )
             ls = ls + _rsum(_dpnorm(-zz, zz, log_p=True))
@@ -8423,7 +8409,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
     th2 = 2.0 * th
     th3 = 3.0 * th
     la = float(theta[0])
-    eth = np.exp(-th)
+    eth = r_exp(-th)
     e2th = eth * eth
     yat, iu, ii, il, ir = _bcg_cases(y, censor)
 
@@ -8496,9 +8482,9 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
             ldzdz, szdz = _bcg_ddnorm(
                 z0, z1, np.log(np.abs(z0)), np.log(np.abs(z1)), np.sign(z0), np.sign(z1)
             )
-            Dmui = 2.0 * sdd * np.exp(-thi + ldd - ldp)
+            Dmui = 2.0 * sdd * r_exp(-thi + ldd - ldp)
             Dmu[ii] = Dmui
-            Dt = 2.0 * szdz * np.exp(ldzdz - ldp)
+            Dt = 2.0 * szdz * r_exp(ldzdz - ldp)
             Dmu2i = _rpow_int(Dmui, 2) / 2.0 + e2thi * Dt
             Dmu2[ii] = Dmu2i
             if level > 0:
@@ -8544,17 +8530,17 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi
-                ) + 2.0 * sz2 * np.exp(ldz2 - ldp - th3i)
+                ) + 2.0 * sz2 * r_exp(ldz2 - ldp - th3i)
                 Dmu3[ii] = Dmu3i
-                Dl = -2.0 * sb * np.exp(ldb - ldp - thi)
+                Dl = -2.0 * sb * r_exp(ldb - ldp - thi)
                 Dth[ii, 0] = Dl
                 Dth[ii, 1] = Dt
-                Dml = Dl * Dmui / 2.0 - 2.0 * sbz * np.exp(ldbz - ldp - th2i)
+                Dml = Dl * Dmui / 2.0 - 2.0 * sbz * r_exp(ldbz - ldp - th2i)
                 Dmuth[ii, 0] = Dml
-                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * np.exp(ldz2 - ldp - thi)
+                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * r_exp(ldz2 - ldp - thi)
                 Dmuth[ii, 1] = Dmt
-                Dtt = _rpow_int(Dt, 2) / 2.0 - Dt + 2.0 * sz3 * np.exp(ldz3 - ldp)
-                Dlt = Dl * Dt / 2.0 - Dl - 2.0 * sbz2 * np.exp(ldbz2 - ldp - thi)
+                Dtt = _rpow_int(Dt, 2) / 2.0 - Dt + 2.0 * sz3 * r_exp(ldz3 - ldp)
+                Dlt = Dl * Dt / 2.0 - Dl - 2.0 * sbz2 * r_exp(ldbz2 - ldp - thi)
                 Dmu2th[ii, 0] = Dmui * Dml + e2thi * Dlt
                 Dmu2th[ii, 1] = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
             if level > 1:
@@ -8576,7 +8562,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dmu4[ii] = (
                     Dmu2i * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi)
                     + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                    + sa1 * np.exp(lda1 - ldp - th3i)
+                    + sa1 * r_exp(lda1 - ldp - th3i)
                 )
                 a1 = bly1 * z1 * (2.0 - z12)
                 a0 = bly0 * z0 * (2.0 - z02)
@@ -8592,8 +8578,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     Dml * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2l - Dmui * Dml) / 2.0
                     - e2thi * Dml
-                    + Dl * sz2 * np.exp(ldz2 - ldp - th3i)
-                    + 2.0 * sa2 * np.exp(lda2 - ldp - th4i)
+                    + Dl * sz2 * r_exp(ldz2 - ldp - th3i)
+                    + 2.0 * sa2 * r_exp(lda2 - ldp - th4i)
                 )
                 ldz4, sz4 = _bcg_ddnorm(
                     z0, z1, np.log(_rpow_int(z0, 4)), np.log(_rpow_int(z1, 4))
@@ -8602,8 +8588,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     Dmt * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2t - Dmui * Dmt) / 2.0
                     + e2thi * (2.0 * Dmui - Dmt)
-                    + (Dt - 10.0) * sz2 * np.exp(ldz2 - ldp - th3i)
-                    + 2.0 * sz4 * np.exp(ldz4 - ldp - th3i)
+                    + (Dt - 10.0) * sz2 * r_exp(ldz2 - ldp - th3i)
+                    + 2.0 * sz4 * r_exp(ldz4 - ldp - th3i)
                 )
                 a1 = _rpow_int(bly1, 2) * z1 * ethi - blly1
                 a0 = _rpow_int(bly0, 2) * z0 * ethi - blly0
@@ -8615,7 +8601,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     np.sign(a0),
                     np.sign(a1),
                 )
-                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * sa3 * np.exp(lda3 - ldp - thi)
+                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * sa3 * r_exp(lda3 - ldp - thi)
                 Dth2[ii, 0] = Dll
                 Dth2[ii, 1] = Dlt
                 Dth2[ii, 2] = Dtt
@@ -8631,8 +8617,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 )
                 Dmll = (
                     (Dl * Dml + Dmui * Dll) / 2.0
-                    - Dl * sbz * np.exp(ldbz - ldp - th2i)
-                    + 2.0 * sa4 * np.exp(lda4 - ldp - th2i)
+                    - Dl * sbz * r_exp(ldbz - ldp - th2i)
+                    + 2.0 * sa4 * r_exp(lda4 - ldp - th2i)
                 )
                 Dmuth2[ii, 0] = Dmll
                 ldbz3, sbz3 = _bcg_ddnorm(
@@ -8645,15 +8631,15 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 )
                 Dmlt = (
                     (Dl * Dmt + Dmui * Dlt) / 2.0
-                    + (6.0 - Dt) * sbz * np.exp(ldbz - ldp - th2i)
-                    - 2.0 * sbz3 * np.exp(ldbz3 - ldp - th2i)
+                    + (6.0 - Dt) * sbz * r_exp(ldbz - ldp - th2i)
+                    - 2.0 * sbz3 * r_exp(ldbz3 - ldp - th2i)
                 )
                 Dmuth2[ii, 1] = Dmlt
                 Dmtt = (
                     (Dmt * Dt + Dmui * Dtt) / 2.0
                     - Dmt
-                    + (Dt - 6.0) * sz2 * np.exp(ldz2 - ldp - thi)
-                    + 2.0 * sz4 * np.exp(ldz4 - ldp - thi)
+                    + (Dt - 6.0) * sz2 * r_exp(ldz2 - ldp - thi)
+                    + 2.0 * sz4 * r_exp(ldz4 - ldp - thi)
                 )
                 Dmuth2[ii, 2] = Dmtt
                 a1 = z1 * (_rpow_int(bly1, 2) * (z12 - 2.0) * ethi - blly1 * z1)
@@ -8669,8 +8655,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dllt = (
                     (Dl * Dlt + Dt * Dll) / 2.0
                     - Dll
-                    - Dl * sbz2 * np.exp(ldbz2 - ldp - thi)
-                    + 2.0 * sa5 * np.exp(lda5 - ldp - thi)
+                    - Dl * sbz2 * r_exp(ldbz2 - ldp - thi)
+                    + 2.0 * sa5 * r_exp(lda5 - ldp - thi)
                 )
                 ldbz4, sbz4 = _bcg_ddnorm(
                     z0,
@@ -8683,8 +8669,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dltt = (
                     (Dl * Dtt + Dt * Dlt) / 2.0
                     - Dlt
-                    + (6.0 - Dt) * sbz2 * np.exp(ldbz2 - ldp - thi)
-                    - 2.0 * sbz4 * np.exp(ldbz4 - ldp - thi)
+                    + (6.0 - Dt) * sbz2 * r_exp(ldbz2 - ldp - thi)
+                    - 2.0 * sbz4 * r_exp(ldbz4 - ldp - thi)
                 )
                 a1 = z13 * (z12 - 3.0)
                 a0 = z03 * (z02 - 3.0)
@@ -8698,8 +8684,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 )
                 Dttt = (
                     Dtt * (Dt - 1.0)
-                    + Dt * sz3 * np.exp(ldz3 - ldp)
-                    + 2.0 * sa6 * np.exp(lda6 - ldp)
+                    + Dt * sz3 * r_exp(ldz3 - ldp)
+                    + 2.0 * sa6 * r_exp(lda6 - ldp)
                 )
                 Dmu2th2[ii, 0] = _rpow_int(Dml, 2) + Dmui * Dmll + e2thi * Dllt
                 Dmu2th2[ii, 1] = Dml * Dmt + Dmui * Dmlt + e2thi * (Dltt - 2.0 * Dlt)
@@ -8721,9 +8707,9 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
             z1 = (bz1 - mu[il]) * ethi
             ldp = pnorm5_vec(z1, log_p=True)
             ldn = dnorm5_vec(z1, give_log=True)
-            Dmui = 2.0 * np.exp(-thi + ldn - ldp)
+            Dmui = 2.0 * r_exp(-thi + ldn - ldp)
             Dmu[il] = Dmui
-            Dt = 2.0 * np.sign(z1) * np.exp(ldn + np.log(np.abs(z1)) - ldp)
+            Dt = 2.0 * np.sign(z1) * r_exp(ldn + np.log(np.abs(z1)) - ldp)
             Dmu2i = _rpow_int(Dmui, 2) / 2.0 + e2thi * Dt
             Dmu2[il] = Dmu2i
             if level > 0:
@@ -8731,36 +8717,34 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 z13 = z12 * z1
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi
-                ) + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
+                ) + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
                 Dmu3[il] = Dmu3i
                 Dl = (
-                    -2.0
-                    * np.sign(bly1)
-                    * np.exp(ldn + np.log(np.abs(bly1)) - ldp - thi)
+                    -2.0 * np.sign(bly1) * r_exp(ldn + np.log(np.abs(bly1)) - ldp - thi)
                 )
                 Dth[il, 0] = Dl
                 Dth[il, 1] = Dt
                 a1 = bly1 * z1
-                Dml = Dl * Dmui / 2.0 - 2.0 * np.sign(a1) * np.exp(
+                Dml = Dl * Dmui / 2.0 - 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - th2i
                 )
                 Dmuth[il, 0] = Dml
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - thi)
+                    + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - thi)
                 )
                 Dmuth[il, 1] = Dmt
                 Dtt = (
                     _rpow_int(Dt, 2) / 2.0
                     - Dt
-                    + 2.0 * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
+                    + 2.0 * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
                 )
                 a1 = bly1 * z12
                 Dlt = (
                     Dl * Dt / 2.0
                     - Dl
-                    - 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    - 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
                 )
                 Dmu2th[il, 0] = Dmui * Dml + e2thi * Dlt
                 Dmu2th[il, 1] = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
@@ -8773,25 +8757,25 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dmu4[il] = (
                     Dmu2i * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi)
                     + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                    + np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                    + np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                 )
                 a1 = bly1 * z1 * (2.0 - z12)
                 Dmu3th[il, 0] = (
                     Dml * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2l - Dmui * Dml) / 2.0
                     - e2thi * Dml
-                    + Dl * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
-                    + 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
+                    + Dl * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
+                    + 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
                 )
                 Dmu3th[il, 1] = (
                     Dmt * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2t - Dmui * Dmt) / 2.0
                     + e2thi * (2.0 * Dmui - Dmt)
-                    + (Dt - 10.0) * np.exp(ldn + np.log(z12) - ldp - th3i)
-                    + 2.0 * np.exp(ldn + np.log(z14) - ldp - th3i)
+                    + (Dt - 10.0) * r_exp(ldn + np.log(z12) - ldp - th3i)
+                    + 2.0 * r_exp(ldn + np.log(z14) - ldp - th3i)
                 )
                 a1 = _rpow_int(bly1, 2) * z1 * ethi - blly1
-                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * np.sign(a1) * np.exp(
+                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - thi
                 )
                 Dth2[il, 0] = Dll
@@ -8801,8 +8785,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 a1 = bly1 * z1
                 Dmll = (
                     (Dl * Dml + Dmui * Dll) / 2.0
-                    - Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    - Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[il, 0] = Dmll
                 a2 = bly1 * z13
@@ -8810,15 +8794,15 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     (Dl * Dmt + Dmui * Dlt) / 2.0
                     + (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[il, 1] = Dmlt
                 Dmtt = (
                     (Dmt * Dt + Dmui * Dtt) / 2.0
                     - Dmt
-                    + (Dt - 6.0) * np.exp(ldn + np.log(z12) - ldp - thi)
-                    + 2.0 * np.sign(z14) * np.exp(ldn + np.log(np.abs(z14)) - ldp - thi)
+                    + (Dt - 6.0) * r_exp(ldn + np.log(z12) - ldp - thi)
+                    + 2.0 * np.sign(z14) * r_exp(ldn + np.log(np.abs(z14)) - ldp - thi)
                 )
                 Dmuth2[il, 2] = Dmtt
                 a2 = z1 * (_rpow_int(bly1, 2) * (z12 - 2.0) * ethi - blly1 * z1)
@@ -8826,8 +8810,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dllt = (
                     (Dl * Dlt + Dt * Dll) / 2.0
                     - Dll
-                    - Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    - Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a1 = bly1 * z12
                 a2 = bly1 * z14
@@ -8836,14 +8820,14 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     - Dlt
                     + (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a1 = z13 * (z12 - 3.0)
                 Dttt = (
                     Dtt * (Dt - 1.0)
-                    + Dt * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
-                    + 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp)
+                    + Dt * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
+                    + 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp)
                 )
                 Dmu2th2[il, 0] = _rpow_int(Dml, 2) + Dmui * Dmll + e2thi * Dllt
                 Dmu2th2[il, 1] = Dml * Dmt + Dmui * Dmlt + e2thi * (Dltt - 2.0 * Dlt)
@@ -8865,9 +8849,9 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
             z0 = (bz0 - mu[ir]) * ethi
             ldp = pnorm5_vec(-z0, log_p=True)
             ldn = dnorm5_vec(z0, give_log=True)
-            Dmui = -2.0 * np.exp(-thi + ldn - ldp)
+            Dmui = -2.0 * r_exp(-thi + ldn - ldp)
             Dmu[ir] = Dmui
-            Dt = -2.0 * np.sign(z0) * np.exp(ldn + np.log(np.abs(z0)) - ldp)
+            Dt = -2.0 * np.sign(z0) * r_exp(ldn + np.log(np.abs(z0)) - ldp)
             Dmu2i = _rpow_int(Dmui, 2) / 2.0 + e2thi * Dt
             Dmu2[ir] = Dmu2i
             if level > 0:
@@ -8875,34 +8859,32 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi
-                ) - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
+                ) - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
                 Dmu3[ir] = Dmu3i
-                Dl = (
-                    2.0 * np.sign(bly0) * np.exp(ldn + np.log(np.abs(bly0)) - ldp - thi)
-                )
+                Dl = 2.0 * np.sign(bly0) * r_exp(ldn + np.log(np.abs(bly0)) - ldp - thi)
                 Dth[ir, 0] = Dl
                 Dth[ir, 1] = Dt
                 a1 = bly0 * z0
-                Dml = Dl * Dmui / 2.0 + 2.0 * np.sign(a1) * np.exp(
+                Dml = Dl * Dmui / 2.0 + 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - th2i
                 )
                 Dmuth[ir, 0] = Dml
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - thi)
+                    - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - thi)
                 )
                 Dmuth[ir, 1] = Dmt
                 Dtt = (
                     _rpow_int(Dt, 2) / 2.0
                     - Dt
-                    - 2.0 * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
+                    - 2.0 * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
                 )
                 a1 = bly0 * z02
                 Dlt = (
                     Dl * Dt / 2.0
                     - Dl
-                    + 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    + 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
                 )
                 Dmu2th[ir, 0] = Dmui * Dml + e2thi * Dlt
                 Dmu2th[ir, 1] = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
@@ -8915,25 +8897,25 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dmu4[ir] = (
                     Dmu2i * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi)
                     + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                    - np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                    - np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                 )
                 a1 = bly0 * z0 * (2.0 - z02)
                 Dmu3th[ir, 0] = (
                     Dml * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2l - Dmui * Dml) / 2.0
                     - e2thi * Dml
-                    - Dl * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
-                    - 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
+                    - Dl * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
+                    - 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
                 )
                 Dmu3th[ir, 1] = (
                     Dmt * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2t - Dmui * Dmt) / 2.0
                     + e2thi * (2.0 * Dmui - Dmt)
-                    - (Dt - 10.0) * np.exp(ldn + np.log(z02) - ldp - th3i)
-                    - 2.0 * np.exp(ldn + np.log(z04) - ldp - th3i)
+                    - (Dt - 10.0) * r_exp(ldn + np.log(z02) - ldp - th3i)
+                    - 2.0 * r_exp(ldn + np.log(z04) - ldp - th3i)
                 )
                 a1 = _rpow_int(bly0, 2) * z0 * ethi - blly0
-                Dll = _rpow_int(Dl, 2) / 2.0 - 2.0 * np.sign(a1) * np.exp(
+                Dll = _rpow_int(Dl, 2) / 2.0 - 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - thi
                 )
                 Dth2[ir, 0] = Dll
@@ -8943,8 +8925,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 a1 = bly0 * z0
                 Dmll = (
                     (Dl * Dml + Dmui * Dll) / 2.0
-                    + Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    + Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[ir, 0] = Dmll
                 a2 = bly0 * z03
@@ -8952,15 +8934,15 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     (Dl * Dmt + Dmui * Dlt) / 2.0
                     - (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[ir, 1] = Dmlt
                 Dmtt = (
                     (Dmt * Dt + Dmui * Dtt) / 2.0
                     - Dmt
-                    - (Dt - 6.0) * np.exp(ldn + np.log(z02) - ldp - thi)
-                    - 2.0 * np.exp(ldn + np.log(z04) - ldp - thi)
+                    - (Dt - 6.0) * r_exp(ldn + np.log(z02) - ldp - thi)
+                    - 2.0 * r_exp(ldn + np.log(z04) - ldp - thi)
                 )
                 Dmuth2[ir, 2] = Dmtt
                 a2 = z0 * (_rpow_int(bly0, 2) * (z02 - 2.0) * ethi - blly0 * z0)
@@ -8968,8 +8950,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dllt = (
                     (Dl * Dlt + Dt * Dll) / 2.0
                     - Dll
-                    + Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    + Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a2 = bly0 * z04
                 Dltt = (
@@ -8977,14 +8959,14 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     - Dlt
                     - (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a1 = z03 * (z02 - 3.0)
                 Dttt = (
                     Dtt * (Dt - 1.0)
-                    - Dt * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
-                    - 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp)
+                    - Dt * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
+                    - 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp)
                 )
                 Dmu2th2[ir, 0] = _rpow_int(Dml, 2) + Dmui * Dmll + e2thi * Dllt
                 Dmu2th2[ir, 1] = Dml * Dmt + Dmui * Dmlt + e2thi * (Dltt - 2.0 * Dlt)
@@ -9075,7 +9057,7 @@ class bcg(Family):
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
         if trans:
-            th[1] = np.exp(th[1])
+            th[1] = r_exp(th[1])
         return th
 
     def set_censor(self, censor) -> None:
@@ -9557,7 +9539,7 @@ class gfam(Family):
             else:
                 r[ii] = f.dev_resids(y[ii], mu[ii], wt[ii])
             if scale < 0:
-                r[ii] = r[ii] / math.exp(theta[i0 + nth])
+                r[ii] = r[ii] / r_exp(theta[i0 + nth])
         return r
 
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
@@ -9592,7 +9574,7 @@ class gfam(Family):
                 its = np.concatenate([ith, [isc]]) if nth else np.array([isc])
             else:
                 rho = 0.0
-            scale = math.exp(rho)
+            scale = r_exp(rho)
             if _gfam_is_ext(f):
                 ri = f.Dd(y[ii], mu[ii], th, wt[ii], level=level)
                 r["Dmu"][ii] = ri["Dmu"] / scale
@@ -9705,7 +9687,7 @@ class gfam(Family):
         for f, ii, nth, fscale, i0 in self._blocks(y.shape[0]):
             if _gfam_is_ext(f):
                 th = theta[i0 : i0 + nth] if nth > 0 else 0.0
-                sca = math.exp(theta[i0 + nth]) if fscale < 0 else 1.0
+                sca = r_exp(theta[i0 + nth]) if fscale < 0 else 1.0
                 li = f.ls_extended(y[ii], wt[ii], theta=th, scale=sca)
                 ls0 += float(li["ls"])
                 nth1 = nth + 1 if fscale < 0 else nth
@@ -9720,7 +9702,7 @@ class gfam(Family):
                     ).reshape(nth1, nth1)
             else:
                 if fscale < 0:
-                    sca = math.exp(theta[i0])
+                    sca = r_exp(theta[i0])
                 else:
                     sca = 1.0
                 li = _gfam_exp_ls(f, y[ii], wt[ii], sca)
@@ -10395,12 +10377,13 @@ class _DiscreteLPSolve:
 
     def solve(self, Xty):
         """``startji[piv] <- backsolve(R, forwardsolve(t(R), Xty[piv]))``
-        on the truncated factor (:1041-1045); the caller applies (or,
-        where mgcv omits it, skips) the non-finite→0 guard."""
+        on the truncated factor (:1041-1045), each solve R's ``dtrsm``
+        (``forwardsolve(t(R), .)`` on the transpose R forms); the caller
+        applies (or, where mgcv omits it, skips) the non-finite→0 guard."""
 
         startji = np.zeros(self._p)
-        z = solve_triangular(self._U, Xty[self._piv], lower=False, trans="T")
-        startji[self._piv] = solve_triangular(self._U, z, lower=False)
+        z = r_backsolve(np.ascontiguousarray(self._U.T), Xty[self._piv], upper=False)
+        startji[self._piv] = r_backsolve(self._U, z)
         return startji
 
     def solve_target(self, target):
@@ -10723,10 +10706,10 @@ class LogbLink(Link):
         return np.log(1.0 / np.asarray(mu, dtype=float) - self.b)
 
     def linkinv(self, eta):
-        return 1.0 / (np.exp(np.asarray(eta, dtype=float)) + self.b)
+        return 1.0 / (r_exp(np.asarray(eta, dtype=float)) + self.b)
 
     def mu_eta(self, eta):
-        ee = np.exp(np.asarray(eta, dtype=float))
+        ee = r_exp(np.asarray(eta, dtype=float))
         return -ee / (ee + self.b) ** 2
 
     def _mub(self, mu):
@@ -10834,6 +10817,13 @@ class GeneralFamily(Family):
     n_lp: int = 2
     available_derivs: int = 2
     canonical_link_name = "none"
+
+    @property
+    def r_link(self) -> list[str]:
+        """The family list's ``link``, the words ``print.gam`` writes after
+        "Link function:": the links' names."""
+        return [lk.name for lk in self.links]
+
     # mgcv ``family$discrete.ok`` (gamlss.r:1102/1409/2444/2978/3327 —
     # set on gaulss/multinom/gevlss/gammals/gumbls and consumed nowhere
     # in mgcv itself; hea's discrete general-family bam is the first
@@ -11243,7 +11233,7 @@ class twlss(GeneralFamily):
     def _p_of_theta(self, theta):
         """p(θ) with the ±θ-stable branches (gamlss.r:2528-2532)."""
         theta = np.asarray(theta, dtype=float)
-        eth = np.exp(-np.abs(theta))
+        eth = r_exp(-np.abs(theta))
         return np.where(
             theta > 0,
             (self.b + self.a * eth) / (1.0 + eth),
@@ -11381,7 +11371,7 @@ class twlss(GeneralFamily):
         y1 = y + (y == 0.0)
         th0 = (_rpow(y1, 1.0 - p0) - _rpow(mu0, 1.0 - p0)) / (1.0 - p0)
         ka0 = (_rpow(y, 2.0 - p0) - _rpow(mu0, 2.0 - p0)) / (2.0 - p0)
-        nd = r_sum(r_pmax(2.0 * (y * th0 - ka0) * pw / np.exp(fitted[:, 2]), 0.0))
+        nd = r_sum(r_pmax(2.0 * (y * th0 - ka0) * pw / r_exp(fitted[:, 2]), 0.0))
         return {"null_deviance": float(nd)}
 
     def residuals(
@@ -11396,7 +11386,7 @@ class twlss(GeneralFamily):
         fitted = np.asarray(fitted, dtype=float)
         mu = fitted[:, 0]
         p = self._p_of_theta(fitted[:, 1])
-        phi = np.exp(fitted[:, 2])
+        phi = r_exp(fitted[:, 2])
         if type == "pearson":
             return (y - mu) / np.sqrt(phi * _rpow_ew(mu, p))
         if type == "response":
@@ -11431,28 +11421,28 @@ class LogebLink(Link):
         self.b = float(r_as_character_double(float(b)))
 
     def link(self, mu):
-        return np.log(np.exp(np.asarray(mu, dtype=float)) - self.b)
+        return np.log(r_exp(np.asarray(mu, dtype=float)) - self.b)
 
     def linkinv(self, eta):
-        return np.log(np.exp(np.asarray(eta, dtype=float)) + self.b)
+        return np.log(r_exp(np.asarray(eta, dtype=float)) + self.b)
 
     def mu_eta(self, eta):
-        ee = np.exp(np.asarray(eta, dtype=float))
+        ee = r_exp(np.asarray(eta, dtype=float))
         return ee / (ee + self.b)
 
     def d2link(self, mu):
-        em = np.exp(np.asarray(mu, dtype=float))
+        em = r_exp(np.asarray(mu, dtype=float))
         fr = em / (em - self.b)
         return fr * (1.0 - fr)
 
     def d3link(self, mu):
-        em = np.exp(np.asarray(mu, dtype=float))
+        em = r_exp(np.asarray(mu, dtype=float))
         fr = em / (em - self.b)
         oo = fr * (1.0 - fr)
         return oo - 2.0 * oo * fr
 
     def d4link(self, mu):
-        em = np.exp(np.asarray(mu, dtype=float))
+        em = r_exp(np.asarray(mu, dtype=float))
         b = self.b
         return -b * em * (b * b + 4.0 * b * em + em * em) / _rpow_int(em - b, 4)
 
@@ -11623,14 +11613,14 @@ class shash(GeneralFamily):
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mu, tau, eps, phi = (fitted[:, 0], fitted[:, 1], fitted[:, 2], fitted[:, 3])
-        sig = np.exp(tau)
-        delta = np.exp(phi)
+        sig = r_exp(tau)
+        delta = r_exp(phi)
         rsd = (
             y
             - mu
             - sig
             * delta
-            * np.exp(0.25)
+            * r_exp(0.25)
             * (
                 kv((1.0 / delta + 1.0) / 2.0, 0.25)
                 + kv((1.0 / delta - 1.0) / 2.0, 0.25)
@@ -11641,13 +11631,13 @@ class shash(GeneralFamily):
             return rsd
         sgn = np.sign(rsd)
         z = (y - mu) / (sig * delta)
-        dTasMe = delta * np.arcsinh(z) - eps
+        dTasMe = delta * r_asinh(z) - eps
         ll = (
             -tau
             - 0.5 * np.log(2.0 * np.pi)
-            + np.log(np.cosh(dTasMe))
-            - 0.5 * np.log1p(z**2)
-            - 0.5 * np.sinh(dTasMe) ** 2
+            + np.log(r_cosh(dTasMe))
+            - 0.5 * r_log1p(z**2)
+            - 0.5 * r_sinh(dTasMe) ** 2
         )
         return np.sqrt(np.maximum(0.0, 2.0 * (0.0 - ll))) * sgn
 
@@ -11660,13 +11650,13 @@ class shash(GeneralFamily):
 
         mu = np.asarray(mu, dtype=float)
         mu_e = mu[:, 0]
-        sig_e = np.exp(mu[:, 1])
+        sig_e = r_exp(mu[:, 1])
         eps_e = mu[:, 2]
-        del_e = np.exp(mu[:, 3])
+        del_e = r_exp(mu[:, 3])
         n = mu_e.shape[0]
         u = np.array([_qnorm5(float(v)) for v in rng.uniform(size=n)])
-        return mu_e + (del_e * sig_e) * np.sinh(
-            (1.0 / del_e) * np.arcsinh(u) + eps_e / del_e
+        return mu_e + (del_e * sig_e) * r_sinh(
+            (1.0 / del_e) * r_asinh(u) + eps_e / del_e
         )
 
     def qf(self, p, mu, wt, scale):
@@ -11674,11 +11664,11 @@ class shash(GeneralFamily):
         mu = np.asarray(mu, dtype=float)
         p = np.asarray(p, dtype=float)
         mu_e = mu[:, 0]
-        sig_e = np.exp(mu[:, 1])
+        sig_e = r_exp(mu[:, 1])
         eps_e = mu[:, 2]
-        del_e = np.exp(mu[:, 3])
-        return mu_e + (del_e * sig_e) * np.sinh(
-            (1.0 / del_e) * np.arcsinh(_nmath.qnorm5_vec(p)) + eps_e / del_e
+        del_e = r_exp(mu[:, 3])
+        return mu_e + (del_e * sig_e) * r_sinh(
+            (1.0 / del_e) * r_asinh(_nmath.qnorm5_vec(p)) + eps_e / del_e
         )
 
     def cdf(self, q, mu, wt, scale, logp: bool = False):
@@ -11687,10 +11677,10 @@ class shash(GeneralFamily):
         mu = np.asarray(mu, dtype=float)
         q = np.asarray(q, dtype=float)
         mu_e = mu[:, 0]
-        sig_e = np.exp(mu[:, 1])
+        sig_e = r_exp(mu[:, 1])
         eps_e = mu[:, 2]
-        del_e = np.exp(mu[:, 3])
-        s = np.sinh((np.arcsinh((q - mu_e) / (del_e * sig_e)) - eps_e / del_e) * del_e)
+        del_e = r_exp(mu[:, 3])
+        s = r_sinh((r_asinh((q - mu_e) / (del_e * sig_e)) - eps_e / del_e) * del_e)
         return _nmath.pnorm5_vec(s, log_p=True) if logp else _nmath.pnorm5_vec(s)
 
     def __repr__(self):
@@ -11734,14 +11724,14 @@ class BoundedLogLink(Link):
         jj = mub > -np.log(eps)
         eta[jj] = mub[jj] + self.b
         kk = ~jj & ~ii
-        eta[kk] = np.log(np.exp(mub[kk]) - 1.0) + self.b
+        eta[kk] = np.log(r_exp(mub[kk]) - 1.0) + self.b
         return eta
 
     def linkinv(self, eta):
         eta = np.asarray(eta, dtype=float)
         mu = eta.copy()
         ii = eta - self.b < -np.log(np.finfo(float).eps)
-        mu[ii] = self.b + np.log1p(np.exp(eta[ii] - self.b))
+        mu[ii] = self.b + r_log1p(r_exp(eta[ii] - self.b))
         return mu
 
     def mu_eta(self, eta):
@@ -11749,27 +11739,27 @@ class BoundedLogLink(Link):
         # 0, 1/(1+e) from 0, with e = exp(-|η − b|)
         eta = np.asarray(eta, dtype=float) - self.b
         ii = eta < 0
-        e = np.exp(-eta * np.sign(eta))
+        e = r_exp(-eta * np.sign(eta))
         return np.where(ii, e / (1.0 + e), 1.0 / (1.0 + e))
 
     def d2link(self, mu):
         mu = np.asarray(mu, dtype=float)
         mub = mu - self.b
-        mub = np.exp(-mub * np.sign(mub))
+        mub = r_exp(-mub * np.sign(mub))
         return -mub / (mub - 1.0) ** 2
 
     def d3link(self, mu):
         mu = np.asarray(mu, dtype=float)
         mub = mu - self.b
         sm = -np.sign(mub)
-        mub = np.exp(mub * sm)
+        mub = r_exp(mub * sm)
         return sm * (mub + mub * mub) / _rpow_int(mub - 1.0, 3)
 
     def d4link(self, mu):
         mu = np.asarray(mu, dtype=float)
         mub = mu - self.b
         sm = -np.sign(mub)
-        mub = np.exp(mub * sm)
+        mub = r_exp(mub * sm)
         return (
             sm * (mub + 4.0 * (mub * mub) + _rpow_int(mub, 3)) / _rpow_int(mub - 1.0, 4)
         )
@@ -11859,9 +11849,9 @@ class gammals(GeneralFamily):
         mu = self.links[0].linkinv(eta)  # log mean
         th = self.links[1].linkinv(etat)  # log sigma
 
-        eth = np.exp(-th)
+        eth = r_exp(-th)
         logy = np.log(y)
-        ethmu = np.exp(-th - mu)
+        ethmu = r_exp(-th - mu)
         ethmuy = ethmu * y
         etlymt = eth * (logy - mu - th)
 
@@ -12034,11 +12024,9 @@ class gammals(GeneralFamily):
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         my = float(np.mean(y))
-        nd = 2.0 * float(
-            r_sum(((y - my) / my - np.log(y / my)) * np.exp(-fitted[:, 1]))
-        )
+        nd = 2.0 * float(r_sum(((y - my) / my - np.log(y / my)) * r_exp(-fitted[:, 1])))
         new_fitted = fitted.copy()
-        new_fitted[:, 0] = np.exp(fitted[:, 0])
+        new_fitted[:, 0] = r_exp(fitted[:, 0])
         return {"null_deviance": nd, "fitted": new_fitted}
 
     def rd(self, rng, mu, wt, scale):
@@ -12047,7 +12035,7 @@ class gammals(GeneralFamily):
         (mean, log σ); the mean column is already exponentiated by
         :meth:`postproc`."""
         mu = np.asarray(mu, dtype=float)
-        phi = np.exp(mu[:, 1])
+        phi = r_exp(mu[:, 1])
         return rng.gamma(1.0 / phi, mu[:, 0] * phi)
 
     def residuals(self, y, fitted, type: str = "deviance") -> np.ndarray:
@@ -12062,8 +12050,8 @@ class gammals(GeneralFamily):
         if type == "response":
             return y - mu
         if type == "pearson":
-            return (y - mu) / (np.exp(rho * 0.5) * mu)
-        rsd = 2.0 * ((y - mu) / mu - np.log(y / mu)) * np.exp(-rho)
+            return (y - mu) / (r_exp(rho * 0.5) * mu)
+        rsd = 2.0 * ((y - mu) / mu - np.log(y / mu)) * r_exp(-rho)
         return np.sqrt(np.maximum(0.0, rsd)) * np.sign(y - mu)
 
     def predict(
@@ -12100,7 +12088,7 @@ class gammals(GeneralFamily):
         else:
             eta = np.asarray(eta, dtype=float)
             se = False
-        gamma = np.column_stack([np.exp(eta[:, 0]), self.links[1].linkinv(eta[:, 1])])
+        gamma = np.column_stack([r_exp(eta[:, 0]), self.links[1].linkinv(eta[:, 1])])
         if se:
             vp = np.column_stack(
                 [
@@ -12202,9 +12190,9 @@ class gumbls(GeneralFamily):
         mu = self.links[0].linkinv(eta)  # Gumbel location
         beta = self.links[1].linkinv(etab)  # log scale
 
-        eb = np.exp(-beta)
+        eb = r_exp(-beta)
         z = (y - mu) * eb
-        ez = np.exp(-z)
+        ez = r_exp(-z)
         wt = np.ones(y.shape[0]) if wt is None else np.asarray(wt, dtype=float).ravel()
         l0 = -beta - z - ez
         ret: dict = {"l": r_sum(wt * l0), "l0": l0}
@@ -12342,7 +12330,7 @@ class gumbls(GeneralFamily):
         eta2 = _lp_eta(X[:, jj[1]], start[jj[1]])
         if offset is not None and len(offset) > 1 and offset[1] is not None:
             eta2 = eta2 + offset[1]
-        yt1 = yt1 - 0.57721 * np.exp(self.links[1].linkinv(eta2))
+        yt1 = yt1 - 0.57721 * r_exp(self.links[1].linkinv(eta2))
         start[jj[0]] = _reg(jj[0], yt1)
         return start
 
@@ -12385,7 +12373,7 @@ class gumbls(GeneralFamily):
         eta2 = _Xbd(design, start, lt=lpid[1])
         if offset is not None and len(offset) > 1 and offset[1] is not None:
             eta2 = eta2 + offset[1]
-        yt1 = yt1 - 0.57721 * np.exp(self.links[1].linkinv(eta2))
+        yt1 = yt1 - 0.57721 * r_exp(self.links[1].linkinv(eta2))
         startji = lp1.solve_target(yt1)
         startji[~np.isfinite(startji)] = 0.0
         start[jj[0]] = startji
@@ -12399,7 +12387,7 @@ class gumbls(GeneralFamily):
         is left undefined (NA)."""
         fitted = np.asarray(fitted, dtype=float)
         new_fitted = fitted.copy()
-        new_fitted[:, 0] = fitted[:, 0] + np.exp(fitted[:, 1]) * _EULER
+        new_fitted[:, 0] = fitted[:, 0] + r_exp(fitted[:, 1]) * _EULER
         return {"fitted": new_fitted}
 
     def rd(self, rng, mu, wt, scale):
@@ -12408,7 +12396,7 @@ class gumbls(GeneralFamily):
         ``mu[:,0]`` is the mean (post-:meth:`postproc`)."""
         mu = np.asarray(mu, dtype=float)
         u = rng.uniform(size=mu.shape[0])
-        beta = np.exp(mu[:, 1])
+        beta = r_exp(mu[:, 1])
         return mu[:, 0] - beta * (_EULER + np.log(-np.log(u)))
 
     def residuals(self, y, fitted, type: str = "deviance") -> np.ndarray:
@@ -12419,14 +12407,14 @@ class gumbls(GeneralFamily):
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mean = fitted[:, 0]
-        beta = np.exp(fitted[:, 1])
+        beta = r_exp(fitted[:, 1])
         mu = mean - beta * _EULER
         if type == "response":
             return y - mean
         if type == "pearson":
             return (y - mean) / (np.pi * beta / np.sqrt(6.0))
         z = (y - mu) / beta
-        rsd = 2.0 * (z + np.exp(-z) - 1.0)
+        rsd = 2.0 * (z + r_exp(-z) - 1.0)
         return np.sqrt(np.maximum(0.0, rsd)) * np.sign(y - mu)
 
     def predict(
@@ -12500,11 +12488,11 @@ class ShiftedLogitLink(Link):
 
     def linkinv(self, eta):
         e = self._clamp_eta(eta)
-        return 1.5 * (np.exp(e) / (1.0 + np.exp(e))) - 1.0
+        return 1.5 * (r_exp(e) / (1.0 + r_exp(e))) - 1.0
 
     def mu_eta(self, eta):
         e = self._clamp_eta(eta)
-        return np.exp(e) / (1.0 + np.exp(e)) ** 2 * 1.5
+        return r_exp(e) / (1.0 + r_exp(e)) ** 2 * 1.5
 
     def d2link(self, mu):
         m = (np.asarray(mu, dtype=float) + 1.0) / 1.5
@@ -12531,11 +12519,11 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
     requested ``deriv``.
     """
     n = y.shape[0]
-    exp1 = math.exp(1.0)
+    exp1 = r_exp(1.0)
     ymu = y - mu
     pw_exp1_rho = _rpow_ew(exp1, rho)
     aa0 = (xi * ymu) / pw_exp1_rho
-    log_aa1 = np.log1p(aa0)
+    log_aa1 = r_log1p(aa0)
     aa1 = aa0 + 1.0
     aa2 = 1.0 / xi
     l0 = (-aa2 * (1.0 + xi) * log_aa1) - 1.0 / _rpow_ew(aa1, aa2) - rho
@@ -12547,7 +12535,7 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
     l1[:, 0] = (bb1 * (xi + 1.0)) / bb2 - bb1 * _rpow_ew(bb2, ((-1.0 / xi) - 1.0))
     cc2 = ymu
     cc0 = bb1 * xi * cc2
-    log_cc3 = np.log1p(cc0)
+    log_cc3 = r_log1p(cc0)
     cc3 = cc0 + 1.0
     l1[:, 1] = (
         (-bb1 * cc2 * _rpow_ew(cc3, ((-1.0 / xi) - 1.0)))
@@ -13326,7 +13314,7 @@ class gevlss(GeneralFamily):
         mu = np.asarray(mu, dtype=float)
         z = rng.uniform(size=mu.shape[0])
         loc = mu[:, 0]
-        sigma = np.exp(mu[:, 1])
+        sigma = r_exp(mu[:, 1])
         xi = mu[:, 2].copy()
         xi[np.abs(xi) < 1e-8] = 1e-8
         return loc + (_rpow_ew(-np.log(z), -xi) - 1.0) * sigma / xi
@@ -13341,7 +13329,7 @@ class gevlss(GeneralFamily):
         mu = fitted[:, 0]
         rho = fitted[:, 1]
         xi = fitted[:, 2].copy()
-        fv = mu + np.exp(rho) * (_gamma_fn(1.0 - xi) - 1.0) / xi
+        fv = mu + r_exp(rho) * (_gamma_fn(1.0 - xi) - 1.0) / xi
         eps = 1e-7
         xi[(xi >= 0) & (xi < eps)] = eps
         xi[(xi < 0) & (xi > -eps)] = -eps
@@ -13349,7 +13337,7 @@ class gevlss(GeneralFamily):
             return y - fv
         if type == "pearson":
             sd = (
-                np.exp(rho)
+                r_exp(rho)
                 / xi
                 * np.sqrt(
                     np.maximum(
@@ -13358,7 +13346,7 @@ class gevlss(GeneralFamily):
                 )
             )
             return (y - fv) / sd
-        ymr = (y - mu) * np.exp(-rho) * xi
+        ymr = (y - mu) * r_exp(-rho) * xi
         rsd = (
             (xi + 1.0) / xi * np.log(1.0 + ymr)
             + _rpow_ew(1.0 + ymr, -1.0 / xi)
@@ -13884,7 +13872,7 @@ def _cox_residual_matrices(X, eta, wt, strat=None):
     if X.shape[1] == 0:
         return X.copy(), X.copy()
     wt = np.asarray(wt, dtype=float)
-    gamma = np.exp(np.asarray(eta, dtype=float))
+    gamma = r_exp(np.asarray(eta, dtype=float))
     if strat is None:
         S, R = _cox_residual_block(X, gamma, wt, drift_guard=False)
     else:
@@ -14210,9 +14198,9 @@ class cox_ph(GeneralFamily):
         # each row's cumulative hazard at its own time in its own stratum:
         # R indexes h with r, which with strata counts the stratum's own
         # times, so every stratum after the first takes the first's hazard
-        s0 = np.exp(-hz0["h"][hz0["rg"]])
+        s0 = r_exp(-hz0["h"][hz0["rg"]])
         s0[s0 >= 1] = 1.0 - 2.0 * eps
-        fit_s = np.exp(-hz["h"][hz["rg"]] * np.exp(lp[order]))
+        fit_s = r_exp(-hz["h"][hz["rg"]] * r_exp(lp[order]))
         with np.errstate(divide="ignore", invalid="ignore"):
             null_dev = 2.0 * float(
                 r_sum(np.abs(ws + np.log(s0) + ws * np.log(-np.log(s0))))
@@ -14361,8 +14349,8 @@ def _l1ee(x):
     eps = np.finfo(float).eps
     xmax = np.finfo(float).max
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        ex = np.exp(x)
-        l = np.log(1.0 - np.exp(-ex))
+        ex = r_exp(x)
+        l = np.log(1.0 - r_exp(-ex))
         ind = x < np.log(eps) / 3.0
         exi = ex[ind]
         l[ind] = np.log(exi - exi**2 / 2.0 + _rpow_int(exi, 3) / 6.0)
@@ -14377,8 +14365,8 @@ def _lee1(x):
     eps = np.finfo(float).eps
     xmax = np.finfo(float).max
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        ex = np.exp(x)
-        l = np.log(np.exp(ex) - 1.0)
+        ex = r_exp(x)
+        l = np.log(r_exp(ex) - 1.0)
         ind = x < np.log(eps) / 3.0
         exi = ex[ind]
         l[ind] = np.log(exi + exi**2 / 2.0 + _rpow_int(exi, 3) / 6.0)
@@ -14402,8 +14390,8 @@ def _ldg(g, deriv=4):
     def alpha(gg):
         a = gg.copy()
         m = gg > lo
-        eg = np.exp(gg)
-        a[m] = eg[m] / (1.0 - np.exp(-eg[m]))
+        eg = r_exp(gg)
+        a[m] = eg[m] / (1.0 - r_exp(-eg[m]))
         nm = ~m
         a[nm] = 1.0 + eg[nm] / 2.0 + eg[nm] ** 2 / 12.0
         return a
@@ -14413,17 +14401,17 @@ def _ldg(g, deriv=4):
         ghi = np.log(np.log(xmax)) + 1.0
         ii = g > ghi
         a = alpha(g)
-        eg = np.exp(g)
+        eg = r_exp(g)
         l2 = a * (a - eg - 1.0)
         egi = eg[ind]
         b = egi * (1.0 + egi / 6.0) / 2.0
         l2[ind] = a[ind] * (b - egi)
-        l2[ii] = -np.exp(g[ii])
+        l2[ii] = -r_exp(g[ii])
         l3 = l4 = None
         if deriv > 1:
             l3 = a * (a * (-2.0 * a + 3.0 * (eg + 1.0)) - 3.0 * eg - eg**2 - 1.0)
             l3[ind] = a[ind] * (-b - 2.0 * b**2 + 3.0 * b * egi - egi**2)
-            l3[ii] = -np.exp(g[ii])
+            l3[ii] = -r_exp(g[ii])
         if deriv > 2:
             l4 = a * (
                 6.0 * _rpow_int(a, 3)
@@ -14442,14 +14430,14 @@ def _ldg(g, deriv=4):
                 - (4.0 + 3.0 * egi) * egi
                 - egi * (3.0 + 3.0 * egi + egi**2)
             )
-            l4[ii] = -np.exp(g[ii])
+            l4[ii] = -r_exp(g[ii])
         l1 = -a
         # final overflow guard: above log(xmax)/5 every order saturates to
         # -exp of that threshold (mgcv gamlss.r:1544-1548).
         ghi2 = np.log(xmax) / 5.0
         ii2 = g > ghi2
         if np.any(ii2):
-            clamp = -np.exp(ghi2)
+            clamp = -r_exp(ghi2)
             l1[ii2] = clamp
             l2[ii2] = clamp
             if l3 is not None:
@@ -14470,11 +14458,11 @@ def _lde(eta, deriv=4):
     with np.errstate(over="ignore", invalid="ignore"):
         ind = eta < lo
         ii = eta > lxmax
-        et = np.exp(eta)
+        et = r_exp(eta)
         l1 = et.copy()
         eti = et[ind]
         nm = ~ind
-        l1[nm] = et[nm] / (np.exp(et[nm]) - 1.0)
+        l1[nm] = et[nm] / (r_exp(et[nm]) - 1.0)
         b = -eti * (1.0 + eti / 6.0) / 2.0
         l1[ind] = 1.0 + b
         l1[ii] = 0.0
@@ -14532,7 +14520,7 @@ def _zipll(y, g, eta, deriv=0):
     nz = ~zind
     yp = y[nz]
     with np.errstate(over="ignore", invalid="ignore"):
-        et = np.exp(eta)
+        et = r_exp(eta)
         l = et.copy()
         l[zind] = -et[zind]
         l[nz] = _l1ee(eta[nz]) + yp * g[nz] - _lee1(g[nz]) - _r_lgamma(yp + 1.0)
@@ -14552,7 +14540,7 @@ def _zipll(y, g, eta, deriv=0):
     # Expected Hessian (mgcv El2, gamlss.r:1620-1621): E[l_gg] = p·lg2,
     # E[l_ee] = −(1−p)·e^eta + p·le2 (cols gg, ge≡0, ee). p = 1 − e^{−e^eta}.
     with np.errstate(over="ignore", invalid="ignore"):
-        p = 1.0 - np.exp(-et)
+        p = 1.0 - r_exp(-et)
         El2 = np.zeros((n, 3))
         El2[:, 0] = p * lg[1]
         El2[:, 2] = -(1.0 - p) * et + p * le[1]
@@ -14778,7 +14766,7 @@ class ziplss(GeneralFamily):
             return float(
                 r_sum(
                     ypos * np.log(lam)
-                    - np.log(np.exp(lam) - 1.0)
+                    - np.log(r_exp(lam) - 1.0)
                     - _r_lgamma(ypos + 1.0)
                 )
             )
@@ -14801,11 +14789,11 @@ class ziplss(GeneralFamily):
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         with np.errstate(over="ignore", invalid="ignore"):
-            p = 1.0 - np.exp(-np.exp(fitted[:, 1]))
-            lam = np.exp(fitted[:, 0])
+            p = 1.0 - r_exp(-r_exp(fitted[:, 1]))
+            lam = r_exp(fitted[:, 0])
             ind = lam > np.sqrt(np.finfo(float).eps)
             ey = p.copy()
-            ey[ind] = p[ind] * lam[ind] / (1.0 - np.exp(-lam[ind]))
+            ey[ind] = p[ind] * lam[ind] / (1.0 - r_exp(-lam[ind]))
         rsd = y - ey
         if type == "response":
             return rsd
@@ -14824,13 +14812,13 @@ class ziplss(GeneralFamily):
         gamma = mu[:, 0]
         eta = mu[:, 1]
         n = gamma.shape[0]
-        lam = np.exp(gamma)
-        p = 1.0 - np.exp(-np.exp(eta))
+        lam = r_exp(gamma)
+        p = 1.0 - r_exp(-r_exp(eta))
         y = np.zeros(n)
         ind = p > rng.uniform(0.0, 1.0, n)
         m = int(np.sum(ind))
         if m:
-            lo = np.exp(-lam[ind])  # dpois(0, lambda)
+            lo = r_exp(-lam[ind])  # dpois(0, lambda)
             u = rng.uniform(lo, 1.0, m)
             one_eps = 1.0 - np.finfo(float).eps ** 0.75
             u[u > one_eps] = one_eps
@@ -14877,13 +14865,13 @@ class ziplss(GeneralFamily):
             gamma = eta[:, 0]
             eta_p = eta[:, 1]
         with np.errstate(over="ignore", invalid="ignore"):
-            et = np.exp(eta_p)
-            p = 1.0 - np.exp(-et)
-            lam = np.exp(gamma)
+            et = r_exp(eta_p)
+            p = 1.0 - r_exp(-et)
+            lam = r_exp(gamma)
             mu = np.where(
                 gamma < np.log(np.finfo(float).eps) / 2.0,
                 1.0,
-                lam / (1.0 - np.exp(-lam)),
+                lam / (1.0 - r_exp(-lam)),
             )
             ey = p * mu
         if not se:
@@ -14891,7 +14879,7 @@ class ziplss(GeneralFamily):
         with np.errstate(over="ignore", invalid="ignore"):
             df_de = (
                 np.where(
-                    eta_p < np.log(np.finfo(float).max) / 2.0, np.exp(-et) * et, 0.0
+                    eta_p < np.log(np.finfo(float).max) / 2.0, r_exp(-et) * et, 0.0
                 )
                 * mu
             )
@@ -14918,7 +14906,7 @@ def _multinom_derivs(y, eta, tri, deriv):
     y = np.round(np.asarray(y, dtype=float)).astype(int)
     eta = np.asarray(eta, dtype=float)
     n, K = eta.shape
-    ee = np.exp(eta)  # (n, K) = exp of the real LPs
+    ee = r_exp(eta)  # (n, K) = exp of the real LPs
     beta = 1.0 + r_rowsums(ee)  # normalizer 1 + Σ exp(η_j)
     alpha = np.log(beta)
     eta_full = np.column_stack([np.ones(n), eta])
@@ -15024,6 +15012,8 @@ class multinom(GeneralFamily):
     :func:`gamlss_gH` (identity links ⇒ no :func:`gamlss_etamu` step)."""
 
     name = "multinom"
+    # link = NULL in the family list (gamlss.r:1401)
+    r_link = ()
     has_sandwich = True
     scale_known = True
     n_theta = 0
@@ -15164,15 +15154,18 @@ class multinom(GeneralFamily):
         self, y, prior_weights, fitted, linear_predictors, offset, intercept
     ) -> dict:
         """multinom postproc (gamlss.r:1219-1231): null deviance from the
-        class-frequency null model — solve ``(diag(n/n_j) − 1)·γ = 1`` for
-        the K non-reference categories, normalize to probabilities, then
-        ``−2·Σ_i log P̂(y_i)``."""
+        class-frequency null model — ``n_j = tabulate(y + 1)``, so ``K`` is
+        the largest class observed; R's ``solve`` of ``(diag(n/n_j) − 1)·γ
+        = 1`` for the K non-reference categories, normalize to
+        probabilities, then ``−2·Σ_i log P̂(y_i)``."""
         y = np.round(np.asarray(y, dtype=float)).astype(int)
-        K = self.n_lp
-        nj = np.bincount(y, minlength=K + 1).astype(float)
+        nbins = max(1, int(y.max()) + 1) if y.size else 1
+        nj = np.bincount(y[y >= 0], minlength=nbins).astype(float)
+        K = nj.size - 1
         ntot = float(nj.sum())
-        A = np.diag(ntot / nj[1:]) - np.ones((K, K))
-        gamma = np.concatenate([[1.0], np.linalg.solve(A, np.ones(K))])
+        with np.errstate(divide="ignore"):
+            A = np.diag(ntot / nj[1:]).reshape(K, K) - np.ones((K, K))
+        gamma = np.concatenate([[1.0], r_solve(A, np.ones(K))])
         gamma = np.log(gamma / r_sum(gamma))
         return {"null_deviance": -2.0 * float(r_sum(gamma[y]))}
 
@@ -15195,7 +15188,7 @@ class multinom(GeneralFamily):
         ``mu`` is the (n, K) η matrix."""
         mu = np.asarray(mu, dtype=float)
         n = mu.shape[0]
-        p = np.exp(np.column_stack([np.zeros(n), mu]))
+        p = r_exp(np.column_stack([np.zeros(n), mu]))
         p = p / p.sum(axis=1, keepdims=True)
         cp = np.cumsum(p, axis=1)
         u = rng.uniform(0.0, 1.0, n)
@@ -15241,7 +15234,7 @@ class multinom(GeneralFamily):
             eta = np.asarray(eta, dtype=float)
             se = False
         n, K = eta.shape
-        gamma = np.column_stack([np.ones(n), np.exp(eta)])
+        gamma = np.column_stack([np.ones(n), r_exp(eta)])
         bb = r_rowsums(gamma)
         gamma = gamma / bb[:, None]
         if not se:
@@ -15487,17 +15480,100 @@ def _mvn_ll_c(y, X, XX, beta, n, lpi, dbeta, nsp):
     return ll, lb, lbb, dH
 
 
+def _lpi_expand(X, lpi, trailing: bool = True):
+    """mgcv ``lpi.expand`` (mvam.r:4-24): with ``lpi``'s ``overlap`` set,
+    ``X`` with each linear predictor's columns as one block in turn,
+    columns shared by several repeated, any columns no linear predictor
+    holds kept at the end; returns ``(X, lpi)`` with ``lpi`` indexing the
+    blocks. Without ``overlap``, ``X`` and ``lpi`` unchanged."""
+    if not getattr(lpi, "overlap", False):
+        return X, lpi
+    ip = np.concatenate([np.asarray(ix, dtype=int) for ix in lpi])
+    if trailing and ip.max() + 1 < X.shape[1]:
+        X = np.concatenate([X[:, ip], X[:, ip.max() + 1 :]], axis=1)
+    else:
+        X = X[:, ip]
+    blocks, k = [], 0
+    for ix in lpi:
+        blocks.append(np.arange(k, k + len(ix)))
+        k += len(ix)
+    return X, type(lpi)(blocks, True)
+
+
+def _lpi_contract(x, lpi, kind: str = "rc", trailing: bool = True):
+    """mgcv ``lpi.contract`` (mvam.r:26-75): the inverse of
+    :func:`_lpi_expand` on a gradient or Hessian, each block's entries
+    added onto the columns (``kind`` ``"c"``), rows (``"r"``) or both
+    (``"rc"``) its linear predictor takes, in linear-predictor order; a
+    trailing block no linear predictor holds is carried across."""
+    x = np.asarray(x, dtype=float)
+    lpi = [np.asarray(ix, dtype=int) for ix in lpi]
+    ip = np.concatenate(lpi)
+    if trailing:
+        lip = ip.size
+        nt = 0
+        if x.ndim == 2:
+            if kind == "r" and x.shape[0] > lip:
+                nt = x.shape[0] - lip
+            elif x.shape[1] > lip:
+                nt = x.shape[1] - lip
+        elif x.size > lip:
+            nt = x.size - lip
+        if nt > 0:
+            lpi.append(ip.max() + 1 + np.arange(nt))
+            ip = np.concatenate(lpi)
+    p = int(ip.max()) + 1
+    if x.ndim == 2:
+        if kind in ("c", "rc"):
+            z = np.zeros((x.shape[0], p))
+            k = 0
+            for ix in lpi:
+                z[:, ix] = z[:, ix] + x[:, k : k + ix.size]
+                k += ix.size
+            if kind == "rc":
+                x = z
+        if kind in ("r", "rc"):
+            z = np.zeros((p, x.shape[1]))
+            k = 0
+            for ix in lpi:
+                z[ix, :] = z[ix, :] + x[k : k + ix.size, :]
+                k += ix.size
+        return z
+    z = np.zeros(p)
+    k = 0
+    for ix in lpi:
+        z[ix] = z[ix] + x[k : k + ix.size]
+        k += ix.size
+    return z
+
+
 def _mvn_ll(y, X, coef, lpi, XX, *, deriv=0, d1b=None, fh=None) -> dict:
-    """The body of mgcv's mvn ``ll`` (mvam.r:168-247) for linear predictors
-    that share no columns: the C ``mvn_ll`` at ``nsp > 0`` exactly when
-    ``deriv >= 2``, then ``d1H`` as ``tr(fh dH)`` for ``deriv == 2``
-    (``sum(fh*dH)``) or the ``dH`` matrices for ``deriv == 3``. ``y`` is
-    the ``n x m`` response, ``X`` the model matrix with the covariance
-    parameters' columns last, ``XX`` mgcv's ``attr(X, "XX")``."""
+    """The body of mgcv's mvn ``ll`` (mvam.r:168-247): the C ``mvn_ll`` at
+    ``nsp > 0`` exactly when ``deriv >= 2``, then ``d1H`` as ``tr(fh dH)``
+    for ``deriv == 2`` (``sum(fh*dH)``) or the ``dH`` matrices for
+    ``deriv == 3``. ``y`` is the ``n x m`` response, ``X`` the model
+    matrix with the covariance parameters' columns last, ``XX`` mgcv's
+    ``attr(X, "XX")``. When linear predictors share columns (``lpi``'s
+    ``overlap``) the kernel runs on the expanded model matrix, ``XX``,
+    coefficients and ``d1b``, and the gradient, Hessian and ``dH`` are
+    contracted back."""
     y = np.asarray(y, dtype=float)
     coef = np.asarray(coef, dtype=float)
     m = len(lpi)
     n = y.shape[0]
+    lpi0 = None
+    if getattr(lpi, "overlap", False):
+        ip = np.concatenate([np.asarray(ix, dtype=int) for ix in lpi])
+        XX = np.asarray(XX, dtype=float)[np.ix_(ip, ip)]
+        lpi0 = lpi
+        X, lpi = _lpi_expand(np.asarray(X, dtype=float), lpi)
+        ind = np.arange(ip.max() + 1, coef.size)
+        if ind.size != m * (m + 1) // 2:
+            raise ValueError("mvn dimension error")
+        coef = np.concatenate([coef[ip], coef[ind]])
+        if d1b is not None:
+            d1b = np.asarray(d1b, dtype=float)
+            d1b = np.concatenate([d1b[ip], d1b[ind]], axis=0)
     # lpstart (mvam.r:206-208), zero-based
     lp = np.array(
         [int(lpi[i + 1][0]) for i in range(m - 1)] + [int(lpi[m - 1][-1]) + 1],
@@ -15527,6 +15603,10 @@ def _mvn_ll(y, X, coef, lpi, XX, *, deriv=0, d1b=None, fh=None) -> dict:
         ]
     else:
         ll, lb, lbb, dH = _mvn_ll_c(y.T, X, XX, coef, n, lp, dbeta, nsp)
+    if lpi0 is not None:
+        lb = _lpi_contract(lb, lpi0)
+        lbb = _lpi_contract(lbb, lpi0)
+        dH = [_lpi_contract(d, lpi0) for d in dH]
     out = {"l": float(ll), "lb": np.asarray(lb), "lbb": lbb, "d1H": None}
     if nsp > 0:
         if deriv == 2:
@@ -15559,6 +15639,8 @@ class mvn(GeneralFamily):
     n_theta = 0
     available_derivs = 1
     matrix_response = True
+    # the family list has no link (mvam.r:262-273)
+    r_link = ()
 
     def __init__(self, d: int = 2):
         if d < 2:
@@ -15666,7 +15748,7 @@ class mvn(GeneralFamily):
         if offset is not None and any(
             o is not None and np.any(np.asarray(o) != 0) for o in offset
         ):
-            raise NotImplementedError("mvn does not handle offsets")
+            raise ValueError("mvn does not yet handle offsets")
         if deriv >= 4:
             raise NotImplementedError(
                 "mvn supplies ll only to deriv 3 (available_derivs=1); "
@@ -15770,26 +15852,33 @@ class mvn(GeneralFamily):
         return f"mvn(d={self.d})"
 
 
+def _response_levels(y_series: pl.Series) -> list | None:
+    """The levels of a factor (text) response column after the model
+    frame's ``drop.unused.levels``: an ``Enum``'s categories in their order,
+    else the sorted values, those present; ``None`` for any other type."""
+    dt = y_series.dtype
+    if not (dt == pl.String or isinstance(dt, (pl.Categorical, pl.Enum))):
+        return None
+    if isinstance(dt, pl.Enum):
+        declared = list(dt.categories)
+    else:
+        declared = sorted(y_series.drop_nulls().unique().to_list())
+    present = set(y_series.drop_nulls().unique().to_list())
+    return [lvl for lvl in declared if lvl in present]
+
+
 def _coerce_response(y_series: pl.Series, family: Family) -> np.ndarray:
     """Cast the response column to a numeric float array, with R's
-    factor-response convention for :class:`Binomial`.
+    factor-response convention for :class:`Binomial` (``binomInitialize``'s
+    ``y != levels(y)[1]``: the first level is failure, every other one
+    success).
     """
     dt = y_series.dtype
     if isinstance(family, (Binomial, QuasiBinomial)):
         if dt == pl.Boolean:
             return y_series.to_numpy().astype(float)
-        if dt == pl.String or isinstance(dt, (pl.Categorical, pl.Enum)):
-            if isinstance(dt, pl.Enum):
-                declared = list(dt.categories)
-            else:
-                declared = sorted(y_series.drop_nulls().unique().to_list())
-            present = set(y_series.drop_nulls().unique().to_list())
-            levels = [lvl for lvl in declared if lvl in present]
-            if len(levels) != 2:
-                raise ValueError(
-                    f"Binomial response factor must have 2 levels present "
-                    f"in the data; got {len(levels)}: {levels}"
-                )
+        levels = _response_levels(y_series)
+        if levels is not None:
             return (y_series.to_numpy() != levels[0]).astype(float)
     return y_series.to_numpy().astype(float).flatten()
 
@@ -15839,11 +15928,12 @@ def _r_eval_family(text: str):
             return float(a.value) if a.kind == "num" else a.value
         if (
             isinstance(a, UnaryOp)
-            and a.op == "-"
+            and a.op in ("-", "+")
             and isinstance(a.operand, Literal)
             and a.operand.kind == "num"
         ):
-            return -float(a.operand.value)
+            v = float(a.operand.value)
+            return -v if a.op == "-" else v
         if isinstance(a, Name):
             return None if a.ident == "NULL" else a.ident
         raise ValueError(f"family {text!r}: only literal arguments are evaluated")

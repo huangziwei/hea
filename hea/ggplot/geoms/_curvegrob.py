@@ -28,6 +28,7 @@ from matplotlib.transforms import IdentityTransform
 
 from ..._dispatch import rs_fn
 from ..._rfma import _rfma, _rfma_vec
+from ..._rmath1 import r_atan, r_cos, r_sin
 
 _grid_xsplines_rs = rs_fn("grid_xsplines")
 
@@ -426,15 +427,15 @@ def calc_origin(x1, y1, x2, y2, origin):
 
 
 def _sin(v):
-    return np.array([math.sin(t) for t in np.ravel(v)]).reshape(np.shape(v))
+    return np.asarray(r_sin(np.asarray(v, dtype=float)))
 
 
 def _cos(v):
-    return np.array([math.cos(t) for t in np.ravel(v)]).reshape(np.shape(v))
+    return np.asarray(r_cos(np.asarray(v, dtype=float)))
 
 
 def _atan(v):
-    return np.array([math.atan(t) for t in np.ravel(v)]).reshape(np.shape(v))
+    return np.asarray(r_atan(np.asarray(v, dtype=float)))
 
 
 def calc_control_points(x1, y1, x2, y2, curvature, angle, ncp):
@@ -470,14 +471,14 @@ def calc_control_points(x1, y1, x2, y2, curvature, angle, ncp):
         scalex = (newy2 - y1) / (newx2 - x1)
     newx1 = x1 * scalex
     newx2 = newx2 * scalex
-    s = math.sin(math.atan(curvature))
+    s = r_sin(r_atan(curvature))
     ratio = 2 * (s * s)
     origin = curvature - curvature / ratio
     hand = "right" if curvature > 0 else "left"
     ox, oy = calc_origin(newx1, y1, newx2, newy2, origin)
     direction = 1 if hand == "right" else -1
     maxtheta = (
-        math.pi + math.copysign(1.0, origin * direction) * 2 * math.atan(abs(origin))
+        math.pi + math.copysign(1.0, origin * direction) * 2 * r_atan(abs(origin))
         if origin * direction != 0
         else math.pi
     )

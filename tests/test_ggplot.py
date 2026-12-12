@@ -144,7 +144,6 @@ from hea.ggplot.build import build
 from hea.ggplot.coords import CoordPolar
 from hea.ggplot.core import _should_install_fluent
 from hea.ggplot.core import ggplot as ggplot_class
-from hea.ggplot.stats.smooth import loess
 from hea.tidy import fct_infreq, fct_relevel, fct_reorder, fct_reorder2, fct_rev
 
 # ---------------------------------------------------------------------------
@@ -511,8 +510,7 @@ def test_log10_with_explicit_breaks():
 # Wilkinson extended_breaks algorithm
 #
 # labeling::extended's breaks (labeling 0.4.3) on the ranges of canonical R
-# datasets used throughout Faraway's textbook; tests/test_breaks_r_parity.py
-# compares many more ranges with live R.
+# datasets used throughout Faraway's textbook.
 # ---------------------------------------------------------------------------
 
 
@@ -893,9 +891,12 @@ def test_geom_smooth_se_false_omits_ribbon():
 
 
 def test_geom_smooth_loess_default_method_works():
-    """Default method is loess; should produce a curve + ribbon for non-trivial n."""
+    """Default method is loess: the curve is ``stats::loess``'s prediction on
+    80 points over the x range."""
     import numpy as np
     import polars as pl
+
+    from hea.models import loess
 
     rng = np.random.default_rng(0)
     x = np.linspace(0, 10, 50)
@@ -905,10 +906,10 @@ def test_geom_smooth_loess_default_method_works():
     p = ggplot(df, aes("x", "y")) + geom_smooth(span=0.5)
     fig = p.draw()
     try:
-        ax = fig.axes[0]
-        line_y = ax.lines[0].get_ydata()
-        assert line_y.max() > 0.3
-        assert line_y.min() < -0.3
+        line_y = fig.axes[0].lines[0].get_ydata()
+        grid = pl.DataFrame({"x": np.linspace(0, 10, 80)})
+        want = loess("y ~ x", df, span=0.5).predict(grid)
+        np.testing.assert_allclose(line_y, want, rtol=1e-12)
     finally:
         plt.close(fig)
 
@@ -3595,6 +3596,33 @@ def test_geom_contour_filled_on_regular_grid():
         plt.close(fig)
 
 
+def test_geom_polygon_subgroups_fill_by_the_even_odd_rule():
+    """Subgroup rings that cross are filled as the even-odd rule fills
+    them (``pathGrob(rule = "evenodd")``): of three overlapping squares,
+    the parts inside two are empty, those inside one or three filled; the
+    rings are stroked as they are."""
+
+    def sq(x, y):
+        return [(x, y), (x + 2, y), (x + 2, y + 2), (x, y + 2)]
+
+    rows = [(*p, k) for k, c in enumerate([(0, 0), (1, 0), (0.5, 1)]) for p in sq(*c)]
+    d = pl.DataFrame(rows, schema=["x", "y", "sub"], orient="row")
+    p = ggplot(d, aes("x", "y", subgroup="sub")) + geom_polygon(colour="red")
+    fig = p.draw()
+    try:
+        (coll,) = fig.axes[0].collections
+        fill, stroke = coll.get_paths()
+        inside = fill.contains_points(
+            [(0.25, 0.5), (1.5, 0.5), (1.5, 1.5), (0.75, 1.5), (2.25, 2.5)]
+        )
+        assert inside.tolist() == [True, False, True, False, True]
+        assert len(stroke.vertices) == 3 * 5
+        assert coll.get_linewidths()[0] == 0.0
+        assert coll.get_facecolors()[1][3] == 0.0
+    finally:
+        plt.close(fig)
+
+
 def test_geom_contour_grid_with_a_missing_point_skips_its_cells():
     """A grid point with no row is NA in ggplot2's ``isoband_z_matrix``;
     the cells it touches draw no line."""
@@ -3944,6 +3972,18 @@ def test_legend_title_from_labs_overrides_aes():
         assert _legend_title(leg) == "Group"
     finally:
         plt.close(fig)
+
+
+def test_unknown_labs_are_reported_as_ggplot2_does():
+    """An unknown ``labs()`` entry is kept and reported in a message."""
+    from hea._rmessage import handling_messages
+
+    msgs: list[str] = []
+    p = ggplot(_df_two_groups(), aes("x", "y")) + geom_point() + labs(foo="F")
+    with handling_messages(msgs.append):
+        labs_out = hg.get_labs(p)
+    assert labs_out["foo"] == "F"
+    assert msgs == ['Ignoring unknown labels:\n\u2022 foo : "F"\n']
 
 
 def test_legend_constant_aes_param_does_not_create_legend():
@@ -5926,65 +5966,32 @@ def test_patchwork_doc_ex9_plot_annotation_title():
         plt.close(fig)
 
 
-def _collect_tags_from_panel_axes(fig, expected: set[str]) -> list[str]:
-    """Block engine: tags ride as figure-level Text artists positioned at
-    the upper-left of each leaf's top-margin cell (so they sit ABOVE
-    the title rather than colliding with it). Walk ``fig.texts``."""
-    return [t.get_text() for t in fig.texts if t.get_text() in expected]
-
-
-def test_patchwork_doc_ex10_tag_levels_roman():
-    """Ex 10: ``+ plot_annotation(tag_levels='I')`` tags each leaf I, II, III."""
+def test_patchwork_tags():
+    """``plot_annotation(tag_levels=)`` gives each plot its tag, drawn as
+    the plot's own ``labs(tag =)`` (gid ``tag``): a code's sequence with
+    the affixes, a list's first element taken as the tags; an unknown code
+    raises ``get_level``'s error."""
     p1, p2, p3, _ = _patchwork_doc_plots()
-    g = p1 + p2 + p3 + plot_annotation(tag_levels="I")
-    fig = g.draw()
-    try:
-        tags = _collect_tags_from_panel_axes(fig, {"I", "II", "III"})
-        assert tags == ["I", "II", "III"]
-    finally:
-        plt.close(fig)
 
+    def tags(grid):
+        fig = grid.draw()
+        try:
+            return [
+                str(a.labels[0])
+                for ax in fig.axes
+                for a in ax.get_children()
+                if a.get_gid() == "tag"
+            ]
+        finally:
+            plt.close(fig)
 
-def test_patchwork_tag_levels_a_uppercase():
-    """``tag_levels='A'`` produces A, B, C, ..."""
-    p1, p2, p3, _ = _patchwork_doc_plots()
-    g = p1 + p2 + p3 + plot_annotation(tag_levels="A")
-    fig = g.draw()
-    try:
-        tags = sorted(_collect_tags_from_panel_axes(fig, {"A", "B", "C"}))
-        assert tags == ["A", "B", "C"]
-    finally:
-        plt.close(fig)
-
-
-def test_patchwork_tag_levels_with_prefix_suffix():
-    """``tag_prefix='('`` / ``tag_suffix=')'`` wrap each tag."""
-    p1, p2, _, _ = _patchwork_doc_plots()
-    g = p1 + p2 + plot_annotation(tag_levels="A", tag_prefix="(", tag_suffix=")")
-    fig = g.draw()
-    try:
-        tags = sorted(_collect_tags_from_panel_axes(fig, {"(A)", "(B)"}))
-        assert tags == ["(A)", "(B)"]
-    finally:
-        plt.close(fig)
-
-
-def test_patchwork_tag_levels_explicit_list():
-    """A list ``tag_levels=[...]`` is taken literally."""
-    p1, p2, _, _ = _patchwork_doc_plots()
-    g = p1 + p2 + plot_annotation(tag_levels=["foo", "bar"])
-    fig = g.draw()
-    try:
-        tags = sorted(_collect_tags_from_panel_axes(fig, {"foo", "bar"}))
-        assert tags == ["bar", "foo"]
-    finally:
-        plt.close(fig)
-
-
-def test_patchwork_tag_levels_bad_spec_errors():
-    """An unknown spec raises with the list of valid options."""
-    p1, p2, _, _ = _patchwork_doc_plots()
-    with pytest.raises(ValueError, match="unknown tag_levels"):
+    roman = plot_annotation(tag_levels="I", tag_prefix="(", tag_suffix=")")
+    assert tags(p1 + p2 + p3 + roman) == ["(I)", "(II)", "(III)"]
+    assert tags(p1 + p2 + plot_annotation(tag_levels=[["foo", "bar"]])) == [
+        "foo",
+        "bar",
+    ]
+    with pytest.raises(ValueError, match='Unknown tag type: "bogus"'):
         (p1 + p2 + plot_annotation(tag_levels="bogus")).draw()
 
 
@@ -9377,7 +9384,7 @@ def test_auto_placement_when_no_guide_area(mpg):
 
 def test_plot_layout_guides_validation():
     """``plot_layout(guides=)`` rejects unknown values."""
-    with pytest.raises(ValueError, match="guides must be"):
+    with pytest.raises(ValueError, match="`guides` must be one of"):
         plot_layout(guides="bogus")
 
 
@@ -9399,101 +9406,3 @@ def test_plot_annotation_merges_its_fields(mpg):
     assert a.theme.get("legend.direction") == "horizontal"
     a = (grid + plot_annotation(title=None)).annotation
     assert (a.title, a.tag_levels) == (None, "a")
-
-
-# ---------------------------------------------------------------------------
-# Tests for ``hea.ggplot.stats.smooth.loess`` — local polynomial regression.
-#
-# Hand-checked sanity tests covering the algorithmic core: fit recovery on
-# linear/constant data, outlier suppression by the M-step, prediction
-# consistency. They are not oracle-pinned against ``stats::loess``.
-
-
-def test_loess_recovers_linear_data():
-    """Pure linear data → near-perfect linear fit, low residual sd."""
-    rng = np.random.default_rng(0)
-    x = np.linspace(0, 10, 80)
-    y = 2 * x + 1 + 0.3 * rng.standard_normal(80)
-
-    fit = loess(x, y, span=0.75, degree=1)
-    assert 0.2 < fit.sigma < 0.6
-    assert abs(float(fit.predict([5.0])[0]) - 11.0) < 0.5
-
-
-def test_loess_constant_data_gives_constant_fit():
-    x = np.linspace(0, 10, 30)
-    y = np.full(30, 7.0)
-    fit = loess(x, y, span=0.75, degree=1)
-    assert np.allclose(fit.fitted, 7.0)
-    assert fit.sigma == pytest.approx(0.0, abs=1e-10)
-
-
-def test_loess_predict_at_training_x_matches_fitted():
-    """Predicting at the training x's must reproduce ``fitted`` exactly."""
-    rng = np.random.default_rng(1)
-    x = np.linspace(0, 10, 40)
-    y = np.sin(x) + 0.1 * rng.standard_normal(40)
-
-    fit = loess(x, y, span=0.5, degree=2)
-    pred = fit.predict(x)
-    np.testing.assert_allclose(pred, fit.fitted, atol=1e-10)
-
-
-def test_loess_predict_se_positive_in_data_range():
-    rng = np.random.default_rng(2)
-    x = np.linspace(0, 10, 50)
-    y = x + rng.standard_normal(50)
-
-    fit = loess(x, y, span=0.5, degree=1)
-    grid = np.linspace(1, 9, 9)
-    _pred, se = fit.predict(grid, se=True)
-    assert (se > 0).all()
-    assert (se < fit.sigma).any(), "interior SE should be smaller than residual sd"
-
-
-def test_loess_symmetric_family_suppresses_outlier():
-    rng = np.random.default_rng(3)
-    x = np.linspace(0, 10, 50)
-    y = 2 * x + 1 + 0.3 * rng.standard_normal(50)
-    y_dirty = y.copy()
-    y_dirty[10] = 100  # gross outlier
-
-    fit_g = loess(x, y_dirty, span=0.4, degree=1, family="gaussian")
-    fit_s = loess(x, y_dirty, span=0.4, degree=1, family="symmetric", iterations=4)
-
-    pred_g = float(fit_g.predict([x[10]])[0])
-    pred_s = float(fit_s.predict([x[10]])[0])
-    truth = 2 * x[10] + 1
-    assert abs(pred_s - truth) < abs(pred_g - truth)
-    assert abs(pred_s - truth) < 5  # close to truth
-
-
-def test_loess_degree_2_fits_curvature_better_than_degree_1():
-    """On strongly curved data, quadratic local fit beats linear at the same span."""
-    x = np.linspace(0, 10, 50)
-    y = (x - 5) ** 2  # parabola
-
-    fit1 = loess(x, y, span=0.3, degree=1)
-    fit2 = loess(x, y, span=0.3, degree=2)
-    assert fit2.sigma < fit1.sigma
-
-
-def test_loess_span_out_of_range_errors():
-    x = np.arange(10).astype(float)
-    y = x.copy()
-    with pytest.raises(ValueError, match="span"):
-        loess(x, y, span=1.5)
-    with pytest.raises(ValueError, match="span"):
-        loess(x, y, span=0)
-
-
-def test_loess_degree_out_of_range_errors():
-    x = np.arange(10).astype(float)
-    y = x.copy()
-    with pytest.raises(ValueError, match="degree"):
-        loess(x, y, degree=3)
-
-
-def test_loess_length_mismatch_errors():
-    with pytest.raises(ValueError, match="length"):
-        loess(np.arange(10), np.arange(8))

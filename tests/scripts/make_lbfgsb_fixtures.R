@@ -1,6 +1,6 @@
 ## R's optim(method = "L-BFGS-B") on small smooth problems of 3 and 4
 ## parameters, where its 2*col-term dot products reach five terms and
-## Accelerate's ddot decides their rounding, for tests/test_optim_fixtures.py.
+## Accelerate's ddot decides their rounding, for tests/test_R.py.
 ## Run from the repository root:
 ##
 ##     Rscript tests/scripts/make_lbfgsb_fixtures.R

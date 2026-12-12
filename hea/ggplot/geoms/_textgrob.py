@@ -21,6 +21,8 @@ from matplotlib.font_manager import FontProperties
 from matplotlib.text import Text
 from matplotlib.transforms import IdentityTransform
 
+from ..._rmath1 import r_cos, r_sin
+
 # grid's fontface codes and names as matplotlib's (weight, style)
 _FACES = {
     1: ("normal", "normal"),
@@ -343,7 +345,7 @@ def _round_corner(num: int, x: float, y: float, r: float):
     else:
         xc, yc, sub = x - r, y + r, np.arange(3 * n // 4, n + 1)
     sub = sub - 1
-    return xc + (np.cos(t) * r)[sub], yc + (np.sin(t) * r)[sub]
+    return xc + (r_cos(t) * r)[sub], yc + (r_sin(t) * r)[sub]
 
 
 def round_rect(width: float, height: float, r: float):

@@ -25,7 +25,8 @@ from .._util import (
     has_flipped_aes,
     is_mapped_discrete,
 )
-from .geom import Geom, mix
+from ..aes import FromTheme
+from .geom import Geom
 
 
 @dataclass
@@ -34,13 +35,13 @@ class GeomBoxplot(Geom):
     default_aes: dict = field(
         default_factory=lambda: {
             "weight": 1.0,
-            "colour": mix(0.2),
-            "fill": "white",
-            "size": 1.5,
+            "colour": FromTheme("colour %||% col_mix(ink, paper, 0.2)"),
+            "fill": FromTheme("fill %||% paper"),
+            "size": FromTheme("pointsize"),
             "alpha": None,
-            "shape": 19,
-            "linetype": 1,
-            "linewidth": 0.5,
+            "shape": FromTheme("pointshape"),
+            "linetype": FromTheme("bordertype"),
+            "linewidth": FromTheme("borderwidth"),
             "width": 0.9,
         }
     )

@@ -1,5 +1,5 @@
 ## mgcv's cr, cs and cc bases (smoothCon without constraints or penalty
-## scaling) and their prediction matrices, for tests/test_smooths.py. The
+## scaling) and their prediction matrices, for tests/test_formula.py. The
 ## covariate is rounded so that it has ties and knots fall on data values;
 ## the prediction points include both knot ends and points outside them.
 ## Run from the repository root:

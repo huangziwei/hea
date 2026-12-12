@@ -4,5 +4,13 @@
       "levels": ["0-5yrs", "6-11yrs", "12+ yrs"],
       "ordered": false
     }
+  },
+  "storage": {
+    "age": "double",
+    "parity": "double",
+    "induced": "double",
+    "case": "double",
+    "spontaneous": "double",
+    "pooled.stratum": "double"
   }
 }

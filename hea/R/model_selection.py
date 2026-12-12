@@ -4,8 +4,8 @@
 ``_anova_lm`` / ``_anova_lmlist`` (R's ``anova.lm`` / ``anova.lmlist``),
 ``_anova_glm`` / ``_anova_glmlist`` (R's ``anova.glm`` /
 ``anova.glmlist``), ``_anova_gam_single`` / ``_anova_gamlist`` (mgcv's
-``anova.gam``, the second through ``anova.glmlist``) and ``_anova_merMod``
-(lme4's ``anova.merMod``). Each returns an :class:`Anova` that prints
+``anova.gam``, the second through ``anova.glmlist``), ``_anova_merMod``
+(lme4's ``anova.merMod``) and ``_anova_loess`` (R's ``anova.loess``). Each returns an :class:`Anova` that prints
 through ``print.anova``, except mgcv's one-fit form, an
 :class:`AnovaGam` printed as ``print.anova.gam`` prints.
 
@@ -30,7 +30,12 @@ from .._rpow import r_pmax
 from .._rsum import r_sum
 from ..family import Gaussian
 from ..formula import (
+    BinOp,
+    Call,
     Formula,
+    Name,
+    Paren,
+    UnaryOp,
     _contains_dot,
     _expand_dot,
     _response_names,
@@ -43,16 +48,19 @@ from ..models.gam import gam
 from ..models.glm import glm
 from ..models.gmm import gmm
 from ..models.lm import lm
+from ..models.loess import loess
 from ..utils import (
     format_df,
     significance_code,
 )
 from . import add as _add
 from . import distributions as _dist
+from . import mlm as _mlm
 from ._anova import Anova, AnovaGam, _deparse_chr, _r_frame, _stat_anova
 from ._shared import _caller_names
 from .glm_fit import glm_fit
 from .model_generics import deviance, logLik, nobs, refitML
+from .nmath import fround
 
 
 def anova(
@@ -63,6 +71,12 @@ def anova(
     scale: float = 0.0,
     refit=_MISSING,
     model_names=_MISSING,
+    Sigma=None,
+    T=None,
+    M=None,
+    X=None,
+    idata=None,
+    tol: float = 1e-7,
 ):
     """Compare nested fits, or decompose one fit term by term; R's
     ``anova`` generic, dispatched on the first fit's class.
@@ -70,12 +84,19 @@ def anova(
     - An ``lm``: alone, ``anova.lm``'s sequential (Type I) table; with
       others, ``anova.lmlist`` (a glm or gam among them counted by its
       deviance), an F test by default.
+    - An mlm (an ``lm`` with a matrix response): alone, ``anova.mlm``'s
+      multivariate tests of each term's sums of squares and products;
+      with others, ``anova.mlmlist``'s of the change from fit to fit
+      (:func:`hea.R.mlm.anova_mlm`, :func:`hea.R.mlm.anova_mlmlist`).
     - A ``glm``: alone, ``anova.glm``'s deviance as each term is added;
       with other glm or gam fits, ``anova.glmlist`` (an lm is dropped).
     - A ``gam``: alone, mgcv's ``anova.gam``, ``summary.gam``'s whole-term
       tests (an :class:`~hea.R._anova.AnovaGam`); with other glm or gam
       fits, ``anova.glmlist`` on copies with mgcv's residual df ``n -
       sum(edf1)`` and, for an extended family, deviance ``-2 logLik``.
+    - A ``loess``: R's ``anova.loess``, the F tests between two or more
+      loess fits of the same response (others dropped with R's warning).
+      It takes no other argument.
     - A ``gmm``: lme4's ``anova.merMod``. Alone, the fixed effects'
       sequential sums of squares and F values; with other mixed models or
       lm/glm/gam fits, the likelihood-ratio tests between them ordered by
@@ -107,6 +128,15 @@ def anova(
     model_names : list of str, optional
         lme4's ``model.names``: the row names; by default the names the
         caller bound the fits to.
+    Sigma, T, M, X, idata, tol
+        ``anova.mlm``'s, for an mlm first: the covariance ``Sigma`` the
+        Spherical test is relative to (the identity); the contrasts ``T``
+        of the responses, by default ``Thin.row(Proj(M) - Proj(X))`` from
+        a matrix or one-sided formula ``M`` (the identity) and ``X``
+        (``"~0"``), formulas evaluated on the data frame ``idata``
+        (``index = 1..p``); ``tol`` for the residuals' rank. ``test`` is
+        then one of Pillai (the default), Wilks, Hotelling-Lawley, Roy and
+        Spherical.
 
     For a gmm first, ``test``, ``dispersion``, ``freq`` and ``scale`` are
     arguments ``anova.merMod`` does not take: with one fit they are
@@ -115,6 +145,21 @@ def anova(
     if len(models) == 0:
         raise TypeError("anova(): need at least one model")
     first = models[0]
+    if isinstance(first, loess):
+        given = (
+            test is not _MISSING,
+            bool(freq),
+            dispersion is not None,
+            scale != 0.0,
+            refit is not _MISSING,
+            model_names is not _MISSING,
+            any(v is not None for v in (Sigma, T, M, X, idata)),
+            tol != 1e-7,
+        )
+        if any(given):
+            # anova.loess takes every argument as a model and reads its $terms
+            raise TypeError("$ operator is invalid for atomic vectors")
+        return _anova_loess(list(models))
     if isinstance(first, gmm):
         given = {
             "test": test is not _MISSING,
@@ -134,6 +179,20 @@ def anova(
         )
     if refit is not _MISSING or model_names is not _MISSING:
         raise TypeError("anova(): refit= and model_names= apply to gmm fits only")
+    mlm_args = {"Sigma": Sigma, "T": T, "M": M, "X": X, "idata": idata, "tol": tol}
+    if getattr(first, "_is_mlm", False):
+        if freq or dispersion is not None or scale != 0.0:
+            raise TypeError(
+                "anova(): freq=, dispersion= and scale= do not apply to an mlm"
+            )
+        t = None if test is _MISSING else test
+        if len(models) > 1:
+            return _mlm.anova_mlmlist(list(models), test=t, **mlm_args)
+        return _mlm.anova_mlm(first, test=t, **mlm_args)
+    if any(v is not None for v in (Sigma, T, M, X, idata)) or tol != 1e-7:
+        raise TypeError(
+            "anova(): Sigma=, T=, M=, X=, idata= and tol= apply to mlm fits only"
+        )
     if freq and not isinstance(first, gam):
         raise TypeError("anova(): freq= applies to gam fits only")
     if dispersion is not None and not isinstance(first, (gam, glm)):
@@ -159,7 +218,7 @@ def anova(
             warnings.warn("test argument ignored", stacklevel=2)
         return _anova_gam_single(first, freq=freq, dispersion=dispersion)
     raise TypeError(
-        f"anova(): no method for a {type(first).__name__} (lm, glm, gam or gmm)"
+        f"anova(): no method for a {type(first).__name__} (lm, glm, gam, gmm or loess)"
     )
 
 
@@ -347,7 +406,7 @@ def _anova_lm(m: lm) -> Anova:
     the residual row; the intercept's row is dropped when the terms have
     one."""
     if getattr(m, "_is_mlm", False):
-        raise NotImplementedError("anova() of a multivariate lm is not ported")
+        return _mlm.anova_mlm(m)
     w = m.weights
     r = np.asarray(m._residuals_arr, dtype=float)
     fv = np.asarray(m._fit["fitted"], dtype=float)
@@ -472,6 +531,90 @@ def _anova_lmlist(*models, scale: float = 0.0, test=_MISSING) -> Anova:
     return Anova(table, rows, ["Analysis of Variance Table\n", topnote])
 
 
+def _r_as_character(node) -> list[str]:
+    """``as.character`` of a formula side: a symbol's name, a call's
+    function name then each argument deparsed."""
+    if isinstance(node, Name):
+        return [node.ident]
+    if isinstance(node, Paren):
+        return ["(", deparse(node.expr)]
+    if isinstance(node, BinOp):
+        return [node.op, deparse(node.left), deparse(node.right)]
+    if isinstance(node, UnaryOp):
+        return [node.op, deparse(node.operand)]
+    if isinstance(node, Call):
+        return [node.fn, *(deparse(a) for a in node.args)]
+    return [deparse(node)]
+
+
+def _anova_loess(objects: list) -> Anova:
+    """R's ``anova.loess``: fits whose response differs from the first's
+    dropped with a warning; then each fit's ENP and ``RSS = s^2 *
+    one.delta``, and for each later fit the F value of the change in RSS
+    over the change in ``one.delta``, scaled by the residual variance of
+    the fit with the largest ENP, against ``pf`` on ``d1diff^2 /
+    |diff(two.delta)|`` and that fit's ``one.delta^2 / two.delta``
+    degrees of freedom (the numerator df recycled to the table's length,
+    as R's ``pf`` recycles them)."""
+    for x in objects:
+        if not isinstance(x, loess):
+            raise TypeError("non-numeric argument to binary operator")
+    responses = []
+    for x in objects:
+        parts = _r_as_character(parse(x._call["formula"]).lhs)
+        responses.append(parts[0] if len(parts) == 1 else _deparse_chr(parts))
+    same = [r == responses[0] for r in responses]
+    if not all(same):
+        dropped = [r for r, k in zip(responses, same) if not k]
+        objects = [x for x, k in zip(objects, same) if k]
+        warnings.warn(
+            f"models with response \u2018{_deparse_chr(dropped)}\u2019 removed "
+            "because response differs from model 1",
+            stacklevel=3,
+        )
+    nmodels = len(objects)
+    if nmodels <= 1:
+        raise ValueError("no models to compare")
+    models = ["\n".join(x._call_lines(500)) for x in objects]
+    idx = r_format_num(np.arange(1, nmodels + 1, dtype=float))
+    descr = "\n".join(f"Model {i}: {m}" for i, m in zip(idx, models))
+    delta1 = np.array([float(x.one_delta) for x in objects])
+    delta2 = np.array([float(x.two_delta) for x in objects])
+    s = np.array([float(x.s) for x in objects])
+    enp = np.array([float(x.enp) for x in objects])
+    rss = s**2 * delta1
+    max_enp = int(np.argsort(enp, kind="stable")[nmodels - 1])
+    d1diff = np.abs(np.diff(delta1))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dfnum = d1diff**2 / np.abs(np.diff(delta2))
+        dfden = (delta1**2 / delta2)[max_enp]
+        fvalue = (np.abs(np.diff(rss)) / d1diff) / s[max_enp] ** 2
+    pr = [
+        float(
+            _dist.pf(
+                float(fvalue[i - 1]),
+                float(dfnum[i % (nmodels - 1)]),
+                dfden,
+                lower_tail=False,
+            )
+        )
+        for i in range(1, nmodels)
+    ]
+    table = pl.DataFrame(
+        {
+            "ENP": [fround(float(e), 2.0) for e in enp],
+            "RSS": rss,
+            "F-value": pl.Series([None, *fvalue.tolist()], dtype=pl.Float64),
+            "Pr(>F)": pl.Series([None, *pr], dtype=pl.Float64),
+        }
+    )
+    heading = (
+        f"{descr}\n\nAnalysis of Variance:   denominator df "
+        f"{r_format_num([fround(float(dfden), 2.0)])[0]}\n"
+    )
+    return Anova(table, None, [heading])
+
+
 def _anova_gam_single(m: gam, freq: bool = False, dispersion=None) -> AnovaGam:
     """mgcv's ``anova.gam`` of one fit: ``summary.gam(object, dispersion,
     freq)`` reclassed, printed by ``print.anova.gam`` — the whole-term
@@ -497,7 +640,7 @@ def _anova_gam_single(m: gam, freq: bool = False, dispersion=None) -> AnovaGam:
         }
     )
     if getattr(m.family, "is_general", False):
-        link = " ".join(lk.name for lk in m.family.links)
+        link = " ".join(m.family.r_link)
     else:
         link = m.family.link.name
     forms = m.formula if isinstance(m.formula, (list, tuple)) else [m.formula]

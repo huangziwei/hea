@@ -1,4 +1,4 @@
-## mgcv's magic for tests/test_magic.py: the C engine called through .C on
+## mgcv's magic for tests/test_gam.py: the C engine called through .C on
 ## fixed inputs (c_<case>.txt), the R wrapper magic() with magic.post.proc
 ## (r_<case>.txt), gam's Gaussian additive GCV/UBRE fits by am.fit
 ## (gam_<case>.txt) and bam's GCV.Cp fits (bam_<case>.txt) on the data in

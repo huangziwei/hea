@@ -37,6 +37,8 @@ import warnings
 import numpy as np
 
 from .._dispatch import rs_fn
+from .._rlinalg import r_eigen
+from .._rsum import r_sum
 from ._shared import _pmatch, _rfma_vec
 
 __all__ = [
@@ -348,37 +350,46 @@ def as_matrix_dist(x):
 
 
 def _double_centre(a):
-    """Port of ``C_DoubleCentre`` (``cluster_dblcen.c``): centre the rows, then
-    the columns, of a square matrix. Vectorized (mean over ``n``); cmdscale's
-    downstream eigendecomposition is LAPACK-bound, so its parity is tolerance,
-    not 0-ulp, and the exact summation order here does not matter."""
-    a = np.array(a, dtype=float)  # copy (C mutates in place; we don't)
-    a -= a.mean(axis=1, keepdims=True)  # row centring: sum over columns / n
-    a -= a.mean(axis=0, keepdims=True)  # then column centring
+    """``C_DoubleCentre`` (stats ``dblcen.c``) on a copy of the square ``a``:
+    each row less its mean, then each column less its mean, every mean a
+    double sum from 0 in index order divided by ``n``."""
+    a = np.array(a, dtype=float)
+    n = a.shape[0]
+    zero = np.zeros((n, 1))
+    a -= (np.add.accumulate(np.hstack([zero, a]), axis=1)[:, -1] / n)[:, None]
+    a -= (np.add.accumulate(np.vstack([zero.T, a]), axis=0)[-1, :] / n)[None, :]
     return a
 
 
 def cmdscale(d, k=2, eig=False, add=False, x_ret=False, list_=None):
-    """R ``stats::cmdscale(d, k, eig, add, x.ret)`` — classical (metric) MDS.
+    """R ``stats::cmdscale(d, k, eig, add, x.ret, list.)``: classical
+    (metric) multidimensional scaling, as ``cmdscale.R`` computes it. The
+    squared distances are double centred (:func:`_double_centre`), the
+    eigen decomposition of ``-x/2`` is R's ``eigen(symmetric = TRUE)``
+    (:func:`hea._rlinalg.r_eigen`, R's LAPACK ``dsyevr``), and the
+    leading ``k`` eigenvectors are scaled by the square roots of their
+    eigenvalues. With ``add`` the additive constant is the largest real part
+    of the eigenvalues of the ``2n``-square block matrix ``Z``, R's
+    ``eigen(Z, symmetric = FALSE, only.values = TRUE)`` (R's LAPACK
+    ``dgeev``), the first maximum as R's ``max`` takes it.
 
-    Mirrors ``cmdscale.R:19``: square the distances, double-centre
-    (``B = -½·J·D²·J``), eigen-decompose ``-B/2`` (``np.linalg.eigh``, reversed to
-    R's descending order), and scale the top-``k`` positive eigenvectors by
-    ``sqrt(eig)``. ``add=True`` solves the additive-constant problem via the
-    ``2n×2n`` block eigenproblem.
-
-    Returns the ``points`` array, or (when ``list_``/``eig``/``add``/``x_ret``)
-    a dict ``{points, eig, x, ac, GOF}`` like R's list. Parity is LAPACK
-    tolerance and **eigenvector signs are arbitrary** (compare up to per-column
-    sign); degenerate eigenvalues additionally admit rotation within the
-    eigenspace.
+    Returns the ``points`` array, or when ``list_`` (by default ``eig or add
+    or x_ret``) a dict ``{points, eig, x, ac, GOF}`` like R's list.
     """
     if list_ is None:
         list_ = eig or add or x_ret
-
     if isinstance(d, Dist):
         if np.any(np.isnan(d.data)):
             raise ValueError("NA values not allowed in 'd'")
+    elif np.any(np.isnan(np.asarray(d, dtype=float))):
+        raise ValueError("NA values not allowed in 'd'")
+    if not list_:
+        if eig:
+            warnings.warn("eig=TRUE is disregarded when list.=FALSE", stacklevel=2)
+        if x_ret:
+            warnings.warn("x.ret=TRUE is disregarded when list.=FALSE", stacklevel=2)
+
+    if isinstance(d, Dist):
         n = d.Size
         rows, cols = _lower_tri_ij(n)
         x = np.zeros((n, n))
@@ -391,8 +402,6 @@ def cmdscale(d, k=2, eig=False, add=False, x_ret=False, list_=None):
             dfull = d0 + d0.T
     else:
         mat = np.asarray(d, dtype=float)
-        if np.any(np.isnan(mat)):
-            raise ValueError("NA values not allowed in 'd'")
         dfull = mat if add else None
         x = mat**2
         if x.ndim != 2 or x.shape[0] != x.shape[1]:
@@ -414,15 +423,15 @@ def cmdscale(d, k=2, eig=False, add=False, x_ret=False, list_=None):
         z[:n, n:] = -x
         z[n:, :n] = -np.eye(n)
         z[n:, n:] = _double_centre(2.0 * dfull)
-        add_c = float(np.max(np.linalg.eigvals(z).real))
+        re = np.real(r_eigen(z, only_values=True, symmetric=False))
+        add_c = float(re[int(np.argmax(re))])
         x2 = np.zeros((n, n))
         non_diag = ~np.eye(n, dtype=bool)
         x2[non_diag] = (dfull[non_diag] + add_c) ** 2
         x = _double_centre(x2)
 
-    w, v = np.linalg.eigh(-x / 2.0)
-    evalues = w[::-1]  # R eigen(symmetric=TRUE): descending eigenvalues
-    evectors = v[:, ::-1]
+    mx = -x / 2.0
+    evalues, evectors = r_eigen(mx)
     ev = evalues[:k]
     evec = evectors[:, :k]
     k1 = int(np.sum(ev > 0))
@@ -438,39 +447,82 @@ def cmdscale(d, k=2, eig=False, add=False, x_ret=False, list_=None):
             "eig": evalues if eig else None,
             "x": x if x_ret else None,
             "ac": add_c if add else 0,
-            "GOF": np.array(
-                [
-                    ev.sum() / np.abs(evalues).sum(),
-                    ev.sum() / np.maximum(evalues, 0).sum(),
-                ]
-            ),
+            "GOF": r_sum(ev)
+            / np.array([r_sum(np.abs(evalues)), r_sum(np.maximum(evalues, 0.0))]),
         }
     return points
 
 
-def mahalanobis(x, center, cov, inverted=False):
-    """R ``stats::mahalanobis(x, center, cov, inverted)`` — squared Mahalanobis
-    distance of each row of ``x`` from ``center`` under covariance ``cov``.
-
-    Mirrors ``mahalanobis.R:31``: subtract ``center`` row-wise (skipped when
-    ``center is False``, R's ``isFALSE(center)``), invert ``cov`` unless
-    ``inverted`` says it is already the precision matrix, then
-    ``rowSums((x %*% cov) * x)``. Returns a 1-D ndarray of length ``nrow(x)``.
-
-    Parity is at LAPACK/BLAS tolerance (``solve``/matmul), not 0-ulp — R and
-    numpy may use different BLAS builds.
-    """
-    x = np.asarray(x, dtype=float)
-    if x.ndim == 1:
-        x = x.reshape(1, -1)  # is.vector(x): matrix(x, ncol=length(x))
+def _sweep_cols(x, stats):
+    """``sweep(x, 2L, stats)`` (``FUN = "-"``, ``check.margin = TRUE``,
+    ``sweep.R``): the margin checks and their warnings, then ``x`` minus
+    ``aperm(array(stats, c(ncol(x), nrow(x))))``, ``stats`` recycled down
+    the columns (all NA when it is empty, as ``array`` fills)."""
+    n, p = x.shape
+    st_arr = np.asarray(stats, dtype=float)
+    st = st_arr.ravel()
+    lst = st.size
+    if lst > p:
+        warnings.warn(
+            "STATS is longer than the extent of 'dim(x)[MARGIN]'", stacklevel=3
+        )
+    elif st_arr.ndim <= 1:
+        # cumDim = c(1, p): upper = min(cumDim[cumDim >= lst]),
+        # lower = max(cumDim[cumDim <= lst])
+        if lst == 0:
+            warnings.warn(
+                "no non-missing arguments to max; returning -Inf", stacklevel=3
+            )
+        else:
+            upper = 1 if lst <= 1 else p
+            lower = p if lst >= p else 1
+            if upper % lst != 0 or lst % lower != 0:
+                warnings.warn(
+                    "STATS does not recycle exactly across MARGIN", stacklevel=3
+                )
     else:
-        x = np.atleast_2d(x)
+        dimmargin = [d for d in (p,) if d > 1]
+        dimstats = [d for d in st_arr.shape if d > 1]
+        if dimstats != dimmargin:
+            warnings.warn(
+                "length(STATS) or dim(STATS) do not match dim(x)[MARGIN]",
+                stacklevel=3,
+            )
+    if lst == 0:
+        return np.full((n, p), np.nan)
+    if lst == p:
+        return x - st[None, :]
+    idx = (np.arange(p)[None, :] + p * np.arange(n)[:, None]) % lst
+    return x - st[idx]
+
+
+def mahalanobis(x, center, cov, inverted=False, **kwargs):
+    """R ``stats::mahalanobis(x, center, cov, inverted, ...)`` — squared
+    Mahalanobis distance of each row of ``x`` from ``center`` under
+    covariance ``cov``.
+
+    ``mahalanobis.R`` line for line: a vector ``x`` is one row; ``center``
+    is swept from the columns (``sweep(x, 2L, center)``, skipped when
+    ``center is False``, R's ``isFALSE(center)``); ``cov`` is inverted by
+    ``solve(cov, ...)`` (:func:`hea._rlinalg.r_solve`, R's ``La_solve``;
+    ``kwargs`` are its ``tol``) unless ``inverted``; the result is
+    ``rowSums(x %*% cov * x)`` (R's ``matprod`` then ``rowSums``,
+    :func:`hea._rlinalg.r_rowsums_xvx`). Returns a 1-D ndarray of length
+    ``nrow(x)``.
+    """
+    from .._rlinalg import r_rowsums_xvx, r_solve
+
+    x = np.asarray(x, dtype=float)
+    if x.ndim <= 1:
+        x = x.reshape(1, -1)  # is.vector(x): matrix(x, ncol=length(x))
     if center is not False:  # R: if(!isFALSE(center)) x <- sweep(x, 2L, center)
-        x = x - np.asarray(center, dtype=float)
+        x = _sweep_cols(x, center)
     cov = np.asarray(cov, dtype=float)
+    if cov.ndim == 0:
+        cov = cov.reshape(1, 1)
     if not inverted:
-        cov = np.linalg.inv(cov)  # R: cov <- solve(cov)
-    return np.sum((x @ cov) * x, axis=1)
+        cov = r_solve(cov, **kwargs)  # R: cov <- solve(cov, ...)
+    return r_rowsums_xvx(x, cov)
 
 
 def labels_dist(x):
@@ -478,70 +530,54 @@ def labels_dist(x):
     return x.Labels
 
 
-def format_dist(x, **kwargs):
-    """R ``format(<dist>)`` — ``format(as.vector(x))``; the formatted packed
-    vector as a string ndarray."""
-    return np.array([_format_num(v) for v in x.data], dtype=object)
+def format_dist(x, digits: int = 7, nsmall: int = 0):
+    """R ``format(<dist>)``: ``format(as.vector(x))``, the packed values
+    at one width (``formatReal`` over all of them at ``digits``), as a
+    string ndarray."""
+    from .._rformat import r_format_num
+
+    return np.array(r_format_num(x.data, digits=digits, nsmall=nsmall), dtype=object)
 
 
-def _format_num(v):
-    if np.isnan(v):
-        return "NA"
-    return np.format_float_positional(v, trim="-", unique=True)
+def print_dist(x, diag=None, upper=None, digits: int = 7, right=True, _return=False):
+    """R ``print(<dist>)`` (stats' ``print.dist``): ``as.matrix(x)``
+    formatted at one width (``format(m, digits)``), the cells above the
+    diagonal blanked unless ``upper`` and the diagonal unless ``diag``,
+    printed as a character matrix with ``quote = FALSE`` and ``right``,
+    without its first row and last column when neither is shown."""
+    from .._rformat import r_format_num, r_print_string_matrix
 
-
-def print_dist(x, diag=None, upper=None, _return=False):
-    """R ``print(<dist>)`` — the lower-triangular text layout.
-
-    The numeric layout (which cells are shown, the labels) matches R; exact
-    column spacing is not yet pinned byte-for-byte to R's ``print`` (a
-    follow-up — the numeric verbs are the parity gate).
-    """
     n = x.Size
     if len(x) == 0:
         s = "dist(0)\n"
-        if _return:
-            return s
-        print(s, end="")
-        return None
-
-    if diag is None:
-        diag = x.Diag
-    if upper is None:
-        upper = x.Upper
-
-    mat = as_matrix_dist(x)
-    labels = x.Labels if x.Labels is not None else [str(i + 1) for i in range(n)]
-    cells = [[_format_num(mat[i, j]) for j in range(n)] for i in range(n)]
-    for i in range(n):
-        for j in range(n):
-            if not upper and i < j:
-                cells[i][j] = ""
-            if not diag and i == j:
-                cells[i][j] = ""
-
-    if diag or upper:
-        ri, ci = range(n), range(n)
     else:
-        ri, ci = range(1, n), range(n - 1)  # drop empty first row / last col
-
-    widths = [
-        max(len(labels[j]), max((len(cells[i][j]) for i in ri), default=0)) for j in ci
-    ]
-    rowlab_w = max(len(labels[i]) for i in ri)
-
-    lines = [
-        " " * rowlab_w
-        + " "
-        + " ".join(labels[j].rjust(widths[k]) for k, j in enumerate(ci))
-    ]
-    for i in ri:
-        lines.append(
-            labels[i].rjust(rowlab_w)
-            + " "
-            + " ".join(cells[i][j].rjust(widths[k]) for k, j in enumerate(ci))
+        if diag is None:
+            diag = bool(x.Diag)
+        if upper is None:
+            upper = bool(x.Upper)
+        mat = as_matrix_dist(x)
+        labels = (
+            [str(v) for v in x.Labels]
+            if x.Labels is not None
+            else [str(i + 1) for i in range(n)]
         )
-    s = "\n".join(lines) + "\n"
+        flat = r_format_num(mat.ravel(order="F"), digits=digits)
+        cf = [[flat[j * n + i] for j in range(n)] for i in range(n)]
+        for i in range(n):
+            for j in range(n):
+                if (not upper and i < j) or (not diag and i == j):
+                    cf[i][j] = ""
+        if diag or upper:
+            rows, cols = range(n), range(n)
+        else:
+            rows, cols = range(1, n), range(n - 1)
+        s = r_print_string_matrix(
+            [[cf[i][j] for j in cols] for i in rows],
+            row_labels=[labels[i] for i in rows],
+            col_labels=[labels[j] for j in cols],
+            quote=False,
+            right=right,
+        )
     if _return:
         return s
     print(s, end="")

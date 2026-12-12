@@ -68,6 +68,9 @@ class PlotBlock:
     strips_in: dict = field(default_factory=dict)
     # ``plot.margin``, by side
     plot_margin_in: dict = field(default_factory=dict)
+    # the tag's row and column inside ``plot.margin`` (``table_add_tag``),
+    # by side
+    tag_in: dict = field(default_factory=dict)
 
     panel_grid_rows: int = 1
     panel_grid_cols: int = 1
@@ -109,9 +112,10 @@ def measure_block(plot, build_output) -> PlotBlock:
     ``ggplot_gtable`` builds it outward from the panel table: the axes
     (:func:`axis_bands`) and the strips outside the panels, the axis titles
     (``Facet$draw_labels``), the guide box with ``legend.box.spacing``, the
-    title and subtitle rows above and the caption row below, and
-    ``plot.margin`` round it all. Pure: no matplotlib state."""
-    from .render import _is_coord_polar, title_row_height
+    title and subtitle rows above and the caption row below, the tag's
+    row and column (``table_add_tag``), and ``plot.margin`` round it all.
+    Pure: no matplotlib state."""
+    from .render import _is_coord_polar, tag_margins, title_row_height
 
     theme = plot.theme
     labels = plot.labels or {}
@@ -138,14 +142,23 @@ def measure_block(plot, build_output) -> PlotBlock:
         theme, "plot.title", labels.get("title")
     ) + title_row_height(theme, "plot.subtitle", labels.get("subtitle"))
     caption = title_row_height(theme, "plot.caption", labels.get("caption"))
+    tag = tag_margins(plot)
 
     return PlotBlock(
         plot=plot,
         build_output=build_output,
-        margin_left_in=margin["left"] + guide_ext["left"] + inner["left"],
-        margin_right_in=margin["right"] + guide_ext["right"] + inner["right"],
-        margin_top_in=margin["top"] + top_titles + guide_ext["top"] + inner["top"],
+        margin_left_in=margin["left"] + tag["left"] + guide_ext["left"] + inner["left"],
+        margin_right_in=margin["right"]
+        + tag["right"]
+        + guide_ext["right"]
+        + inner["right"],
+        margin_top_in=margin["top"]
+        + tag["top"]
+        + top_titles
+        + guide_ext["top"]
+        + inner["top"],
         margin_bottom_in=margin["bottom"]
+        + tag["bottom"]
         + caption
         + guide_ext["bottom"]
         + inner["bottom"],
@@ -154,6 +167,7 @@ def measure_block(plot, build_output) -> PlotBlock:
         axis_in=axes,
         strips_in=strips,
         plot_margin_in=margin,
+        tag_in=tag,
         panel_grid_rows=nrow,
         panel_grid_cols=ncol,
         faceted=faceted,
@@ -876,19 +890,41 @@ def render_block(
             legend_host_axes=leg_hosts,
         )
 
-    from .render import draw_plot_titles
-
     finish_axes(plot, build_output, block)
     margin = block.plot_margin_in
-    draw_plot_titles(
+    _draw_tag_and_titles(
         plot,
+        block,
         fig,
-        block.panel_axes,
         (
             left + margin.get("left", 0.0) / fig_w,
             bottom + margin.get("bottom", 0.0) / fig_h,
             right - margin.get("right", 0.0) / fig_w,
             top - margin.get("top", 0.0) / fig_h,
+        ),
+    )
+
+
+def _draw_tag_and_titles(plot, block, fig, table_bbox) -> None:
+    """The plot's tag (:func:`~.render.draw_plot_tag`) in its table,
+    ``table_bbox`` (figure fraction, inside ``plot.margin``), and its
+    title, subtitle and caption (:func:`~.render.draw_plot_titles`)
+    inside the tag's row and column."""
+    from .render import draw_plot_tag, draw_plot_titles
+
+    fig_w, fig_h = fig.get_figwidth(), fig.get_figheight()
+    tag = block.tag_in or {}
+    x0, y0, x1, y1 = table_bbox
+    draw_plot_tag(plot, fig, block.panel_axes, table_bbox)
+    draw_plot_titles(
+        plot,
+        fig,
+        block.panel_axes,
+        (
+            x0 + tag.get("left", 0.0) / fig_w,
+            y0 + tag.get("bottom", 0.0) / fig_h,
+            x1 - tag.get("right", 0.0) / fig_w,
+            y1 - tag.get("top", 0.0) / fig_h,
         ),
     )
 
@@ -1934,7 +1970,6 @@ def render_super_block(
     sb: SuperBlock,
     fig,
     parent_subspec=None,
-    tag_iter=None,
     outer_top_y: float | None = None,
     lift_top: bool = False,
     lift_bottom: bool = False,
@@ -2086,7 +2121,6 @@ def render_super_block(
                     blk,
                     fig,
                     parent_subspec=panel_cell,
-                    tag_iter=tag_iter,
                     outer_top_y=child_top_y,
                     lift_top=child_lift_top,
                     lift_bottom=child_lift_bottom,
@@ -2104,7 +2138,6 @@ def render_super_block(
                     right_cell_col,
                     top_cell_row,
                     panel_col,
-                    tag_iter=tag_iter,
                     title_y_override=outer_top_y
                     if r == 0 and outer_top_y is not None
                     else None,
@@ -2112,20 +2145,18 @@ def render_super_block(
 
 
 def _render_leaf_titles(leaf, blk, fig, region, top: float | None) -> None:
-    """A patchwork plot's title, subtitle and caption
-    (:func:`~.render.draw_plot_titles`) in its table, ``region`` (a
-    subplot spec over its cells) inside its ``plot.margin``, its top at
-    ``top`` (figure fraction) when given."""
-    from .render import draw_plot_titles
-
+    """A patchwork plot's tag, title, subtitle and caption
+    (:func:`_draw_tag_and_titles`) in its table, ``region`` (a subplot
+    spec over its cells) inside its ``plot.margin``, its top at ``top``
+    (figure fraction) when given."""
     box = region.get_position(fig)
     y1 = box.y1 if top is None else top
     fig_w, fig_h = fig.get_figwidth(), fig.get_figheight()
     margin = blk.plot_margin_in
-    draw_plot_titles(
+    _draw_tag_and_titles(
         leaf,
+        blk,
         fig,
-        blk.panel_axes,
         (
             box.x0 + margin.get("left", 0.0) / fig_w,
             box.y0 + margin.get("bottom", 0.0) / fig_h,
@@ -2177,7 +2208,6 @@ def _render_leaf_cell(
     top_cell_row,
     panel_col,
     *,
-    tag_iter=None,
     title_y_override: float | None = None,
 ) -> None:
     """Render a single ggplot leaf into its assigned cell, with cax for
@@ -2259,21 +2289,6 @@ def _render_leaf_cell(
     region = gs[top_cell_row : top_cell_row + 3, panel_col - 1 : panel_col + 2]
     _render_leaf_titles(leaf, blk, fig, region, title_y_override)
     _leaf_background(leaf, fig, region)
-
-    if tag_iter is not None:
-        tag = next(tag_iter, None)
-        if tag is not None:
-            corner_cell = gs[top_cell_row, panel_col - 1]
-            bbox = corner_cell.get_position(fig)
-            fig.text(
-                bbox.x0,
-                bbox.y1,
-                tag,
-                ha="left",
-                va="top",
-                fontsize="large",
-                fontweight="bold",
-            )
 
 
 def _panel_table_cell(fig, cell, blk):

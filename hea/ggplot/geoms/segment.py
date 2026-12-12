@@ -26,6 +26,7 @@ from .._util import (
     fill_rgba,
     polar_arc_interp,
 )
+from ..aes import FromTheme
 from .geom import Geom
 
 
@@ -225,9 +226,9 @@ class GeomSegment(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )

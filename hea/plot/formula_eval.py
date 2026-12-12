@@ -19,6 +19,7 @@ import numpy as np
 import polars as pl
 
 from .._rbase import r_max, r_min, r_sum
+from .._rmath1 import r_cos, r_exp, r_sin, r_tan
 from .._rpow import _r_mod, _rpow_ew
 from ..formula import (
     BinOp,
@@ -138,16 +139,16 @@ DEFAULT_ENV: dict = {
     "log": _r_base("log"),
     "log2": np.log2,
     "log10": np.log10,
-    "exp": np.exp,
+    "exp": r_exp,
     "sqrt": np.sqrt,
     "abs": np.abs,
     "round": _round,
     "floor": np.floor,
     "ceiling": np.ceil,
     "trunc": np.trunc,
-    "sin": np.sin,
-    "cos": np.cos,
-    "tan": np.tan,
+    "sin": r_sin,
+    "cos": r_cos,
+    "tan": r_tan,
     "head": lambda x, n=6: np.asarray(_r_base("head")(x, int(n))),
     "tail": lambda x, n=6: np.asarray(_r_base("tail")(x, int(n))),
     "sort": _r_base("sort"),

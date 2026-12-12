@@ -39,6 +39,8 @@
 //! (`t_cholmod_lsolve_template.c:126,164` accumulate 2 and 3 products before
 //! subtracting), so collapsing them would move results.
 
+use std::ops::Range;
+
 use super::numeric::{mulsub, Factor};
 use super::ws::Ws;
 use crate::nmath::util::rfma;
@@ -887,6 +889,148 @@ impl<'a> ReachSolve<'a> {
     }
 }
 
+/// `cholmod_spsolve (CHOLMOD_L, L, B)` for a simplicial `L`: `X = L \ B`,
+/// with no permutation, for the sparse `B` of `n` rows held as CSC
+/// (`bp`, `bi`, `bx`), returned as CSC with each column's nonzeros in
+/// ascending row order and its exact zeros dropped
+/// (`t_cholmod_spsolve_worker.c`). `cholmod_spsolve` scatters four columns
+/// into a dense block, solves it whole and gathers the block back; here each
+/// column runs on the reach of its rows, which [`ReachSolve`] shows leaves
+/// every nonzero with the block solve's bits, since `lsolve` takes the same
+/// chains at every rank and each right-hand side of a block independently.
+/// A row stored twice in a column takes the later value, as the scatter's
+/// assignment does. The columns are independent, so when their reaches can
+/// add up to enough work, runs of them are solved on the pool's threads,
+/// each with its own workspace.
+#[allow(clippy::type_complexity)]
+pub fn spsolve_l(
+    l: &Factor,
+    bp: &[i64],
+    bi: &[i64],
+    bx: &[f64],
+) -> Result<(Vec<i64>, Vec<i64>, Vec<f64>), SolveError> {
+    use rayon::prelude::*;
+
+    let rs = ReachSolve::new(l)?;
+    let n = l.n;
+    let ncol = bp.len().saturating_sub(1);
+    if bi.len() != bx.len() || bp.last().is_some_and(|&e| e as usize > bi.len()) {
+        return Err(SolveError::Invalid("B's arrays do not agree"));
+    }
+    if bi.iter().any(|&i| i < 0 || i as usize >= n) {
+        return Err(SolveError::Invalid("a row of B is outside L"));
+    }
+    /* a column's reach is at most its deepest row's path to the root: run
+     * in parallel only when those paths add up to enough work */
+    let mut depth = vec![1u64; n];
+    for k in (0..n).rev() {
+        if rs.parent[k] != NONE {
+            depth[k] = depth[rs.parent[k]] + 1;
+        }
+    }
+    let work: u64 = (0..ncol)
+        .map(|c| {
+            bi[bp[c] as usize..bp[c + 1] as usize]
+                .iter()
+                .map(|&r| depth[r as usize])
+                .max()
+                .unwrap_or(0)
+        })
+        .sum();
+    let nrun = if work >= 1 << 16 {
+        (rayon::current_num_threads() * 4).min(ncol / 32).max(1)
+    } else {
+        1
+    };
+    let edges: Vec<usize> = (0..=nrun).map(|r| r * ncol / nrun).collect();
+    let runs: Vec<(Vec<i64>, Vec<i64>, Vec<f64>)> = (0..nrun)
+        .into_par_iter()
+        .map(|r| spsolve_l_run(&rs, bp, bi, bx, edges[r]..edges[r + 1]))
+        .collect();
+    let nnz: usize = runs.iter().map(|(_, i, _)| i.len()).sum();
+    let mut xp = Vec::with_capacity(ncol + 1);
+    let mut xi = Vec::with_capacity(nnz);
+    let mut xx = Vec::with_capacity(nnz);
+    xp.push(0i64);
+    for (cp, ci, cx) in runs {
+        let base = xi.len() as i64;
+        xp.extend(cp.iter().map(|&e| base + e));
+        xi.extend_from_slice(&ci);
+        xx.extend_from_slice(&cx);
+    }
+    Ok((xp, xi, xx))
+}
+
+/// [`spsolve_l`] on the columns `cols` of `B`: each column's end offset in
+/// the run's own arrays, then its rows and values.
+fn spsolve_l_run(
+    rs: &ReachSolve<'_>,
+    bp: &[i64],
+    bi: &[i64],
+    bx: &[f64],
+    cols: Range<usize>,
+) -> (Vec<i64>, Vec<i64>, Vec<f64>) {
+    let l = rs.l;
+    let n = l.n;
+    let (parent, lhead, llen) = (&rs.parent, &rs.lhead, &rs.llen);
+    let mut mark = vec![false; n];
+    let mut reach = Vec::new();
+    let mut lchains = Vec::new();
+    let mut x = vec![0.0f64; n];
+    let mut xp = Vec::with_capacity(cols.len());
+    let mut xi = Vec::new();
+    let mut xx = Vec::new();
+    for c in cols {
+        let (q0, q1) = (bp[c] as usize, bp[c + 1] as usize);
+        reach.clear();
+        for &r in &bi[q0..q1] {
+            let mut k = r as usize;
+            while k != NONE && !mark[k] {
+                mark[k] = true;
+                reach.push(k);
+                k = parent[k];
+            }
+        }
+        reach.sort_unstable();
+        for &k in reach.iter() {
+            mark[k] = false;
+        }
+        lchains.clear();
+        for &k in reach.iter() {
+            if lchains.last() != Some(&lhead[k]) {
+                lchains.push(lhead[k]);
+            }
+        }
+        let xw = Ws::new(&mut x);
+        for (&r, &v) in bi[q0..q1].iter().zip(&bx[q0..q1]) {
+            xw[r] = v;
+        }
+        if l.is_ll {
+            for &h in lchains.iter() {
+                lchain_dispatch::<1, LL>(l, xw, h, llen[h] as usize);
+            }
+        } else {
+            for &h in lchains.iter() {
+                lchain_dispatch::<1, UNIT>(l, xw, h, llen[h] as usize);
+            }
+        }
+        for &k in reach.iter() {
+            let v = xw[k];
+            if v != 0.0 {
+                xi.push(k as i64);
+                xx.push(v);
+            }
+        }
+        for &h in lchains.iter() {
+            for t in 0..llen[h] as usize {
+                xw[h + t] = 0.0;
+            }
+        }
+        xp.push(xi.len() as i64);
+    }
+    (xp, xi, xx)
+}
+
 /* ========================================================================= */
 /* === tests =============================================================== */
 /* ========================================================================= */
@@ -1135,6 +1279,66 @@ mod tests {
                 [false, true, true, false]
             ]
         );
+    }
+
+    #[test]
+    fn the_sparse_l_solve_is_the_block_solve_without_its_zeros() {
+        let mut cases: Vec<(&str, usize, Vec<(usize, usize)>, Ordering)> = testcorpus::corpus()
+            .into_iter()
+            .map(|(name, n, e)| (name, n, e, Ordering::Amd))
+            .collect();
+        let (gn, ge) = two_chain_gadgets(7);
+        cases.push(("two-chain gadgets", gn, ge.clone(), Ordering::Natural));
+        cases.push(("two-chain gadgets, amd", gn, ge, Ordering::Amd));
+        for (name, n, edges, ord) in cases {
+            if n == 0 {
+                continue;
+            }
+            for ll in [false, true] {
+                let l = factor_by(n, &edges, ll, ord);
+                for (t, nrhs) in [1usize, 3, 4, 6, 9].into_iter().enumerate() {
+                    for k in [1usize, 2, 5] {
+                        let b = sparse_rhs(n, nrhs, k, 0x93 + t as u64 * 5 + k as u64);
+                        let mut want = vec![0.0; n * nrhs];
+                        let mut w = SolveWork::new();
+                        for k1 in (0..nrhs).step_by(4) {
+                            let nk = 4.min(nrhs - k1);
+                            solve(
+                                Sys::L,
+                                &l,
+                                &b[k1 * n..(k1 + nk) * n],
+                                nk,
+                                &mut want[k1 * n..(k1 + nk) * n],
+                                &mut w,
+                            )
+                            .unwrap();
+                        }
+                        let mut bp = vec![0i64];
+                        let (mut bi, mut bx) = (Vec::new(), Vec::new());
+                        for c in 0..nrhs {
+                            for r in 0..n {
+                                if b[r + c * n] != 0.0 {
+                                    bi.push(r as i64);
+                                    bx.push(b[r + c * n]);
+                                }
+                            }
+                            bp.push(bi.len() as i64);
+                        }
+                        let (xp, xi, xx) = spsolve_l(&l, &bp, &bi, &bx).unwrap();
+                        for c in 0..nrhs {
+                            let got: Vec<(i64, u64)> = (xp[c] as usize..xp[c + 1] as usize)
+                                .map(|q| (xi[q], xx[q].to_bits()))
+                                .collect();
+                            let exp: Vec<(i64, u64)> = (0..n)
+                                .filter(|&r| want[r + c * n] != 0.0)
+                                .map(|r| (r as i64, want[r + c * n].to_bits()))
+                                .collect();
+                            assert_eq!(got, exp, "{name} ll={ll} nrhs={nrhs} k={k} column {c}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

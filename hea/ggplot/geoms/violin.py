@@ -26,7 +26,8 @@ from .._util import (
     has_flipped_aes,
     to_series,
 )
-from .geom import Geom, mix
+from ..aes import FromTheme
+from .geom import Geom
 
 
 @dataclass
@@ -35,10 +36,10 @@ class GeomViolin(Geom):
     default_aes: dict = field(
         default_factory=lambda: {
             "weight": 1.0,
-            "colour": mix(0.2),
-            "fill": "white",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% col_mix(ink, paper, 0.2)"),
+            "fill": FromTheme("fill %||% paper"),
+            "linewidth": FromTheme("borderwidth"),
+            "linetype": FromTheme("bordertype"),
             "alpha": None,
             "width": 0.9,
         }

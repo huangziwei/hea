@@ -24,13 +24,14 @@ from .._rfma import _rfma, _rfma_dot, _rfma_vec
 from .._rlinalg import (
     r_chol,
     r_crossprod,
-    r_eigen_sym,
     r_matprod,
+    r_mgcv_symeig,
     r_qr,
     r_qr_qy,
     r_qr_R,
     r_tcrossprod,
 )
+from .._rmath1 import r_exp
 from .._rsum import r_colsums, r_rowsums
 from ._mgcv_c import (
     _inorder,
@@ -454,7 +455,7 @@ def _magic_c_py(
                 U = mat(uh, mp, mp)
             else:
                 U = u.copy()
-            ev, U = r_eigen_sym(U)
+            ev, U = r_mgcv_symeig(U)
             ev, U = ev[::-1].copy(), np.asfortranarray(U[:, ::-1])
             use_sd = bool(np.any(ev < 0.0))
             if not use_sd:
@@ -630,7 +631,7 @@ def magic(
         if lsp0 is None:
             lsp0 = np.zeros(L.shape[0])
         if L.shape[1]:
-            def_sp = np.exp(_lm_on_L(np.log(def_sp), L, lsp0))
+            def_sp = r_exp(_lm_on_L(np.log(def_sp), L, lsp0))
 
     S = []
     for i, slot in enumerate(slots):
@@ -728,7 +729,7 @@ def magic(
         extra_rss,
         n_score,
     )
-    sp_full = np.exp(r_matprod(L_full, np.log(sp_out).reshape(-1, 1))[:, 0])
+    sp_full = r_exp(r_matprod(L_full, np.log(sp_out).reshape(-1, 1))[:, 0])
     rank_out = int(info[0])
     res = {
         "b": np.asarray(b, dtype=float),

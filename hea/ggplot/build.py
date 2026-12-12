@@ -369,7 +369,8 @@ def build(plot) -> BuildOutput:
     check_theme(plot.theme)
     from .guides import _plot_theme
 
-    scales.set_palettes(_plot_theme(plot))
+    theme = _plot_theme(plot)
+    scales.set_palettes(theme)
 
     unmapped = list(layers_data)
     for i, df in enumerate(layers_data):
@@ -393,6 +394,7 @@ def build(plot) -> BuildOutput:
                 effective_aes_params[i],
                 deferred_after_scale[i],
                 plot.plot_env,
+                theme,
             )
         with by_layer(i, "finishing layer stat"):
             df = layer.stat.finish_layer(df, computed_stat_params[i])
@@ -428,8 +430,10 @@ def drawable_data(plot, build_output) -> list[pl.DataFrame]:
 
 
 def _split_deferred(mapping):
-    """Return ``(immediate, after_stat_map, after_scale_map)`` from a mapping."""
-    from .aes import AfterScale, AfterStat
+    """Return ``(immediate, after_stat_map, after_scale_map)`` from a mapping:
+    the ``after_scale()`` expressions and the ``from_theme()`` values
+    (kept as such) are the modifiers ``Layer$compute_geom_2`` takes."""
+    from .aes import AfterScale, AfterStat, FromTheme
 
     immediate = type(mapping)()
     after_stat_map: dict = {}
@@ -439,6 +443,8 @@ def _split_deferred(mapping):
             after_stat_map[name] = value.expr
         elif isinstance(value, AfterScale):
             after_scale_map[name] = value.expr
+        elif isinstance(value, FromTheme):
+            after_scale_map[name] = value
         else:
             immediate[name] = value
     return immediate, after_stat_map, after_scale_map
@@ -969,22 +975,24 @@ def _ggplot_exports() -> dict:
 
 
 def _use_defaults(
-    df: pl.DataFrame, geom, aes_params, modifiers: dict, env: dict
+    df: pl.DataFrame, geom, aes_params, modifiers: dict, env: dict, theme=None
 ) -> pl.DataFrame:
     """ggplot2's ``Layer$compute_geom_2`` and ``Geom$use_defaults``
     (geom-.R): on a layer with data, a line geom's ``size`` as its
     ``linewidth`` when it has none; the geom's defaults for the
-    aesthetics the data lacks, in ``default_aes`` order; the
-    ``after_scale()`` modifiers, each evaluated on that data (an error is
-    the warning "Unable to apply staged modifications." and no
-    modification; a value of neither length 1 nor the data's is dropped
-    with "Failed to apply `after_scale()` ..."); then the aesthetics set
-    as parameters, each of length 1 or the data's, in the order of the
-    geom's ``aesthetics()``."""
+    aesthetics the data lacks, in ``default_aes`` order, the
+    ``from_theme()`` ones evaluated on ``theme``'s geom element; the
+    ``from_theme()`` mappings, evaluated likewise; the ``after_scale()``
+    modifiers, each evaluated on that data (an error is the warning
+    "Unable to apply staged modifications." and no modification; a value
+    of neither length 1 nor the data's is dropped with "Failed to apply
+    `after_scale()` ..."); then the aesthetics set as parameters, each of
+    length 1 or the data's, in the order of the geom's ``aesthetics()``."""
     import warnings
 
     from ._util import aes_size, check_aesthetics, cli_collapse, with_parent
-    from .aes import _canon
+    from .aes import FromTheme, _canon
+    from .geoms.geom import eval_from_theme
 
     n = len(df)
     if n == 0 or len(df.columns) == 0:
@@ -996,9 +1004,17 @@ def _use_defaults(
         if "size" in params:
             params["linewidth"] = params["size"]
     missing = {a: v for a, v in geom.default_aes.items() if a not in df.columns}
+    missing.update(eval_from_theme(missing, theme, geom))
     if missing:
         df = df.with_columns(
             to_series(v, n, name=a).alias(a) for a, v in missing.items()
+        )
+    themed = {a: v for a, v in (modifiers or {}).items() if isinstance(v, FromTheme)}
+    if themed:
+        values = eval_from_theme(themed, theme)
+        modifiers = {a: v for a, v in modifiers.items() if a not in values}
+        df = df.with_columns(
+            to_series(v, n, name=a).alias(a) for a, v in values.items()
         )
     if modifiers:
         try:

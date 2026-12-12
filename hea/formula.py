@@ -22,6 +22,8 @@ from functools import lru_cache
 from itertools import combinations
 from types import MappingProxyType
 
+from hea._rformat import _C_ESCAPES, r_encode_string
+
 __all__ = [
     "BinOp",
     "Call",
@@ -159,6 +161,16 @@ def tokenize(src: str) -> list[Token]:
                 raise ParseError(f"unterminated %op% at {i}")
             out.append(Token("PERCENT_OP", src[i : j + 1], i))
             i = j + 1
+            continue
+
+        if c == ":" and src[i + 1 : i + 2] == ":":
+            # gram.y: ``::`` is NS_GET, ``:::`` NS_GET_INT
+            if src[i + 2 : i + 3] == ":":
+                out.append(Token("NS_GET_INT", ":::", i))
+                i += 3
+            else:
+                out.append(Token("NS_GET", "::", i))
+                i += 2
             continue
 
         if c in _SINGLE_OPS:
@@ -305,10 +317,11 @@ def _num_const(text: str, *, warn: bool = True) -> Literal:
     """gram.y's ``NumericValue``'s constant for the token ``text``: with an
     ``L`` suffix the integer (``mkInt``) when ``R_atof`` gives a whole
     number of the int range, else, with R's warning, the double;
-    without, the double (``mkFloat``). A complex ``i`` constant is not
-    supported."""
+    without, the double (``mkFloat``); with an ``i`` suffix the complex
+    constant (``mkComplex``), a zero real part and the imaginary part
+    ``R_atof`` reads."""
     if text.endswith("i"):
-        raise NotImplementedError(f"complex constant {text}")
+        return Literal(complex(0.0, _r_atof(text[:-1])), "complex")
     if not text.endswith("L"):
         exact_int = text.isdigit() and len(text) <= 15
         return Literal(int(text) if exact_int else _r_atof(text), "num")
@@ -481,10 +494,13 @@ class Name:
 
 @dataclass(slots=True)
 class Literal:
-    value: int | float | str | bool | None
-    kind: str  # "num" | "str" | "bool" | "NA"
+    value: int | float | complex | str | bool | None
+    kind: str  # "num" | "complex" | "str" | "bool" | "NA"
     # an R integer constant (``1L``), which deparses with its ``L``
     integer: bool = False
+    # a unary ``+`` written on a numeric constant: R's ``+`` call, which
+    # evaluates to the constant and deparses with its sign
+    plus: bool = False
 
 
 @dataclass(slots=True)
@@ -510,19 +526,37 @@ class BinOp:
     right: Node
 
 
+@dataclass(frozen=True, slots=True)
+class Namespace:
+    """The ``pkg::`` (gram.y's ``NS_GET``) or ``pkg:::`` (``NS_GET_INT``)
+    before a call's function, and whether the package and the function
+    were written as strings (``"pkg"::fn``, ``pkg::"fn"``), which deparse
+    keeps."""
+
+    pkg: str
+    op: str = "::"
+    pkg_str: bool = False
+    fn_str: bool = False
+
+
 @dataclass(slots=True)
 class Call:
     """``fn(args..., name = value...)``. ``kwpos`` gives each named
     argument's place among the positional ones (the count before it), for
     R's matching of a name that is not a formal into ``...``. A name given
     twice keeps its first value in ``kwargs``, as ``[[`` finds it, and the
-    call's arguments in the order written are then in ``items``."""
+    call's arguments in the order written are then in ``items``. ``ns`` is
+    the namespace a ``pkg::fn(...)`` call names: evaluation calls ``fn``
+    from it, but a namespaced call is never one of the terms' specials
+    (model.c matches those by a bare function symbol, and an offset by its
+    text starting ``offset(``)."""
 
     fn: str
     args: list[Node]
     kwargs: dict[str, Node] = field(default_factory=dict)
     kwpos: dict[str, int] = field(default_factory=dict, compare=False, repr=False)
     items: tuple[tuple[str | None, Node], ...] | None = field(default=None, repr=False)
+    ns: Namespace | None = None
 
 
 @dataclass(slots=True)
@@ -619,7 +653,14 @@ class _Parser:
             return UnaryOp("-", self.parse_expr(_PREC_UMINUS + 1))
         if t.kind == "PLUS":
             self.advance()
-            return self.parse_expr(_PREC_UMINUS + 1)
+            operand = self.parse_expr(_PREC_UMINUS + 1)
+            if (
+                isinstance(operand, Literal)
+                and operand.kind in ("num", "complex")
+                and not operand.plus
+            ):
+                return replace(operand, plus=True)
+            return UnaryOp("+", operand)
         if t.kind == "BANG":
             self.advance()
             return UnaryOp("!", self.parse_expr(_PREC_NOT + 1))
@@ -679,12 +720,20 @@ class _Parser:
             return _num_const(t.value)
         if t.kind == "STRING":
             self.advance()
+            if self.peek().kind in ("NS_GET", "NS_GET_INT"):
+                return self._parse_namespaced(t)
             return Literal(t.value, "str")
         if t.kind == "DOT":
             self.advance()
             return Dot()
         if t.kind == "IDENT":
             self.advance()
+            if self.peek().kind in ("NS_GET", "NS_GET_INT") and t.value not in (
+                "TRUE",
+                "FALSE",
+                "NA",
+            ):
+                return self._parse_namespaced(t)
             if self.peek().kind == "LPAREN":
                 return self._parse_call_tail(t.value)
             if t.value == "TRUE":
@@ -695,6 +744,31 @@ class _Parser:
                 return Literal(None, "NA")
             return Name(t.value)
         raise ParseError(f"unexpected token {t.kind} ({t.value!r}) at {t.pos}")
+
+    def _parse_namespaced(self, pkg: Token) -> Node:
+        """gram.y's ``SYMBOL NS_GET SYMBOL`` rules: a symbol or a string on
+        each side of ``::`` or ``:::``. Followed by ``(`` it is the function
+        of a call; alone it is the ``::`` call itself."""
+        op = self.advance().value
+        t = self.peek()
+        if t.kind not in ("IDENT", "STRING"):
+            raise ParseError(f"unexpected token {t.kind} ({t.value!r}) at {t.pos}")
+        self.advance()
+        pkg_str, fn_str = pkg.kind == "STRING", t.kind == "STRING"
+        if self.peek().kind == "LPAREN":
+            call = self._parse_call_tail(
+                _decode_source_string(t.value) if fn_str else t.value
+            )
+            call.ns = Namespace(
+                _decode_source_string(pkg.value) if pkg_str else pkg.value,
+                op,
+                pkg_str,
+                fn_str,
+            )
+            return call
+        left = Literal(pkg.value, "str") if pkg_str else Name(pkg.value)
+        right = Literal(t.value, "str") if fn_str else Name(t.value)
+        return BinOp(op, left, right)
 
     def _parse_call_tail(self, fn: str) -> Call:
         self.expect("LPAREN")
@@ -784,16 +858,6 @@ def parse(src: str) -> Formula:
 # without spaces; a user ``%op%`` deparses as PP_BINARY, spaced
 _TIGHT_BINOPS = frozenset({"/", "^", "%%", "%/%", ":", "::", ":::", "$", "@"})
 
-_C_ESCAPES = {
-    "\a": "a",
-    "\b": "b",
-    "\f": "f",
-    "\n": "n",
-    "\r": "r",
-    "\t": "t",
-    "\v": "v",
-    "\0": "0",
-}
 _R_SOURCE_ESCAPES = {
     "\\": "\\",
     '"': '"',
@@ -801,26 +865,6 @@ _R_SOURCE_ESCAPES = {
     "`": "`",
     **{v: k for k, v in _C_ESCAPES.items()},
 }
-
-
-def _encode_string(text: str, quote: str) -> str:
-    """printutils.c's ``EncodeString`` with a quote character: backslash
-    and the quote escaped, control characters as their C escapes or
-    three-digit octal."""
-    out = [quote]
-    for ch in text:
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch == quote:
-            out.append("\\" + ch)
-        elif ch.isprintable() or ord(ch) > 0x7F:
-            out.append(ch)
-        elif ch in _C_ESCAPES:
-            out.append("\\" + _C_ESCAPES[ch])
-        else:
-            out.append(f"\\{ord(ch):03o}")
-    out.append(quote)
-    return "".join(out)
 
 
 def _decode_source_string(raw: str) -> str:
@@ -845,7 +889,7 @@ def _quotify(name: str) -> str:
     is, any other name backquoted."""
     if not name or r_is_valid_name(name):
         return name
-    return _encode_string(name, "`")
+    return r_encode_string(name, "`")
 
 
 @lru_cache(maxsize=1024)
@@ -884,9 +928,18 @@ def interpret_gam_literals(formula):
             lit = _num_const(t.value, warn=False)
             if lit.integer:
                 continue
-            text = _deparse_num(lit.value)
-            if _r_atof(text) == lit.value:
-                continue
+            if lit.kind == "complex":
+                im = lit.value.imag
+                if not math.isfinite(im):
+                    continue
+                text = _deparse_num(im)
+                if _r_atof(text) == im:
+                    continue
+                text += "i"
+            else:
+                text = _deparse_num(lit.value)
+                if _r_atof(text) == lit.value:
+                    continue
         elif t.kind == "IDENT" and t.value in _TYPED_NA and formula[t.pos] != "`":
             text = "NA"
         else:
@@ -904,37 +957,107 @@ def _deparse(node) -> str:
     if isinstance(node, Name):
         return _quotify(node.ident)
     if isinstance(node, Literal):
+        if node.plus:
+            text = _deparse(replace(node, plus=False))
+            return f"+({text})" if node.kind == "complex" else f"+{text}"
         if node.integer:
             return f"{node.value}L"
         if node.kind == "num":
             return _deparse_num(node.value)
         if node.kind == "str":
-            return _encode_string(_decode_source_string(node.value), '"')
+            return r_encode_string(_decode_source_string(node.value), '"')
         if node.kind == "bool":
             return "TRUE" if node.value else "FALSE"
         if node.kind == "NA":
             return "NA"
+        if node.kind == "complex":
+            return _deparse_complex(node.value)
         return str(node.value)
     if isinstance(node, Dot):
         return "."
     if isinstance(node, Empty):
         return ""
     if isinstance(node, UnaryOp):
-        return f"{node.op}{_deparse(node.operand)}"
+        return f"{node.op}{_deparse_operand(node.operand, node.op, None)}"
     if isinstance(node, BinOp):
         sep = node.op if node.op in _TIGHT_BINOPS else f" {node.op} "
-        return f"{_deparse(node.left)}{sep}{_deparse(node.right)}"
+        left = _deparse_operand(node.left, node.op, True)
+        return f"{left}{sep}{_deparse_operand(node.right, node.op, False)}"
     if isinstance(node, Paren):
         return f"({_deparse(node.expr)})"
     if isinstance(node, Subscript):
-        return f"{_deparse(node.obj)}[{', '.join(_deparse(i) for i in node.idx)}]"
+        obj = _deparse_operand(node.obj, "[", True)
+        return f"{obj}[{', '.join(_deparse(i) for i in node.idx)}]"
     if isinstance(node, Call):
         parts = [
             _deparse(v) if k is None else f"{k} = {_deparse(v)}"
             for k, v in _call_items(node)
         ]
-        return f"{node.fn}({', '.join(parts)})"
+        return f"{_call_fn_text(node, node.fn)}({', '.join(parts)})"
     raise TypeError(f"cannot deparse {type(node).__name__}")
+
+
+def _deparse_complex(z: complex) -> str:
+    """A complex constant as deparse writes it: ``EncodeComplex``'s
+    ``Re+Imi``, the real part and the imaginary part's magnitude each
+    ``formatReal``'d at 15 digits (formatComplex since R 4.4); with a NaN
+    real or a non-finite imaginary part deparse.c's ``complex(real=,
+    imaginary=)``."""
+    if math.isnan(z.real) or not math.isfinite(z.imag):
+        re, im = _deparse_num(z.real), _deparse_num(z.imag)
+        return f"complex(real={re}, imaginary={im})"
+    im = _deparse_num(abs(z.imag))
+    sign = "-" if z.imag < 0 and im != "0" else "+"
+    return f"{_deparse_num(z.real + 0.0)}{sign}{im}i"
+
+
+# names.c's operators above PREC_SUM that deparse writes with an operand.
+_ABOVE_SUM_OPS = frozenset(("*", "/", "^", ":", "$", "@", "::", ":::", "["))
+
+
+def _complex_needs_parens(node, op: str, left: bool | None) -> bool:
+    """deparse.c's ``needsparens`` for an operand that is a complex
+    constant: under an operator tighter than ``+`` (a unary ``+`` or ``-``
+    is a sign, tighter still; a user ``%op%`` is ``PREC_PERCENT``) or on
+    the right of a binary ``+`` or ``-``. ``left`` is None for the operand
+    of a unary operator."""
+    if not (isinstance(node, Literal) and node.kind == "complex" and not node.plus):
+        return False
+    if left is None:
+        return op in ("+", "-")
+    if op in ("+", "-"):
+        return not left
+    return op in _ABOVE_SUM_OPS or (len(op) > 1 and op[0] == op[-1] == "%")
+
+
+def _deparse_operand(node, op: str, left: bool | None) -> str:
+    text = _deparse(node)
+    return f"({text})" if _complex_needs_parens(node, op, left) else text
+
+
+def _call_fn_text(node: Call, bare: str) -> str:
+    """A call's function as deparse writes it: ``bare`` for a plain one;
+    for a namespaced one the ``::`` call, ``pkg::fn``, each side a quoted
+    string where it was written as one."""
+    ns = node.ns
+    if ns is None:
+        return bare
+    pkg = r_encode_string(ns.pkg, '"') if ns.pkg_str else _quotify(ns.pkg)
+    fn = r_encode_string(node.fn, '"') if ns.fn_str else _quotify(node.fn)
+    return f"{pkg}{ns.op}{fn}"
+
+
+def map_call_args(node: Call, f) -> Call:
+    """``node`` with ``f`` applied to each of its arguments: the same
+    function, namespace and argument names, in the order written."""
+    return Call(
+        node.fn,
+        [f(a) for a in node.args],
+        {k: f(v) for k, v in node.kwargs.items()},
+        dict(node.kwpos),
+        None if node.items is None else tuple((k, f(v)) for k, v in node.items),
+        node.ns,
+    )
 
 
 def _call_items(node: Call) -> list[tuple[str | None, Node]]:
@@ -1021,37 +1144,45 @@ class _DeparseBuffer:
             else:
                 self.node(BinOp("~", node.lhs, node.rhs))
         elif isinstance(node, BinOp):
-            self.node(node.left)
+            self.operand(node.left, node.op, True)
             if node.op in _TIGHT_BINOPS:
                 self.put(node.op)
-                self.node(node.right)
+                self.operand(node.right, node.op, False)
             else:
                 self.put(" ")
                 self.put(node.op)
                 self.put(" ")
                 lbreak = self.linebreak(False)
-                self.node(node.right)
+                self.operand(node.right, node.op, False)
                 if lbreak:
                     self.indent -= 1
         elif isinstance(node, UnaryOp):
             self.put(node.op)
-            self.node(node.operand)
+            self.operand(node.operand, node.op, None)
         elif isinstance(node, Paren):
             self.put("(")
             self.node(node.expr)
             self.put(")")
         elif isinstance(node, Call):
-            self.put(_quotify(node.fn))
+            self.put(_call_fn_text(node, _quotify(node.fn)))
             self.put("(")
             self.args(_call_items(node))
             self.put(")")
         elif isinstance(node, Subscript):
-            self.node(node.obj)
+            self.operand(node.obj, "[", True)
             self.put("[")
             self.args([(None, i) for i in node.idx])
             self.put("]")
         else:
             self.put(_deparse(node))
+
+    def operand(self, node, op: str, left: bool | None) -> None:
+        parens = _complex_needs_parens(node, op, left)
+        if parens:
+            self.put("(")
+        self.node(node)
+        if parens:
+            self.put(")")
 
 
 def deparse_lines(node, cutoff: int = 60) -> list[str]:
@@ -1346,11 +1477,7 @@ def _expand_dot(node, data_columns: list[str], response_names: set[str]):
         if isinstance(n, Paren):
             return Paren(rewrite(n.expr))
         if isinstance(n, Call):
-            return Call(
-                n.fn,
-                [rewrite(a) for a in n.args],
-                {k: rewrite(v) for k, v in n.kwargs.items()},
-            )
+            return map_call_args(n, rewrite)
         return n
 
     return rewrite(node)
@@ -1497,7 +1624,10 @@ def expand(
     smooths: list[Call] = []
     kept: list[Term] = []
     for t in fixed_terms:
-        if len(t.atoms) == 1 and isinstance(t.atoms[0], Call):
+        # model.c finds an offset by its text starting ``offset(`` and a
+        # special by its bare function symbol, so a namespaced call is an
+        # ordinary term
+        if len(t.atoms) == 1 and isinstance(t.atoms[0], Call) and t.atoms[0].ns is None:
             c = t.atoms[0]
             if c.fn == "offset":
                 if c.args:
@@ -1550,9 +1680,9 @@ import warnings
 
 import numpy as np
 import polars as pl
-from scipy.linalg.lapack import dstevd as _dstevd
 from scipy.sparse import csc_array
 
+from hea import _rlapack
 from hea._bandchol import bandchol
 from hea._crspl import crspl
 from hea._dispatch import rs_fn
@@ -1571,7 +1701,7 @@ from hea._rlinalg import (
     r_svd,
 )
 from hea._rlocale import iswalnum, iswalpha, iswblank
-from hea._rmath1 import r_acos, r_cos, r_sin
+from hea._rmath1 import r_acos, r_cos, r_exp, r_expm1, r_log1p, r_sin, r_tan
 from hea._rpow import _r_mod, _rpow, _rpow_ew, _rpow_int
 from hea._rquantile import r_quantile7
 from hea._rsplines import spline_design
@@ -1903,6 +2033,22 @@ _R_CONSTANTS = {
 }
 
 
+def _namespace_constant(node: BinOp) -> float:
+    """A ``base::pi`` variable: a constant of the base namespace, read from
+    its frame for ``::`` and ``:::`` alike (envir.c's ``R_getNSValue``).
+    hea has no other namespace's objects."""
+
+    def text(n):
+        if isinstance(n, Literal):
+            return _decode_source_string(n.value)
+        return n.ident
+
+    pkg, name = text(node.left), text(node.right)
+    if pkg == "base" and name in _R_CONSTANTS:
+        return float(_R_CONSTANTS[name])
+    raise NotImplementedError(f"namespaced variable {_deparse(node)} is not supported")
+
+
 @dataclass(slots=True)
 class _NumBlock:
     """Numeric atom: 2-D values (n, k), one suffix per col, single atom label."""
@@ -2150,6 +2296,8 @@ def _eval_numeric(node, data: pl.DataFrame) -> np.ndarray:
             return np.full(len(data), 1.0 if node.value else 0.0)
         if node.kind == "str":
             return np.full(len(data), node.value, dtype=object)
+        if node.kind == "complex":
+            return np.full(len(data), node.value)
         raise TypeError(f"non-numeric literal in numeric context: {node!r}")
     if isinstance(node, UnaryOp):
         v = _eval_numeric(node.operand, data)
@@ -2166,6 +2314,8 @@ def _eval_numeric(node, data: pl.DataFrame) -> np.ndarray:
             if isinstance(node.left, Name) and isinstance(node.right, Name):
                 return _as_float(_series(data, node.right.ident).to_numpy())
             raise TypeError("`$` only supported as `data$col`")
+        if op in ("::", ":::"):
+            return np.full(len(data), _namespace_constant(node))
         if op in ("==", "!=", "<", ">", "<=", ">="):
             lhs = _eval_maybe_string(node.left, data)
             r = _eval_maybe_string(node.right, data)
@@ -2302,9 +2452,83 @@ def _logical_factor_block(node, data: pl.DataFrame, label: str) -> _FactorBlock:
     return _factor_from_series(s, label=label)
 
 
+# The R package exporting each function a formula term can call; ``dummy``
+# and ``harmonic`` are hea's own.
+_CALL_HOME: dict[str, str] = {
+    **dict.fromkeys(
+        (
+            "I",
+            "log",
+            "exp",
+            "sqrt",
+            "abs",
+            "cos",
+            "sin",
+            "tan",
+            "expm1",
+            "log1p",
+            "log2",
+            "log10",
+            "round",
+            "signif",
+            "floor",
+            "ceiling",
+            "trunc",
+            "sign",
+            "scale",
+            "factor",
+            "as.factor",
+            "ordered",
+            "cut",
+            "cbind",
+        ),
+        "base",
+    ),
+    **dict.fromkeys(("relevel", "C", "poly", "offset"), "stats"),
+    **dict.fromkeys(("bs", "ns"), "splines"),
+    **dict.fromkeys(("s", "te", "ti", "t2"), "mgcv"),
+}
+_HEA_CALLS = frozenset(("dummy", "harmonic"))
+
+
+_C_CONTR_ABBREV = {
+    "poly": "contr.poly",
+    "helmert": "contr.helmert",
+    "sum": "contr.sum",
+    "treatment": "contr.treatment",
+    "SAS": "contr.SAS",
+}
+
+
+def _check_namespace(call: Call) -> None:
+    """envir.c's ``R_getNSValue`` on a ``pkg::fn`` or ``pkg:::fn`` call: in
+    the base namespace or through ``:::`` the function must be bound in the
+    namespace ("object 'fn' not found"), otherwise exported from it. hea
+    knows the namespace of each function it evaluates and nothing else of
+    a namespace, so another package or function is not resolved."""
+    ns = call.ns
+    if ns.pkg not in _CALL_HOME.values():
+        raise NotImplementedError(
+            f"unsupported call: {_call_fn_text(call, call.fn)}(…): "
+            f"namespace {ns.pkg!r} is not modelled"
+        )
+    home = _CALL_HOME.get(call.fn)
+    if home == ns.pkg:
+        return
+    if home is None and call.fn not in _HEA_CALLS:
+        raise NotImplementedError(
+            f"unsupported call: {_call_fn_text(call, call.fn)}(…)"
+        )
+    if ns.pkg == "base" or ns.op == ":::":
+        raise ValueError(f"object '{call.fn}' not found")
+    raise ValueError(f"'{call.fn}' is not an exported object from 'namespace:{ns.pkg}'")
+
+
 def _eval_call(call: Call, data: pl.DataFrame):
     fn = call.fn
     label = _deparse(call)
+    if call.ns is not None:
+        _check_namespace(call)
 
     if fn == "I":
         if _is_logical_node(call.args[0]):
@@ -2342,14 +2566,14 @@ def _eval_call(call: Call, data: pl.DataFrame):
                 )
             return _NumBlock(values=out.reshape(-1, 1), suffixes=[""], label=label)
         f = {
-            "exp": np.exp,
+            "exp": r_exp,
             "sqrt": np.sqrt,
             "abs": np.abs,
-            "cos": np.cos,
-            "sin": np.sin,
-            "tan": np.tan,
-            "expm1": np.expm1,
-            "log1p": np.log1p,
+            "cos": r_cos,
+            "sin": r_sin,
+            "tan": r_tan,
+            "expm1": r_expm1,
+            "log1p": r_log1p,
             "log2": np.log2,
             "log10": np.log10,
         }[fn]
@@ -2589,12 +2813,17 @@ def _eval_call(call: Call, data: pl.DataFrame):
                 raise TypeError("C() requires a factor-like first argument")
         forced = None
         base_kw = call.kwargs.get("base")
-        if len(call.args) >= 2 and not isinstance(call.args[1], Empty):
-            c = call.args[1]
-            if isinstance(c, Name):
-                forced = c.ident  # contr.treatment → "contr.treatment", etc.
-            elif isinstance(c, Literal) and c.kind == "str":
-                forced = str(c.value)
+        c = (
+            call.args[1]
+            if len(call.args) >= 2 and not isinstance(call.args[1], Empty)
+            else call.kwargs.get("contr")
+        )
+        if isinstance(c, Name):
+            # C.R: a bare poly, helmert, sum, treatment or SAS is that
+            # contrast's function, any other name the function it names
+            forced = _C_CONTR_ABBREV.get(c.ident, c.ident)
+        elif isinstance(c, Literal) and c.kind == "str":
+            forced = str(c.value)
         if (
             base_kw is not None
             and isinstance(base_kw, Literal)
@@ -2726,7 +2955,17 @@ def _eval_call(call: Call, data: pl.DataFrame):
         cols, suffixes = _harmonic_basis(v, K, period)
         return _NumBlock(values=cols, suffixes=suffixes, label=label)
 
-    raise NotImplementedError(f"unsupported call: {fn}(…)")
+    if fn == "offset" and len(call.args) == 1 and not call.kwargs:
+        # stats' offset(object) returns object: a term only when it is not
+        # found as an offset (model.c's prefix test on its text)
+        return replace(_eval_atom(call.args[0], data), label=label)
+
+    if fn in ("s", "te", "ti", "t2"):
+        # a smooth specification is a list, which model.frame does not take
+        # as a variable (model.c)
+        raise ValueError(f"invalid type (list) for variable '{label}'")
+
+    raise NotImplementedError(f"unsupported call: {_call_fn_text(call, fn)}(…)")
 
 
 def _int_kw_or_arg(call, kw, default):
@@ -3401,6 +3640,55 @@ def _check_mf_classes(expanded: ExpandedFormula, data: pl.DataFrame, basis_state
     )
 
 
+def _is_single_value(node, columns: set[str]) -> bool:
+    """Whether a model-frame variable evaluates to one value, as a
+    constant, ``pi`` or ``x[1]`` does: no variable of the data outside a
+    single-element subscript, through arithmetic and elementwise calls."""
+    if isinstance(node, Paren):
+        return _is_single_value(node.expr, columns)
+    if isinstance(node, Literal):
+        return True
+    if isinstance(node, Name):
+        return node.ident in _R_CONSTANTS and node.ident not in columns
+    if isinstance(node, UnaryOp):
+        return _is_single_value(node.operand, columns)
+    if isinstance(node, BinOp):
+        if node.op in ("::", ":::"):
+            try:
+                _namespace_constant(node)
+            except NotImplementedError:
+                return False
+            return True
+        if node.op == "$":
+            return False
+        return _is_single_value(node.left, columns) and _is_single_value(
+            node.right, columns
+        )
+    if isinstance(node, Subscript):
+        return (
+            len(node.idx) == 1
+            and isinstance(node.idx[0], Literal)
+            and node.idx[0].kind == "num"
+        )
+    if isinstance(node, Call):
+        values = [v for _, v in _call_items(node)]
+        return bool(values) and all(_is_single_value(v, columns) for v in values)
+    return False
+
+
+def _check_variable_lengths(expanded: ExpandedFormula, data: pl.DataFrame):
+    """model.c's ``modelframe``: every variable has as many rows as the
+    first, the response, so one that evaluates to a single value is an
+    error unless the data has one row."""
+    columns = set(data.columns)
+    variables = [a for t in expanded.terms for a in t.atoms]
+    variables += [Call("offset", [o]) for o in expanded.offsets]
+    for v in variables:
+        name = _deparse(v)
+        if name not in columns and _is_single_value(v, columns):
+            raise ValueError(f"variable lengths differ (found for '{name}')")
+
+
 def _build_design(
     expanded: ExpandedFormula,
     data: pl.DataFrame,
@@ -3433,6 +3721,8 @@ def _build_design_impl(
             ref_list = list(referenced)
             if ref_list and any(data[c].null_count() > 0 for c in ref_list):
                 data = data.drop_nulls(subset=ref_list)
+        if data.height != 1:
+            _check_variable_lengths(expanded, data)
 
         blocks: list[_NumBlock] = []
         block_term_idx: list[int] = []  # R assign value per block
@@ -3448,6 +3738,11 @@ def _build_design_impl(
             block_term_idx.append(i + 1)
             coding.add(t)
 
+        if any(np.iscomplexobj(b.values) for b in blocks):
+            # model.c's modelmatrix, naming a term's columns
+            raise ValueError(
+                "complex variables are not currently allowed in model matrices"
+            )
         all_names: list[str] = []
         assign: list[int] = []
         for b, ti in zip(blocks, block_term_idx):
@@ -3651,6 +3946,18 @@ def _reorder_terms(nl: list[int]) -> list[int]:
     return list(range(len(nl)))
 
 
+@dataclass(slots=True)
+class _SimpleBar:
+    """One random-effects term as :func:`materialize_bars` collects it."""
+
+    Z_lhs: np.ndarray  # (n, c)
+    cnames: list[str]  # component names (length c)
+    g_codes: np.ndarray  # (n,) int codes into g_levels
+    g_levels: list
+    g_label: str
+    term_name: str
+
+
 def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
     """Build lme4's Z / Λᵀ template / θ from the bars of an expanded formula.
 
@@ -3663,15 +3970,6 @@ def materialize_bars(expanded: ExpandedFormula, data: pl.DataFrame) -> ReTerms:
     if ref_list and any(data[c].null_count() > 0 for c in ref_list):
         data = data.drop_nulls(subset=ref_list)
     n = len(data)
-
-    @dataclass
-    class _SimpleBar:
-        Z_lhs: np.ndarray  # (n, c)
-        cnames: list[str]  # component names (length c)
-        g_codes: np.ndarray  # (n,) int codes into g_levels
-        g_levels: list
-        g_label: str
-        term_name: str
 
     simple: list[_SimpleBar] = []
     lhs_cache: dict[int, tuple[np.ndarray, list[str]]] = {}
@@ -6354,14 +6652,14 @@ def _eval_c_vec_ints_na(node) -> list[int | None] | None:
 
 def _eval_c_vec_floats(node) -> list[float] | None:
     """Like `_eval_c_vec_ints` but preserves float precision.
-    Also accepts a unary minus wrapping a numeric literal (e.g. `c(-1, 0.5)`)."""
+    Also accepts a sign on a numeric literal (e.g. `c(-1, 0.5)`)."""
 
     def _lit(n):
         if isinstance(n, Literal) and n.kind == "num":
             return float(n.value)
-        if isinstance(n, UnaryOp) and n.op == "-":
+        if isinstance(n, UnaryOp) and n.op in ("-", "+"):
             inner = _lit(n.operand)
-            return None if inner is None else -inner
+            return None if inner is None else (-inner if n.op == "-" else inner)
         return None
 
     if isinstance(node, Call) and node.fn == "c":
@@ -6881,8 +7179,8 @@ def _gp_apply_kernel(E: np.ndarray, type_: int, power_k: float) -> np.ndarray:
     if type_ == 1:  # spherical (compact support on [0,1])
         return (1.0 - 1.5 * E + 0.5 * _rpow_int(E, 3)) * (E <= 1.0)
     if type_ == 2:  # power exponential
-        return np.exp(-_rpow(E, power_k))
-    eE = np.exp(-E)
+        return r_exp(-_rpow(E, power_k))
+    eE = r_exp(-E)
     if type_ == 3:  # Matern ν=1.5
         return (1.0 + E) * eE
     if type_ == 4:  # Matern ν=2.5
@@ -7521,18 +7819,14 @@ def _mgcv_trisymeig(d: np.ndarray, g: np.ndarray) -> tuple[np.ndarray, np.ndarra
     eigenpairs of the symmetric tridiagonal matrix with diagonal ``d`` and
     off-diagonal ``g``, from LAPACK ``dstedc('I')`` with the order reversed.
 
-    The solve is the Rust port of R's bundled LAPACK when the extension is
-    present, which reproduces R's ``dstedc`` bit for bit; otherwise scipy's
-    ``dstevd`` (the same routine after a scaling step that only matrices near
-    under/overflow take) from whatever LAPACK scipy links.
+    The solve is the port of R's bundled LAPACK ``dstedc``, in Rust when the
+    extension is present and otherwise its Python twin; both reproduce R's
+    bit for bit.
     """
     d = np.ascontiguousarray(d, dtype=float)
     g = np.ascontiguousarray(g, dtype=float)
-    if _r_dstedc_rs is not None:
-        w, zt, _info = _r_dstedc_rs(d, g)
-        V = zt.T
-    else:
-        w, V, _info = _dstevd(d.copy(), g.copy(), compute_v=1)
+    w, zt, _info = (_r_dstedc_rs or _rlapack.r_dstedc)(d, g)
+    V = zt.T
     return w[::-1].copy(), V[:, ::-1].copy()
 
 
@@ -9295,9 +9589,9 @@ def _te_arg_scalar(node):
     logical, ``None`` for ``NA``."""
     if isinstance(node, Literal):
         return None if node.kind == "NA" else node.value
-    if isinstance(node, UnaryOp) and node.op == "-":
+    if isinstance(node, UnaryOp) and node.op in ("-", "+"):
         v = _te_arg_scalar(node.operand)
-        return None if v is None else -v
+        return None if v is None or node.op == "+" else -v
     if isinstance(node, Name) and node.ident in ("TRUE", "T", "FALSE", "F"):
         return node.ident in ("TRUE", "T")
     if isinstance(node, Name) and node.ident == "NA":
@@ -10873,13 +11167,15 @@ class Design:
         and ``y``.
     X : polars.DataFrame
         Materialized fixed-effect design with R-canonical column names.
-    y : polars.Series
+    y : polars.Series or None
         Response column, with NA rows dropped. For non-trivial LHS
         expressions, holds the *evaluated* response (e.g. log(y));
-        the Series name is the deparsed LHS source.
-    response : str
+        the Series name is the deparsed LHS source. ``None`` for a
+        one-sided formula (``~ x``).
+    response : str or None
         Response label — bare column name for ``y ~ ...`` formulas,
-        deparsed LHS source (e.g. ``"medFPQ^0.25"``) otherwise.
+        deparsed LHS source (e.g. ``"medFPQ^0.25"``) otherwise; ``None``
+        for a one-sided formula.
     keep : numpy.ndarray or None
         Boolean mask over the input rows of those kept by the NA policy,
         ``None`` when every row is kept.
@@ -10900,7 +11196,7 @@ _LHS_FUNCS: dict[str, callable] = {
     "log": np.log,
     "log2": np.log2,
     "log10": np.log10,
-    "exp": np.exp,
+    "exp": r_exp,
     "sqrt": np.sqrt,
     "abs": np.abs,
 }
@@ -10973,6 +11269,8 @@ def _eval_lhs_values(node, data: pl.DataFrame):
             return _rpow_ew(L, R)
         raise NotImplementedError(f"LHS binary op {node.op!r} not supported")
     if isinstance(node, Call):
+        if node.ns is not None:
+            _check_namespace(node)
         if node.kwargs:
             raise NotImplementedError(
                 f"LHS call {node.fn}() with kwargs is not supported"
@@ -11077,8 +11375,9 @@ def prepare_design(
     All three outputs (``Design.data``, ``Design.X``, ``Design.y``) share the
     same row ordering.
 
-    The LHS may be either a bare column name or a small expression
-    R/mgcv accepts: arithmetic (``y/100``, ``y^0.25``), unary minus,
+    A one-sided formula (``~ x``, R's ``model.matrix(~ x, data)``) builds
+    the design alone. The LHS may be either a bare column name or a small
+    expression R/mgcv accepts: arithmetic (``y/100``, ``y^0.25``), unary minus,
     one-arg transforms (``log``, ``log2``, ``log10``, ``exp``,
     ``sqrt``, ``abs``), and ``I(expr)``. The deparsed LHS becomes
     the response label (``Design.response``) so downstream printers
@@ -11099,11 +11398,12 @@ def prepare_design(
     """
     data = normalize_data(data)
     f_parsed = parse(formula)
-    if f_parsed.lhs is None:
-        raise NotImplementedError("formula must have a response (LHS)")
 
     columns = set(data.columns)
-    if isinstance(f_parsed.lhs, Name):
+    if f_parsed.lhs is None:
+        response_label = None
+        lhs_cols = set()
+    elif isinstance(f_parsed.lhs, Name):
         response_label = f_parsed.lhs.ident
         lhs_cols = {f_parsed.lhs.ident} & columns
     else:
@@ -11141,7 +11441,9 @@ def prepare_design(
     else:
         data_clean = data  # "pass": keep NA rows untouched
 
-    if isinstance(f_parsed.lhs, Name):
+    if f_parsed.lhs is None:
+        y = None
+    elif isinstance(f_parsed.lhs, Name):
         y = data_clean[f_parsed.lhs.ident]
     else:
         y = _eval_lhs_series(f_parsed.lhs, data_clean, response_label)

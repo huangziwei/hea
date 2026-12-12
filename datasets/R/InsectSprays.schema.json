@@ -4,5 +4,8 @@
       "levels": ["A", "B", "C", "D", "E", "F"],
       "ordered": false
     }
+  },
+  "storage": {
+    "count": "double"
   }
 }

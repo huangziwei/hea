@@ -339,7 +339,7 @@ pub fn qnorm5_scalar(p: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool)
     if q.abs() <= 0.425 {
         let r = rfma(-q, q, 0.180625);
         let val = q * qn_horner(r, &QN_A) / qn_horner(r, &QN_B);
-        return mu + sigma * val;
+        return rfma(sigma, val, mu);
     }
 
     let lp;
@@ -378,19 +378,25 @@ pub fn qnorm5_scalar(p: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool)
         if r < 36000.0 {
             x2 = s2 - (M_2PI * x2).ln() - 2.0 / (2.0 + x2);
             if r < 840.0 {
-                x2 =
-                    s2 - (M_2PI * x2).ln() + 2.0 * (-(1.0 - 1.0 / (4.0 + x2)) / (2.0 + x2)).ln_1p();
+                x2 = rfma(
+                    2.0,
+                    (-(1.0 - 1.0 / (4.0 + x2)) / (2.0 + x2)).ln_1p(),
+                    s2 - (M_2PI * x2).ln(),
+                );
                 if r < 109.0 {
-                    x2 = s2 - (M_2PI * x2).ln()
-                        + 2.0
-                            * (-(1.0 - (1.0 - 5.0 / (6.0 + x2)) / (4.0 + x2)) / (2.0 + x2)).ln_1p();
+                    x2 = rfma(
+                        2.0,
+                        (-(1.0 - (1.0 - 5.0 / (6.0 + x2)) / (4.0 + x2)) / (2.0 + x2)).ln_1p(),
+                        s2 - (M_2PI * x2).ln(),
+                    );
                     if r < 55.0 {
-                        x2 = s2 - (M_2PI * x2).ln()
-                            + 2.0
-                                * (-(1.0
-                                    - (1.0 - (5.0 - 9.0 / (8.0 + x2)) / (6.0 + x2)) / (4.0 + x2))
-                                    / (2.0 + x2))
-                                    .ln_1p();
+                        x2 = rfma(
+                            2.0,
+                            (-(1.0 - (1.0 - (5.0 - 9.0 / (8.0 + x2)) / (6.0 + x2)) / (4.0 + x2))
+                                / (2.0 + x2))
+                                .ln_1p(),
+                            s2 - (M_2PI * x2).ln(),
+                        );
                     }
                 }
             }
@@ -400,7 +406,7 @@ pub fn qnorm5_scalar(p: f64, mu: f64, sigma: f64, lower_tail: bool, log_p: bool)
     if q < 0.0 {
         val = -val;
     }
-    mu + sigma * val
+    rfma(sigma, val, mu)
 }
 
 pub fn dnorm5_scalar(x: f64, mu: f64, sigma: f64, give_log: bool) -> f64 {

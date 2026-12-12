@@ -42,7 +42,7 @@ from ._util import (
     resolution,
     waiver,
 )
-from .aes import aes, aes_all, after_scale, after_stat
+from .aes import aes, aes_all, after_scale, after_stat, from_theme
 from .annotate import annotate, annotation_custom
 from .coords import (
     coord_cartesian,
@@ -602,6 +602,7 @@ __all__ = [
     "facet_wrap",
     "fill_alpha",
     "flip_data",
+    "from_theme",
     "fullseq",
     "geom_abline",
     "geom_area",

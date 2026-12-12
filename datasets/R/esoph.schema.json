@@ -12,5 +12,9 @@
       "levels": ["0-9g/day", "10-19", "20-29", "30+"],
       "ordered": true
     }
+  },
+  "storage": {
+    "ncases": "double",
+    "ncontrols": "double"
   }
 }

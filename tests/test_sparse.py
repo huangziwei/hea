@@ -1420,7 +1420,8 @@ def test_supernodal_and_simplicial_agree(name, M, stype):
     ``L`` is compared exactly on *pattern* and to a tolerance on *values*:
     a different arithmetic order gives different last bits, which is why the
     bit-exactness pins above run simplicial. Agreement with CHOLMOD's own
-    supernodal, bit for bit, is checked outside this suite.
+    supernodal, bit for bit, is checked outside this suite. ``r_blas``, R's
+    CHOLMOD's call sequence, is a third order of the same factorization.
     """
     n = M.shape[0]
     if n == 0:
@@ -1440,6 +1441,13 @@ def test_supernodal_and_simplicial_agree(name, M, stype):
 
     B = solve_rhs(n, 3)
     assert np.abs(sup.solve(B) - sim.solve(B)).max() <= 1e-9 * scale
+
+    rb = cho(M, stype, use_ll=True, supernodal="supernodal", r_blas=True)
+    assert rb.is_super
+    np.testing.assert_array_equal(rb.P, sim.P)
+    np.testing.assert_array_equal(rb.L.indices, Li.indices)
+    assert np.abs(rb.L.data - Li.data).max() <= 1e-12 * scale
+    assert np.abs(rb.solve(B) - sim.solve(B)).max() <= 1e-9 * scale
 
 
 @pytest.mark.parametrize("name,M", CORPUS, ids=[n for n, _ in CORPUS])

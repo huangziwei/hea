@@ -91,7 +91,7 @@ def as_label(node) -> str:
     if isinstance(node, Literal):
         return lines[0] + "..."
     if isinstance(node, Call):
-        return deparse_lines(Call(node.fn, [Name("...")]), 60)[0]
+        return deparse_lines(Call(node.fn, [Name("...")], ns=node.ns), 60)[0]
     if isinstance(node, UnaryOp):
         return node.op + "..."
     if isinstance(node, Paren):

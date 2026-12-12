@@ -28,17 +28,18 @@ from .._util import (
     flip_data,
     has_flipped_aes,
 )
-from .geom import Geom, mix
+from ..aes import FromTheme
+from .geom import Geom
 
 
 @dataclass
 class GeomBar(Geom):
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": None,
-            "fill": mix(0.35),
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% NA"),
+            "fill": FromTheme("fill %||% col_mix(ink, paper, 0.35)"),
+            "linewidth": FromTheme("borderwidth"),
+            "linetype": FromTheme("bordertype"),
             "alpha": None,
             "width": 0.9,
         }

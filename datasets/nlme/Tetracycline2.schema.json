@@ -8,5 +8,8 @@
       "levels": ["Berkmycin", "tetramycin"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Time": "double"
   }
 }

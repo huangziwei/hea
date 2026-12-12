@@ -390,6 +390,22 @@ class element_geom(_Element):
         )
 
 
+# ggplot2's ``.default_geom_element``: the geoms' defaults without a theme
+DEFAULT_GEOM_ELEMENT = element_geom(
+    ink="black",
+    paper="white",
+    accent="#3366FF",
+    linewidth=0.5,
+    borderwidth=0.5,
+    linetype=1,
+    bordertype=1,
+    family="",
+    fontsize=11,
+    pointsize=1.5,
+    pointshape=19,
+)
+
+
 _ELEMENT_CLASSES = {
     "element_blank": element_blank,
     "element_rect": element_rect,

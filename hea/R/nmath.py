@@ -28,7 +28,7 @@ import warnings
 import numpy as np
 
 from .._dispatch import rs_fn
-from .._libm import c_log1p
+from .._libm import c_div, c_exp, c_expm1, c_log, c_log1p, c_pow, c_sqrt
 from .._rpow import _r_pow_di
 from ._shared import _rfma, _rfma_vec
 from .rng import _QN_A, _QN_B, _QN_C, _QN_D, _QN_E, _QN_F, _qn_horner
@@ -150,7 +150,7 @@ def qnorm5(
         return mu
 
     if log_p:
-        p_ = math.exp(p) if lower_tail else -math.expm1(p)
+        p_ = c_exp(p) if lower_tail else -c_expm1(p)
     else:
         p_ = p if lower_tail else (0.5 - p + 0.5)
     q = p_ - 0.5
@@ -158,20 +158,20 @@ def qnorm5(
     if abs(q) <= 0.425:
         r = _rfma(-q, q, 0.180625)
         val = q * _qn_horner(r, _QN_A) / _qn_horner(r, _QN_B)
-        return mu + sigma * val
+        return _rfma(sigma, val, mu)
 
     if log_p and ((lower_tail and q <= 0) or ((not lower_tail) and q > 0)):
         lp = p
     else:
         if q > 0:
             if log_p:
-                civ = -math.expm1(p) if lower_tail else math.exp(p)
+                civ = -c_expm1(p) if lower_tail else c_exp(p)
             else:
                 civ = (0.5 - p + 0.5) if lower_tail else p
-            lp = math.log(civ)
+            lp = c_log(civ)
         else:
-            lp = math.log(p_)
-    r = math.sqrt(-lp)
+            lp = c_log(p_)
+    r = c_sqrt(-lp)
 
     if r <= 5.0:
         r += -1.6
@@ -184,46 +184,44 @@ def qnorm5(
             val = r * _M_SQRT2
         else:
             s2 = -math.ldexp(lp, 1)  # = 2s
-            x2 = s2 - math.log(_M_2PI * s2)  # xs_1
+            x2 = s2 - c_log(_M_2PI * s2)  # xs_1
             if r < 36000.0:
-                x2 = s2 - math.log(_M_2PI * x2) - 2.0 / (2.0 + x2)  # xs_2
+                x2 = s2 - c_log(_M_2PI * x2) - 2.0 / (2.0 + x2)  # xs_2
                 if r < 840.0:
-                    x2 = (
-                        s2
-                        - math.log(_M_2PI * x2)
-                        + 2.0 * math.log1p(-(1 - 1 / (4 + x2)) / (2.0 + x2))
+                    x2 = _rfma(
+                        2.0,
+                        c_log1p(-(1 - 1 / (4 + x2)) / (2.0 + x2)),
+                        s2 - c_log(_M_2PI * x2),
                     )
                     if r < 109.0:
-                        x2 = (
-                            s2
-                            - math.log(_M_2PI * x2)
-                            + 2.0
-                            * math.log1p(
+                        x2 = _rfma(
+                            2.0,
+                            c_log1p(
                                 -(1 - (1 - 5 / (6 + x2)) / (4.0 + x2)) / (2.0 + x2)
-                            )
+                            ),
+                            s2 - c_log(_M_2PI * x2),
                         )
                         if r < 55.0:
-                            x2 = (
-                                s2
-                                - math.log(_M_2PI * x2)
-                                + 2.0
-                                * math.log1p(
+                            x2 = _rfma(
+                                2.0,
+                                c_log1p(
                                     -(
                                         1
                                         - (1 - (5 - 9 / (8.0 + x2)) / (6.0 + x2))
                                         / (4.0 + x2)
                                     )
                                     / (2.0 + x2)
-                                )
+                                ),
+                                s2 - c_log(_M_2PI * x2),
                             )
-            val = math.sqrt(x2)
+            val = c_sqrt(x2)
     if q < 0.0:
         val = -val
-    return mu + sigma * val
+    return _rfma(sigma, val, mu)
 
 
-_DNORM_BIG = math.sqrt(-2.0 * _M_LN2 * (-1021 + 1 - 53))
-_TWO_SQRT_DBL_MAX = 2.0 * math.sqrt(1.7976931348623157e308)
+_DNORM_BIG = c_sqrt(-2.0 * _M_LN2 * (-1021 + 1 - 53))
+_TWO_SQRT_DBL_MAX = 2.0 * c_sqrt(1.7976931348623157e308)
 
 
 def dnorm5(
@@ -250,9 +248,9 @@ def dnorm5(
     if give_log:
         # dnorm.c:52 `M_LN_SQRT_2PI + 0.5*x*x + log(sigma)`: the outer
         # mul of 0.5*x*x fuses into the first add on arm64.
-        return -(_rfma(0.5 * x, x, _M_LN_SQRT_2PI) + math.log(sigma))
+        return -(_rfma(0.5 * x, x, _M_LN_SQRT_2PI) + c_log(sigma))
     if x < 5.0:
-        return _M_1_SQRT_2PI * math.exp(-0.5 * x * x) / sigma
+        return _M_1_SQRT_2PI * c_exp(-0.5 * x * x) / sigma
     if x > _DNORM_BIG:
         return 0.0
     x1 = math.ldexp(round(math.ldexp(x, 16)), -16)
@@ -261,7 +259,7 @@ def dnorm5(
     return (
         _M_1_SQRT_2PI
         / sigma
-        * (math.exp(-0.5 * x1 * x1) * math.exp(_rfma(-0.5, x2, -x1) * x2))
+        * (c_exp(-0.5 * x1 * x1) * c_exp(_rfma(-0.5, x2, -x1) * x2))
     )
 
 
@@ -282,7 +280,7 @@ def dnorm5_vec(x, mu=0.0, sigma=1.0, give_log=False):
     z = np.abs((x - mu) / sigma)
     if give_log:
         # dnorm.c:52 — fused 0.5*z*z into the add (see scalar).
-        out = -(_rfma_vec(0.5 * z, z, _M_LN_SQRT_2PI) + math.log(sigma))
+        out = -(_rfma_vec(0.5 * z, z, _M_LN_SQRT_2PI) + c_log(sigma))
         out = np.where(np.isnan(x), x, out)
         out = np.where(np.isinf(z), rd0, out)
         return out
@@ -383,9 +381,9 @@ def _pnorm_both(x: float, i_tail: int, log_p: bool):
             ccum = 0.5 - temp
         if log_p:
             if lower:
-                cum = math.log(cum)
+                cum = c_log(cum)
             if upper:
-                ccum = math.log(ccum)
+                ccum = c_log(ccum)
         return cum, ccum
 
     if y <= _M_SQRT_32:
@@ -398,18 +396,16 @@ def _pnorm_both(x: float, i_tail: int, log_p: bool):
         xsq = math.ldexp(math.trunc(math.ldexp(y, 4)), -4)
         del_ = (y - xsq) * (y + xsq)
         if log_p:
-            cum = (-xsq * math.ldexp(xsq, -1)) - math.ldexp(del_, -1) + math.log(temp)
+            cum = (-xsq * math.ldexp(xsq, -1)) - math.ldexp(del_, -1) + c_log(temp)
             if (lower and x > 0.0) or (upper and x <= 0.0):
-                ccum = math.log1p(
-                    -math.exp(-xsq * math.ldexp(xsq, -1))
-                    * math.exp(-math.ldexp(del_, -1))
+                ccum = c_log1p(
+                    -c_exp(-xsq * math.ldexp(xsq, -1))
+                    * c_exp(-math.ldexp(del_, -1))
                     * temp
                 )
         else:
             cum = (
-                math.exp(-xsq * math.ldexp(xsq, -1))
-                * math.exp(-math.ldexp(del_, -1))
-                * temp
+                c_exp(-xsq * math.ldexp(xsq, -1)) * c_exp(-math.ldexp(del_, -1)) * temp
             )
             ccum = 1.0 - cum
         if x > 0.0:  # swap_tail
@@ -435,18 +431,16 @@ def _pnorm_both(x: float, i_tail: int, log_p: bool):
         xsq = math.ldexp(math.trunc(math.ldexp(x, 4)), -4)
         del_ = (x - xsq) * (x + xsq)
         if log_p:
-            cum = (-xsq * math.ldexp(xsq, -1)) - math.ldexp(del_, -1) + math.log(temp)
+            cum = (-xsq * math.ldexp(xsq, -1)) - math.ldexp(del_, -1) + c_log(temp)
             if (lower and x > 0.0) or (upper and x <= 0.0):
-                ccum = math.log1p(
-                    -math.exp(-xsq * math.ldexp(xsq, -1))
-                    * math.exp(-math.ldexp(del_, -1))
+                ccum = c_log1p(
+                    -c_exp(-xsq * math.ldexp(xsq, -1))
+                    * c_exp(-math.ldexp(del_, -1))
                     * temp
                 )
         else:
             cum = (
-                math.exp(-xsq * math.ldexp(xsq, -1))
-                * math.exp(-math.ldexp(del_, -1))
-                * temp
+                c_exp(-xsq * math.ldexp(xsq, -1)) * c_exp(-math.ldexp(del_, -1)) * temp
             )
             ccum = 1.0 - cum
         if x > 0.0:  # swap_tail
@@ -506,18 +500,23 @@ def _dt1(lower_tail, log_p):
 
 def _dt_val(x, lower_tail, log_p):
     if lower_tail:
-        return _c_log(x) if log_p else x
-    return _c_log1p(-x) if log_p else (0.5 - x + 0.5)
+        return c_log(x) if log_p else x
+    return c_log1p(-x) if log_p else (0.5 - x + 0.5)
 
 
 def _dt_qiv(p, lower_tail, log_p):
     if log_p:
-        return math.exp(p) if lower_tail else -math.expm1(p)
+        return c_exp(p) if lower_tail else -c_expm1(p)
     return p if lower_tail else (0.5 - p + 0.5)
 
 
 def _r_forceint(x):
-    return float(round(x))
+    """``R_forceint``: C's ``nearbyint``, ties to even, which keeps the sign
+    of a zero result and passes a non-finite value through."""
+    if not math.isfinite(x) or abs(x) >= 4503599627370496.0:
+        return x
+    r = float(round(x))
+    return math.copysign(r, x) if r == 0.0 else r
 
 
 def qnorm5_vec(p, mu=0.0, sigma=1.0, lower_tail=True, log_p=False):
@@ -558,7 +557,7 @@ def qnorm5_vec(p, mu=0.0, sigma=1.0, lower_tail=True, log_p=False):
     valt[far] = _qn_horner(rfr, _QN_E, _rfma_vec) / _qn_horner(rfr, _QN_F, _rfma_vec)
     valt = np.where(qt < 0.0, -valt, valt)
     res[tail] = valt
-    out[reg] = mu + sigma * res
+    out[reg] = _rfma_vec(sigma, res, mu)
     fb = np.isnan(out)
     if fb.any():
         pb = p[fb]
@@ -1436,12 +1435,12 @@ def _dpsifn_m1(x, n):
             j += 1
             s = -s
         return ans
-    xln = math.log(x)
+    xln = c_log(x)
     lrg = 1.0 / (2.0 * _DBL_EPSILON)
     if n == 0 and x * xln > lrg:
         return -xln
     if n >= 1 and x > n * lrg:
-        return math.exp(-n * xln) / n  # x^-n / n
+        return c_exp(-n * xln) / n  # x^-n / n
     nx = 1021  # imin2(-i1mach(15), i1mach(16))
     r1m5 = _M_LOG10_2
     r1m4 = _DBL_EPSILON * 0.5
@@ -1465,19 +1464,19 @@ def _dpsifn_m1(x, n):
     if n != 0:
         xm = -2.302 * rln - min(0.0, xln)
         arg = min(0.0, xm / n)
-        eps = math.exp(arg)
+        eps = c_exp(arg)
         xm = (-arg) if abs(arg) < 1.0e-3 else (1.0 - eps)
         fln = x * xm / eps
         xm = xmin - x
         if xm > 7.0 and fln < 15.0:  # rapidly-converging series
             nn = int(fln) + 1
             np_ = n + 1
-            t = math.exp(-(n + 1) * xln)
+            t = c_exp(-(n + 1) * xln)
             s = t
             den = x
             for _i in range(1, nn + 1):
                 den += 1.0
-                s += math.pow(den, float(-np_))
+                s += c_pow(den, float(-np_))
             return s
     xdmy = x
     xdmln = xln
@@ -1486,14 +1485,14 @@ def _dpsifn_m1(x, n):
         nx = int(x)
         xinc = xmin - nx
         xdmy = x + xinc
-        xdmln = math.log(xdmy)
+        xdmln = c_log(xdmy)
     t = fn * xdmln
     t1 = xdmln + xdmln
     t2 = t + xdmln
     tk = max(abs(t), abs(t1), abs(t2))
     if tk > elim:
         return 0.0  # underflow
-    tss = math.exp(-t)
+    tss = c_exp(-t)
     tt = 0.5 / xdmy
     t1 = tt
     tst = wdtol * tt
@@ -1525,7 +1524,7 @@ def _dpsifn_m1(x, n):
         xm = xinc - 1.0
         fx = x + xm
         for _i in range(1, nx + 1):
-            s += math.pow(fx, float(-np_))
+            s += c_pow(fx, float(-np_))
             xm -= 1.0
             fx = x + xm
     if fn == 0:
@@ -1603,8 +1602,8 @@ def gammafn(x):
         # gamma.c guards this with `(2*y == (int)2*y) ? stirlerr(y) :
         # lgammacor(y)`; the cast binds to the literal 2, so the test is
         # 2*y == 2*y and R takes stirlerr for every finite y.
-        value = math.exp(
-            _rfma(y - 0.5, math.log(y), -y) + _M_LN_SQRT_2PI + float(_stirlerr(y))
+        value = c_exp(
+            _rfma(y - 0.5, c_log(y), -y) + _M_LN_SQRT_2PI + float(_stirlerr(y))
         )
     if x > 0:
         return value
@@ -1622,24 +1621,19 @@ def _lgammafn(x):
         return _INF
     y = abs(x)
     if y < 1e-306:
-        return -math.log(y)
+        return -c_log(y)
     if y <= 10:
-        return math.log(abs(gammafn(x)))
+        return c_log(abs(gammafn(x)))
     if y > _LGM_XMAX:
         return _INF
     if x > 0:
         if x > 1e17:
-            return x * (math.log(x) - 1.0)
+            return x * (c_log(x) - 1.0)
         elif x > 4934720.0:
-            return _rfma(x - 0.5, math.log(x), _M_LN_SQRT_2PI) - x
-        return _rfma(x - 0.5, math.log(x), _M_LN_SQRT_2PI) - x + _lgammacor(x)
+            return _rfma(x - 0.5, c_log(x), _M_LN_SQRT_2PI) - x
+        return _rfma(x - 0.5, c_log(x), _M_LN_SQRT_2PI) - x + _lgammacor(x)
     sinpiy = abs(_sinpi(y))
-    return (
-        _rfma(x - 0.5, math.log(y), _M_LN_SQRT_PId2)
-        - x
-        - math.log(sinpiy)
-        - _lgammacor(y)
-    )
+    return _rfma(x - 0.5, c_log(y), _M_LN_SQRT_PId2) - x - c_log(sinpiy) - _lgammacor(y)
 
 
 def _lgammafn_arr(x):
@@ -1779,15 +1773,15 @@ def _lgamma1p(a):
 def _R_Log1_Exp(x):
     """R's ``R_Log1_Exp(x) = log(1 - exp(x))`` (dpq.h), stable form."""
     if x > -_M_LN2:
-        v = -math.expm1(x)
+        v = -c_expm1(x)
         if v > 0.0:
-            return math.log(v)
+            return c_log(v)
         return _NEGINF if v == 0.0 else _NAN
-    return math.log1p(-math.exp(x))
+    return c_log1p(-c_exp(x))
 
 
 def _logspace_add(logx, logy):
-    return max(logx, logy) + math.log1p(math.exp(-abs(logx - logy)))
+    return max(logx, logy) + c_log1p(c_exp(-abs(logx - logy)))
 
 
 def _logspace_sub(logx, logy):
@@ -2260,9 +2254,9 @@ def _dpois_wrap(x_plus_1, lambda_, give_log):
         return _dpois_raw(x_plus_1 - 1, lambda_, give_log)
     if lambda_ > abs(x_plus_1 - 1) * _M_CUTOFF:
         v = -lambda_ - _lgammafn(x_plus_1)
-        return v if give_log else math.exp(v)
+        return v if give_log else c_exp(v)
     d = _dpois_raw(x_plus_1, lambda_, give_log)
-    return (d + math.log(x_plus_1 / lambda_)) if give_log else d * (x_plus_1 / lambda_)
+    return (d + c_log(x_plus_1 / lambda_)) if give_log else d * (x_plus_1 / lambda_)
 
 
 def _pgamma_smallx(x, alph, lower_tail, log_p):
@@ -2277,21 +2271,21 @@ def _pgamma_smallx(x, alph, lower_tail, log_p):
         if abs(term) <= _DBL_EPSILON * abs(sum_):
             break
     if lower_tail:
-        f1 = math.log1p(sum_) if log_p else 1 + sum_
+        f1 = c_log1p(sum_) if log_p else 1 + sum_
         if alph > 1:
             f2 = _dpois_raw(alph, x, log_p)
-            f2 = f2 + x if log_p else f2 * math.exp(x)
+            f2 = f2 + x if log_p else f2 * c_exp(x)
         elif log_p:
-            f2 = _rfma(alph, math.log(x), -_lgamma1p(alph))
+            f2 = _rfma(alph, c_log(x), -_lgamma1p(alph))
         else:
-            f2 = math.pow(x, alph) / math.exp(_lgamma1p(alph))
+            f2 = c_pow(x, alph) / c_exp(_lgamma1p(alph))
         return f1 + f2 if log_p else f1 * f2
     else:
-        lf2 = _rfma(alph, math.log(x), -_lgamma1p(alph))
+        lf2 = _rfma(alph, c_log(x), -_lgamma1p(alph))
         if log_p:
-            return _R_Log1_Exp(math.log1p(sum_) + lf2)
+            return _R_Log1_Exp(c_log1p(sum_) + lf2)
         f1m1 = sum_
-        f2m1 = math.expm1(lf2)
+        f2m1 = c_expm1(lf2)
         return -_rfma(f1m1, f2m1, f1m1 + f2m1)
 
 
@@ -2304,7 +2298,7 @@ def _pd_upper_series(x, y, log_p):
         sum_ += term
         if not (term > sum_ * _DBL_EPSILON):
             break
-    return math.log(sum_) if log_p else sum_
+    return c_log(sum_) if log_p else sum_
 
 
 def _pd_lower_cf(y, d):
@@ -2386,7 +2380,7 @@ def _dpnorm(x, lower_tail, lp):
                 break
         return 1 / sum_
     d = dnorm5(x, 0.0, 1.0, False)
-    return d / math.exp(lp)
+    return d / c_exp(lp)
 
 
 _PPA_COEFS_A = (
@@ -2414,11 +2408,11 @@ _PPA_COEFS_B = (
 def _ppois_asymp(x, lambda_, lower_tail, log_p):
     dfm = lambda_ - x
     pt_ = -_log1pmx(dfm / x)
-    s2pt = math.sqrt(2 * x * pt_)
+    s2pt = c_sqrt(2 * x * pt_)
     if dfm < 0:
         s2pt = -s2pt
     res12 = 0.0
-    res1_ig = res1_term = math.sqrt(x)
+    res1_ig = res1_term = c_sqrt(x)
     res2_ig = res2_term = s2pt
     for i in range(1, 8):
         res12 = _rfma(res1_ig, _PPA_COEFS_A[i], res12)
@@ -2438,7 +2432,7 @@ def _ppois_asymp(x, lambda_, lower_tail, log_p):
     np_ = pnorm5(s2pt, 0.0, 1.0, not lower_tail, log_p)
     if log_p:
         n_d_over_p = _dpnorm(s2pt, not lower_tail, np_)
-        return np_ + math.log1p(f * n_d_over_p)
+        return np_ + c_log1p(f * n_d_over_p)
     nd = dnorm5(s2pt, 0.0, 1.0, False)
     return _rfma(f, nd, np_)
 
@@ -2464,10 +2458,10 @@ def pgamma_raw(x, alph, lower_tail, log_p):
                 sum_ = 0.0 if log_p else 1.0
             else:
                 fcf = _pd_lower_cf(alph, x - (alph - 1)) * x / alph
-                sum_ = math.log(fcf) if log_p else fcf
+                sum_ = c_log(fcf) if log_p else fcf
         else:
             sum_ = _pd_lower_series(x, alph - 1)
-            sum_ = math.log1p(sum_) if log_p else 1 + sum_
+            sum_ = c_log1p(sum_) if log_p else 1 + sum_
         if not lower_tail:
             res = (sum_ + d) if log_p else sum_ * d
         else:
@@ -2475,7 +2469,7 @@ def pgamma_raw(x, alph, lower_tail, log_p):
     else:
         res = _ppois_asymp(alph - 1, x, not lower_tail, log_p)
     if (not log_p) and res < _DBL_MIN / _DBL_EPSILON:
-        return math.exp(pgamma_raw(x, alph, lower_tail, True))
+        return c_exp(pgamma_raw(x, alph, lower_tail, True))
     return res
 
 
@@ -2509,25 +2503,23 @@ def dgamma(x, shape, scale, give_log=False):
             return _INF
         if shape > 1:
             return rd0
-        return -math.log(scale) if give_log else 1 / scale
+        return -c_log(scale) if give_log else 1 / scale
     if shape < 1:
         pr = _dpois_raw(shape, x / scale, give_log)
         if give_log:
             sx = shape / x
-            return pr + (
-                math.log(sx) if math.isfinite(sx) else math.log(shape) - math.log(x)
-            )
+            return pr + (c_log(sx) if math.isfinite(sx) else c_log(shape) - c_log(x))
         return pr * shape / x
     pr = _dpois_raw(shape - 1, x / scale, give_log)
-    return (pr - math.log(scale)) if give_log else pr / scale
+    return (pr - c_log(scale)) if give_log else pr / scale
 
 
 def _R_D_log(p, log_p):
-    return p if log_p else _c_log(p)
+    return p if log_p else c_log(p)
 
 
 def _R_D_LExp(p, log_p):
-    return _R_Log1_Exp(p) if log_p else _c_log1p(-p)
+    return _R_Log1_Exp(p) if log_p else c_log1p(-p)
 
 
 def _R_DT_log(p, lower_tail, log_p):
@@ -2540,7 +2532,7 @@ def _R_DT_Clog(p, lower_tail, log_p):
 
 def _R_DT_qIv(p, lower_tail, log_p):
     if log_p:
-        return math.exp(p) if lower_tail else -math.expm1(p)
+        return c_exp(p) if lower_tail else -c_expm1(p)
     return p if lower_tail else (0.5 - p + 0.5)
 
 
@@ -2556,16 +2548,14 @@ def _qchisq_appr(p, nu, g, lower_tail, log_p, tol):
     c = alpha - 1
     p1 = _R_DT_log(p, lower_tail, log_p)
     if nu < (-1.24) * p1:
-        lgam1pa = _lgamma1p(alpha) if alpha < 0.5 else (math.log(alpha) + g)
-        ch = math.exp((lgam1pa + p1) / alpha + _M_LN2)
+        lgam1pa = _lgamma1p(alpha) if alpha < 0.5 else (c_log(alpha) + g)
+        ch = c_exp((lgam1pa + p1) / alpha + _M_LN2)
     elif nu > 0.32:
         x = qnorm5(p, 0, 1, lower_tail, log_p)
         p1 = 2.0 / (9 * nu)
-        ch = nu * math.pow(_rfma(x, math.sqrt(p1), 1.0) - p1, 3)
+        ch = nu * c_pow(_rfma(x, c_sqrt(p1), 1.0) - p1, 3)
         if ch > _rfma(2.2, nu, 6.0):
-            ch = -2 * (
-                _rfma(-c, math.log(0.5 * ch), _R_DT_Clog(p, lower_tail, log_p)) + g
-            )
+            ch = -2 * (_rfma(-c, c_log(0.5 * ch), _R_DT_Clog(p, lower_tail, log_p)) + g)
     else:
         ch = 0.4
         a = _rfma(c, _M_LN2, _R_DT_Clog(p, lower_tail, log_p) + g)
@@ -2577,7 +2567,7 @@ def _qchisq_appr(p, nu, g, lower_tail, log_p, tol):
                 _rfma(_rfma(2.0, ch, C7), p1, -0.5)
                 - _rfma(ch, _rfma(3.0, ch, C10), C9) / p2
             )
-            ch -= _rfma(-(math.exp(_rfma(0.5, ch, a)) * p2), p1, 1.0) / t
+            ch -= _rfma(-(c_exp(_rfma(0.5, ch, a)) * p2), p1, 1.0) / t
             if not (abs(q - ch) > tol * abs(ch)):
                 break
     return ch
@@ -2637,7 +2627,7 @@ def qgamma(p, alpha, scale, lower_tail=True, log_p=False):
                 ch = ch0
                 max_it_Newton = 27
                 break
-            t = p2 * math.exp(_rfma(-c, math.log(ch), _rfma(alpha, _M_LN2, g) + p1))
+            t = p2 * c_exp(_rfma(-c, c_log(ch), _rfma(alpha, _M_LN2, g) + p1))
             b = t / ch
             a = _rfma(0.5, t, -(b * c))
             s1 = (
@@ -2677,7 +2667,7 @@ def qgamma(p, alpha, scale, lower_tail=True, log_p=False):
     x = 0.5 * scale * ch
     if max_it_Newton:
         if not log_p:
-            p = math.log(p)
+            p = c_log(p)
             log_p = True
         if x == 0:
             _1_p = 1.0 + 1e-7
@@ -2698,7 +2688,7 @@ def qgamma(p, alpha, scale, lower_tail=True, log_p=False):
             g = dgamma(x, alpha, scale, log_p)
             if g == rd0:
                 break
-            t = (p1 * math.exp(p_ - g)) if log_p else (p1 / g)
+            t = (p1 * c_exp(p_ - g)) if log_p else (p1 / g)
             t = (x - t) if lower_tail else (x + t)
             p_ = pgamma(t, alpha, scale, lower_tail, log_p)
             if abs(p_ - p) > abs(p1) or (i > 1 and abs(p_ - p) == abs(p1)):
@@ -2735,17 +2725,17 @@ def _esum(mu, x, give_log):
         return x + mu
     if x > 0.0:
         if mu > 0:
-            return math.exp(mu) * math.exp(x)
+            return c_exp(mu) * c_exp(x)
         w = mu + x
         if w < 0.0:
-            return math.exp(mu) * math.exp(x)
+            return c_exp(mu) * c_exp(x)
     else:
         if mu < 0:
-            return math.exp(mu) * math.exp(x)
+            return c_exp(mu) * c_exp(x)
         w = mu + x
         if w > 0.0:
-            return math.exp(mu) * math.exp(x)
-    return math.exp(w)
+            return c_exp(mu) * c_exp(x)
+    return c_exp(w)
 
 
 def _rexpm1(x):
@@ -2757,7 +2747,7 @@ def _rexpm1(x):
     q4 = 5.95130811860248e-4
     if abs(x) <= 0.15:
         return x * (_horner(x, (p2, p1, 1.0)) / _horner(x, (q4, q3, q2, q1, 1.0)))
-    w = math.exp(x)
+    w = c_exp(x)
     if x > 0.0:
         return w * (0.5 - 1.0 / w + 0.5)
     return w - 0.5 - 0.5
@@ -2765,7 +2755,7 @@ def _rexpm1(x):
 
 def _alnrel(a):
     if abs(a) > 0.375:
-        return math.log(1.0 + a)
+        return c_log(1.0 + a)
     p1 = -1.29418923021993
     p2 = 0.405303492862024
     p3 = -0.0178874546012214
@@ -2788,7 +2778,7 @@ def _rlog1(x):
     q2 = 0.354508718369557
     if x < -0.39 or x > 0.57:
         w = x + 0.5 + 0.5
-        return x - math.log(w)
+        return x - c_log(w)
     if x < -0.18:
         h = (x + 0.3) / 0.7
         w1 = _rfma(-h, 0.3, a)
@@ -2854,7 +2844,7 @@ def _erf__(x):
     if ax <= 4.0:
         top = _horner(ax, p)
         bot = _horner(ax, q)
-        R = 0.5 - math.exp(-x * x) * top / bot + 0.5
+        R = 0.5 - c_exp(-x * x) * top / bot + 0.5
         return -R if x < 0 else R
     if ax >= 5.8:
         return 1.0 if x > 0 else -1.0
@@ -2863,7 +2853,7 @@ def _erf__(x):
     top = _horner(t, r)
     bot = _horner(t, (s[0], s[1], s[2], s[3], 1.0))
     t = (_ERF_C - top / (x2 * bot)) / ax
-    R = _rfma(-math.exp(-x2), t, 0.5) + 0.5
+    R = _rfma(-c_exp(-x2), t, 0.5) + 0.5
     return -R if x < 0 else R
 
 
@@ -2876,7 +2866,7 @@ def _erfc1(ind, x):
         bot = _horner(t, (b[0], b[1], b[2], 1.0))
         ret = _rfma(-x, top / bot, 0.5) + 0.5
         if ind != 0:
-            ret = math.exp(t) * ret
+            ret = c_exp(t) * ret
         return ret
     if ax <= 4.0:
         top = _horner(ax, p)
@@ -2886,7 +2876,7 @@ def _erfc1(ind, x):
         if x <= -5.6:
             ret = 2.0
             if ind != 0:
-                ret = math.exp(x * x) * 2.0
+                ret = c_exp(x * x) * 2.0
             return ret
         if ind == 0 and (x > 100.0 or x * x > -_exparg(1)):
             return 0.0
@@ -2896,12 +2886,12 @@ def _erfc1(ind, x):
         ret = (_ERF_C - t * top / bot) / ax
     if ind != 0:
         if x < 0.0:
-            ret = math.exp(x * x) * 2.0 - ret
+            ret = c_exp(x * x) * 2.0 - ret
     else:
         w = x * x
         t = w
         e = w - t
-        ret = (0.5 - e + 0.5) * math.exp(-t) * ret
+        ret = (0.5 - e + 0.5) * c_exp(-t) * ret
         if x < 0.0:
             ret = 2.0 - ret
     return ret
@@ -3069,7 +3059,7 @@ def _psi(x):
             den = (den + q2[i - 1]) * w
             upper = (upper + p2[i]) * w
         aug = upper / (den + q2[3]) - 0.5 / x + aug
-    return aug + math.log(x)
+    return aug + c_log(x)
 
 
 _BCORR_C = (
@@ -3142,7 +3132,7 @@ def _algdiv(a, b):
     )
     w *= c / b
     u = d * _alnrel(a / b)
-    v = a * (math.log(b) - 1.0)
+    v = a * (c_log(b) - 1.0)
     return (w - v - u) if u > v else (w - u - v)
 
 
@@ -3150,7 +3140,7 @@ def _gamln(a):
     c0, c1, c2, c3, c4, c5 = _BCORR_C
     d = 0.418938533204673
     if a <= 0.8:
-        return _gamln1(a) - math.log(a)
+        return _gamln1(a) - c_log(a)
     elif a <= 2.25:
         return _gamln1(a - 0.5 - 0.5)
     elif a < 10.0:
@@ -3160,10 +3150,10 @@ def _gamln(a):
         for _i in range(1, n + 1):
             t += -1.0
             w *= t
-        return _gamln1(t - 1.0) + math.log(w)
+        return _gamln1(t - 1.0) + c_log(w)
     t = 1.0 / (a * a)
     w = _horner(t, (c5, c4, c3, c2, c1, c0)) / a
-    return _rfma(a - 0.5, math.log(a) - 1.0, d + w)
+    return _rfma(a - 0.5, c_log(a) - 1.0, d + w)
 
 
 def _gsumln(a, b):
@@ -3172,7 +3162,7 @@ def _gsumln(a, b):
         return _gamln1(x + 1.0)
     if x <= 1.25:
         return _gamln1(x) + _alnrel(x)
-    return _gamln1(x - 1.0) + math.log(x * (x + 1.0))
+    return _gamln1(x - 1.0) + c_log(x * (x + 1.0))
 
 
 def _betaln(a0, b0):
@@ -3201,7 +3191,7 @@ def _betaln(a0, b0):
                     a += -1.0
                     h = a / b
                     w *= h / (h + 1.0)
-                w = math.log(w)
+                w = c_log(w)
                 if b >= 8.0:
                     return w + _gamln(a) + _algdiv(a, b)
             else:
@@ -3210,7 +3200,7 @@ def _betaln(a0, b0):
                 for _i in range(1, n + 1):
                     a += -1.0
                     w *= a / (a / b + 1.0)
-                return _rfma(-float(n), math.log(b), math.log(w)) + (
+                return _rfma(-float(n), c_log(b), c_log(w)) + (
                     _gamln(a) + _algdiv(a, b)
                 )
         n = int(b - 1.0)
@@ -3218,29 +3208,29 @@ def _betaln(a0, b0):
         for _i in range(1, n + 1):
             b += -1.0
             z *= b / (a + b)
-        return w + math.log(z) + (_gamln(a) + (_gamln(b) - _gsumln(a, b)))
+        return w + c_log(z) + (_gamln(a) + (_gamln(b) - _gsumln(a, b)))
     e = 0.918938533204673
     w = _bcorr(a, b)
     h = a / b
-    u = -(a - 0.5) * math.log(h / (h + 1.0))
+    u = -(a - 0.5) * c_log(h / (h + 1.0))
     v = b * _alnrel(h)
     if u > v:
-        return _rfma(math.log(b), -0.5, e) + w - v - u
-    return _rfma(math.log(b), -0.5, e) + w - u - v
+        return _rfma(c_log(b), -0.5, e) + w - v - u
+    return _rfma(c_log(b), -0.5, e) + w - u - v
 
 
 def _fpser(a, b, x, eps, log_p):
     if log_p:
-        ans = a * math.log(x)
+        ans = a * c_log(x)
     elif a > eps * 0.001:
-        t = a * math.log(x)
+        t = a * c_log(x)
         if t < _exparg(1):
             return 0.0
-        ans = math.exp(t)
+        ans = c_exp(t)
     else:
         ans = 1.0
     if log_p:
-        ans += math.log(b) - math.log(a)
+        ans += c_log(b) - c_log(a)
     else:
         ans *= b / a
     tol = eps / a
@@ -3255,7 +3245,7 @@ def _fpser(a, b, x, eps, log_p):
         if not (abs(c) > tol):
             break
     if log_p:
-        ans += math.log1p(a * s)
+        ans += c_log1p(a * s)
     else:
         ans *= _rfma(a, s, 1.0)
     return ans
@@ -3266,9 +3256,9 @@ def _apser(a, b, x, eps):
     bx = b * x
     t = x - bx
     if b * eps <= 0.02:
-        c = math.log(x) + _psi(b) + g + t
+        c = c_log(x) + _psi(b) + g + t
     else:
-        c = math.log(bx) + g + t
+        c = c_log(bx) + g + t
     tol = eps * 5.0 * abs(c)
     j = 1.0
     s = 0.0
@@ -3288,16 +3278,16 @@ def _bpser(a, b, x, eps, log_p):
         return rd0
     a0 = min(a, b)
     if a0 >= 1.0:
-        z = _rfma(a, math.log(x), -_betaln(a, b))
-        ans = (z - math.log(a)) if log_p else (math.exp(z) / a)
+        z = _rfma(a, c_log(x), -_betaln(a, b))
+        ans = (z - c_log(a)) if log_p else (c_exp(z) / a)
     else:
         b0 = max(a, b)
         if b0 < 8.0:
             if b0 <= 1.0:
                 if log_p:
-                    ans = a * math.log(x)
+                    ans = a * c_log(x)
                 else:
-                    ans = math.pow(x, a)
+                    ans = c_pow(x, a)
                     if ans == 0.0:
                         return ans
                 apb = a + b
@@ -3308,7 +3298,7 @@ def _bpser(a, b, x, eps, log_p):
                     z = _gam1(apb) + 1.0
                 c = (_gam1(a) + 1.0) * (_gam1(b) + 1.0) / z
                 if log_p:
-                    ans += math.log(c * (b / apb))
+                    ans += c_log(c * (b / apb))
                 else:
                     ans *= c * (b / apb)
             else:
@@ -3319,8 +3309,8 @@ def _bpser(a, b, x, eps, log_p):
                     for _i in range(1, m + 1):
                         b0 += -1.0
                         c *= b0 / (a0 + b0)
-                    u += math.log(c)
-                z = _rfma(a, math.log(x), -u)
+                    u += c_log(c)
+                z = _rfma(a, c_log(x), -u)
                 b0 += -1.0
                 apb = a0 + b0
                 if apb > 1.0:
@@ -3329,13 +3319,13 @@ def _bpser(a, b, x, eps, log_p):
                 else:
                     t = _gam1(apb) + 1.0
                 if log_p:
-                    ans = z + math.log(a0 / a) + math.log1p(_gam1(b0)) - math.log(t)
+                    ans = z + c_log(a0 / a) + c_log1p(_gam1(b0)) - c_log(t)
                 else:
-                    ans = math.exp(z) * (a0 / a) * (_gam1(b0) + 1.0) / t
+                    ans = c_exp(z) * (a0 / a) * (_gam1(b0) + 1.0) / t
         else:
             u = _gamln1(a0) + _algdiv(a0, b0)
-            z = _rfma(a, math.log(x), -u)
-            ans = (z + math.log(a0 / a)) if log_p else (a0 / a * math.exp(z))
+            z = _rfma(a, c_log(x), -u)
+            ans = (z + c_log(a0 / a)) if log_p else (a0 / a * c_exp(z))
     if ans == rd0 or ((not log_p) and a <= eps * 0.1):
         return ans
     tol = eps / a
@@ -3352,7 +3342,7 @@ def _bpser(a, b, x, eps, log_p):
             break
     if log_p:
         if a * sum_ > -1.0:
-            ans += math.log1p(a * sum_)
+            ans += c_log1p(a * sum_)
         else:
             ans = _NEGINF
     elif a * sum_ > -1.0:
@@ -3369,12 +3359,12 @@ def _bup(a, b, x, y, n, eps, give_log):
         mu = int(abs(_exparg(1)))
         k = int(_exparg(0))
         mu = min(mu, k)
-        d = math.exp(-float(mu))
+        d = c_exp(-float(mu))
     else:
         mu = 0
         d = 1.0
     ret = (
-        (_brcmp1(mu, a, b, x, y, True) - math.log(a))
+        (_brcmp1(mu, a, b, x, y, True) - c_log(a))
         if give_log
         else (_brcmp1(mu, a, b, x, y, False) / a)
     )
@@ -3401,7 +3391,7 @@ def _bup(a, b, x, y, n, eps, give_log):
         if d <= eps * w:
             break
     if give_log:
-        ret += math.log(w)
+        ret += c_log(w)
     else:
         ret *= w
     return ret
@@ -3460,7 +3450,7 @@ def _bfrac(a, b, x, y, lambda_, eps, log_p):
         bn /= bnp1
         anp1 = r
         bnp1 = 1.0
-    return (brc + math.log(r)) if log_p else (brc * r)
+    return (brc + c_log(r)) if log_p else (brc * r)
 
 
 def _brcomp(a, b, x, y, log_p):
@@ -3470,24 +3460,24 @@ def _brcomp(a, b, x, y, log_p):
     a0 = min(a, b)
     if a0 < 8.0:
         if x <= 0.375:
-            lnx = math.log(x)
+            lnx = c_log(x)
             lny = _alnrel(-x)
         elif y > 0.375:
-            lnx = math.log(x)
-            lny = math.log(y)
+            lnx = c_log(x)
+            lny = c_log(y)
         else:
             lnx = _alnrel(-y)
-            lny = math.log(y)
+            lny = c_log(y)
         z = _rfma(a, lnx, b * lny)
         if a0 >= 1.0:
             z -= _betaln(a, b)
-            return z if log_p else math.exp(z)
+            return z if log_p else c_exp(z)
         b0 = max(a, b)
         if b0 >= 8.0:
             u = _gamln1(a0) + _algdiv(a0, b0)
-            return (math.log(a0) + (z - u)) if log_p else (a0 * math.exp(z - u))
+            return (c_log(a0) + (z - u)) if log_p else (a0 * c_exp(z - u))
         if b0 <= 1.0:
-            e_z = z if log_p else math.exp(z)
+            e_z = z if log_p else c_exp(z)
             if (not log_p) and e_z == 0.0:
                 return 0.0
             apb = a + b
@@ -3497,7 +3487,7 @@ def _brcomp(a, b, x, y, log_p):
                 z = _gam1(apb) + 1.0
             c = (_gam1(a) + 1.0) * (_gam1(b) + 1.0) / z
             return (
-                (e_z + math.log(a0 * c) - math.log1p(a0 / b0))
+                (e_z + c_log(a0 * c) - c_log1p(a0 / b0))
                 if log_p
                 else (e_z * (a0 * c) / (a0 / b0 + 1.0))
             )
@@ -3508,7 +3498,7 @@ def _brcomp(a, b, x, y, log_p):
             for _i in range(1, n + 1):
                 b0 += -1.0
                 c *= b0 / (a0 + b0)
-            u = math.log(c) + u
+            u = c_log(c) + u
         z -= u
         b0 += -1.0
         apb = a0 + b0
@@ -3518,9 +3508,9 @@ def _brcomp(a, b, x, y, log_p):
         else:
             t = _gam1(apb) + 1.0
         return (
-            (math.log(a0) + z + math.log1p(_gam1(b0)) - math.log(t))
+            (c_log(a0) + z + c_log1p(_gam1(b0)) - c_log(t))
             if log_p
-            else (a0 * math.exp(z) * (_gam1(b0) + 1.0) / t)
+            else (a0 * c_exp(z) * (_gam1(b0) + 1.0) / t)
         )
     else:
         const__ = 0.398942280401433
@@ -3539,14 +3529,14 @@ def _brcomp(a, b, x, y, log_p):
             x0 = 1.0 / (h + 1.0)
             y0 = h / (h + 1.0)
         e = -lambda_ / a
-        u = (e - math.log(x / x0)) if abs(e) > 0.6 else _rlog1(e)
+        u = (e - c_log(x / x0)) if abs(e) > 0.6 else _rlog1(e)
         e = lambda_ / b
-        v = _rlog1(e) if abs(e) <= 0.6 else (e - math.log(y / y0))
-        z = -_rfma(a, u, b * v) if log_p else math.exp(-_rfma(a, u, b * v))
+        v = _rlog1(e) if abs(e) <= 0.6 else (e - c_log(y / y0))
+        z = -_rfma(a, u, b * v) if log_p else c_exp(-_rfma(a, u, b * v))
         return (
-            (_rfma(0.5, math.log(b * x0), -_M_LN_SQRT_2PI) + z - _bcorr(a, b))
+            (_rfma(0.5, c_log(b * x0), -_M_LN_SQRT_2PI) + z - _bcorr(a, b))
             if log_p
-            else (const__ * math.sqrt(b * x0) * z * math.exp(-_bcorr(a, b)))
+            else (const__ * c_sqrt(b * x0) * z * c_exp(-_bcorr(a, b)))
         )
 
 
@@ -3554,14 +3544,14 @@ def _brcmp1(mu, a, b, x, y, give_log):
     a0 = min(a, b)
     if a0 < 8.0:
         if x <= 0.375:
-            lnx = math.log(x)
+            lnx = c_log(x)
             lny = _alnrel(-x)
         elif y > 0.375:
-            lnx = math.log(x)
-            lny = math.log(y)
+            lnx = c_log(x)
+            lny = c_log(y)
         else:
             lnx = _alnrel(-y)
-            lny = math.log(y)
+            lny = c_log(y)
         z = _rfma(a, lnx, b * lny)
         if a0 >= 1.0:
             z -= _betaln(a, b)
@@ -3570,7 +3560,7 @@ def _brcmp1(mu, a, b, x, y, give_log):
         if b0 >= 8.0:
             u = _gamln1(a0) + _algdiv(a0, b0)
             return (
-                (math.log(a0) + _esum(mu, z - u, True))
+                (c_log(a0) + _esum(mu, z - u, True))
                 if give_log
                 else (a0 * _esum(mu, z - u, False))
             )
@@ -3584,12 +3574,12 @@ def _brcmp1(mu, a, b, x, y, give_log):
             else:
                 z = _gam1(apb) + 1.0
             c = (
-                (math.log1p(_gam1(a)) + math.log1p(_gam1(b)) - math.log(z))
+                (c_log1p(_gam1(a)) + c_log1p(_gam1(b)) - c_log(z))
                 if give_log
                 else ((_gam1(a) + 1.0) * (_gam1(b) + 1.0) / z)
             )
             return (
-                (ans + math.log(a0) + c - math.log1p(a0 / b0))
+                (ans + c_log(a0) + c - c_log1p(a0 / b0))
                 if give_log
                 else (ans * (a0 * c) / (a0 / b0 + 1.0))
             )
@@ -3600,7 +3590,7 @@ def _brcmp1(mu, a, b, x, y, give_log):
             for _i in range(1, n + 1):
                 b0 += -1.0
                 c *= b0 / (a0 + b0)
-            u += math.log(c)
+            u += c_log(c)
         z -= u
         b0 += -1.0
         apb = a0 + b0
@@ -3609,7 +3599,7 @@ def _brcmp1(mu, a, b, x, y, give_log):
         else:
             t = _gam1(apb) + 1.0
         return (
-            (math.log(a0) + _esum(mu, z, True) + math.log1p(_gam1(b0)) - math.log(t))
+            (c_log(a0) + _esum(mu, z, True) + c_log1p(_gam1(b0)) - c_log(t))
             if give_log
             else (a0 * _esum(mu, z, False) * (_gam1(b0) + 1.0) / t)
         )
@@ -3629,27 +3619,27 @@ def _brcmp1(mu, a, b, x, y, give_log):
             h = a / b
             x0 = h / (h + 1.0)
             y0 = 1.0 / (h + 1.0)
-        lx0 = -math.log1p(b / a)
+        lx0 = -c_log1p(b / a)
         e = -lambda_ / a
-        u = (e - math.log(x / x0)) if abs(e) > 0.6 else _rlog1(e)
+        u = (e - c_log(x / x0)) if abs(e) > 0.6 else _rlog1(e)
         e = lambda_ / b
-        v = (e - math.log(y / y0)) if abs(e) > 0.6 else _rlog1(e)
+        v = (e - c_log(y / y0)) if abs(e) > 0.6 else _rlog1(e)
         z = _esum(mu, -_rfma(a, u, b * v), give_log)
         return (
-            (math.log(const__) + (math.log(b) + lx0) / 2.0 + z - _bcorr(a, b))
+            (c_log(const__) + (c_log(b) + lx0) / 2.0 + z - _bcorr(a, b))
             if give_log
-            else (const__ * math.sqrt(b * x0) * z * math.exp(-_bcorr(a, b)))
+            else (const__ * c_sqrt(b * x0) * z * c_exp(-_bcorr(a, b)))
         )
 
 
 def _grat_r(a, x, log_r, eps):
     if a * x == 0.0:
-        return math.exp(-log_r) if x <= a else 0.0
+        return c_exp(-log_r) if x <= a else 0.0
     elif a == 0.5:
         if x < 0.25:
-            p = _erf__(math.sqrt(x))
-            return (0.5 - p + 0.5) * math.exp(-log_r)
-        sx = math.sqrt(x)
+            p = _erf__(c_sqrt(x))
+            return (0.5 - p + 0.5) * c_exp(-log_r)
+        sx = c_sqrt(x)
         return _erfc1(1, sx) / sx * _M_SQRT_PI
     elif x < 1.1:
         an = 3.0
@@ -3664,16 +3654,16 @@ def _grat_r(a, x, log_r, eps):
             if not (abs(t) > tol):
                 break
         j = a * x * _rfma(sum_ / 6.0 - 0.5 / (a + 2.0), x, 1.0 / (a + 1.0))
-        z = a * math.log(x)
+        z = a * c_log(x)
         h = _gam1(a)
         g = h + 1.0
         if (x >= 0.25 and (a < x / 2.59)) or (z > -0.13394):
             ll = _rexpm1(z)
             q = _rfma(_rfma(ll + 0.5 + 0.5, j, -ll), g, -h)
-            return 0.0 if q <= 0.0 else q * math.exp(-log_r)
+            return 0.0 if q <= 0.0 else q * c_exp(-log_r)
         else:
-            p = math.exp(z) * g * (0.5 - j + 0.5)
-            return (0.5 - p + 0.5) * math.exp(-log_r)
+            p = c_exp(z) * g * (0.5 - j + 0.5)
+            return (0.5 - p + 0.5) * c_exp(-log_r)
     else:
         a2n_1 = 1.0
         a2n = 1.0
@@ -3701,20 +3691,20 @@ def _bgrat(a, b, x, y, w, eps, log_w):
     d = [0.0] * n_terms
     bm1 = b - 0.5 - 0.5
     nu = a + bm1 * 0.5
-    lnx = math.log(x) if y > 0.375 else _alnrel(-y)
+    lnx = c_log(x) if y > 0.375 else _alnrel(-y)
     z = -nu * lnx
     if b * z == 0.0:
         return w, 1
-    log_r = _rfma(nu, lnx, _rfma(b, math.log(z), math.log(b) + math.log1p(_gam1(b))))
-    log_u = log_r - _rfma(b, math.log(nu), _algdiv(b, a))
-    u = math.exp(log_u)
+    log_r = _rfma(nu, lnx, _rfma(b, c_log(z), c_log(b) + c_log1p(_gam1(b))))
+    log_u = log_r - _rfma(b, c_log(nu), _algdiv(b, a))
+    u = c_exp(log_u)
     if log_u == _NEGINF:
         return w, 2
     u_0 = u == 0.0
     if log_w:
-        ll = 0.0 if w == _NEGINF else math.exp(w - log_u)
+        ll = 0.0 if w == _NEGINF else c_exp(w - log_u)
     else:
-        ll = 0.0 if w == 0.0 else math.exp(math.log(w) - log_u)
+        ll = 0.0 if w == 0.0 else c_exp(c_log(w) - log_u)
     q_r = _grat_r(b, z, log_r, eps)
     v = 0.25 / (nu * nu)
     t2 = lnx * 0.25 * lnx
@@ -3749,9 +3739,9 @@ def _bgrat(a, b, x, y, w, eps, log_w):
         elif n == n_terms:
             ierr = 4
     if log_w:
-        w = _logspace_add(w, log_u + math.log(sum_))
+        w = _logspace_add(w, log_u + c_log(sum_))
     else:
-        w += math.exp(log_u + math.log(sum_)) if u_0 else u * sum_
+        w += c_exp(log_u + c_log(sum_)) if u_0 else u * sum_
     return w, ierr
 
 
@@ -3768,22 +3758,22 @@ def _basym(a, b, lambda_, eps, log_p):
     if log_p:
         t = -f
     else:
-        t = math.exp(-f)
+        t = c_exp(-f)
         if t == 0.0:
             return 0.0
-    z0 = math.sqrt(f)
+    z0 = c_sqrt(f)
     z = z0 / e1 * 0.5
     z2 = f + f
     if a < b:
         h = a / b
         r0 = 1.0 / (h + 1.0)
         r1 = (b - a) / b
-        w0 = 1.0 / math.sqrt(a * (h + 1.0))
+        w0 = 1.0 / c_sqrt(a * (h + 1.0))
     else:
         h = b / a
         r0 = 1.0 / (h + 1.0)
         r1 = (b - a) / a
-        w0 = 1.0 / math.sqrt(b * (h + 1.0))
+        w0 = 1.0 / c_sqrt(b * (h + 1.0))
     a0[0] = r1 * 0.66666666666666663
     c[0] = a0[0] * -0.5
     d[0] = -c[0]
@@ -3830,8 +3820,8 @@ def _basym(a, b, lambda_, eps, log_p):
         if abs(t0) + abs(t1) <= eps * sum_:
             break
     if log_p:
-        return ln_e0 + t - _bcorr(a, b) + math.log(sum_)
-    u = math.exp(-_bcorr(a, b))
+        return ln_e0 + t - _bcorr(a, b) + c_log(sum_)
+    u = c_exp(-_bcorr(a, b))
     return e0 * t * u * sum_
 
 
@@ -3845,9 +3835,9 @@ def _R_Log1_Exp_toms(x):
     if x > -_M_LN2:
         v = -_rexpm1(x)
         if v > 0.0:
-            return math.log(v)
+            return c_log(v)
         return _NEGINF if v == 0.0 else _NAN
-    return math.log1p(-math.exp(x))
+    return c_log1p(-c_exp(x))
 
 
 def _bratio(a, b, x, y, log_p):
@@ -3883,11 +3873,11 @@ def _bratio(a, b, x, y, log_p):
     if (b if a_lt_b else a) < eps * 0.001:
         if log_p:
             if a_lt_b:
-                w = math.log1p(-a / (a + b))
-                w1 = math.log(a / (a + b))
+                w = c_log1p(-a / (a + b))
+                w1 = c_log(a / (a + b))
             else:
-                w = math.log(b / (a + b))
-                w1 = math.log1p(-b / (a + b))
+                w = c_log(b / (a + b))
+                w1 = c_log1p(-b / (a + b))
         else:
             w = b / (a + b)
             w1 = a / (a + b)
@@ -3901,16 +3891,16 @@ def _bratio(a, b, x, y, log_p):
 
     def end_from_w(wv):
         if log_p:
-            w1v = math.log1p(-wv)
-            wv = math.log(wv)
+            w1v = c_log1p(-wv)
+            wv = c_log(wv)
         else:
             w1v = 0.5 - wv + 0.5
         return _end(wv, w1v)
 
     def end_from_w1(w1v):
         if log_p:
-            wv = math.log1p(-w1v)
-            w1v = math.log(w1v)
+            wv = c_log1p(-w1v)
+            w1v = c_log(w1v)
         else:
             wv = 0.5 - w1v + 0.5
         return _end(wv, w1v)
@@ -3919,8 +3909,8 @@ def _bratio(a, b, x, y, log_p):
         if log_p:
             wv = _R_Log1_Exp_toms(w1v)
         else:
-            wv = -math.expm1(w1v)
-            w1v = math.exp(w1v)
+            wv = -c_expm1(w1v)
+            w1v = c_exp(w1v)
         return _end(wv, w1v)
 
     if min(a, b) <= 1.0:
@@ -3944,13 +3934,13 @@ def _bratio(a, b, x, y, log_p):
                 go_bpser_w = True
             elif x0 >= 0.29:
                 go_bpser_w1 = True
-            elif x0 < 0.1 and math.pow(x0 * b0, a0) <= 0.7:
+            elif x0 < 0.1 and c_pow(x0 * b0, a0) <= 0.7:
                 go_bpser_w = True
             elif b0 > 15.0:
                 w1 = 0.0
                 do_L131 = True
         else:
-            if a0 >= min(0.2, b0) or math.pow(x0, a0) <= 0.9:
+            if a0 >= min(0.2, b0) or c_pow(x0, a0) <= 0.9:
                 go_bpser_w = True
             elif x0 >= 0.3:
                 go_bpser_w1 = True
@@ -4080,17 +4070,17 @@ def lbeta(a, b):
         return _NEGINF
     if p >= 10:
         corr = _lgammacor(p) + _lgammacor(q) - _lgammacor(p + q)
-        s = _rfma(math.log(q), -0.5, _M_LN_SQRT_2PI) + corr
-        s = _rfma(p - 0.5, math.log(p / (p + q)), s)
-        return _rfma(q, math.log1p(-p / (p + q)), s)
+        s = _rfma(c_log(q), -0.5, _M_LN_SQRT_2PI) + corr
+        s = _rfma(p - 0.5, c_log(p / (p + q)), s)
+        return _rfma(q, c_log1p(-p / (p + q)), s)
     elif q >= 10:
         corr = _lgammacor(q) - _lgammacor(p + q)
         s = _lgammafn(p) + corr + p
-        s = _rfma(-p, math.log(p + q), s)
-        return _rfma(q - 0.5, math.log1p(-p / (p + q)), s)
+        s = _rfma(-p, c_log(p + q), s)
+        return _rfma(q - 0.5, c_log1p(-p / (p + q)), s)
     if p < 1e-306:
         return _c_lgamma(p) + (_c_lgamma(q) - _c_lgamma(p + q))
-    return math.log(gammafn(p) * (gammafn(q) / gammafn(p + q)))
+    return c_log(gammafn(p) * (gammafn(q) / gammafn(p + q)))
 
 
 def pt(x, n, lower_tail=True, log_p=False):
@@ -4106,9 +4096,9 @@ def pt(x, n, lower_tail=True, log_p=False):
     nx = _rfma(x / n, x, 1.0)
     if nx > 1e100:
         lval = _rfma(
-            -0.5 * n, 2 * math.log(abs(x)) - math.log(n), -lbeta(0.5 * n, 0.5)
-        ) - math.log(0.5 * n)
-        val = lval if log_p else math.exp(lval)
+            -0.5 * n, 2 * c_log(abs(x)) - c_log(n), -lbeta(0.5 * n, 0.5)
+        ) - c_log(0.5 * n)
+        val = lval if log_p else c_exp(lval)
     else:
         val = (
             pbeta(x * x / _rfma(x, x, n), 0.5, n / 2.0, False, log_p)
@@ -4119,7 +4109,7 @@ def pt(x, n, lower_tail=True, log_p=False):
         lower_tail = not lower_tail
     if log_p:
         if lower_tail:
-            return math.log1p(-0.5 * math.exp(val))
+            return c_log1p(-0.5 * c_exp(val))
         return val - _M_LN2
     val /= 2.0
     return (0.5 - val + 0.5) if lower_tail else val  # R_D_Cval
@@ -4225,24 +4215,24 @@ def dnbinom(x, size, prob, give_log=False):
     if x == 0:  # limiting case as size -> 0: point mass at 0
         if size == 0:
             return 0.0 if give_log else 1.0
-        return (size * math.log(prob)) if give_log else math.pow(prob, size)
+        return (size * c_log(prob)) if give_log else c_pow(prob, size)
     if not math.isfinite(size):
         size = _DBL_MAX
     if x < 1e-10 * size:  # 2 terms of Abramowitz & Stegun (6.1.47)
         xx2s = (
             (math.ldexp(x * (x - 1), -1) / size)
-            if x < math.sqrt(_DBL_MAX)
+            if x < c_sqrt(_DBL_MAX)
             else x * (math.ldexp(x, -1) / size)
         )
         v = (
-            size * math.log(prob)
-            + x * (math.log(size) + math.log1p(-prob))
+            size * c_log(prob)
+            + x * (c_log(size) + c_log1p(-prob))
             - _lgamma1p(x)
-            + math.log1p(xx2s)
+            + c_log1p(xx2s)
         )
-        return v if give_log else math.exp(v)
+        return v if give_log else c_exp(v)
     if give_log:
-        p = math.log1p(-x / (size + x)) if x < size else math.log(size / (size + x))
+        p = c_log1p(-x / (size + x)) if x < size else c_log(size / (size + x))
     else:
         p = size / (size + x)
     ans = _dbinom_raw(size, x + size, prob, 1 - prob, give_log)
@@ -4267,24 +4257,20 @@ def dnbinom_mu(x, size, mu, give_log=False):
         return _dpois_raw(x, mu, give_log)
     if x == 0:
         v = size * (
-            math.log(size / (size + mu)) if size < mu else math.log1p(-mu / (size + mu))
+            c_log(size / (size + mu)) if size < mu else c_log1p(-mu / (size + mu))
         )
-        return v if give_log else math.exp(v)
+        return v if give_log else c_exp(v)
     if x < 1e-10 * size:
-        p = (
-            math.log(size / (1 + size / mu))
-            if size < mu
-            else math.log(mu / (1 + mu / size))
-        )
+        p = c_log(size / (1 + size / mu)) if size < mu else c_log(mu / (1 + mu / size))
         xx2s = (
             (math.ldexp(x * (x - 1), -1) / size)
-            if x < math.sqrt(_DBL_MAX)
+            if x < c_sqrt(_DBL_MAX)
             else x * (math.ldexp(x, -1) / size)
         )
-        v = x * p - mu - _lgamma1p(x) + math.log1p(xx2s)
-        return v if give_log else math.exp(v)
+        v = x * p - mu - _lgamma1p(x) + c_log1p(xx2s)
+        return v if give_log else c_exp(v)
     if give_log:
-        p = math.log1p(-x / (size + x)) if x < size else math.log(size / (size + x))
+        p = c_log1p(-x / (size + x)) if x < size else c_log(size / (size + x))
     else:
         p = size / (size + x)
     ans = _dbinom_raw(size, x + size, size / (size + mu), mu / (size + mu), give_log)
@@ -4316,7 +4302,7 @@ _DBL_1__eps = float.fromhex("0x1.fffffffffffffp-1")
 
 def _R_DT_CIv(p, lower_tail, log_p):
     if log_p:
-        return (-math.expm1(p)) if lower_tail else math.exp(p)
+        return (-c_expm1(p)) if lower_tail else c_exp(p)
     return (0.5 - p + 0.5) if lower_tail else p
 
 
@@ -4327,7 +4313,7 @@ def _R_pow_di3(x):
 def _clog(x):
     """C ``log``: log(0) -> -Inf, log(<0) -> NaN (no Python exception)."""
     if x > 0:
-        return math.log(x)
+        return c_log(x)
     return _NEGINF if x == 0 else _NAN
 
 
@@ -4393,8 +4379,8 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
             la = _R_DT_log(alpha, lower_tail, log_p)
             pp, qq = p, q
         n_maybe_swaps += 1
-        acu = max(acu_min, math.pow(10.0, -13.0 - 2.5 / (pp * pp) - 0.5 / (a * a)))
-        u0 = (la + math.log(pp) + logbeta) / pp
+        acu = max(acu_min, c_pow(10.0, -13.0 - c_div(2.5, pp * pp) - c_div(0.5, a * a)))
+        u0 = (la + c_log(pp) + logbeta) / pp
         rp = pp * (1.0 - qq) / (pp + 1.0)
         t = 0.2
         u0_maybe = _M_LN2 * (-1021) < u0 < -0.01
@@ -4410,14 +4396,14 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
             )
             / 2.0
         ):
-            rp = rp * math.exp(u0)
-            u = (u0 - math.log1p(rp) / pp) if rp > -1.0 else u0
-            tx = xinbta = math.exp(u)
+            rp = rp * c_exp(u0)
+            u = (u0 - c_log1p(rp) / pp) if rp > -1.0 else u0
+            tx = xinbta = c_exp(u)
             use_log_x = True
             skip_init = True
 
         if not skip_init:
-            r = math.sqrt(-2 * la)
+            r = c_sqrt(-2 * la)
             y = r - _rfma(const2, r, const1) / _rfma(_rfma(const4, r, const3), r, 1.0)
             if pp > 1 and qq > 1:
                 r = _rfma(y, y, -3.0) / 6.0
@@ -4425,18 +4411,18 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
                 t = 1.0 / (qq + qq - 1.0)
                 h = 2.0 / (s + t)
                 w = _rfma(
-                    -(t - s), r + 5.0 / 6.0 - 2.0 / (3.0 * h), y * math.sqrt(h + r) / h
+                    -(t - s), r + 5.0 / 6.0 - 2.0 / (3.0 * h), y * c_sqrt(h + r) / h
                 )
                 if w > 300:
-                    t = w + w + math.log(qq) - math.log(pp)
-                    u = (-math.log1p(math.exp(t))) if t <= 18 else (-t - math.exp(-t))
-                    xinbta = math.exp(u)
+                    t = w + w + c_log(qq) - c_log(pp)
+                    u = (-c_log1p(c_exp(t))) if t <= 18 else (-t - c_exp(-t))
+                    xinbta = c_exp(u)
                 else:
-                    xinbta = pp / _rfma(qq, math.exp(w + w), pp)
-                    u = -math.log1p(qq / pp * math.exp(w + w))
+                    xinbta = pp / _rfma(qq, c_exp(w + w), pp)
+                    u = -c_log1p(qq / pp * c_exp(w + w))
             else:
                 r = qq + qq
-                t = 1.0 / (3.0 * math.sqrt(qq))
+                t = 1.0 / (3.0 * c_sqrt(qq))
                 t = r * _R_pow_di3(_rfma(t, -t + y, 1.0))
                 s = _rfma(4.0, pp, r) - 2.0
                 if t == 0 or (t < 0.0 and s >= t):
@@ -4445,25 +4431,25 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
                         if swap_tail
                         else _R_DT_Clog(alpha, lower_tail, log_p)
                     )
-                    xx = (l1ma + math.log(qq) + logbeta) / qq
+                    xx = (l1ma + c_log(qq) + logbeta) / qq
                     if xx <= 0.0:
-                        xinbta = -math.expm1(xx)
+                        xinbta = -c_expm1(xx)
                         u = _R_Log1_Exp(xx)
                     else:
-                        r_ = rp * math.exp(u0)
-                        u = (u0 - math.log1p(r_) / pp) if r_ > -1.0 else u0
-                        xinbta = math.exp(u)
+                        r_ = rp * c_exp(u0)
+                        u = (u0 - c_log1p(r_) / pp) if r_ > -1.0 else u0
+                        xinbta = c_exp(u)
                 else:
                     t = s / t
                     if t <= 1.0:
                         u = u0
-                        xinbta = math.exp(u)
+                        xinbta = c_exp(u)
                     else:
                         xinbta = 1.0 - 2.0 / (t + 1.0)
-                        u = math.log1p(-2.0 / (t + 1.0))
+                        u = c_log1p(-2.0 / (t + 1.0))
 
-            if (swap_tail and u >= -math.exp(log_q_cut)) or (
-                (not swap_tail) and u >= -math.exp(4 * log_q_cut) and pp / qq < 1000.0
+            if (swap_tail and u >= -c_exp(log_q_cut)) or (
+                (not swap_tail) and u >= -c_exp(4 * log_q_cut) and pp / qq < 1000.0
             ):
                 swap_tail = not swap_tail
                 if swap_tail:
@@ -4475,7 +4461,7 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
                     la = _R_DT_log(alpha, lower_tail, log_p)
                     pp, qq = p, q
                 u = _R_Log1_Exp(u)
-                xinbta = math.exp(u)
+                xinbta = c_exp(u)
 
             if not use_log_x:
                 use_log_x = u < log_q_cut
@@ -4504,12 +4490,10 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
                     xinbta = DBL_MIN
                 else:
                     xinbta = (
-                        0.5
-                        if xinbta > 1.1
-                        else (math.exp(u) if xinbta < p_lo else p_hi)
+                        0.5 if xinbta > 1.1 else (c_exp(u) if xinbta < p_lo else p_hi)
                     )
                     if bad_u:
-                        u = math.log(xinbta)
+                        u = c_log(xinbta)
 
         if goto_return:
             break
@@ -4527,7 +4511,7 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
                     0.0
                     if y == _NEGINF
                     else (y - la)
-                    * math.exp(_rfma(t, _R_Log1_Exp(u), _rfma(r, u, y - u + logbeta)))
+                    * c_exp(_rfma(t, _R_Log1_Exp(u), _rfma(r, u, y - u + logbeta)))
                 )
                 if not math.isfinite(w):
                     if n_maybe_swaps <= 1:
@@ -4553,26 +4537,24 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
                     converged = True
                     break
                 u = u_n
-                xinbta = math.exp(u)
+                xinbta = c_exp(u)
                 wprev = w
         else:
             for i_pb in range(1000):
                 y = pbeta_raw(xinbta, pp, qq, True, log_p)
                 w = (
                     (y - la)
-                    * math.exp(
+                    * c_exp(
                         _rfma(
                             t,
-                            math.log1p(-xinbta),
-                            _rfma(r, math.log(xinbta), y + logbeta),
+                            c_log1p(-xinbta),
+                            _rfma(r, c_log(xinbta), y + logbeta),
                         )
                     )
                     if log_p
                     else (y - a)
-                    * math.exp(
-                        _rfma(
-                            t, math.log1p(-xinbta), _rfma(r, math.log(xinbta), logbeta)
-                        )
+                    * c_exp(
+                        _rfma(t, c_log1p(-xinbta), _rfma(r, c_log(xinbta), logbeta))
                     )
                 )
                 if not math.isfinite(w):
@@ -4623,26 +4605,22 @@ def _qbeta_raw(alpha, p, q, lower_tail, log_p):
     if use_log_x:
         if add_N_step:
             if u_n != 1.0:
-                xinbta = math.exp(u_n)
+                xinbta = c_exp(u_n)
             y = pbeta_raw(xinbta, pp, qq, True, log_p)
             w = (
                 (y - la)
-                * math.exp(
-                    _rfma(
-                        t, math.log1p(-xinbta), _rfma(r, math.log(xinbta), y + logbeta)
-                    )
+                * c_exp(
+                    _rfma(t, c_log1p(-xinbta), _rfma(r, c_log(xinbta), y + logbeta))
                 )
                 if log_p
                 else (y - a)
-                * math.exp(
-                    _rfma(t, math.log1p(-xinbta), _rfma(r, math.log(xinbta), logbeta))
-                )
+                * c_exp(_rfma(t, c_log1p(-xinbta), _rfma(r, c_log(xinbta), logbeta)))
             )
             tx = (xinbta - w) if math.isfinite(w) else xinbta
         else:
             if swap_tail:
-                return -math.expm1(u_n), math.exp(u_n)
-            return math.exp(u_n), -math.expm1(u_n)
+                return -c_expm1(u_n), c_exp(u_n)
+            return c_exp(u_n), -c_expm1(u_n)
     if swap_tail:
         return 1 - tx, tx
     return tx, 1 - tx
@@ -4674,18 +4652,18 @@ def dt(x, n, give_log=False):
     lrg_x2n = x2n > 1.0 / _DBL_EPSILON
     if lrg_x2n:
         ax = abs(x)
-        l_x2n = math.log(ax) - math.log(n) / 2.0
+        l_x2n = c_log(ax) - c_log(n) / 2.0
         u = n * l_x2n
     elif x2n > 0.2:
-        l_x2n = math.log(1 + x2n) / 2.0
+        l_x2n = c_log(1 + x2n) / 2.0
         u = n * l_x2n
     else:
-        l_x2n = math.log1p(x2n) / 2.0
+        l_x2n = c_log1p(x2n) / 2.0
         u = -_bd0(n / 2.0, _rfma(x, x, n) / 2.0) + x * x / 2.0
     if give_log:
         return t - u - (_M_LN_SQRT_2PI + l_x2n)
-    i_sqrt = (math.sqrt(n) / ax) if lrg_x2n else math.exp(-l_x2n)
-    return math.exp(t - u) * _M_1_SQRT_2PI * i_sqrt
+    i_sqrt = (c_sqrt(n) / ax) if lrg_x2n else c_exp(-l_x2n)
+    return c_exp(t - u) * _M_1_SQRT_2PI * i_sqrt
 
 
 def tanpi(x):
@@ -4771,35 +4749,35 @@ def qt(p, ndf, lower_tail=True, log_p=False):
         return 0.5 * (lx + ux)
     if ndf > 1e20:
         return qnorm5(p, 0.0, 1.0, lower_tail, log_p)
-    P = math.exp(p) if log_p else p  # R_D_qIv
+    P = c_exp(p) if log_p else p  # R_D_qIv
     neg = ((not lower_tail) or P < 0.5) and (lower_tail or P > 0.5)
     is_neg_lower = lower_tail == neg
     if neg:
         P = 2 * (
-            (P if lower_tail else -math.expm1(p))
+            (P if lower_tail else -c_expm1(p))
             if log_p
             else (P if lower_tail else (0.5 - p + 0.5))
         )  # R_D_Lval
     else:
         P = 2 * (
-            (-math.expm1(p) if lower_tail else P)
+            (-c_expm1(p) if lower_tail else P)
             if log_p
             else ((0.5 - p + 0.5) if lower_tail else p)
         )  # R_D_Cval
     if abs(ndf - 2) < eps:
         if P > _DBL_MIN:
             if 3 * P < _DBL_EPSILON:
-                q = 1 / math.sqrt(P)
+                q = 1 / c_sqrt(P)
             elif P > 0.9:
-                q = (1 - P) * math.sqrt(2 / (P * (2 - P)))
+                q = (1 - P) * c_sqrt(2 / (P * (2 - P)))
             else:
-                q = math.sqrt(2 / (P * (2 - P)) - 2)
+                q = c_sqrt(2 / (P * (2 - P)) - 2)
         else:
             if log_p:
                 q = (
-                    (math.exp(-p / 2) / _M_SQRT2)
+                    (c_exp(-p / 2) / _M_SQRT2)
                     if is_neg_lower
-                    else 1 / math.sqrt(-math.expm1(p))
+                    else 1 / c_sqrt(-c_expm1(p))
                 )
             else:
                 q = _INF
@@ -4811,9 +4789,9 @@ def qt(p, ndf, lower_tail=True, log_p=False):
         else:
             if log_p:
                 q = (
-                    (_M_1_PI * math.exp(-p))
+                    (_M_1_PI * c_exp(-p))
                     if is_neg_lower
-                    else -1.0 / (math.pi * math.expm1(p))
+                    else -1.0 / (math.pi * c_expm1(p))
                 )
             else:
                 q = _INF
@@ -4823,16 +4801,16 @@ def qt(p, ndf, lower_tail=True, log_p=False):
         a = 1 / (ndf - 0.5)
         b = 48 / (a * a)
         c = ((20700 * a / b - 98) * a - 16) * a + 96.36
-        d = ((94.5 / (b + c) - 3) / b + 1) * math.sqrt(a * _M_PI_2) * ndf
+        d = ((94.5 / (b + c) - 3) / b + 1) * c_sqrt(a * _M_PI_2) * ndf
         P_ok1 = P > _DBL_MIN or not log_p
         P_ok = P_ok1
         if P_ok1:
-            y = math.pow(d * P, 2.0 / ndf)
+            y = c_pow(d * P, 2.0 / ndf)
             P_ok = y >= _DBL_EPSILON
         if not P_ok:
             log_P2 = _R_D_log(p, log_p) if is_neg_lower else _R_D_LExp(p, log_p)
-            x = (math.log(d) + _M_LN2 + log_P2) / ndf
-            y = math.exp(2 * x)
+            x = (c_log(d) + _M_LN2 + log_P2) / ndf
+            y = c_exp(2 * x)
         if (ndf < 2.1 and P > 0.5) or y > 0.05 + a:
             if P_ok:
                 x = qnorm5(0.5 * P, 0.0, 1.0, True, False)
@@ -4843,10 +4821,10 @@ def qt(p, ndf, lower_tail=True, log_p=False):
                 c += 0.3 * (ndf - 4.5) * (x + 0.6)
             c = (((0.05 * d * x - 5) * x - 7) * x - 2) * x + b + c
             y = (((((0.4 * y + 6.3) * y + 36) * y + 94.5) / c - y - 3) / b + 1) * x
-            y = math.expm1(a * y * y)
-            q = math.sqrt(ndf * y)
+            y = c_expm1(a * y * y)
+            q = c_sqrt(ndf * y)
         elif (not P_ok) and x < -_M_LN2 * 53:
-            q = math.sqrt(ndf) * math.exp(-x)
+            q = c_sqrt(ndf) * c_exp(-x)
         else:
             y = (
                 (
@@ -4856,9 +4834,9 @@ def qt(p, ndf, lower_tail=True, log_p=False):
                 * y
                 - 1
             ) * (ndf + 1) / (ndf + 2) + 1 / y
-            q = math.sqrt(ndf * y)
+            q = c_sqrt(ndf * y)
         if P_ok1:
-            M = abs(math.sqrt(1.7976931348623157e308 / 2.0) - ndf)
+            M = abs(c_sqrt(1.7976931348623157e308 / 2.0) - ndf)
             it = 0
             while it < 10:
                 it += 1
@@ -4914,7 +4892,7 @@ def qf(p, df1, df2, lower_tail=True, log_p=False):
 
 
 def _R_nonint(x):
-    return abs(x - float(round(x))) > 1e-9 * max(1.0, abs(x))
+    return abs(x - _r_forceint(x)) > 1e-9 * max(1.0, abs(x))
 
 
 def dbinom(x, n, p, give_log=False):
@@ -4976,10 +4954,10 @@ def dbeta(x, a, b, give_log=False):
         if b < 1:
             return _INF
     if a <= 2 or b <= 2:
-        lval = _rfma(a - 1, math.log(x), (b - 1) * math.log1p(-x)) - lbeta(a, b)
+        lval = _rfma(a - 1, c_log(x), (b - 1) * c_log1p(-x)) - lbeta(a, b)
     else:
-        lval = math.log(a + b - 1) + _dbinom_raw(a - 1, a + b - 2, x, 1 - x, True)
-    return lval if give_log else math.exp(lval)
+        lval = c_log(a + b - 1) + _dbinom_raw(a - 1, a + b - 2, x, 1 - x, True)
+    return lval if give_log else c_exp(lval)
 
 
 def _do_search(y, z, p, cdf, incr, lower_tail, log_p, y_max):
@@ -5021,7 +4999,7 @@ def _do_search(y, z, p, cdf, incr, lower_tail, log_p, y_max):
 
 def _q_discrete(p, lower_tail, log_p, mu, sigma, gamma, cdf, y_max):
     z = qnorm5(p, 0.0, 1.0, lower_tail, log_p)
-    y = float(round(mu + sigma * (z + gamma * (z * z - 1) / 6)))
+    y = _r_forceint(_rfma(sigma, z + gamma * _rfma(z, z, -1.0) / 6, mu))
     if y_max is not None:
         if y > y_max:
             y = y_max
@@ -5072,7 +5050,7 @@ def qpois(p, lambda_, lower_tail=True, log_p=False):
         return 0.0
     if p == _dt1(lower_tail, log_p):
         return _INF
-    sigma = math.sqrt(lambda_)
+    sigma = c_sqrt(lambda_)
     gamma = 1.0 / sigma
 
     def _cdf(y, lt, lg):
@@ -5112,7 +5090,7 @@ def qbinom(p, n, pr, lower_tail=True, log_p=False):
         return n
     q = 1 - pr
     mu = n * pr
-    sigma = math.sqrt(n * pr * q)
+    sigma = c_sqrt(n * pr * q)
     gamma = (q - pr) / sigma
 
     def _cdf(y, lt, lg):
@@ -5148,7 +5126,7 @@ def qnbinom_mu(p, size, mu, lower_tail=True, log_p=False):
             return _INF if lower_tail else 0.0
     Q = 1 + mu / size  # = 1/prob
     P = mu / size  # = (1-prob)/prob = Q - 1
-    sigma = math.sqrt(size * P * Q)
+    sigma = c_sqrt(size * P * Q)
     gamma = (Q + P) / sigma
 
     def _cdf(y, lt, lg):
@@ -5185,7 +5163,7 @@ def qnbinom(p, size, prob, lower_tail=True, log_p=False):
     Q = 1.0 / prob
     P = (1.0 - prob) * Q  # = (1-prob)/prob = Q-1
     mu = size * P
-    sigma = math.sqrt(size * P * Q)
+    sigma = c_sqrt(size * P * Q)
     gamma = (Q + P) / sigma
 
     def _cdf(y, lt, lg):
@@ -5201,9 +5179,7 @@ def dexp(x, scale, give_log=False):
         return _NAN
     if x < 0.0:
         return _NEGINF if give_log else 0.0
-    return (
-        ((-x / scale) - math.log(scale)) if give_log else math.exp(-x / scale) / scale
-    )
+    return ((-x / scale) - c_log(scale)) if give_log else c_exp(-x / scale) / scale
 
 
 def pexp(x, scale, lower_tail=True, log_p=False):
@@ -5215,8 +5191,8 @@ def pexp(x, scale, lower_tail=True, log_p=False):
         return _dt0(lower_tail, log_p)
     x = -(x / scale)
     if lower_tail:
-        return _R_Log1_Exp(x) if log_p else -math.expm1(x)
-    return x if log_p else math.exp(x)
+        return _R_Log1_Exp(x) if log_p else -c_expm1(x)
+    return x if log_p else c_exp(x)
 
 
 def qexp(p, scale, lower_tail=True, log_p=False):
@@ -5232,37 +5208,15 @@ def qexp(p, scale, lower_tail=True, log_p=False):
 
 
 def _R_D_Clog(p, log_p):
-    return _c_log1p(-p) if log_p else (0.5 - p + 0.5)
+    return c_log1p(-p) if log_p else (0.5 - p + 0.5)
 
 
 def _log1pexp(x):
     if x <= 18.0:
-        return math.log1p(math.exp(x))
+        return c_log1p(c_exp(x))
     if x > 33.3:
         return x
-    return x + math.exp(-x)
-
-
-def _c_log(x):
-    """C ``log``: -Inf at 0 and NaN below, where ``math.log`` raises."""
-    if x > 0:
-        return math.log(x)
-    return _NEGINF if x == 0 else _NAN
-
-
-def _c_log1p(x):
-    """C ``log1p``: -Inf at -1 and NaN below, where ``math.log1p`` raises."""
-    if x > -1.0:
-        return math.log1p(x)
-    return _NEGINF if x == -1.0 else _NAN
-
-
-def _c_div(a, b):
-    if b != 0.0 or math.isnan(a):
-        return a / b
-    if a == 0.0:
-        return _NAN
-    return math.copysign(_INF, a) * math.copysign(1.0, b)
+    return x + c_exp(-x)
 
 
 def _q_p01_boundaries(p, lower_tail, log_p, left, right):
@@ -5289,11 +5243,8 @@ def dcauchy(x, location=0.0, scale=1.0, give_log=False):
     if scale <= 0.0:
         return _NAN
     y = (x - location) / scale
-    return (
-        (-math.log(math.pi * scale * (1.0 + y * y)))
-        if give_log
-        else 1.0 / (math.pi * scale * (1.0 + y * y))
-    )
+    d = math.pi * scale * _rfma(y, y, 1.0)
+    return -c_log(d) if give_log else 1.0 / d
 
 
 def pcauchy(x, location=0.0, scale=1.0, lower_tail=True, log_p=False):
@@ -5312,9 +5263,9 @@ def pcauchy(x, location=0.0, scale=1.0, lower_tail=True, log_p=False):
         y = math.atan(1 / x) / math.pi
         if x > 0:
             return _R_D_Clog(y, log_p)
-        return math.log(-y) if log_p else -y
+        return c_log(-y) if log_p else -y
     v = 0.5 + math.atan(x) / math.pi
-    return math.log(v) if log_p else v
+    return c_log(v) if log_p else v
 
 
 def qcauchy(p, location=0.0, scale=1.0, lower_tail=True, log_p=False):
@@ -5332,9 +5283,9 @@ def qcauchy(p, location=0.0, scale=1.0, lower_tail=True, log_p=False):
             if p == 0.0:
                 return my_inf
             lower_tail = not lower_tail
-            p = -math.expm1(p)
+            p = -c_expm1(p)
         else:
-            p = math.exp(p)
+            p = c_exp(p)
     elif p > 0.5:
         if p == 1.0:
             return my_inf
@@ -5353,9 +5304,9 @@ def dlogis(x, location=0.0, scale=1.0, give_log=False):
     if scale <= 0.0:
         return _NAN
     x = abs((x - location) / scale)
-    e = math.exp(-x)
+    e = c_exp(-x)
     f = 1.0 + e
-    return (-(x + math.log(scale * f * f))) if give_log else e / (scale * f * f)
+    return (-(x + c_log(scale * f * f))) if give_log else e / (scale * f * f)
 
 
 def plogis(x, location=0.0, scale=1.0, lower_tail=True, log_p=False):
@@ -5370,7 +5321,7 @@ def plogis(x, location=0.0, scale=1.0, lower_tail=True, log_p=False):
         return _dt1(lower_tail, log_p) if x > 0 else _dt0(lower_tail, log_p)
     if log_p:
         return -_log1pexp(-x if lower_tail else x)
-    return 1.0 / (1.0 + math.exp(-x if lower_tail else x))
+    return 1.0 / (1.0 + c_exp(-x if lower_tail else x))
 
 
 def qlogis(p, location=0.0, scale=1.0, lower_tail=True, log_p=False):
@@ -5386,8 +5337,8 @@ def qlogis(p, location=0.0, scale=1.0, lower_tail=True, log_p=False):
     if log_p:
         p = (p - _R_Log1_Exp(p)) if lower_tail else (_R_Log1_Exp(p) - p)
     else:
-        p = math.log((p / (1.0 - p)) if lower_tail else ((1.0 - p) / p))
-    return location + scale * p
+        p = c_log((p / (1.0 - p)) if lower_tail else ((1.0 - p) / p))
+    return _rfma(scale, p, location)
 
 
 def dlnorm(x, meanlog=0.0, sdlog=1.0, give_log=False):
@@ -5395,20 +5346,20 @@ def dlnorm(x, meanlog=0.0, sdlog=1.0, give_log=False):
         return x + meanlog + sdlog
     if sdlog < 0:
         return _NAN
-    if (not math.isfinite(x)) and _c_log(x) == meanlog:
+    if (not math.isfinite(x)) and c_log(x) == meanlog:
         return _NAN  # log(x) - meanlog is NaN
     rd0 = _NEGINF if give_log else 0.0
     if sdlog == 0.0:
-        return _INF if _c_log(x) == meanlog else rd0
+        return _INF if c_log(x) == meanlog else rd0
     if x <= 0:
         return rd0
-    y = (math.log(x) - meanlog) / sdlog
+    y = (c_log(x) - meanlog) / sdlog
     if give_log:
         # dlnorm.c:47 `-(M_LN_SQRT_2PI + 0.5*y*y + log(x*sdlog))`: clang fuses
         # `M_LN_SQRT_2PI + (0.5*y)*y` into one fmadd on arm64 (same shape as
         # dnorm4 above), so `_rfma` keeps this 0-ulp to R on both arches.
-        return -(_rfma(0.5 * y, y, _M_LN_SQRT_2PI) + math.log(x * sdlog))
-    return _M_1_SQRT_2PI * math.exp(-0.5 * y * y) / (x * sdlog)
+        return -(_rfma(0.5 * y, y, _M_LN_SQRT_2PI) + c_log(x * sdlog))
+    return _M_1_SQRT_2PI * c_exp(-0.5 * y * y) / (x * sdlog)
 
 
 def plnorm(x, meanlog=0.0, sdlog=1.0, lower_tail=True, log_p=False):
@@ -5417,7 +5368,7 @@ def plnorm(x, meanlog=0.0, sdlog=1.0, lower_tail=True, log_p=False):
     if sdlog < 0:
         return _NAN
     if x > 0:
-        return pnorm5(math.log(x), meanlog, sdlog, lower_tail, log_p)
+        return pnorm5(c_log(x), meanlog, sdlog, lower_tail, log_p)
     return _dt0(lower_tail, log_p)
 
 
@@ -5427,7 +5378,7 @@ def qlnorm(p, meanlog=0.0, sdlog=1.0, lower_tail=True, log_p=False):
     b = _q_p01_boundaries(p, lower_tail, log_p, 0.0, _INF)
     if b is not None:
         return b
-    return math.exp(qnorm5(p, meanlog, sdlog, lower_tail, log_p))
+    return c_exp(qnorm5(p, meanlog, sdlog, lower_tail, log_p))
 
 
 def dweibull(x, shape, scale=1.0, give_log=False):
@@ -5442,11 +5393,11 @@ def dweibull(x, shape, scale=1.0, give_log=False):
         return rd0
     if x == 0 and shape < 1:
         return _INF
-    tmp1 = math.pow(x / scale, shape - 1)
+    tmp1 = c_pow(x / scale, shape - 1)
     tmp2 = tmp1 * (x / scale)
     if give_log:
-        return -tmp2 + math.log(shape * tmp1 / scale)
-    return shape * tmp1 * math.exp(-tmp2) / scale
+        return -tmp2 + c_log(shape * tmp1 / scale)
+    return shape * tmp1 * c_exp(-tmp2) / scale
 
 
 def pweibull(x, shape, scale=1.0, lower_tail=True, log_p=False):
@@ -5456,10 +5407,10 @@ def pweibull(x, shape, scale=1.0, lower_tail=True, log_p=False):
         return _NAN
     if x <= 0:
         return _dt0(lower_tail, log_p)
-    x = -math.pow(x / scale, shape)
+    x = -c_pow(x / scale, shape)
     if lower_tail:
-        return _R_Log1_Exp(x) if log_p else -math.expm1(x)
-    return x if log_p else math.exp(x)
+        return _R_Log1_Exp(x) if log_p else -c_expm1(x)
+    return x if log_p else c_exp(x)
 
 
 def qweibull(p, shape, scale=1.0, lower_tail=True, log_p=False):
@@ -5470,7 +5421,7 @@ def qweibull(p, shape, scale=1.0, lower_tail=True, log_p=False):
     b = _q_p01_boundaries(p, lower_tail, log_p, 0.0, _INF)
     if b is not None:
         return b
-    return scale * math.pow(-_R_DT_Clog(p, lower_tail, log_p), 1.0 / shape)
+    return scale * c_pow(-_R_DT_Clog(p, lower_tail, log_p), 1.0 / shape)
 
 
 def dgeom(x, p, give_log=False):
@@ -5485,7 +5436,7 @@ def dgeom(x, p, give_log=False):
         return rd0
     x = _r_forceint(x)
     prob = _dbinom_raw(0.0, x, p, 1 - p, give_log)  # (1-p)^x, stable for small p
-    return (math.log(p) + prob) if give_log else p * prob
+    return (c_log(p) + prob) if give_log else p * prob
 
 
 def pgeom(x, p, lower_tail=True, log_p=False):
@@ -5501,12 +5452,12 @@ def pgeom(x, p, lower_tail=True, log_p=False):
     if p == 1.0:  # we cannot assume IEEE
         xv = 1.0 if lower_tail else 0.0
         if log_p:
-            return math.log(xv) if xv > 0 else _NEGINF
+            return c_log(xv) if xv > 0 else _NEGINF
         return xv
-    x = math.log1p(-p) * (x + 1)
+    x = c_log1p(-p) * (x + 1)
     if log_p:
         return _R_DT_Clog(x, lower_tail, log_p)
-    return -math.expm1(x) if lower_tail else math.exp(x)
+    return -c_expm1(x) if lower_tail else c_exp(x)
 
 
 def qgeom(p, prob, lower_tail=True, log_p=False):
@@ -5522,7 +5473,7 @@ def qgeom(p, prob, lower_tail=True, log_p=False):
     if b is not None:
         return b
     return max(
-        0.0, math.ceil(_R_DT_Clog(p, lower_tail, log_p) / math.log1p(-prob) - 1 - 1e-12)
+        0.0, math.ceil(_R_DT_Clog(p, lower_tail, log_p) / c_log1p(-prob) - 1 - 1e-12)
     )
 
 
@@ -6180,11 +6131,11 @@ def dbeta_vec(x, a, b, give_log=False):
         small = (am <= 2) | (bm <= 2)
         with np.errstate(divide="ignore", invalid="ignore"):
             if small.any():
-                lval[small] = (
-                    (am[small] - 1) * np.log(xm[small])
-                    + (bm[small] - 1) * np.log1p(-xm[small])
-                    - lbeta_vec(am[small], bm[small])
-                )
+                lval[small] = _rfma_vec(
+                    am[small] - 1,
+                    np.log(xm[small]),
+                    (bm[small] - 1) * np.log1p(-xm[small]),
+                ) - lbeta_vec(am[small], bm[small])
             big = ~small
             if big.any():
                 lval[big] = np.log(am[big] + bm[big] - 1) + _dbinom_raw(
@@ -6263,8 +6214,8 @@ def _wprob(w: float, rr: float, cc: float) -> float:
         return 1.0
 
     pr_w = 2 * pnorm5(qsqz, 0.0, 1.0, True, False) - 1.0
-    if pr_w >= math.exp(C2 / cc):
-        pr_w = math.pow(pr_w, cc)
+    if pr_w >= c_exp(C2 / cc):
+        pr_w = c_pow(pr_w, cc)
     else:
         pr_w = 0.0
 
@@ -6295,10 +6246,8 @@ def _wprob(w: float, rr: float, cc: float) -> float:
             pplus = 2 * pnorm5(ac, 0.0, 1.0, True, False)
             pminus = 2 * pnorm5(ac, w, 1.0, True, False)
             rinsum = (pplus * 0.5) - (pminus * 0.5)
-            if rinsum >= math.exp(C1 / cc1):
-                rinsum = (aleg[j - 1] * math.exp(-(0.5 * qexpo))) * math.pow(
-                    rinsum, cc1
-                )
+            if rinsum >= c_exp(C1 / cc1):
+                rinsum = (aleg[j - 1] * c_exp(-(0.5 * qexpo))) * c_pow(rinsum, cc1)
                 elsum += rinsum
         elsum *= ((2.0 * b) * cc) * _M_1_SQRT_2PI
         einsum += elsum
@@ -6306,9 +6255,9 @@ def _wprob(w: float, rr: float, cc: float) -> float:
         bub += binc
 
     pr_w = pr_w + float(einsum)
-    if pr_w <= math.exp(C1 / rr):
+    if pr_w <= c_exp(C1 / rr):
         return 0.0
-    pr_w = math.pow(pr_w, rr)
+    pr_w = c_pow(pr_w, rr)
     if pr_w >= 1.0:
         return 1.0
     return pr_w
@@ -6361,7 +6310,7 @@ def ptukey(
         return _dt_val(_wprob(q, rr, cc), lower_tail, log_p)
 
     f2 = df * 0.5
-    f2lf = _rfma(f2, math.log(df), -(df * _M_LN2)) - _lgammafn(f2)
+    f2lf = _rfma(f2, c_log(df), -(df * _M_LN2)) - _lgammafn(f2)
     f21 = f2 - 1.0
 
     ff4 = df * 0.25
@@ -6374,7 +6323,7 @@ def ptukey(
     else:
         ulen = ulen4
 
-    f2lf += math.log(ulen)
+    f2lf += c_log(ulen)
     ans = 0.0
     otsum = 0.0
 
@@ -6385,21 +6334,21 @@ def ptukey(
             if ihalfq < jj:
                 j = jj - ihalfq - 1
                 xu1 = _rfma(xlegq[j], ulen, twa1)
-                t1 = _rfma(-xu1, ff4, _rfma(f21, math.log(xu1), f2lf))
+                t1 = _rfma(-xu1, ff4, _rfma(f21, c_log(xu1), f2lf))
             else:
                 j = jj - 1
                 t1 = _rfma(
                     _rfma(xlegq[j], ulen, -twa1),
                     ff4,
-                    _rfma(f21, math.log(_rfma(-xlegq[j], ulen, twa1)), f2lf),
+                    _rfma(f21, c_log(_rfma(-xlegq[j], ulen, twa1)), f2lf),
                 )
             if t1 >= eps1:
                 if ihalfq < jj:
-                    qsqz = q * math.sqrt(_rfma(xlegq[j], ulen, twa1) * 0.5)
+                    qsqz = q * c_sqrt(_rfma(xlegq[j], ulen, twa1) * 0.5)
                 else:
-                    qsqz = q * math.sqrt(((-(xlegq[j] * ulen)) + twa1) * 0.5)
+                    qsqz = q * c_sqrt(((-(xlegq[j] * ulen)) + twa1) * 0.5)
                 wprb = _wprob(qsqz, rr, cc)
-                rotsum = (wprb * alegq[j]) * math.exp(t1)
+                rotsum = (wprb * alegq[j]) * c_exp(t1)
                 otsum += rotsum
         if i * ulen >= 1.0 and otsum <= eps2:
             break
@@ -6430,7 +6379,7 @@ def _qtukey_qinv(p: float, c: float, v: float) -> float:
     vmax = 120.0
 
     ps = 0.5 - 0.5 * p
-    yi = math.sqrt(math.log(1.0 / (ps * ps)))
+    yi = c_sqrt(c_log(c_div(1.0, ps * ps)))
     t = yi + _rfma(_rfma(_rfma(_rfma(yi, p4, p3), yi, p2), yi, p1), yi, p0) / _rfma(
         _rfma(_rfma(_rfma(yi, q4, q3), yi, q2), yi, q1), yi, q0
     )
@@ -6439,7 +6388,7 @@ def _qtukey_qinv(p: float, c: float, v: float) -> float:
     q = _rfma(-c2, t, c1)
     if v < vmax:
         q += -c3 / v + c4 * t / v
-    return t * _rfma(q, math.log(c - 1.0), c5)
+    return t * _rfma(q, c_log(c - 1.0), c5)
 
 
 def qtukey(
@@ -6478,7 +6427,7 @@ def qtukey(
             return _INF if lower_tail else 0.0
 
     if log_p:
-        p = math.exp(p) if lower_tail else -math.expm1(p)
+        p = c_exp(p) if lower_tail else -c_expm1(p)
     else:
         p = p if lower_tail else (0.5 - p + 0.5)
 
@@ -6493,7 +6442,7 @@ def qtukey(
 
     ans = 0.0
     for _ in range(1, maxiter):
-        ans = x1 - _c_div(valx1 * (x1 - x0), valx1 - valx0)
+        ans = x1 - c_div(valx1 * (x1 - x0), valx1 - valx0)
         valx0 = valx1
         x0 = x1
         if ans < 0.0:  # new iterate must be >= 0
@@ -6508,7 +6457,7 @@ def qtukey(
 
 
 def _lfastchoose(n, k):
-    return -math.log(n + 1.0) - lbeta(n - k + 1.0, k + 1.0)
+    return -c_log(n + 1.0) - lbeta(n - k + 1.0, k + 1.0)
 
 
 def _lgammafn_sign(x):
@@ -6536,7 +6485,7 @@ def lchoose(n, k):
             return _NEGINF
         if k == 0:
             return 0.0
-        return math.log(abs(n))  # k == 1
+        return c_log(abs(n))  # k == 1
     if n < 0:
         return lchoose(-n + k - 1, k)
     elif not _R_nonint(n):
@@ -6584,11 +6533,11 @@ def choose(n, k):
             return 0.0
         if n - k < _CHOOSE_K_SMALL_MAX:
             return choose(n, n - k)  # symmetry
-        return _r_forceint(math.exp(_lfastchoose(n, k)))
+        return _r_forceint(c_exp(_lfastchoose(n, k)))
     if n < k - 1:
         r, s = _lfastchoose2(n, k)
-        return s * math.exp(r)
-    return math.exp(_lfastchoose(n, k))
+        return s * c_exp(r)
+    return c_exp(_lfastchoose(n, k))
 
 
 _SIGNRANK_W: dict[int, list] = {}
@@ -6636,8 +6585,8 @@ def dsignrank(x, n, give_log=False):
     if x < 0 or x > (n * (n + 1) / 2):
         return _NEGINF if give_log else 0.0
     nn = int(n)
-    logd = math.log(_csignrank(int(x), nn)) - n * _M_LN2
-    return logd if give_log else math.exp(logd)
+    logd = _rfma(-n, _M_LN2, c_log(_csignrank(int(x), nn)))
+    return logd if give_log else c_exp(logd)
 
 
 def psignrank(x, n, lower_tail=True, log_p=False):
@@ -6655,18 +6604,18 @@ def psignrank(x, n, lower_tail=True, log_p=False):
     if x >= n * (n + 1) / 2:
         return _dt1(lower_tail, log_p)
     nn = int(n)
-    f = math.exp(-n * _M_LN2)
+    f = c_exp(-n * _M_LN2)
     p = 0.0
     if x <= (n * (n + 1) / 4):
         i = 0
         while i <= x:
-            p += _csignrank(i, nn) * f
+            p = _rfma(_csignrank(i, nn), f, p)
             i += 1
     else:
         x = n * (n + 1) / 2 - x
         i = 0
         while i < x:
-            p += _csignrank(i, nn) * f
+            p = _rfma(_csignrank(i, nn), f, p)
             i += 1
         lower_tail = not lower_tail
     return _dt_val(p, lower_tail, log_p)
@@ -6690,20 +6639,20 @@ def qsignrank(x, n, lower_tail=True, log_p=False):
     if log_p or not lower_tail:
         x = _dt_qiv(x, lower_tail, log_p)
     nn = int(n)
-    f = math.exp(-n * _M_LN2)
+    f = c_exp(-n * _M_LN2)
     p = 0.0
     q = 0
     if x <= 0.5:
         x = x - 10 * _DBL_EPSILON
         while True:
-            p += _csignrank(q, nn) * f
+            p = _rfma(_csignrank(q, nn), f, p)
             if p >= x:
                 break
             q += 1
     else:
         x = 1 - x + 10 * _DBL_EPSILON
         while True:
-            p += _csignrank(q, nn) * f
+            p = _rfma(_csignrank(q, nn), f, p)
             if p > x:
                 q = int(n * (n + 1) / 2 - q)
                 break
@@ -6711,7 +6660,29 @@ def qsignrank(x, n, lower_tail=True, log_p=False):
     return float(q)
 
 
-_WILCOX_CACHE: dict = {}
+class _WilcoxState:
+    """wilcox.c's file-static cache: ``w``, half the distribution of the
+    ``m``-by-``n`` statistic filled to ``max_k``, and ``sigma``. ``cwilcox``
+    allocates it and R's ``dwilcox``/``pwilcox``/``qwilcox`` free it on exit,
+    so a call over vectors keeps it from element to element: an element whose
+    sorted ``(m, n)`` is no larger than the cached one reads the cached
+    values, as R's does."""
+
+    __slots__ = ("m", "max_k", "n", "sigma", "w")
+
+    def __init__(self):
+        self.w = None
+        self.sigma = None
+        self.m = self.n = 0
+        self.max_k = -1
+
+
+_WILCOX = _WilcoxState()
+
+
+def wilcox_free():
+    """``wilcox_free``: drop the cache."""
+    _WILCOX.__init__()
 
 
 def _cwilcox_sigma(k: int, m: int, n: int) -> int:
@@ -6727,22 +6698,41 @@ def _cwilcox_sigma(k: int, m: int, n: int) -> int:
     return s
 
 
-def _wilcox_fill_to_k(m: int, n: int, new_k: int, cache: dict) -> None:
-    if new_k < cache["max_k"]:
+def _w_fill_to_k(m: int, n: int, new_k: int) -> None:
+    st = _WILCOX
+    if new_k < st.max_k:
         return
-    w = cache["w"]
-    sigma = cache["sigma"]
-    for i in range(cache["max_k"] + 1, new_k + 1):
+    w, sigma = st.w, st.sigma
+    for i in range(st.max_k + 1, new_k + 1):
         sigma[i] = _cwilcox_sigma(i, m, n)
-    for k in range(cache["max_k"] + 1, new_k + 1):
+    for k in range(st.max_k + 1, new_k + 1):
         if k == 0:
             w[0] = 1.0
         else:
+            # R's build multiplies the first k & ~3 terms in vector blocks and
+            # adds them in order (two roundings); the rest is a fused loop.
             s = 0.0
-            for i in range(k):
-                s += w[i] * sigma[k - i]
+            kv = k & ~3
+            for i in range(kv):
+                s = s + w[i] * sigma[k - i]
+            for i in range(kv, k):
+                s = _rfma(w[i], float(sigma[k - i]), s)
             w[k] = s / k
-    cache["max_k"] = new_k
+    st.max_k = new_k
+
+
+def _w_init_maybe(m: int, n: int) -> None:
+    st = _WILCOX
+    if m == 0 or n == 0:
+        return
+    if (st.w is not None or st.sigma is not None) and (m > st.m or n > st.n):
+        wilcox_free()
+    if st.w is None or st.sigma is None:
+        size = (m * n) // 2 + 1
+        st.w = [0.0] * size
+        st.sigma = [0] * size
+        st.m, st.n = m, n
+        st.max_k = -1
 
 
 def _cwilcox(k: int, m: int, n: int) -> float:
@@ -6758,13 +6748,11 @@ def _cwilcox(k: int, m: int, n: int) -> float:
         i, j = n, m  # i <= j
     if i == 0 or j == 0 or k == 0:
         return 1.0 if k == 0 else 0.0
-    cache = _WILCOX_CACHE.get((i, j))
-    if cache is None:
-        size = (i * j) // 2 + 1
-        cache = {"w": [0.0] * size, "sigma": [0] * size, "max_k": -1}
-        _WILCOX_CACHE[(i, j)] = cache
-    _wilcox_fill_to_k(i, j, k, cache)
-    return cache["w"][k]
+    st = _WILCOX
+    if st.w is None or st.sigma is None or i != st.m or j != st.n:
+        _w_init_maybe(i, j)
+    _w_fill_to_k(i, j, k)
+    return st.w[k]
 
 
 def dwilcox(x, m, n, give_log=False):
@@ -6782,7 +6770,7 @@ def dwilcox(x, m, n, give_log=False):
         return _NEGINF if give_log else 0.0
     mm, nn, xx = int(m), int(n), int(x)
     if give_log:
-        return math.log(_cwilcox(xx, mm, nn)) - lchoose(m + n, n)
+        return c_log(_cwilcox(xx, mm, nn)) - lchoose(m + n, n)
     return _cwilcox(xx, mm, nn) / choose(m + n, n)
 
 
@@ -6810,7 +6798,7 @@ def pwilcox(q, m, n, lower_tail=True, log_p=False):
             p += _cwilcox(i, mm, nn) / c
             i += 1
     else:
-        q = m * n - q
+        q = _rfma(m, n, -q)
         i = 0
         while i < q:
             p += _cwilcox(i, mm, nn) / c
@@ -6853,7 +6841,7 @@ def qwilcox(x, m, n, lower_tail=True, log_p=False):
         while True:
             p += _cwilcox(q, mm, nn) / c
             if p > x:
-                q = int(m * n - q)
+                q = int(_rfma(m, n, -q))
                 break
             q += 1
     return float(q)
@@ -6881,8 +6869,8 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
         if x == 0.0 and f == 0.0:  # chi^2_0 has point mass at 0
             _L = -0.5 * theta
             if lower_tail:
-                return _L if log_p else math.exp(_L)  # R_D_exp(_L)
-            return _R_Log1_Exp(_L) if log_p else -math.expm1(_L)
+                return _L if log_p else c_exp(_L)  # R_D_exp(_L)
+            return _R_Log1_Exp(_L) if log_p else -c_expm1(_L)
         return _dt0(lower_tail, log_p)
     if not math.isfinite(x):
         return _dt1(lower_tail, log_p)
@@ -6891,12 +6879,12 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
         if (
             lower_tail
             and f > 0.0
-            and math.log(x)
+            and c_log(x)
             < _rfma(2 / f, _c_lgamma(f / 2.0 + 1) + _PNCH_DBL_MIN_EXP, _M_LN2)
         ):
             lam = 0.5 * theta
             pr = -lam
-            log_lam = math.log(lam)
+            log_lam = c_log(lam)
             sum_ = sum2 = _NEGINF
             i = 0
             while i < 110:
@@ -6905,9 +6893,9 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
                 if sum2 >= -1e-15:
                     break
                 i += 1
-                pr += log_lam - math.log(i)
+                pr += log_lam - c_log(i)
             ans = sum_ - sum2
-            return ans if log_p else math.exp(ans)
+            return ans if log_p else c_exp(ans)
         lam = _LD(0.5 * theta)
         sum_ = _LD(0.0)
         sum2 = _LD(0.0)
@@ -6929,7 +6917,7 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
     if lamSml:
         u = _LD(0.0)
         lu = _LD(-lam)
-        l_lam = math.log(lam)
+        l_lam = c_log(lam)
     else:
         u = np.exp(_LD(-lam))
         lu = _LD(-1.0)
@@ -6939,17 +6927,17 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
     f_x_2n = f - x
 
     t = _LD(x2 - f2)
-    if f2 * _DBL_EPSILON > 0.125 and np.abs(t) < math.sqrt(_DBL_EPSILON) * f2:
-        lt = _rfma(1 - t, 2 - t / (f2 + 1), -_M_LN_SQRT_2PI) - 0.5 * math.log(f2 + 1)
+    if f2 * _DBL_EPSILON > 0.125 and np.abs(t) < c_sqrt(_DBL_EPSILON) * f2:
+        lt = _rfma(1 - t, 2 - t / (f2 + 1), -_M_LN_SQRT_2PI) - 0.5 * c_log(f2 + 1)
     else:
-        lt = _LD(_rfma(f2, math.log(x2), -x2) - _lgammafn(f2 + 1))
+        lt = _LD(_rfma(f2, c_log(x2), -x2) - _lgammafn(f2 + 1))
 
     l_x = -1.0
     tSml = lt < _PNCH_DBL_MIN_EXP
     if tSml:
-        if x > _rfma(5, math.sqrt(2 * (f + 2 * theta)), f + theta):
+        if x > _rfma(5, c_sqrt(2 * (f + 2 * theta)), f + theta):
             return _dt1(lower_tail, log_p)
-        l_x = math.log(x)
+        l_x = c_log(x)
         ans = _LD(0.0)
         term = 0.0
         t = _LD(0.0)
@@ -6967,7 +6955,7 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
             if bound <= errmax and term <= reltol * ans:
                 break
         if lamSml:
-            lu += l_lam - math.log(n)
+            lu += l_lam - c_log(n)
             if lu >= _PNCH_DBL_MIN_EXP:
                 u = np.exp(lu)
                 v = u
@@ -6976,7 +6964,7 @@ def _pnchisq_raw(x, f, theta, errmax, reltol, itrmax, lower_tail, log_p):
             u *= lam / n
             v += u
         if tSml:
-            lt += l_x - math.log(f_2n)
+            lt += l_x - c_log(f_2n)
             if lt >= _PNCH_DBL_MIN_EXP:
                 t = np.exp(lt)
                 tSml = False
@@ -7015,7 +7003,7 @@ def pnchisq(x, df, ncp, lower_tail=True, log_p=False):
     ans = _pnchisq_raw(
         x, df, ncp, 1e-12, 8 * _DBL_EPSILON, 1000000, not lower_tail, False
     )
-    return math.log1p(-ans)
+    return c_log1p(-ans)
 
 
 def dnchisq(x, df, ncp, give_log=False):
@@ -7035,7 +7023,7 @@ def dnchisq(x, df, ncp, give_log=False):
         return _NEGINF if give_log else 0.0
 
     ncp2 = 0.5 * ncp
-    imax = math.ceil((-(2 + df) + math.sqrt(_rfma(2 - df, 2 - df, 4 * ncp * x))) / 4)
+    imax = math.ceil((-(2 + df) + c_sqrt(_rfma(2 - df, 2 - df, 4 * ncp * x))) / 4)
     if imax < 0:
         imax = 0.0
     imax = float(imax)
@@ -7076,7 +7064,7 @@ def dnchisq(x, df, ncp, give_log=False):
         if q < 1 and term * q <= (1 - q) * eps:
             break
     dans = float(sum_)
-    return math.log(dans) if give_log else dans
+    return c_log(dans) if give_log else dans
 
 
 def qnchisq(p, df, ncp, lower_tail=True, log_p=False):
@@ -7106,7 +7094,7 @@ def qnchisq(p, df, ncp, lower_tail=True, log_p=False):
         if p == 1:
             return _INF if lower_tail else 0.0
 
-    pp = math.exp(p) if log_p else p  # R_D_qIv(p)
+    pp = c_exp(p) if log_p else p  # R_D_qIv(p)
     if pp > 1 - _DBL_EPSILON:
         return _INF if lower_tail else 0.0
 
@@ -7119,7 +7107,7 @@ def qnchisq(p, df, ncp, lower_tail=True, log_p=False):
     ux0 = ux
 
     if (not lower_tail) and ncp >= 80:
-        p = -math.expm1(p) if log_p else (0.5 - p + 0.5)
+        p = -c_expm1(p) if log_p else (0.5 - p + 0.5)
         lower_tail = True
     else:
         p = pp
@@ -7203,7 +7191,7 @@ def pnt(t, df, ncp, lower_tail=True, log_p=False):
         return pnorm5(
             tt * (1.0 - s),
             del_,
-            math.sqrt(_rfma(tt * tt * 2.0, s, 1.0)),
+            c_sqrt(_rfma(tt * tt * 2.0, s, 1.0)),
             lower_tail != negdel,
             log_p,
         )
@@ -7213,19 +7201,19 @@ def pnt(t, df, ncp, lower_tail=True, log_p=False):
     x = x / (x + df)
     if x > 0.0:
         lambda_ = del_ * del_
-        p = _LD(0.5 * math.exp(-0.5 * lambda_))
+        p = _LD(0.5 * c_exp(-0.5 * lambda_))
         if p == 0.0:  # underflow: |ncp| too large
             return _dt0(lower_tail, log_p)
         q = _M_SQRT_2dPI * p * del_
         s = 0.5 - p
         if s < 1e-7:
-            s = _LD(-0.5 * math.expm1(-0.5 * lambda_))
+            s = _LD(-0.5 * c_expm1(-0.5 * lambda_))
         a = 0.5
         b = 0.5 * df
-        rxb = math.pow(rxb, b)
+        rxb = c_pow(rxb, b)
         albeta = _M_LN_SQRT_PI + _lgammafn(b) - _lgammafn(0.5 + b)
         xodd = _LD(pbeta(x, a, b, True, False))
-        godd = _LD(2.0 * rxb * math.exp(a * math.log(x) - albeta))
+        godd = _LD(2.0 * rxb * c_exp(a * c_log(x) - albeta))
         tnc = _LD(b * x)
         xeven = tnc if tnc < _DBL_EPSILON else _LD(1.0 - rxb)
         geven = tnc * rxb
@@ -7269,18 +7257,18 @@ def dnt(x, df, ncp, give_log=False):
         return _NEGINF if give_log else 0.0
     if not math.isfinite(df) or df > 1e8:
         return dnorm5(x, ncp, 1.0, give_log)
-    if abs(x) > math.sqrt(df * _DBL_EPSILON):
+    if abs(x) > c_sqrt(df * _DBL_EPSILON):
         _d = abs(
-            pnt(x * math.sqrt((df + 2) / df), df + 2, ncp, 1, 0) - pnt(x, df, ncp, 1, 0)
+            pnt(x * c_sqrt((df + 2) / df), df + 2, ncp, 1, 0) - pnt(x, df, ncp, 1, 0)
         )
-        u = math.log(df) - math.log(abs(x)) + (_NEGINF if _d == 0.0 else math.log(_d))
+        u = c_log(df) - c_log(abs(x)) + (_NEGINF if _d == 0.0 else c_log(_d))
     else:
         u = (
             _lgammafn((df + 1) / 2)
             - _lgammafn(df / 2)
-            - (_M_LN_SQRT_PI + 0.5 * _rfma(ncp, ncp, math.log(df)))
+            - (_M_LN_SQRT_PI + 0.5 * _rfma(ncp, ncp, c_log(df)))
         )
-    return u if give_log else math.exp(u)
+    return u if give_log else c_exp(u)
 
 
 def qnt(p, df, ncp, lower_tail=True, log_p=False):
@@ -7342,21 +7330,21 @@ def _pnbeta_raw(x, o_x, a, b, ncp):
     if x > 1.0 or o_x < 0.0 or (x == 1.0 and o_x == 0.0):
         return _LD(1.0)
     c = ncp / 2.0
-    x0 = math.floor(max(_rfma(-7.0, math.sqrt(c), c), 0.0))
+    x0 = math.floor(max(_rfma(-7.0, c_sqrt(c), c), 0.0))
     a0 = a + x0
     lBeta = lbeta(a0, b)
     temp, _tmp_c, _ierr = _bratio(a0, b, x, o_x, False)
     gx = _LD(
-        math.exp(
-            _rfma(a0, math.log(x), b * (math.log1p(-x) if x < 0.5 else math.log(o_x)))
+        c_exp(
+            _rfma(a0, c_log(x), b * (c_log1p(-x) if x < 0.5 else c_log(o_x)))
             - lBeta
-            - math.log(a0)
+            - c_log(a0)
         )
     )
     if a0 > a:
-        q = _LD(math.exp(_rfma(x0, math.log(c), -c) - _lgammafn(x0 + 1.0)))
+        q = _LD(c_exp(_rfma(x0, c_log(c), -c) - _lgammafn(x0 + 1.0)))
     else:
-        q = _LD(math.exp(-c))
+        q = _LD(c_exp(-c))
     sumq = 1.0 - q
     ans = ax = q * temp
     j = math.floor(x0)
@@ -7414,13 +7402,13 @@ def dnbeta(x, a, b, ncp, give_log=False):
     if D <= 0:
         kMax = 0
     else:
-        D = math.ceil(d + math.sqrt(D))
+        D = math.ceil(d + c_sqrt(D))
         kMax = int(D) if D > 0 else 0
     term = _LD(dbeta(x, a + kMax, b, True))
     p_k = _LD(_dpois_raw(kMax, ncp2, True))
     if x == 0.0 or not np.isfinite(term) or not math.isfinite(float(p_k)):
         v = float(p_k + term)
-        return v if give_log else math.exp(v)  # R_D_exp
+        return v if give_log else c_exp(v)  # R_D_exp
     p_k = p_k + term
     sum_ = term = _LD(1.0)
     k = float(kMax)
@@ -7439,7 +7427,7 @@ def dnbeta(x, a, b, ncp, give_log=False):
         if not (term > sum_ * eps):
             break
     v = float(p_k + np.log(sum_))
-    return v if give_log else math.exp(v)  # R_D_exp
+    return v if give_log else c_exp(v)  # R_D_exp
 
 
 def qnbeta(p, a, b, ncp, lower_tail=True, log_p=False):
@@ -7529,14 +7517,49 @@ def dnf(x, df1, df2, ncp, give_log=False):
     if df1 > 1e14 and ncp < 1e7:
         f = 1 + ncp / df1
         z = dgamma(1.0 / x / f, df2 / 2, 2.0 / df2, give_log)
-        return (z - 2 * math.log(x) - math.log(f)) if give_log else z / (x * x) / f
+        if give_log:
+            return _rfma(-2.0, c_log(x), z) - c_log(f)
+        return z / (x * x) / f
     y = (df1 / df2) * x
     z = dnbeta(y / (1 + y), df1 / 2.0, df2 / 2.0, ncp, give_log)
-    return (
-        (z + math.log(df1) - math.log(df2) - 2 * math.log1p(y))
-        if give_log
-        else z * (df1 / df2) / (1 + y) / (1 + y)
-    )
+    if give_log:
+        return _rfma(-2.0, c_log1p(y), z + c_log(df1) - c_log(df2))
+    return z * (df1 / df2) / (1 + y) / (1 + y)
+
+
+def df(x, m, n, give_log=False):
+    """R's ``df`` — the F density (nmath/df.c)."""
+    if math.isnan(x) or math.isnan(m) or math.isnan(n):
+        return x + m + n
+    if m <= 0 or n <= 0:
+        return _NAN
+    if x < 0.0:
+        return _NEGINF if give_log else 0.0
+    if x == 0.0:
+        if m > 2:
+            return _NEGINF if give_log else 0.0
+        if m == 2:
+            return 0.0 if give_log else 1.0
+        return _INF
+    if not math.isfinite(m) and not math.isfinite(n):
+        if x == 1.0:
+            return _INF
+        return _NEGINF if give_log else 0.0
+    if not math.isfinite(n):
+        return dgamma(x, m / 2, 2.0 / m, give_log)
+    if m > 1e14:
+        dens = dgamma(1.0 / x, n / 2, 2.0 / n, give_log)
+        return _rfma(-2.0, c_log(x), dens) if give_log else dens / (x * x)
+    f = 1.0 / _rfma(x, m, n)
+    q = n * f
+    p = x * m * f
+    if m >= 2:
+        f = m * q / 2
+        dens = _dbinom_raw((m - 2) / 2, (m + n - 2) / 2, p, q, give_log)
+    else:
+        f = m * m * q / (2 * p * (m + n))
+        dens = _dbinom_raw(m / 2, (m + n) / 2, p, q, give_log)
+    return (c_log(f) + dens) if give_log else f * dens
 
 
 def qnf(p, df1, df2, ncp, lower_tail=True, log_p=False):
@@ -7609,7 +7632,7 @@ def _pdhyper(x, NR, NB, n, log_p):
         sum_ += term
         x -= 1
     ss = float(sum_)
-    return math.log1p(ss) if log_p else 1 + ss
+    return c_log1p(ss) if log_p else 1 + ss
 
 
 def phyper(x, NR, NB, n, lower_tail=True, log_p=False):
@@ -7636,7 +7659,7 @@ def phyper(x, NR, NB, n, lower_tail=True, log_p=False):
     pd = _pdhyper(x, NR, NB, n, log_p)
     if log_p:  # R_DT_Log(d + pd)
         return (d + pd) if lower_tail else _R_Log1_Exp(d + pd)
-    return (d * pd) if lower_tail else (0.5 - d * pd + 0.5)  # R_D_Lval
+    return (d * pd) if lower_tail else (_rfma(-d, pd, 0.5) + 0.5)  # R_D_Lval
 
 
 def qhyper(p, NR, NB, n, lower_tail=True, log_p=False):
@@ -7678,21 +7701,21 @@ def qhyper(p, NR, NB, n, lower_tail=True, log_p=False):
     small_N = N < 1000  # won't underflow in the product below
     term = _lfastchoose(NR, xr) + _lfastchoose(NB, xb) - _lfastchoose(N, n)
     if small_N:
-        term = math.exp(term)
+        term = c_exp(term)
     NR -= xr
     NB -= xb
     if (not lower_tail) or log_p:
         p = _R_DT_qIv(p, lower_tail, log_p)
     p *= 1 - 1000 * _DBL_EPSILON  # was 64, but failed on FreeBSD sometimes
-    ssum = term if small_N else math.exp(term)
+    ssum = term if small_N else c_exp(term)
     while ssum < p and xr < xend:
         xr += 1
         NB += 1
         if small_N:
             term *= (NR / xr) * (xb / NB)
         else:
-            term += math.log((NR / xr) * (xb / NB))
-        ssum += term if small_N else math.exp(term)
+            term += c_log((NR / xr) * (xb / NB))
+        ssum += term if small_N else c_exp(term)
         xb -= 1
         NR -= 1
     return xr
@@ -7705,8 +7728,8 @@ def _brent_fmin(f, ax: float, bx: float, tol: float) -> tuple[float, float]:
     numerator ``(x - v)*q - (x - w)*r`` fuse as R's build contracts them.
     Returns ``(x_min, f(x_min))``.
     """
-    c = (3.0 - math.sqrt(5.0)) * 0.5
-    eps = math.sqrt(_DBL_EPSILON)
+    c = (3.0 - c_sqrt(5.0)) * 0.5
+    eps = c_sqrt(_DBL_EPSILON)
     a, b = ax, bx
     v = _rfma(c, b - a, a)
     w = x = v
@@ -7858,20 +7881,50 @@ def _sign(v: float) -> float:
     return math.nan if math.isnan(v) else float((v > 0) - (v < 0))
 
 
-def uniroot(f, lower, upper, tol=None, maxiter=1000, extend_int="no"):
+def _zeroin2_args(xmin, xmax, f_ax, f_bx, tol, maxiter) -> None:
+    """optimize.c's ``zeroin2`` argument checks, in its order."""
+    from .._rformat import r_isna
+
+    if not math.isfinite(xmin):
+        raise ValueError("invalid 'xmin' value")
+    if not math.isfinite(xmax):
+        raise ValueError("invalid 'xmax' value")
+    if xmin >= xmax:
+        raise ValueError("'xmin' not less than 'xmax'")
+    if r_isna(f_ax):
+        raise ValueError("NA value for 'f.lower' is not allowed")
+    if r_isna(f_bx):
+        raise ValueError("NA value for 'f.upper' is not allowed")
+    if not math.isfinite(tol) or tol <= 0.0:
+        raise ValueError("invalid 'tol' value")
+    if int(maxiter) <= 0:
+        raise ValueError("'maxiter' must be positive")
+
+
+def uniroot(
+    f,
+    lower,
+    upper,
+    tol=None,
+    maxiter=1000,
+    extend_int="no",
+    f_lower=None,
+    f_upper=None,
+):
     """R's ``uniroot`` (nlm.R): the root ``zeroin2`` finds between ``lower``
     and ``upper`` from ``f``'s values there, each clamped to
     ``±.Machine$double.xmax``; ``tol`` defaults to
     ``.Machine$double.eps^0.25``. ``extend_int`` (``"no"``, ``"yes"``,
     ``"downX"``, ``"upX"``) first widens the interval as R does until the
     sign changes. Errors as R does on a NaN end value or no sign change,
-    and warns when ``maxiter`` runs out."""
+    and warns when ``maxiter`` runs out. ``f_lower`` and ``f_upper`` are R's
+    ``f.lower`` and ``f.upper``: given, ``f`` is not called at that end."""
     if tol is None:
         tol = _DBL_EPSILON**0.25
     if not lower < upper:
         raise ValueError("lower < upper  is not fulfilled")
-    f_lower = float(f(lower))
-    f_upper = float(f(upper))
+    f_lower = float(f(lower)) if f_lower is None else float(f_lower)
+    f_upper = float(f(upper)) if f_upper is None else float(f_upper)
     if math.isnan(f_lower):
         raise ValueError("f.lower = f(lower) is NA")
     if math.isnan(f_upper):
@@ -7945,6 +7998,7 @@ def uniroot(f, lower, upper, tol=None, maxiter=1000, extend_int="no"):
     if do_x and it:
         f_low = truncate(f_lower)
         f_upp = truncate(f_upper)
+    _zeroin2_args(lower, upper, f_low, f_upp, tol, maxiter)
     root, iters, _ = _r_zeroin2(lower, upper, f_low, f_upp, _fcn2(f), tol, int(maxiter))
     if iters < 0:
         warnings.warn(

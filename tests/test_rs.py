@@ -13,7 +13,6 @@ from conftest import (
     run_rng_r_oracle,
     run_rs_r_oracle,
 )
-from scipy.linalg import solve_triangular
 
 import hea.family as _fam
 import hea.R as hR
@@ -24,7 +23,6 @@ from hea.formula import (
     _tp_null_space_dim,
     _tp_T,
 )
-from hea.ggplot.stats.smooth import _loess_local_fit
 from hea.R import linalg
 from hea.R import nmath as _nmath
 from hea.R._shared import _rfma, _rfma_vec
@@ -1270,9 +1268,8 @@ def test_rw_matrix_bit_exact(n, p, arstart, rho, trans):
 # ---------------------------------------------------------------------------
 # coxlpl — mgcv's Cox partial-likelihood kernel (coxph.c:141). The Rust
 # kernels and their Python twins sweep the risk sets once, back in time, in
-# the C's order and contraction, so they agree bit for bit. The kernels
-# against R's compiled coxph.c are the live-R cox.ph tests' business
-# (tests/test_cox_ph_r_parity.py, tests/test_gam.py).
+# the C's order and contraction, so they agree bit for bit. The cox.ph fits
+# in tests/test_gam.py check them against R's.
 # ---------------------------------------------------------------------------
 @_needs_rscript
 @pytest.mark.parametrize("deriv", [-1, 0, 1, 2, 3])
@@ -1335,193 +1332,6 @@ def test_coxpp_kernel_parity(p):
         assert np.array_equal(
             np.asarray(rust[k]).view(np.int64), np.asarray(npy[k]).view(np.int64)
         ), k
-
-
-def _pls_oracle(X, w, E, z=None, Xtwz=None):
-    neg = w < 0.0
-    sqw = np.sqrt(np.abs(w))
-    aug = np.vstack([X * sqw[:, None], E])
-    _Q, R = np.linalg.qr(aug)
-    diag = np.diag(R)
-    XWz = Xtwz if Xtwz is not None else X.T @ (w * z)
-    if not neg.any():
-        c = solve_triangular(R, XWz, lower=False, trans="T")
-        beta = solve_triangular(R, c, lower=False)
-        sgn = np.where(diag < 0, -1.0, 1.0)
-        return beta, R * sgn[:, None], 2 * np.sum(np.log(np.abs(diag)))
-    A = sqw[neg][:, None] * X[neg]
-    Y = solve_triangular(R, A.T @ A, lower=False, trans="T")
-    Z = solve_triangular(R, Y.T, lower=False, trans="T").T
-    evals, V = np.linalg.eigh(0.5 * (Z + Z.T))
-    d2 = 1 - 2 * evals
-    if np.any(d2 <= 0.0):
-        return None  # penalized Hessian indefinite (Fisher-retry signal)
-    Vt = V.T
-    c = Vt @ solve_triangular(R, XWz, lower=False, trans="T")
-    beta = solve_triangular(R, Vt.T @ (c / d2), lower=False)
-    M = np.sqrt(d2)[:, None] * (Vt @ R)
-    Rc = np.linalg.qr(M, mode="r")
-    sgn = np.where(np.diag(Rc) < 0, -1.0, 1.0)
-    return (
-        beta,
-        Rc * sgn[:, None],
-        (2 * np.sum(np.log(np.abs(diag))) + np.sum(np.log(d2))),
-    )
-
-
-@_needs_rscript
-@pytest.mark.parametrize(
-    "n,p,nneg", [(2000, 10, 0), (2000, 10, 200), (1500, 14, 700), (1200, 8, 0)]
-)
-@pytest.mark.parametrize("order", ["C", "F"])
-def test_pls_fit1_parity(n, p, nneg, order):
-    rng = np.random.default_rng(n + p + nneg)
-    X = rng.standard_normal((n, p))
-    X = np.ascontiguousarray(X) if order == "C" else np.asfortranarray(X)
-    w = np.abs(rng.standard_normal(n)) * rng.uniform(0.2, 3.0)
-    if nneg:
-        idx = rng.choice(n, nneg, replace=False)
-        w[idx] = -w[idx]
-    E = (np.asfortranarray if order == "F" else np.ascontiguousarray)(
-        rng.standard_normal((p, p)) * 0.7
-    )
-    z = rng.standard_normal(n)
-    oracle = _pls_oracle(np.asarray(X), w, np.asarray(E), z=z)
-    ok, beta, R, ld = rs.pls_fit1(X, w, E, z, np.empty(0), False)
-    if oracle is None:  # indefinite penalized Hessian — both must decline
-        assert not ok
-        return
-    b0, R0, ld0 = oracle
-    assert ok
-    np.testing.assert_allclose(beta, b0, rtol=0, atol=1e-9)
-    np.testing.assert_allclose(np.asarray(R), R0, rtol=0, atol=1e-8)
-    np.testing.assert_allclose(ld, ld0, rtol=0, atol=1e-9)
-
-
-@_needs_rscript
-def test_pls_fit1_xtwz_mode_parity():
-    rng = np.random.default_rng(99)
-    n, p = 1800, 11
-    X = np.asfortranarray(rng.standard_normal((n, p)))
-    w = np.abs(rng.standard_normal(n)) + 0.1
-    E = np.asfortranarray(rng.standard_normal((p, p)) * 0.5)
-    wz = rng.standard_normal(n)
-    Xtwz = np.asarray(X).T @ wz
-    b0, _R0, ld0 = _pls_oracle(np.asarray(X), w, np.asarray(E), Xtwz=Xtwz)
-    ok, beta, _R, ld = rs.pls_fit1(X, w, E, np.empty(0), Xtwz, True)
-    assert ok
-    np.testing.assert_allclose(beta, b0, rtol=0, atol=1e-9)
-    np.testing.assert_allclose(ld, ld0, rtol=0, atol=1e-9)
-
-
-# pls_fit1 — kernel-level R arm: the rust solve vs mgcv's OWN `pls_fit1` C
-# routine (.C(C_pls_fit1), gdi.c:2895, the same call gam.fit3.r:334 makes), and
-# its returned factor/log-det vs R's exact `chol`/`determinant` of the penalized
-# Hessian X'WX+Sλ. Not 0-ulp: mgcv solves via LAPACK `dgeqrf` (libRlapack) over
-# Accelerate BLAS leaf reductions while the rust kernel is a row-blocked TSQR,
-# so this gates rs==R at the LAPACK floor (~1e-14 on the factor, ~1e-15 on β).
-# Together with `test_pls_fit1_parity` (rs==numpy) this is the 3-way gate.
-_PLS_R = r"""
-suppressMessages(library(mgcv))
-a <- commandArgs(trailingOnly=TRUE)
-rd <- function(f) as.matrix(read.csv(f, header=FALSE))
-n <- as.integer(a[5]); p <- as.integer(a[6])
-X <- rd(a[1]); dim(X) <- c(n, p)
-w <- as.numeric(rd(a[2])); z <- as.numeric(rd(a[3]))
-E <- rd(a[4]); dim(E) <- c(p, p)
-oo <- .C("pls_fit1", y=as.double(z), X=as.double(X), w=as.double(w),
-         wy=as.double(w*z), E=as.double(E), Es=as.double(E),
-         n=as.integer(n), q=as.integer(p), rE=as.integer(p),
-         eta=as.double(z), penalty=as.double(1),
-         rank.tol=as.double(.Machine$double.eps^0.5),
-         nt=as.integer(1), use.wy=as.integer(0), PACKAGE="mgcv")
-out <- paste("nsig", oo$n)
-if (oo$n >= 0) {
-  M <- t(X) %*% (w * X) + t(E) %*% E
-  Rc <- tryCatch(chol(M), error=function(e) NULL)
-  lines <- c(out,
-    paste("beta", paste(sprintf("%.17g", oo$y[1:p]), collapse=" ")),
-    paste("penalty", sprintf("%.17g", oo$penalty)))
-  if (!is.null(Rc)) lines <- c(lines,
-    paste("pd", 1),
-    paste("rfac", paste(sprintf("%.17g", as.numeric(t(Rc))), collapse=" ")),
-    paste("logdet", sprintf("%.17g",
-          as.numeric(determinant(M, logarithm=TRUE)$modulus))))
-  else lines <- c(lines, paste("pd", 0))
-  out <- lines
-}
-writeLines(out, a[7])
-"""
-
-
-def _r_pls_fit1(X, w, z, E, tmp_path):
-    n, p = X.shape
-    xf, wf, zf, ef = (tmp_path / f"{s}.csv" for s in "xwze")
-    of, rf = tmp_path / "o.txt", tmp_path / "f.R"
-    rf.write_text(_PLS_R)
-    np.savetxt(xf, np.asarray(X), delimiter=",")
-    np.savetxt(wf, w, delimiter=",")
-    np.savetxt(zf, z, delimiter=",")
-    np.savetxt(ef, np.asarray(E), delimiter=",")
-    subprocess.run(
-        [
-            "Rscript",
-            str(rf),
-            str(xf),
-            str(wf),
-            str(zf),
-            str(ef),
-            str(n),
-            str(p),
-            str(of),
-        ],
-        check=True,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-    )
-    res = {}
-    for line in of.read_text().splitlines():
-        key, _, rest = line.partition(" ")
-        if key in ("nsig", "pd"):
-            res[key] = int(rest)
-        elif key in ("penalty", "logdet"):
-            res[key] = float(rest)
-        else:
-            res[key] = np.array([float(v) for v in rest.split()])
-    return res
-
-
-@_needs_rscript
-@pytest.mark.parametrize(
-    "n,p,nneg", [(2000, 10, 0), (2000, 10, 200), (1500, 14, 700), (200, 6, 40)]
-)
-def test_pls_fit1_matches_r(n, p, nneg, tmp_path):
-    """Rust ``pls_fit1`` ≡ mgcv's own ``.C(C_pls_fit1)`` (β, penalty) and its
-    factor/log-det ≡ R ``chol``/``determinant`` of X'WX+Sλ, at the LAPACK floor.
-    The indefinite case must be declined by BOTH (mgcv's ``n<0`` Fisher-retry
-    signal)."""
-    rng = np.random.default_rng(n + p + nneg)
-    X = np.asfortranarray(rng.standard_normal((n, p)))
-    w = np.abs(rng.standard_normal(n)) * rng.uniform(0.2, 3.0)
-    if nneg:
-        idx = rng.choice(n, nneg, replace=False)
-        w[idx] = -w[idx]
-    E = np.asfortranarray(rng.standard_normal((p, p)) * 0.7)
-    z = rng.standard_normal(n)
-    R = _r_pls_fit1(X, w, z, E, tmp_path)
-    ok, beta, Rfac, ld = rs.pls_fit1(X, w, E, z, np.empty(0), False)
-    if R["nsig"] < 0:  # X'WX+Sλ indefinite
-        assert not ok  # rust must decline too
-        return
-    assert ok
-    np.testing.assert_allclose(beta, R["beta"], rtol=0, atol=1e-10)
-    pen_rust = float(np.asarray(E) @ beta @ (np.asarray(E) @ beta))
-    np.testing.assert_allclose(pen_rust, R["penalty"], rtol=1e-9, atol=1e-12)
-    if R.get("pd"):  # factor + log-det vs R linear algebra
-        Rc = R["rfac"].reshape(p, p)  # chol(M), positive-diagonal upper
-        np.testing.assert_allclose(np.asarray(Rfac), Rc, rtol=0, atol=1e-9)
-        np.testing.assert_allclose(ld, R["logdet"], rtol=0, atol=1e-8)
 
 
 # ---------------------------------------------------------------------------
@@ -1872,6 +1682,31 @@ def test_fexact_rs_matches_python():
         _assert_bit_exact(got, py)
 
 
+def test_permdist_rs_matches_python(monkeypatch):
+    """``dpermdist1``/``dpermdist2`` (permdist.c) equal their Python copies
+    bit for bit on tied, untied and half-integer rank scores, and reject a
+    score that is not a rank."""
+    import hea.R.htest as H
+
+    rng = np.random.default_rng(3)
+    cases = []
+    for nx, ny, digits in ((1, 1, 1), (5, 3, 1), (12, 9, 0), (20, 17, 1), (8, 8, 3)):
+        x = np.round(rng.normal(size=nx), digits)
+        y = np.round(rng.normal(size=ny), digits)
+        cases.append((H._rank_scores(H._avg_rank(np.concatenate([x, y])))[1], nx))
+        cases.append((H._rank_scores(H._avg_rank(np.abs(x)))[1], None))
+    got = [rs.dpermdist1(s) if m is None else rs.dpermdist2(s, m) for s, m in cases]
+    monkeypatch.setattr(H, "_rs_dpermdist1", None)
+    monkeypatch.setattr(H, "_rs_dpermdist2", None)
+    for (s, m), g in zip(cases, got):
+        want = H._dpermdist1(s) if m is None else H._dpermdist2(s, m)
+        _assert_bit_exact(np.array(g), np.array(want))
+    with pytest.raises(ValueError, match="not a rank vector"):
+        rs.dpermdist1([0, 1])
+    with pytest.raises(ValueError):
+        rs.dpermdist2([1, 2], 3)
+
+
 @_needs_rscript
 @pytest.mark.skipif(
     np.finfo(np.longdouble).nmant != 52,
@@ -2010,7 +1845,7 @@ def test_tanh_vec_matches_python_twin(monkeypatch):
 #
 # All three must agree bit-for-bit. R and the Rust/Python kernels go through the
 # same scalar libm, so on macOS this is 0-ulp with no committed pins (same
-# rationale as tests/test_rs_parity.py); the gate is macOS-only and needs R.
+# rationale as the R comparisons above); the gate is macOS-only and needs R.
 #
 # This gate is the one that found (and the fix that keeps pinned): rng.py's
 # ``rbinom`` used ``q ** n`` (libm pow) where R uses ``R_pow_di`` (integer power),
@@ -2422,7 +2257,7 @@ def test_rng_3way_bit_exact(case, seed, r_oracles):
 # branches share the *exact* per-element float ops and rayon's indexed ``collect``
 # preserves order, so they MUST be bit-for-bit equal — this test locks that in.
 #
-# Unlike ``test_rs_parity`` (Rust == R, libm-dependent → macOS-only), this is an
+# Unlike the R comparisons above (Rust == R, libm-dependent → macOS-only), this is an
 # internal invariant of the crate, so it runs on **every** platform / in CI: it is
 # what guards the parallel path on Linux, where the strict R gate is skipped.
 
@@ -2561,75 +2396,135 @@ def test_chol_lower_rejects_non_pd():
 
 
 # ---------------------------------------------------------------------------
-# Rust LOESS kernel parity gate.
-#
-# ``hea._rs.loess_eval`` must match the pure-Python ``_loess_local_fit`` loop it
-# replaces (the reference, itself tolerance-tested vs ``stats::loess``). The Rust
-# kernel forms the weighted normal equations in a scaled basis where the Python
-# path uses ``lstsq``; they agree to ~1e-13 (the intercept and var00 are invariant
-# under the basis scaling). Covers degree 1/2, several spans, robustness weights,
-# and BOTH the serial (n < 64) and parallel (n >= 64) branches.
-#
-# Platform-independent (Rust vs pure-Python hea, not vs R), so it runs in CI —
-# unlike the macOS-only Rust==R d/p/q gate.
+# R's loess kernel (``rust/src/loess.rs``) against its Python twin
+# (``hea.models._loess`` with the dispatch turned off): every output bit-equal,
+# the warnings equal. n = 500 with whole-span cells puts the middle vertex's
+# diagonal terms on the parallel path; ``loess_ise`` over 100 points at once
+# (parallel columns) must equal the same points 10 at a time (serial).
+
+_LOESS_RS = (
+    "_RS_RAW",
+    "_RS_DFIT",
+    "_RS_DFITSE",
+    "_RS_IFIT",
+    "_RS_ISE",
+    "_RS_LOWESW",
+    "_RS_LOWESP",
+)
 
 
-def _pyref(xq, x, y, span, degree, w, want_var=True):
-    f = np.empty(len(xq))
-    v = np.empty(len(xq))
-    for i, q in enumerate(xq):
-        beta, var00 = _loess_local_fit(q, x, y, span, degree, w, want_var=want_var)
-        f[i] = beta[0]
-        v[i] = var00
-    return f, v
+def _loess_kernel_both(monkeypatch, fn, *args):
+    import warnings
+
+    from hea.models import _loess
+
+    out = []
+    for off in (False, True):
+        with monkeypatch.context() as m, warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            if off:
+                for k in _LOESS_RS:
+                    m.setattr(_loess, k, None)
+            res = getattr(_loess, fn)(*args)
+        out.append((res, [str(x.message) for x in w]))
+    return out
 
 
-def _rust(xq, x, y, span, degree, w, want_var=True):
-    f, v = rs.loess_eval(
-        np.ascontiguousarray(xq),
-        np.ascontiguousarray(x),
-        np.ascontiguousarray(y),
-        float(span),
-        int(degree),
-        np.ascontiguousarray(w),
-        bool(want_var),
+def _flat(res):
+    if isinstance(res, dict):
+        vals = [
+            res["fitted"],
+            res["diagonal"],
+            [res["trL"], res["one_delta"], res["two_delta"]],
+        ]
+        vals += list(res["kd"] or ())
+    elif isinstance(res, tuple):
+        vals = list(res)
+    else:
+        vals = [res]
+    return [np.asarray(v, dtype=float) for v in vals]
+
+
+@pytest.mark.parametrize(
+    ("d", "n", "degree", "cell", "surf_stat"),
+    [
+        (1, 500, 2, 1.0, "interpolate/1.approx"),
+        (1, 90, 1, 0.2, "interpolate/exact"),
+        (2, 70, 2, 0.2, "interpolate/1.approx"),
+        (2, 60, 2, 0.2, "direct/exact"),
+        (1, 50, 0, 0.2, "direct/approximate"),
+    ],
+)
+def test_loess_kernel_matches_python_twin(monkeypatch, d, n, degree, cell, surf_stat):
+    from hea.models import _loess
+
+    if _loess._RS_RAW is None:
+        pytest.skip("loess kernel not compiled")
+    g = np.random.default_rng(n + d)
+    x = g.uniform(size=(n, d))
+    y = np.sin(2 * np.pi * x[:, 0]) + x[:, -1] ** 2 + g.normal(0, 0.2, n)
+    w = g.uniform(0.5, 2.0, n)
+    xf = np.ascontiguousarray(x.ravel(order="F"))
+    nx = np.ascontiguousarray(g.uniform(0.05, 0.95, size=(25, d)).ravel(order="F"))
+    sq = [2] * d
+    raw = (
+        y,
+        xf,
+        w,
+        np.ones(n),
+        d,
+        n,
+        0.75,
+        degree,
+        d,
+        sq,
+        0,
+        0.75 * cell,
+        surf_stat,
+        surf_stat == "interpolate/exact",
     )
-    return np.asarray(f), np.asarray(v)
+    (rs_raw, rs_w), (py_raw, py_w) = _loess_kernel_both(monkeypatch, "loess_raw", *raw)
+    assert rs_w == py_w
+    for a, b in zip(_flat(rs_raw), _flat(py_raw), strict=True):
+        np.testing.assert_array_equal(a, b)
+    fit = (y, xf, nx, w, 0.75, degree, d, sq, 0)
+    calls = [
+        ("loess_dfit", (*fit, d, n, 25)),
+        ("loess_dfitse", (*fit[:4], np.ones(n), True, *fit[4:], d, n, 25)),
+    ]
+    if rs_raw["kd"] is not None:
+        calls += [
+            ("loess_ifit", (*rs_raw["kd"], 25, nx)),
+            ("loess_ise", (*fit, 0.75 * cell, d, n, 25)),
+        ]
+    for fn, args in calls:
+        (a, aw), (b, bw) = _loess_kernel_both(monkeypatch, fn, *args)
+        assert aw == bw, fn
+        for u, v in zip(_flat(a), _flat(b), strict=True):
+            np.testing.assert_array_equal(u, v, err_msg=fn)
+    (a, _), (b, _) = _loess_kernel_both(monkeypatch, "lowesw", y - rs_raw["fitted"], n)
+    np.testing.assert_array_equal(a, b)
+    pv = (n, y, rs_raw["fitted"], w, a)
+    (a, _), (b, _) = _loess_kernel_both(monkeypatch, "lowesp", *pv)
+    np.testing.assert_array_equal(a, b)
 
 
-@pytest.mark.parametrize("n", [40, 400])  # 40 -> serial branch, 400 -> parallel
-@pytest.mark.parametrize("degree", [1, 2])
-@pytest.mark.parametrize("span", [0.3, 0.5, 0.75])
-def test_loess_eval_matches_python(n, degree, span):
-    g = np.random.default_rng(n * 100 + degree * 10 + int(span * 4))
-    x = np.sort(g.uniform(0, 10, n))
-    y = np.sin(x) + g.normal(0, 0.3, n)
-    w = np.ones(n)
-    rf, rv = _rust(x, x, y, span, degree, w)
-    pf, pv = _pyref(x, x, y, span, degree, w)
-    np.testing.assert_allclose(rf, pf, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(rv, pv, rtol=1e-7, atol=1e-12)
+def test_loess_ise_parallel_columns_match_serial():
+    from hea.models import _loess
 
+    if _loess._RS_ISE is None:
+        pytest.skip("loess kernel not compiled")
+    g = np.random.default_rng(3)
+    n, m = 200, 100
+    x = g.uniform(size=n)
+    y = np.sin(2 * np.pi * x) + g.normal(0, 0.2, n)
+    z = np.linspace(0.02, 0.98, m)
 
-def test_loess_eval_matches_python_with_robust_weights():
-    n = 300
-    g = np.random.default_rng(7)
-    x = np.sort(g.uniform(0, 10, n))
-    y = np.sin(x) + g.normal(0, 0.3, n)
-    w = g.uniform(0.0, 1.0, n)
-    rf, rv = _rust(x, x, y, 0.4, 2, w)
-    pf, pv = _pyref(x, x, y, 0.4, 2, w)
-    np.testing.assert_allclose(rf, pf, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(rv, pv, rtol=1e-7, atol=1e-12)
+    def ise(zz):
+        return _loess.loess_ise(
+            y, x, zz, np.ones(n), 0.75, 2, 1, [2], 0, 0.15, 1, n, zz.size
+        ).reshape(zz.size, n, order="F")
 
-
-def test_loess_eval_predict_grid_matches_python():
-    g = np.random.default_rng(11)
-    x = np.sort(g.uniform(0, 10, 500))
-    y = np.cos(x) + g.normal(0, 0.2, 500)
-    xq = np.linspace(0.5, 9.5, 200)
-    w = np.ones(500)
-    rf, rv = _rust(xq, x, y, 0.5, 2, w)
-    pf, pv = _pyref(xq, x, y, 0.5, 2, w)
-    np.testing.assert_allclose(rf, pf, rtol=1e-9, atol=1e-10)
-    np.testing.assert_allclose(rv, pv, rtol=1e-7, atol=1e-12)
+    whole = ise(z)
+    for i in range(0, m, 10):
+        np.testing.assert_array_equal(whole[i : i + 10], ise(z[i : i + 10]))

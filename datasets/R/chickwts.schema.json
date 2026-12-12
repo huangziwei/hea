@@ -4,5 +4,8 @@
       "levels": ["casein", "horsebean", "linseed", "meatmeal", "soybean", "sunflower"],
       "ordered": false
     }
+  },
+  "storage": {
+    "weight": "double"
   }
 }

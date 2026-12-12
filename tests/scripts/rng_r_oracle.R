@@ -1,5 +1,5 @@
 #!/usr/bin/env Rscript
-# Live-R oracle for the RNG 3-way parity gate (tests/test_rs_rng_parity.py).
+# Live-R oracle for the RNG 3-way parity gate (tests/test_rs.py).
 #
 # Reads `spec.txt` in the work dir: line 1 is the integer seed; each remaining
 # line is `name|rcall|nparams`. Per case, any `name__<i>.bin` files (raw little-

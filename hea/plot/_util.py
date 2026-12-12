@@ -201,23 +201,6 @@ def lty_style(lty, lw: float, lend: str = "butt"):
     return (0, tuple(dash))
 
 
-def r_lty(lty):
-    """R lty (1 solid, 2 dashed, 3 dotted, 4 dotdash, 5 longdash, 6 twodash)
-    or matplotlib string → matplotlib linestyle."""
-    if lty is None:
-        return "-"
-    if isinstance(lty, str):
-        return lty
-    return {
-        1: "-",
-        2: "--",
-        3: ":",
-        4: "-.",
-        5: (0, (10, 3)),
-        6: (0, (5, 1, 1, 1)),
-    }.get(int(lty), "-")
-
-
 def _values(v) -> list:
     """An R vector argument as a list of values: a factor its level
     numbers, a Series its values, a scalar one value."""

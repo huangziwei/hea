@@ -1,6 +1,6 @@
 ## gam.setup's G$P (the map from fitted to prediction coefficients) for t2
 ## smooths, and the t2 block bam builds under modCon = 2, for
-## tests/test_smooths.py. Run from the repository root:
+## tests/test_formula.py. Run from the repository root:
 ##
 ##     Rscript tests/scripts/make_t2_P_fixtures.R
 suppressPackageStartupMessages(library(mgcv))

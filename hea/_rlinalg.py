@@ -9,7 +9,8 @@ Accelerate's Fortran symbols); numpy's ``@`` and SciPy's BLAS wrappers reach
 the same library through other interfaces, which round some products
 differently, so a port of R code that multiplies matrices calls this instead.
 
-``r_eigen_sym`` is ``eigen(symmetric = TRUE)``, ``r_backsolve`` is
+``r_eigen`` is ``eigen``, ``r_eigen_sym`` its ``La_rs`` and
+``r_eigen_values_general`` its ``La_rg`` without vectors, ``r_backsolve`` is
 ``backsolve`` / ``forwardsolve``, ``r_norm`` is ``norm`` and ``r_solve`` is
 ``solve``. ``r_qr`` / ``r_qr_qy`` / ``r_qr_coef`` are ``qr`` and its methods
 for R's default LINPACK QR (``dqrdc2``, ``dqrsl``), ``r_qr_lapack`` /
@@ -22,18 +23,23 @@ A leaf module, importable from :mod:`hea.formula` without :mod:`hea.R`.
 
 from __future__ import annotations
 
+import ctypes
+import functools
 import math
 
 import numpy as np
 
+from . import _rlapack
 from ._dispatch import rs_fn
 from ._rfma import _rfma, _rfma_dot, _rfma_vec
 
 _r_dsyevr_rs = rs_fn("r_dsyevr")
+_r_dgeev_nn_rs = rs_fn("r_dgeev_nn")
 _r_dgeqp3_rs = rs_fn("r_dgeqp3")
 _r_dgeqp3_jpvt_rs = rs_fn("r_dgeqp3_jpvt")
 _r_dormqr_rs = rs_fn("r_dormqr_l")
 _r_dgesv_rs = rs_fn("r_dgesv")
+_r_dgecon_rs = rs_fn("r_dgecon")
 _r_dpstrf_rs = rs_fn("r_dpstrf")
 _r_dpotrf_rs = rs_fn("r_dpotrf")
 _r_dpotri_rs = rs_fn("r_dpotri")
@@ -355,34 +361,108 @@ def r_norm(x: np.ndarray, type: str = "O") -> float:
     return max(0.0, float(sums.max()))
 
 
+def _dsyevr_descending(A: np.ndarray, only_values: bool):
+    """LAPACK ``dsyevr`` on the lower triangle with ``abstol = 0`` and its
+    queried workspace, eigenvalues in descending order and the vectors
+    reordered to match, and ``INFO``. The solve is the port of R's bundled
+    LAPACK ``dsyevr``, with the bisection and inverse iteration
+    (``DSTEBZ``, ``DSTEIN``) it falls back to when its MRRR stage fails, in
+    Rust when the extension is present and otherwise its Python twin; both
+    reproduce R's bit for bit. A negative ``INFO`` is ``DSTEIN`` rejecting
+    unconverged bisection output, which R's ``XERBLA`` turns into an
+    error."""
+    A = np.asarray(A, dtype=float)
+    w, zt, info = (_r_dsyevr_rs or _rlapack.r_dsyevr)(
+        np.ascontiguousarray(A), bool(only_values)
+    )
+    if info < 0:
+        # R's XERBLA reports -(its argument), i.e. DSTEIN's own INFO
+        raise np.linalg.LinAlgError(
+            f"BLAS/LAPACK routine 'DSTEIN' gave error code {info}"
+        )
+    w = np.asarray(w)[::-1].copy()
+    if only_values:
+        return w, None, info
+    return w, np.ascontiguousarray(np.asarray(zt).T[:, ::-1]), info
+
+
 def r_eigen_sym(A: np.ndarray, only_values: bool = False):
     """R ``eigen(A, symmetric=TRUE)``: LAPACK ``dsyevr`` on the lower
-    triangle with ``abstol = 0`` (R's ``La_rs``; mgcv's ``mgcv_symeig``
-    with ``use_dsyevd = 0`` makes the same call), eigenvalues in
-    descending order and the vectors reordered to match. The routine
-    decides each eigenvector's sign.
+    triangle with ``abstol = 0`` (R's ``La_rs``), eigenvalues in descending
+    order and the vectors reordered to match. The routine decides each
+    eigenvector's sign. A nonzero ``INFO`` (the fallback's bisection or
+    inverse iteration not converging) is ``La_rs``'s error."""
+    w, V, info = _dsyevr_descending(A, only_values)
+    if info != 0:
+        raise np.linalg.LinAlgError(f"error code {info} from Lapack routine 'dsyevr'")
+    return w if only_values else (w, V)
 
-    The solve is the Rust port of R's bundled LAPACK when the extension is
-    present, which reproduces R's ``dsyevr`` bit for bit. Without it, or when
-    its MRRR stage fails (where LAPACK falls back to bisection and inverse
-    iteration), scipy's ``dsyevr`` from whatever LAPACK scipy links.
-    """
+
+def r_mgcv_symeig(A: np.ndarray, only_values: bool = False):
+    """mgcv's ``mgcv_symeig`` (mat.c) with ``use_dsyevd = 0`` and
+    ``descending = 1``: the ``dsyevr`` call :func:`r_eigen_sym` makes, but
+    mgcv never reads ``INFO``, so what the routine leaves is returned even
+    when the fallback's inverse iteration reports vectors that did not
+    converge."""
+    w, V, _info = _dsyevr_descending(A, only_values)
+    return w if only_values else (w, V)
+
+
+def r_eigen_values_general(A: np.ndarray) -> np.ndarray:
+    """R's ``La_rg`` with ``only.values = TRUE``, ordered as ``eigen()``
+    orders it: LAPACK ``dgeev('N', 'N')`` with the workspace its query
+    returns, the port of R's bundled LAPACK in Rust when the extension is
+    present and otherwise its Python twin, both bit for bit R's. The values
+    are complex when some ``|Im|`` exceeds ``10 eps |Re|`` (``La_rg``'s
+    test), else real, and sorted by decreasing modulus with ties in
+    LAPACK's order (``sort.list(Mod(values), decreasing = TRUE)``, a stable
+    sort). A positive ``INFO`` (the QR algorithm not converging) is
+    ``La_rg``'s error; a negative one is ``DGEBAL`` meeting a NaN norm,
+    which R's ``XERBLA`` reports."""
     A = np.asarray(A, dtype=float)
-    if _r_dsyevr_rs is not None:
-        w, zt, info = _r_dsyevr_rs(np.ascontiguousarray(A), bool(only_values))
-        if info == 0:
-            if only_values:
-                return np.asarray(w)[::-1].copy()
-            return np.asarray(w)[::-1].copy(), np.ascontiguousarray(
-                np.asarray(zt).T[:, ::-1]
-            )
-    from scipy.linalg import eigh as _sla_eigh
+    wr, wi, info = (_r_dgeev_nn_rs or _rlapack.r_dgeev_nn)(np.ascontiguousarray(A.T))
+    if info < 0:
+        raise np.linalg.LinAlgError(
+            f"BLAS/LAPACK routine 'DGEBAL' gave error code {info}"
+        )
+    if info > 0:
+        raise np.linalg.LinAlgError(f"error code {info} from Lapack routine 'dgeev'")
+    wr = np.asarray(wr, dtype=float)
+    wi = np.asarray(wi, dtype=float)
+    if np.any(np.abs(wi) > 10 * np.finfo(float).eps * np.abs(wr)):
+        values = np.empty(wr.size, dtype=complex)
+        values.real = wr
+        values.imag = wi
+        mod = np.hypot(wr, wi)
+    else:
+        values = wr
+        mod = np.abs(wr)
+    return values[np.argsort(-mod, kind="stable")]
 
-    if only_values:
-        w = _sla_eigh(A, lower=True, eigvals_only=True, driver="evr")
-        return w[::-1].copy()
-    w, V = _sla_eigh(A, lower=True, driver="evr")
-    return w[::-1].copy(), np.ascontiguousarray(V[:, ::-1])
+
+def r_eigen(x, only_values: bool = False, *, symmetric: bool = True):
+    """R ``eigen(x, symmetric, only.values)`` (``eigen.R``):
+    ``as.matrix(x)``, the errors R raises for a non-square, 0 x 0 or
+    non-finite matrix, then ``La_rs`` (:func:`r_eigen_sym`) or, with
+    ``symmetric = False``, ``La_rg`` (:func:`r_eigen_values_general`, whose
+    eigenvectors are not ported, so ``only_values`` must be set)."""
+    x = np.asarray(x, dtype=float)
+    if x.ndim < 2:
+        x = x.reshape(-1, 1)
+    n = x.shape[0]
+    if n != x.shape[1]:
+        raise ValueError("non-square matrix in 'eigen'")
+    if not n:
+        raise ValueError("0 x 0 matrix")
+    if not np.all(np.isfinite(x)):
+        raise ValueError("infinite or missing values in 'x'")
+    if symmetric:
+        return r_eigen_sym(x, only_values)
+    if not only_values:
+        raise NotImplementedError(
+            "eigen(symmetric = FALSE) eigenvectors are not ported"
+        )
+    return r_eigen_values_general(x)
 
 
 def r_backsolve(
@@ -425,11 +505,9 @@ def r_solve(a, b=None, tol: float = float(np.finfo(float).eps)) -> np.ndarray:
     identity, which gives the inverse), then, when every factor is finite
     and ``tol > 0``, the reciprocal condition number of ``a`` from
     ``dgecon`` on the LU factors with ``anorm = norm(a, "1")``, an error
-    below ``tol``. A vector ``b`` gives a vector. The solve is the Rust port
-    of R's bundled LAPACK when present, else scipy's ``dgesv``; the
-    condition estimate is scipy's ``dgecon`` on those factors."""
-    from scipy.linalg.lapack import dgecon
-
+    below ``tol``. A vector ``b`` gives a vector. Both are R's bundled
+    LAPACK: ``dgesv`` (the Rust port, or :func:`_dgesv_twin`) and
+    ``dgecon`` (the Rust port, or :func:`hea._rlapack.r_dgecon`)."""
     A = np.asarray(a, dtype=float)
     if A.ndim != 2:
         raise ValueError("'a' must be a numeric matrix")
@@ -450,16 +528,11 @@ def r_solve(a, b=None, tol: float = float(np.finfo(float).eps)) -> np.ndarray:
             raise ValueError(
                 f"'b' ({B.shape[0]} x {B.shape[1]}) must be compatible with 'a' ({n} x {n})"
             )
-    if _r_dgesv_rs is not None:
-        xt, lut, _ipiv, info = _r_dgesv_rs(
-            np.ascontiguousarray(A.T), np.ascontiguousarray(B.T)
-        )
-        X = np.asarray(xt)[:, :n].T
-        LU = np.asarray(lut)[:, :n].T
-    else:
-        from scipy.linalg.lapack import dgesv
-
-        LU, _ipiv, X, info = dgesv(np.asfortranarray(A), np.asfortranarray(B))
+    xt, lut, _ipiv, info = (_r_dgesv_rs or _dgesv_twin)(
+        np.ascontiguousarray(A.T), np.ascontiguousarray(B.T)
+    )
+    X = np.asarray(xt)[:, :n].T
+    LU = np.asarray(lut)[:, :n].T
     if info < 0:
         raise ValueError(f"argument {-info} of Lapack routine dgesv had invalid value")
     if info > 0:
@@ -467,13 +540,247 @@ def r_solve(a, b=None, tol: float = float(np.finfo(float).eps)) -> np.ndarray:
             f"Lapack routine dgesv: system is exactly singular: U[{info},{info}] = 0"
         )
     if tol > 0 and np.all(np.isfinite(LU)):
-        rcond, _info = dgecon(np.asfortranarray(LU), r_norm(A, "O"), norm="1")
+        rcond, _info = (_r_dgecon_rs or _rlapack.r_dgecon)(
+            np.ascontiguousarray(np.asarray(lut)[:, :n]), r_norm(A, "O")
+        )
         if rcond < tol:
             raise np.linalg.LinAlgError(
                 f"system is computationally singular: reciprocal condition number = {rcond:g}"
             )
     X = np.ascontiguousarray(X)
     return X[:, 0] if vec else X
+
+
+def r_determinant(x, logarithm: bool = True) -> tuple[float, int]:
+    """R ``determinant.matrix(x, logarithm)`` (det.R into Lapack.c's
+    ``det_ge_real``) as ``(modulus, sign)``. A non-square ``x`` is R's
+    error; a 0 x 0 one has modulus 0 (1 without the logarithm) and sign 1.
+    Otherwise LAPACK ``dgetrf`` (the factors of :func:`r_solve`'s
+    ``dgesv``): a zero pivot (``INFO > 0``) gives modulus ``-Inf`` (0);
+    else the sign flips at each row interchange and at each negative
+    ``U[i, i]``, and the modulus is ``log|U[i, i]|`` summed in order or,
+    without the logarithm, the product of the ``U[i, i]`` with its sign
+    moved to ``sign``."""
+    A = np.asarray(x, dtype=float)
+    if A.ndim != 2 or A.shape[0] != A.shape[1]:
+        raise ValueError("'x' must be a square matrix")
+    n = A.shape[0]
+    if n < 1:
+        return (0.0 if logarithm else 1.0), 1
+    _xt, lut, ipiv, info = (_r_dgesv_rs or _dgesv_twin)(
+        np.ascontiguousarray(A.T), np.zeros((0, n))
+    )
+    if info < 0:
+        raise np.linalg.LinAlgError(f"error code {info} from Lapack routine 'dgetrf'")
+    if info > 0:
+        return (-math.inf if logarithm else 0.0), 1
+    d = np.diagonal(np.asarray(lut)[:, :n]).tolist()
+    sign = 1
+    for i, piv in enumerate(np.asarray(ipiv).tolist()):
+        if piv != i + 1:
+            sign = -sign
+    if logarithm:
+        modulus = 0.0
+        for dii in d:
+            a = -dii if dii < 0 else dii
+            modulus += math.log(a) if a > 0 else (a if math.isnan(a) else -math.inf)
+            if dii < 0:
+                sign = -sign
+        return modulus, sign
+    modulus = 1.0
+    for dii in d:
+        modulus *= dii
+    if modulus < 0:
+        modulus = -modulus
+        sign = -sign
+    return modulus, sign
+
+
+def r_det(x) -> float:
+    """R ``det(x)``: ``sign * exp(modulus)`` of
+    :func:`r_determinant` with the logarithm, so a 1 x 1 ``x`` comes back
+    through ``exp(log|x|)``."""
+    modulus, sign = r_determinant(x, True)
+    try:
+        e = math.exp(modulus)
+    except OverflowError:
+        e = math.inf
+    return sign * e
+
+
+def r_matrix_solve(a, b, tol: float = float(np.finfo(float).eps)) -> np.ndarray:
+    """Matrix's ``solve(<dgeMatrix>, b)`` for a square ``a`` and a matrix
+    ``b``: ``.solve.checkCond``, an error when ``rcond(a)`` — ``dgecon('O')``
+    on ``lu(a)`` with ``anorm = norm(a, "O")`` — is below ``tol``, then
+    ``dgetrs`` against ``lu(a)``. Unlike ``solve.default`` the condition is
+    tested whatever the factors hold, and a singular ``a`` (``rcond`` 0)
+    stops there."""
+    A = np.asarray(a, dtype=float)
+    B = np.asarray(b, dtype=float)
+    n = A.shape[0]
+    if A.shape[1] != n:
+        raise ValueError("'a' is not square")
+    if B.shape[0] != n:
+        raise ValueError("dimensions of 'a' and 'b' are inconsistent")
+    if n == 0:
+        return np.zeros(B.shape)
+    xt, lut, _ipiv, _info = (_r_dgesv_rs or _dgesv_twin)(
+        np.ascontiguousarray(A.T), np.ascontiguousarray(B.T)
+    )
+    if tol > 0:
+        rcond, _ = (_r_dgecon_rs or _rlapack.r_dgecon)(
+            np.ascontiguousarray(np.asarray(lut)[:, :n]), r_norm(A, "O")
+        )
+        if math.isnan(rcond):
+            raise ValueError("missing value where TRUE/FALSE needed")
+        if rcond < tol:
+            raise ValueError(f"'a' is computationally singular, rcond(a)={rcond:g}")
+    return np.ascontiguousarray(np.asarray(xt)[:, :n].T)
+
+
+# LAPACK's DLAMCH('S').
+_SAFMIN = 2.2250738585072014e-308
+
+# ILAENV(1, 'DGETRF', ...).
+_GETRF_NB = 64
+
+
+@functools.cache
+def _lu_blas():
+    """``dgemm``, ``dtrsm``, ``dscal`` and ``idamax`` as R's LAPACK calls
+    them (:func:`hea._rblas.blas_fn`)."""
+    from ._rblas import blas_fn
+
+    P = ctypes.c_void_p
+    return (
+        blas_fn("dgemm", None, *[P] * 13),
+        blas_fn("dtrsm", None, *[P] * 11),
+        blas_fn("dscal", None, P, P, P, P),
+        blas_fn("idamax", ctypes.c_int, P, P, P),
+    )
+
+
+def _dgesv_twin(at, bt):
+    """The Python twin of ``hea._rs.r_dgesv``: R's bundled LAPACK's
+    ``DGESV`` on column-major copies of ``a`` and ``b``, whose columns
+    ``at`` and ``bt`` hold as rows. ``DGETRF`` factors ``a`` in panels of 64
+    columns, each by the recursive ``DGETRF2`` (halving the columns; a
+    column's pivot from ``idamax``, then ``dscal`` by its reciprocal, or a
+    division per element below the safe minimum), with ``dtrsm`` and
+    ``dgemm`` updating the rest; ``DGETRS`` applies the interchanges to
+    ``b`` and solves the two triangles with ``dtrsm``. ``DLASWP`` swaps the
+    rows ``k1..k2`` with their pivots in order. Returns ``(xt, lut, ipiv,
+    info)`` as the kernel does: the solution and the factors, columns as
+    rows, the 1-based pivots and ``INFO``."""
+    dgemm, dtrsm, dscal, idamax = _lu_blas()
+    at = np.asarray(at, dtype=float)
+    bt = np.asarray(bt, dtype=float)
+    n, nrhs = at.shape[0], bt.shape[0]
+    ld = max(n, 1)
+    a = np.zeros(ld * n)
+    a[:] = at.reshape(-1)
+    b = np.zeros(ld * nrhs)
+    b[:] = bt.reshape(-1)
+    A = a.reshape((ld, n), order="F")
+    B = b.reshape((ld, nrhs), order="F")
+    ipiv = np.zeros(max(n, 1), dtype=np.int32)
+
+    def i_(v):
+        return ctypes.byref(ctypes.c_int(int(v)))
+
+    def d_(v):
+        return ctypes.byref(ctypes.c_double(float(v)))
+
+    def c_(s):
+        return ctypes.c_char_p(s)
+
+    def at_(M, r, c):
+        return ctypes.c_void_p(M.ctypes.data + 8 * (r + c * ld))
+
+    def laswp(M, ncol, r0, c0, k1, k2, p0):
+        for i in range(k1, k2 + 1):
+            ip = int(ipiv[p0 + i - 1])
+            if ip != i:
+                rows = [r0 + i - 1, r0 + ip - 1]
+                M[rows, c0 : c0 + ncol] = M[rows[::-1], c0 : c0 + ncol]
+
+    def getrf2(m, nn, r0, c0, p0):
+        if m == 0 or nn == 0:
+            return 0
+        info = 0
+        if m == 1:
+            ipiv[p0] = 1
+            if A[r0, c0] == 0.0:
+                info = 1
+        elif nn == 1:
+            i = int(idamax(i_(m), at_(A, r0, c0), i_(1)))
+            ipiv[p0] = i
+            if A[r0 + i - 1, c0] != 0.0:
+                if i != 1:
+                    A[[r0, r0 + i - 1], c0] = A[[r0 + i - 1, r0], c0]
+                if abs(A[r0, c0]) >= _SAFMIN:
+                    dscal(i_(m - 1), d_(1.0 / A[r0, c0]), at_(A, r0 + 1, c0), i_(1))
+                else:
+                    for k in range(1, m):
+                        A[r0 + k, c0] = A[r0 + k, c0] / A[r0, c0]
+            else:
+                info = 1
+        else:
+            n1 = min(m, nn) // 2
+            n2 = nn - n1
+            iinfo = getrf2(m, n1, r0, c0, p0)
+            if info == 0 and iinfo > 0:
+                info = iinfo
+            laswp(A, n2, r0, c0 + n1, 1, n1, p0)
+            dtrsm(c_(b"L"), c_(b"L"), c_(b"N"), c_(b"U"), i_(n1), i_(n2), d_(1.0),
+                  at_(A, r0, c0), i_(ld), at_(A, r0, c0 + n1), i_(ld))  # fmt: skip
+            dgemm(c_(b"N"), c_(b"N"), i_(m - n1), i_(n2), i_(n1), d_(-1.0),
+                  at_(A, r0 + n1, c0), i_(ld), at_(A, r0, c0 + n1), i_(ld), d_(1.0),
+                  at_(A, r0 + n1, c0 + n1), i_(ld))  # fmt: skip
+            iinfo = getrf2(m - n1, n2, r0 + n1, c0 + n1, p0 + n1)
+            if info == 0 and iinfo > 0:
+                info = iinfo + n1
+            for k in range(n1 + 1, min(m, nn) + 1):
+                ipiv[p0 + k - 1] += n1
+            laswp(A, n1, r0, c0, n1 + 1, min(m, nn), p0)
+        return info
+
+    def getrf(m, nn):
+        if m == 0 or nn == 0:
+            return 0
+        if _GETRF_NB <= 1 or _GETRF_NB >= min(m, nn):
+            return getrf2(m, nn, 0, 0, 0)
+        info = 0
+        j = 1
+        while j <= min(m, nn):
+            jb = min(min(m, nn) - j + 1, _GETRF_NB)
+            iinfo = getrf2(m - j + 1, jb, j - 1, j - 1, j - 1)
+            if info == 0 and iinfo > 0:
+                info = iinfo + j - 1
+            for i in range(j, min(m, j + jb - 1) + 1):
+                ipiv[i - 1] += j - 1
+            laswp(A, j - 1, 0, 0, j, j + jb - 1, 0)
+            if j + jb <= nn:
+                laswp(A, nn - j - jb + 1, 0, j + jb - 1, j, j + jb - 1, 0)
+                dtrsm(c_(b"L"), c_(b"L"), c_(b"N"), c_(b"U"), i_(jb),
+                      i_(nn - j - jb + 1), d_(1.0), at_(A, j - 1, j - 1), i_(ld),
+                      at_(A, j - 1, j + jb - 1), i_(ld))  # fmt: skip
+                if j + jb <= m:
+                    dgemm(c_(b"N"), c_(b"N"), i_(m - j - jb + 1), i_(nn - j - jb + 1),
+                          i_(jb), d_(-1.0), at_(A, j + jb - 1, j - 1), i_(ld),
+                          at_(A, j - 1, j + jb - 1), i_(ld), d_(1.0),
+                          at_(A, j + jb - 1, j + jb - 1), i_(ld))  # fmt: skip
+            j += _GETRF_NB
+        return info
+
+    info = getrf(n, n)
+    if info == 0 and n > 0 and nrhs > 0:
+        laswp(B, nrhs, 0, 0, 1, n, 0)
+        dtrsm(c_(b"L"), c_(b"L"), c_(b"N"), c_(b"U"), i_(n), i_(nrhs), d_(1.0),
+              at_(A, 0, 0), i_(ld), at_(B, 0, 0), i_(ld))  # fmt: skip
+        dtrsm(c_(b"L"), c_(b"U"), c_(b"N"), c_(b"N"), i_(n), i_(nrhs), d_(1.0),
+              at_(A, 0, 0), i_(ld), at_(B, 0, 0), i_(ld))  # fmt: skip
+    return b.reshape(nrhs, ld), a.reshape(n, ld), ipiv[:n].copy(), int(info)
 
 
 def r_qr(x: np.ndarray, tol: float = 1e-7) -> dict:
@@ -586,20 +893,14 @@ def r_qr_lapack(x: np.ndarray) -> dict:
     above the diagonal, the Householder vectors below), ``rank``
     (``min(dim(x))``, as R reports it for a LAPACK QR), ``qraux`` (the
     reflector scalars) and ``pivot`` (1-based). The Rust port of R's
-    bundled LAPACK when present, else scipy's ``dgeqp3``."""
+    bundled LAPACK, or its twin :func:`hea._rlapack.r_dgeqp3`."""
     x = np.asarray(x, dtype=float)
     if x.ndim != 2:
         raise ValueError("'a' must be a numeric matrix")
     m, n = x.shape
-    if _r_dgeqp3_rs is not None:
-        qrt, tau, jpvt = _r_dgeqp3_rs(np.ascontiguousarray(x.T))
-        qr = np.asarray(qrt)[:, :m].T
-    else:
-        from scipy.linalg.lapack import dgeqp3
-
-        qr, jpvt, tau, _work, _info = dgeqp3(np.asfortranarray(x))
+    qrt, tau, jpvt = (_r_dgeqp3_rs or _rlapack.r_dgeqp3)(np.ascontiguousarray(x.T))
     return {
-        "qr": qr,
+        "qr": np.asarray(qrt)[:, :m].T,
         "rank": min(m, n),
         "qraux": np.asarray(tau),
         "pivot": np.asarray(jpvt, dtype=np.int64),
@@ -613,8 +914,8 @@ def r_dgeqp3(a: np.ndarray, jpvt=None) -> tuple[np.ndarray, np.ndarray, np.ndarr
     unpivoted (``dgeqrf``, the other columns updated by ``dormqr('L',
     'T')``) - and the rest are pivoted by norm. Returns ``(qr, tau, jpvt)``:
     the factored ``m``-by-``n`` matrix, the ``min(m, n)`` reflector scalars
-    and the 1-based column permutation. R's LAPACK through the extension;
-    without it the same driver over SciPy's LAPACK."""
+    and the 1-based column permutation. R's LAPACK through the extension,
+    or its twin :func:`hea._rlapack.r_dgeqp3_jpvt`."""
     a = np.asarray(a, dtype=float)
     m, n = a.shape
     jp = (
@@ -622,80 +923,37 @@ def r_dgeqp3(a: np.ndarray, jpvt=None) -> tuple[np.ndarray, np.ndarray, np.ndarr
         if jpvt is None
         else np.asarray(jpvt).astype(np.int32)
     )
-    if _r_dgeqp3_jpvt_rs is not None:
-        qrt, tau, jpo = _r_dgeqp3_jpvt_rs(
-            np.ascontiguousarray(a.T), np.ascontiguousarray(jp)
-        )
-        qr = np.asarray(qrt)[:, :m].T.copy(order="F")
-        return qr, np.asarray(tau), np.asarray(jpo, dtype=np.int64)
-    from scipy.linalg.lapack import dgeqp3, dgeqrf, dormqr
-
-    A = np.array(a, order="F", copy=True)
-    jout = np.zeros(n, dtype=np.int64)
-    # move the fixed columns up front, in their order
-    nfxd = 0
-    for j in range(n):
-        if jp[j] != 0:
-            if j != nfxd:
-                A[:, [j, nfxd]] = A[:, [nfxd, j]]
-                jout[j] = jout[nfxd]
-                jout[nfxd] = j + 1
-            else:
-                jout[j] = j + 1
-            nfxd += 1
-        else:
-            jout[j] = j + 1
-    minmn = min(m, n)
-    tau = np.zeros(minmn)
-    if nfxd > 0:
-        na = min(m, nfxd)
-        qr, tq, _work, _info = dgeqrf(np.asfortranarray(A[:, :na]))
-        A[:, :na] = qr
-        tau[:na] = tq
-        if na < n:
-            lw = int(dormqr("L", "T", A[:, :na], tau[:na], A[:, na:], -1)[1][0])
-            A[:, na:] = dormqr("L", "T", A[:, :na], tau[:na], A[:, na:], max(lw, 1))[0]
-    if nfxd < minmn:
-        sub, jsub, tsub, _work, _info = dgeqp3(np.asfortranarray(A[nfxd:, nfxd:]))
-        perm = np.asarray(jsub, dtype=np.int64) - 1
-        A[:nfxd, nfxd:] = A[:nfxd, nfxd:][:, perm]
-        A[nfxd:, nfxd:] = sub
-        jout[nfxd:] = jout[nfxd:][perm]
-        tau[nfxd:minmn] = np.asarray(tsub)[: minmn - nfxd]
-    return A, tau, jout
+    qrt, tau, jpo = (_r_dgeqp3_jpvt_rs or _rlapack.r_dgeqp3_jpvt)(
+        np.ascontiguousarray(a.T), np.ascontiguousarray(jp)
+    )
+    qr = np.asarray(qrt)[:, :m].T.copy(order="F")
+    return qr, np.asarray(tau), np.asarray(jpo, dtype=np.int64)
 
 
 def r_dormqr_left(a: np.ndarray, tau, b: np.ndarray, trans: bool) -> np.ndarray:
     """LAPACK ``dormqr('L', 'T' or 'N', ...)`` with the workspace its query
     returns: ``Q' B`` (``trans``) or ``Q B`` for the ``m``-by-``c`` ``b`` and
     the ``Q`` of the ``len(tau)`` reflectors in the columns of the
-    ``m``-row ``a``. R's LAPACK through the extension, else SciPy's."""
+    ``m``-row ``a``. R's LAPACK through the extension, or its twin
+    :func:`hea._rlapack.r_dormqr_l`."""
     a = np.asarray(a, dtype=float)
     b = np.asarray(b, dtype=float)
     tau = np.asarray(tau, dtype=float)
     k = tau.size
-    if _r_dormqr_rs is not None:
-        ct = _r_dormqr_rs(
-            np.ascontiguousarray(a[:, :k].T),
-            np.ascontiguousarray(tau),
-            np.ascontiguousarray(b.T),
-            bool(trans),
-        )
-        return np.asarray(ct).T.copy(order="F")
-    from scipy.linalg.lapack import dormqr
-
-    t = "T" if trans else "N"
-    A = np.asfortranarray(a[:, :k])
-    B = np.asfortranarray(b)
-    lw = int(dormqr("L", t, A, tau, B, -1)[1][0])
-    return np.asarray(dormqr("L", t, A, tau, B, max(lw, 1))[0])
+    ct = (_r_dormqr_rs or _rlapack.r_dormqr_l)(
+        np.ascontiguousarray(a[:, :k].T),
+        np.ascontiguousarray(tau),
+        np.ascontiguousarray(b.T),
+        bool(trans),
+    )
+    return np.asarray(ct).T.copy(order="F")
 
 
 def r_qr_qy_lapack(q: dict, y, transpose: bool = False) -> np.ndarray:
     """R ``qr.qy(q, y)`` (``transpose=False``) or ``qr.qty(q, y)``
     (``transpose=True``) for a LAPACK QR (``qr_qy_real``): LAPACK
     ``dormqr('L', 'N' or 'T')`` with the reflectors of ``q`` and the
-    workspace its query returns. ``y`` is taken ``as.matrix``; the result
+    workspace its query returns (the Rust port or its twin). ``y`` is taken ``as.matrix``; the result
     is a matrix with ``nrow(q$qr)`` rows."""
     qr = np.asarray(q["qr"], dtype=float)
     tau = np.ascontiguousarray(q["qraux"], dtype=float)
@@ -705,23 +963,10 @@ def r_qr_qy_lapack(q: dict, y, transpose: bool = False) -> np.ndarray:
     m = qr.shape[0]
     if Y.shape[0] != m:
         raise ValueError(f"right-hand side should have {m} not {Y.shape[0]} rows")
-    if _r_dormqr_rs is not None:
-        ct = _r_dormqr_rs(
-            np.ascontiguousarray(qr.T), tau, np.ascontiguousarray(Y.T), bool(transpose)
-        )
-        return np.ascontiguousarray(np.asarray(ct)[:, :m].T)
-    from scipy.linalg.lapack import dormqr
-
-    lwork = max(1, Y.shape[1]) * 32 + 65 * 64
-    cq, _work, _info = dormqr(
-        "L",
-        "T" if transpose else "N",
-        np.asfortranarray(qr),
-        tau,
-        np.asfortranarray(Y),
-        lwork,
+    ct = (_r_dormqr_rs or _rlapack.r_dormqr_l)(
+        np.ascontiguousarray(qr.T), tau, np.ascontiguousarray(Y.T), bool(transpose)
     )
-    return np.asarray(cq)
+    return np.ascontiguousarray(np.asarray(ct)[:, :m].T)
 
 
 def r_qr_R(q: dict) -> np.ndarray:
@@ -733,31 +978,19 @@ def r_qr_R(q: dict) -> np.ndarray:
 
 def _dgesdd(x: np.ndarray, jobz: str, calloc_work: bool):
     """LAPACK ``dgesdd`` on a copy of ``x`` with the workspace its query
-    returns: the Rust port of R's bundled LAPACK when present, else scipy's.
-    Returns ``(d, u, vt, x_out, info)`` (``u``/``vt`` as ``jobz`` forms
-    them)."""
-    m, n = x.shape
-    if _r_dgesdd_rs is not None:
-        d, ut, vtt, xt, info = _r_dgesdd_rs(
-            np.ascontiguousarray(x.T), jobz, bool(calloc_work)
-        )
-        return (
-            np.asarray(d),
-            np.ascontiguousarray(np.asarray(ut).T),
-            np.ascontiguousarray(np.asarray(vtt).T),
-            np.ascontiguousarray(np.asarray(xt).T),
-            int(info),
-        )
-    from scipy.linalg.lapack import dgesdd
-
-    if jobz == "N":
-        _u, d, _vt, info = dgesdd(x, compute_uv=0)
-        return np.asarray(d), np.zeros((m, 0)), np.zeros((0, n)), x.copy(), int(info)
-    if jobz == "O":
-        u, d, vt, info = dgesdd(x, compute_uv=1, full_matrices=0)
-        return np.asarray(d), np.asarray(u), np.asarray(vt), np.asarray(u), int(info)
-    u, d, vt, info = dgesdd(x, compute_uv=1, full_matrices=int(jobz == "A"))
-    return np.asarray(d), np.asarray(u), np.asarray(vt), x.copy(), int(info)
+    returns: the port of R's bundled LAPACK, in Rust when the extension is
+    present and otherwise its Python twin, both bit for bit R's. Returns
+    ``(d, u, vt, x_out, info)`` (``u``/``vt`` as ``jobz`` forms them)."""
+    d, ut, vtt, xt, info = (_r_dgesdd_rs or _rlapack.r_dgesdd)(
+        np.ascontiguousarray(x.T), jobz, bool(calloc_work)
+    )
+    return (
+        np.asarray(d),
+        np.ascontiguousarray(np.asarray(ut).T),
+        np.ascontiguousarray(np.asarray(vtt).T),
+        np.ascontiguousarray(np.asarray(xt).T),
+        int(info),
+    )
 
 
 def r_svd(x: np.ndarray, nu: int | None = None, nv: int | None = None) -> dict:
@@ -812,8 +1045,8 @@ def mgcv_svd_full(x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 def r_chol2inv(x: np.ndarray, size: int | None = None) -> np.ndarray:
     """R ``chol2inv(x, size)`` (``La_chol2inv``): the inverse of ``R'R`` from
     the upper triangle of the leading ``size x size`` block of ``x``, by
-    R's bundled LAPACK ``dpotri('U')`` (the Rust port) and mirrored to the
-    lower triangle; scipy's ``dpotri`` when the extension is absent.
+    R's bundled LAPACK ``dpotri('U')`` (the Rust port, or its twin
+    :func:`hea._rlapack.r_dpotri`) and mirrored to the lower triangle.
     ``size`` defaults to ``NCOL(x)`` and must lie in ``1..min(dim(x))``; a
     vector stands for the 1 x 1 matrix of its first element."""
     x = np.asarray(x, dtype=float)
@@ -829,19 +1062,127 @@ def r_chol2inv(x: np.ndarray, size: int | None = None) -> np.ndarray:
     if n > x.shape[0]:
         raise ValueError(f"'size' cannot exceed nrow(x) = {x.shape[0]}")
     a = np.triu(x[:n, :n])
-    if _r_dpotri_rs is not None:
-        inv, info = _r_dpotri_rs(np.ascontiguousarray(a.T))
-        inv = np.asarray(inv)
-    else:
-        from scipy.linalg.lapack import dpotri
-
-        inv, info = dpotri(np.asfortranarray(a), lower=0)
-        inv = np.triu(inv) + np.triu(inv, 1).T
+    inv, info = (_r_dpotri_rs or _rlapack.r_dpotri)(np.ascontiguousarray(a.T))
+    inv = np.asarray(inv)
     if info > 0:
         raise np.linalg.LinAlgError(
             f"element ({info}, {info}) is zero, so the inverse cannot be computed"
         )
     return np.ascontiguousarray(inv)
+
+
+# ILAENV(1, 'DPOTRF', ...).
+_POTRF_NB = 64
+
+
+@functools.cache
+def _chol_blas():
+    """``dsyrk``, ``dgemm`` and ``dtrsm`` as R's LAPACK calls them
+    (:func:`hea._rblas.blas_fn`)."""
+    from ._rblas import blas_fn
+
+    P = ctypes.c_void_p
+    return (
+        blas_fn("dsyrk", None, *[P] * 10),
+        blas_fn("dgemm", None, *[P] * 13),
+        blas_fn("dtrsm", None, *[P] * 11),
+    )
+
+
+def _dpotrf_twin(at):
+    """The Python twin of ``hea._rs.r_dpotrf``: R's bundled LAPACK's
+    ``DPOTRF('U')`` on a copy of the matrix whose columns ``at`` holds as
+    rows, laid out where R puts a vector of its length
+    (:func:`hea.R.linalg.r_vector_like`). Panels of 64 columns: ``dsyrk``
+    downdates the diagonal block, the recursive ``DPOTRF2`` factors it
+    (halving the columns; ``dtrsm`` and ``dsyrk`` between the halves, a
+    square root at each 1-by-1 block, failing on one not above zero), and
+    ``dgemm`` and ``dtrsm`` form the block row. Returns ``(ut, info)`` as
+    the kernel does: the factor's columns as rows and ``INFO``."""
+    from .R.linalg import r_vector_like
+
+    dsyrk, dgemm, dtrsm = _chol_blas()
+    at = np.asarray(at, dtype=float)
+    n = at.shape[0]
+    if at.ndim != 2 or at.shape[1] != n:
+        raise ValueError("the matrix must be square")
+    A = r_vector_like((n, n))
+    A[:, :] = at.T
+    lda = max(n, 1)
+
+    def i_(v):
+        return ctypes.byref(ctypes.c_int(int(v)))
+
+    def d_(v):
+        return ctypes.byref(ctypes.c_double(float(v)))
+
+    def c_(s):
+        return ctypes.c_char_p(s)
+
+    def at_(r, c):
+        return ctypes.c_void_p(A.ctypes.data + 8 * (r + c * lda))
+
+    def potrf2(m, r0):
+        if m == 0:
+            return 0
+        if m == 1:
+            v = A[r0, r0]
+            if v <= 0.0 or math.isnan(v):
+                return 1
+            A[r0, r0] = math.sqrt(v)
+            return 0
+        n1 = m // 2
+        n2 = m - n1
+        iinfo = potrf2(n1, r0)
+        if iinfo != 0:
+            return iinfo
+        dtrsm(c_(b"L"), c_(b"U"), c_(b"T"), c_(b"N"), i_(n1), i_(n2), d_(1.0),
+              at_(r0, r0), i_(lda), at_(r0, r0 + n1), i_(lda))  # fmt: skip
+        dsyrk(c_(b"U"), c_(b"T"), i_(n2), i_(n1), d_(-1.0), at_(r0, r0 + n1),
+              i_(lda), d_(1.0), at_(r0 + n1, r0 + n1), i_(lda))  # fmt: skip
+        iinfo = potrf2(n2, r0 + n1)
+        return iinfo + n1 if iinfo != 0 else 0
+
+    def potrf():
+        if n == 0:
+            return 0
+        if _POTRF_NB <= 1 or _POTRF_NB >= n:
+            return potrf2(n, 0)
+        j = 1
+        while j <= n:
+            jb = min(_POTRF_NB, n - j + 1)
+            dsyrk(c_(b"U"), c_(b"T"), i_(jb), i_(j - 1), d_(-1.0), at_(0, j - 1),
+                  i_(lda), d_(1.0), at_(j - 1, j - 1), i_(lda))  # fmt: skip
+            info = potrf2(jb, j - 1)
+            if info != 0:
+                return info + j - 1
+            if j + jb <= n:
+                dgemm(c_(b"T"), c_(b"N"), i_(jb), i_(n - j - jb + 1), i_(j - 1),
+                      d_(-1.0), at_(0, j - 1), i_(lda), at_(0, j + jb - 1), i_(lda),
+                      d_(1.0), at_(j - 1, j + jb - 1), i_(lda))  # fmt: skip
+                dtrsm(c_(b"L"), c_(b"U"), c_(b"T"), c_(b"N"), i_(jb),
+                      i_(n - j - jb + 1), d_(1.0), at_(j - 1, j - 1), i_(lda),
+                      at_(j - 1, j + jb - 1), i_(lda))  # fmt: skip
+            j += _POTRF_NB
+        return 0
+
+    info = potrf()
+    return np.ascontiguousarray(A.T), int(info)
+
+
+def r_dpotrf(a: np.ndarray) -> tuple[np.ndarray, int]:
+    """``F77_CALL(dpotrf)("U", ...)`` as R's C code calls it on a copy of the
+    square ``a``: R's bundled LAPACK (the Rust port, or its twin). Returns
+    ``(u, info)``: the factor in ``u``'s upper triangle, its lower triangle
+    zero, and ``INFO`` (``k > 0`` when the leading minor of order ``k`` is not
+    positive). DPOTRF reads only the upper triangle of ``a``."""
+    a = np.asarray(a, dtype=float)
+    if a.ndim != 2 or a.shape[0] != a.shape[1]:
+        raise ValueError("the matrix must be square")
+    if a.shape[0] == 0:
+        return np.zeros((0, 0)), 0
+    ut, info = (_r_dpotrf_rs or _dpotrf_twin)(np.ascontiguousarray(np.triu(a).T))
+    return np.triu(np.asarray(ut).T), int(info)
 
 
 def r_chol(
@@ -863,27 +1204,16 @@ def r_chol(
         raise ValueError("'a' must have dims > 0")
     u = np.triu(a)
     if not pivot:
-        if _r_dpotrf_rs is not None:
-            ut, info = _r_dpotrf_rs(np.ascontiguousarray(u.T))
-            R = np.array(np.asarray(ut).T)
-        else:
-            from scipy.linalg.lapack import dpotrf
-
-            R, info = dpotrf(u, lower=0, clean=0)
+        ut, info = (_r_dpotrf_rs or _dpotrf_twin)(np.ascontiguousarray(u.T))
+        R = np.array(np.asarray(ut).T)
         if info > 0:
             raise ValueError(f"the leading minor of order {info} is not positive")
         return R
-    if _r_dpstrf_rs is not None:
-        ut, piv, rank, _info = _r_dpstrf_rs(
-            np.ascontiguousarray(u.T), float(tol), bool(r_layout)
-        )
-        R = np.array(np.asarray(ut).T)
-        piv = np.asarray(piv, dtype=np.int64)
-    else:
-        from scipy.linalg.lapack import dpstrf
-
-        R, piv, rank, _info = dpstrf(u, tol=float(tol), lower=0)
-        piv = np.asarray(piv, dtype=np.int64)
+    ut, piv, rank, _info = (_r_dpstrf_rs or _rlapack.r_dpstrf)(
+        np.ascontiguousarray(u.T), float(tol), bool(r_layout)
+    )
+    R = np.array(np.asarray(ut).T)
+    piv = np.asarray(piv, dtype=np.int64)
     rank = int(rank)
     if r_layout:
         for j in range(rank, n):

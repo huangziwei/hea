@@ -16,12 +16,15 @@ from ._shared import match_arg
 
 class Anova:
     """R's ``"anova"`` data frame: ``table`` holds its columns (an NA is a
-    null), ``row_names`` its row names, and ``heading`` the lines
-    ``print.anova`` writes above the table."""
+    null), ``row_names`` its row names (``None`` for automatic ones, which
+    print as ``[i,]``), and ``heading`` the lines ``print.anova`` writes
+    above the table."""
 
-    def __init__(self, table: pl.DataFrame, row_names: list[str], heading: list[str]):
+    def __init__(
+        self, table: pl.DataFrame, row_names: list[str] | None, heading: list[str]
+    ):
         self.table = table
-        self.row_names = list(row_names)
+        self.row_names = None if row_names is None else list(row_names)
         self.heading = list(heading)
 
     def _print_text(self) -> str:
@@ -96,7 +99,8 @@ class AnovaGam:
         """``print.anova.gam``: ``print.family``, the formula, then each
         table through ``printCoefmat`` at ``digits = 4`` with a p-value
         column, no significance stars, NA printed as ``NA``."""
-        out = f"\nFamily: {self.family} \nLink function: {self.link} \n\n"
+        link = f"{self.link} " if self.link else ""
+        out = f"\nFamily: {self.family} \nLink function: {link}\n\n"
         out += "Formula:\n" + "".join(f"{ln}\n" for ln in self.formula_lines)
         if self.pTerms_rows:
             out += "\nParametric Terms:\n" + _gam_coefmat(

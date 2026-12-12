@@ -9,6 +9,7 @@ import numpy as np
 import polars as pl
 from scipy.linalg import qr, solve_triangular
 
+from .._libm import c_log
 from .._rcall import call_arg_names, call_lines
 from .._rformat import (
     NA_REAL,
@@ -43,6 +44,7 @@ from ..formula import (
     parse,
     prepare_design,
     referenced_columns,
+    with_contrasts,
 )
 from ..R import distributions as _dist
 from ..R import linalg as _linalg
@@ -987,14 +989,14 @@ class lm:
         self._aliased_cols = m0._aliased_cols
         self.df_residuals = m0.df_residuals
         self.df_residual = m0.df_residuals
+        self.rank = m0.rank
 
-        self._coef_matrix = np.column_stack(
-            [self._mlm_models[r]._bhat_arr for r in resp_names]
-        )
+        # coef(<mlm>): every coefficient, NA (NaN) in an aliased one's row
+        full = {r: self._mlm_models[r]._bhat_disp for r in resp_names}
+        self._names_disp = list(m0._names_disp)
+        self._coef_matrix = np.column_stack(list(full.values()))
         self.coef = self._mlm_matrix_frame(
-            {r: self._mlm_models[r]._bhat_arr for r in resp_names},
-            index="term",
-            index_vals=self.column_names,
+            full, index="term", index_vals=self._names_disp
         )
         self.coefficients = self.coef
         self.bhat = self.coef
@@ -1012,6 +1014,89 @@ class lm:
             }
         )
         self.sigma = np.array([self._mlm_models[r].sigma for r in resp_names])
+
+    def _mlm_residual_matrix(self) -> np.ndarray:
+        """An mlm's ``object$residuals``: the ``n x q`` residuals of the
+        fitted rows, before ``naresid``."""
+        return np.column_stack(
+            [self._mlm_models[r]._residuals_arr for r in self._response_names]
+        )
+
+    def _mlm_weighted_residuals(self, drop0: bool = True) -> np.ndarray:
+        """``weighted.residuals`` of an mlm: the residual matrix through
+        ``naresid``, each row times ``sqrt`` of its prior weight (also
+        through ``naresid``), the rows of weight 0 dropped with ``drop0``
+        (an NA weight keeping its row of NA)."""
+        r = self._na_pad(self._mlm_residual_matrix())
+        w = self._mlm_models[self._response_names[0]].weights
+        if w is None:
+            return r
+        w = self._na_pad(w)
+        r = r * np.sqrt(w)[:, None]
+        return r[w != 0] if drop0 else r
+
+    def _mlm_residuals(self, type: str = "working") -> np.ndarray:
+        """``residuals.lm`` of an mlm: the ``n x q`` residuals, times
+        ``sqrt`` of the prior weights for ``"deviance"`` and ``"pearson"``,
+        through ``naresid``; ``"partial"`` adds ``predict.mlm``'s
+        ``fitted.values`` (it takes no ``type``), the fitted rows only."""
+        from ..R._shared import match_arg
+
+        type = match_arg(
+            type, ("working", "response", "deviance", "pearson", "partial")
+        )
+        r = self._mlm_residual_matrix()
+        w = self._mlm_models[self._response_names[0]].weights
+        if type in ("deviance", "pearson") and w is not None:
+            r = r * np.sqrt(np.asarray(w, dtype=float))[:, None]
+        r = self._na_pad(r)
+        if type == "partial":
+            fv = np.column_stack(
+                [self._mlm_models[k]._fit["fitted"] for k in self._response_names]
+            )
+            if fv.shape != r.shape:
+                raise ValueError("non-conformable arrays")
+            r = r + fv
+        return r
+
+    def _mlm_vcov(self, complete: bool = True) -> np.ndarray:
+        """``vcov.mlm``: ``kronecker(estVar(object), cov.unscaled)``, the
+        second through ``.vcov.aliased`` (NA rows and columns for aliased
+        coefficients when ``complete``), ``estVar`` being ``SSD.mlm``'s
+        ``crossprod(residuals) / df.residual``, which stops on weights. The
+        rows and columns go response by response, each over the
+        coefficients (``response:coefficient``, :meth:`_mlm_vcov_names`)."""
+        from .._rlinalg import r_crossprod
+
+        m0 = self._mlm_models[self._response_names[0]]
+        if m0.weights is not None:
+            raise ValueError("'mlm' objects with weights are not supported")
+        est_var = r_crossprod(self._mlm_residual_matrix()) / np.float64(
+            self.df_residuals
+        )
+        cu = np.asarray(m0.XtXinv, dtype=float)
+        aliased = np.array([c not in m0.column_names for c in m0._full_names])
+        if complete and cu.shape[0] < aliased.size and aliased.any():
+            full = np.full((aliased.size, aliased.size), np.nan)
+            j = np.flatnonzero(~aliased)
+            full[np.ix_(j, j)] = cu
+            cu = full
+        return np.kron(est_var, cu)
+
+    def _mlm_vcov_names(self, complete: bool = True) -> list[str]:
+        """``kronecker``'s ``make.dimnames`` names of :meth:`_mlm_vcov`:
+        ``response:coefficient``."""
+        m0 = self._mlm_models[self._response_names[0]]
+        names = m0._full_names if complete else m0.column_names
+        return [f"{r}:{c}" for r in self._response_names for c in names]
+
+    def _mlm_deviance(self) -> np.ndarray:
+        """``deviance.mlm``: ``colSums`` of the squared residuals of the
+        fitted rows, times the prior weights when weighted."""
+        R = self._mlm_residual_matrix()
+        w = self._mlm_models[self._response_names[0]].weights
+        sq = R * R if w is None else np.asarray(w, dtype=float)[:, None] * (R * R)
+        return r_colsums(sq)
 
     def _mlm_pad(self, arr: np.ndarray) -> np.ndarray:
         """na.action="exclude": pad a per-response fit-row vector back to the
@@ -1121,7 +1206,7 @@ class lm:
                 cells = np.asarray(r_format_num(cm.ravel(order="F"), digits=digits))
                 cells = cells.reshape(cm.shape, order="F").tolist()
                 out += "Coefficients:\n" + r_print_string_matrix(
-                    cells, list(self.column_names), list(self._response_names), gap=2
+                    cells, self._names_disp, list(self._response_names), gap=2
                 )
             else:
                 out += "No coefficients\n"
@@ -1206,7 +1291,10 @@ class lm:
         (and the rank is positive) each component goes through ``naresid``
         and its NA or NaN entries become hat 0, coefficients 0 and sigma
         ``sqrt(sum(e^2)/df.residual)``. Hat values above ``1 - 10 * eps``
-        are 1."""
+        are 1. An mlm's are R's for several responses (see
+        :func:`_mlm_influence`)."""
+        if getattr(self, "_is_mlm", False):
+            return _mlm_influence(self, do_coef)
         return _lm_influence(self, do_coef)
 
     def _on_fit_rows(self, values) -> np.ndarray:
@@ -1274,7 +1362,7 @@ class lm:
         """
 
         X = self.X.to_numpy().astype(float)
-        sw = np.sqrt(self._w)  # √w row-scaling (was cholesky(diag(w)))
+        sw = np.sqrt(self._w)  # √w row-scaling
         bhat = self._bhat_arr[:, None]
         residuals = self._residuals_arr
         n = len(residuals)
@@ -1323,16 +1411,14 @@ class lm:
         return X if X.shape[1] else np.zeros((self.n, 0))
 
     def _newdata_matrix(self, newdata) -> np.ndarray:
-        """``model.matrix(Terms, model.frame(Terms, newdata))`` with every
-        column of the fit, coded on the fit's levels."""
+        """predict.lm's ``model.matrix(Terms, model.frame(Terms, newdata,
+        xlev = object$xlevels), contrasts.arg = object$contrasts)``: every
+        column of the fit, coded on the fit's levels and contrasts."""
         if not self._full_names:
             return np.zeros((newdata.height, 0))
-        return (
-            materialize(self._expanded, newdata, basis_state=self._basis_state)
-            .select(self._full_names)
-            .to_numpy()
-            .astype(float)
-        )
+        with with_contrasts(self.contrasts):
+            X = materialize(self._expanded, newdata, basis_state=self._basis_state)
+        return X.select(self._full_names).to_numpy().astype(float)
 
     def _newdata_offset(self, newdata, offset):
         """predict.lm's offset on ``newdata``: ``model.offset`` of its frame
@@ -1539,9 +1625,7 @@ class lm:
         n = res.size
         slw = r_sum(np.array([math.log(v) for v in w]))
         s = r_sum(w * (res * res))
-        return 0.5 * (
-            slw - n * (math.log(2 * math.pi) + 1 - math.log(n) + _nmath._c_log(s))
-        )
+        return 0.5 * (slw - n * (math.log(2 * math.pi) + 1 - math.log(n) + c_log(s)))
 
     def compute_AIC(self):
         return -2 * self.loglike + 2 * self.npar
@@ -2345,6 +2429,70 @@ def _lm_influence(model, do_coef: bool) -> dict:
         )
     out["sigma"] = sigma
     out["wt.res"] = wt_res
+    return out
+
+
+def _mlm_influence(model, do_coef: bool) -> dict:
+    """R's ``lm.influence(model, do.coef)`` for an mlm: ``hat`` (``n``),
+    ``coefficients`` (``n x k x q``, the change in each estimable
+    coefficient of each response when the case is dropped), ``sigma`` and
+    ``wt.res`` (``n x q``), from ``lminfl`` on the QR the responses share
+    with every residual column. Residuals below ``100 * eps`` times the
+    median of all of them in size are set to 0; when rows were dropped for
+    missing values each component goes through ``naresid``, its NA or NaN
+    entries becoming hat 0, coefficients 0 and sigma ``sqrt(sum(e^2) /
+    df.residual)`` over every response. A model of rank 0 with ``do_coef``
+    stops where R names its three dimensions on a matrix."""
+    wt_res = model._mlm_weighted_residuals()
+    e = wt_res[~np.isnan(wt_res).any(axis=1)]
+    eps = 2.0**-52
+    m0 = model._mlm_models[model._response_names[0]]
+    dropped = not model._na_mask.all()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        fill = float(
+            np.sqrt(np.float64(r_sum(e.ravel(order="F") ** 2)) / model.df_residuals)
+        )
+    if model.rank == 0:
+        n = wt_res.size
+        if do_coef:
+            raise ValueError("length of 'dimnames' [3] must match that of 'dims' [2]")
+        hat, sigma, coefficients = np.zeros(n), np.full(n, fill), None
+    else:
+        e = e.copy()
+        e[np.abs(e) < 100 * eps * r_median(np.abs(e).ravel(order="F"))] = 0.0
+        qrl = m0._qr_list()
+        n = qrl["qr"].shape[0]
+        if e.shape[0] != n:
+            raise ValueError(
+                "non-NA residual length does not match cases used in fitting"
+            )
+        k = model.rank
+        hat, sigma = _linalg.lminfl(qrl["qr"], qrl["qraux"], k, e, 10 * eps)
+        coefficients = None
+        if do_coef:
+            Q = r_qr_qy(qrl, np.eye(n, min(qrl["qr"].shape)))[:, :k]
+            R = r_qr_R(qrl)[:k, :k]
+            inv_rqtt = r_backsolve(R, np.ascontiguousarray(Q.T)).T
+            coefficients = np.zeros((n, k, e.shape[1]))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                for j in range(e.shape[1]):
+                    v = np.where(hat == 1, 0.0, e[:, j] / (1 - hat))
+                    coefficients[:, :, j] = inv_rqtt * v[:, None]
+        if dropped:
+            hat = np.array(model._na_pad(hat))
+            hat[np.isnan(hat)] = 0.0
+            if coefficients is not None:
+                coefficients = np.array(model._na_pad(coefficients))
+                coefficients[np.isnan(coefficients)] = 0.0
+            sigma = np.array(model._na_pad(sigma))
+            sigma[np.isnan(sigma)] = fill
+    hat = np.array(hat)
+    hat[hat > 1 - 10 * eps] = 1.0
+    out = {"hat": hat}
+    if do_coef:
+        out["coefficients"] = coefficients
+    out["sigma"] = sigma
+    out["wt.res"] = model._na_pad(e)
     return out
 
 

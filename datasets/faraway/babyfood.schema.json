@@ -8,5 +8,9 @@
       "levels": ["Bottle", "Breast", "Suppl"],
       "ordered": false
     }
+  },
+  "storage": {
+    "disease": "double",
+    "nondisease": "double"
   }
 }

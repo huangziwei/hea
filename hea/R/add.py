@@ -29,6 +29,7 @@ from ..formula import (
     parse,
     prepare_design,
 )
+from ..models.gam import gam
 from ..models.glm import glm
 from ..models.lm import _lm_fit, _model_frame_keep_mask, lm
 from . import distributions as _dist
@@ -244,12 +245,28 @@ def _deviance_lm(z: dict) -> float:
 
 def _extract_aic(fit, scale: float = 0.0, k: float = 2.0) -> tuple[float, float]:
     """``extractAIC``: ``extractAIC.lm`` (``n log(RSS/n)``, or ``RSS/scale -
-    n``, plus ``k`` per residual-df-unaccounted case) or ``extractAIC.glm``
-    (the fit's AIC with the penalty ``k``)."""
+    n``, plus ``k`` per residual-df-unaccounted case; an mlm's ``n`` counts
+    every residual and its ``RSS`` sums over every response) or
+    ``extractAIC.glm``, which a gam and a bam take too (the fit's ``aic``
+    with the penalty ``k``)."""
     if isinstance(fit, glm):
         n = len(fit._fit["residuals"])
         edf = n - fit.df_residual
         return float(edf), float(fit.aic + (k - 2) * edf)
+    if isinstance(fit, gam):  # extractAIC.glm on mgcv's residuals and aic
+        # gam.fit5 (a general family) returns no residuals: n is 0
+        n = 0 if getattr(fit, "_fit5", None) is not None else len(fit.prior_weights)
+        edf = n - fit.df_residuals
+        return float(edf), float(fit._mgcv_aic + (k - 2) * edf)
+    if getattr(fit, "_is_mlm", False):
+        # length(fit$residuals) and deviance.lm, both over every response
+        n = fit._mlm_residual_matrix().size
+        edf = n - fit.df_residuals
+        dres = fit._mlm_residuals("deviance").ravel(order="F")
+        dres = dres[~np.isnan(dres)]
+        rss = r_sum(dres * dres)
+        dev = rss / scale - n if scale > 0 else n * float(_r_log([rss / n])[0])
+        return float(edf), dev + k * edf
     n = len(fit._residuals_arr)
     edf = n - fit.df_residuals
     rss = fit._deviance()

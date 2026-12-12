@@ -745,6 +745,8 @@ def test_lm_contrasts_argument_matches_R():
     assert list(m.bhat.columns) == ["(Intercept)", "group1", "group2"]
     np.testing.assert_allclose(m._bhat_arr, [5.073, -0.041, -0.412], rtol=1e-5)
     np.testing.assert_allclose(m.sigma, 0.62337463, rtol=1e-6)
+    # new data are coded with the fit's contrasts
+    np.testing.assert_allclose(m.predict(pg[[0, 10, 20]])["fit"], [5.032, 4.661, 5.526])
 
 
 def test_lm_na_action_exclude_pads_accessors():
@@ -1374,3 +1376,56 @@ def test_predict_uses_fit_xlevels_not_newdata_levels():
             call(m, pl.DataFrame({"g": ["zz"], "x": [0.5]}))
         with pytest.raises(ValueError, match="factor g has new levels ww, zz"):
             call(m, pl.DataFrame({"g": ["ww", "zz"], "x": [0.5, 0.5]}))
+
+
+# ---------------------------------------------------------------------------
+# loess (stats::loess)
+
+
+def _loess_data(n=60, seed=1):
+    g = np.random.default_rng(seed)
+    x = np.linspace(0, 10, n)
+    return pl.DataFrame({"x": x, "y": np.sin(x) + 0.2 * g.standard_normal(n)})
+
+
+def test_loess_fit_predict_and_print():
+    from hea.models import loess
+
+    d = _loess_data()
+    f = loess("y ~ x", d)
+    np.testing.assert_allclose(f.fitted + f.residuals, d["y"].to_numpy())
+    np.testing.assert_array_equal(f.predict(d), f.fitted)
+    p = f.predict(pl.DataFrame({"x": [-1.0, 5.0, 11.0]}), se=True)
+    assert np.isnan(p["fit"][[0, 2]]).all() and np.isnan(p["se.fit"][[0, 2]]).all()
+    assert 0 < p["se.fit"][1] < p["residual.scale"]
+    assert p["df"] == f.one_delta**2 / f.two_delta
+    assert "Number of Observations: 60" in repr(f)
+    assert "Trace of smoother matrix:" in str(f.summary())
+
+
+def test_loess_symmetric_family_downweights_outlier():
+    from hea.models import loess
+
+    d = _loess_data(50, 3).with_columns(
+        y=pl.when(pl.int_range(pl.len()) == 10).then(100.0).otherwise(pl.col("y"))
+    )
+    g = loess("y ~ x", d, span=0.4, degree=1)
+    s = loess("y ~ x", d, span=0.4, degree=1, family="symmetric")
+    truth = np.sin(d["x"][10])
+    assert abs(s.fitted[10] - truth) < abs(g.fitted[10] - truth)
+
+
+def test_loess_argument_errors_and_smooth():
+    from hea.models import loess, loess_smooth
+
+    d = _loess_data()
+    with pytest.raises(ValueError, match="'degree' must be 0, 1 or 2"):
+        loess("y ~ x", d, degree=3)
+    with pytest.raises(ValueError, match="span is too small"):
+        loess("y ~ x", d, span=0.001)
+    d5 = d.with_columns(*(pl.col("x").alias(f"x{i}") for i in range(5)))
+    with pytest.raises(ValueError, match="only 1-4 predictors are allowed"):
+        loess("y ~ x0 + x1 + x2 + x3 + x4", d5)
+    s = loess_smooth(d["x"].to_numpy(), d["y"].to_numpy())
+    assert len(s["x"]) == len(s["y"]) == 50
+    assert (s["x"][0], s["x"][-1]) == (0.0, 10.0)

@@ -183,12 +183,13 @@ pub fn lbfgsb_drive(
 /// `xu`, `sl` and `su` are BOBYQA's arrays after its bound check, `calfun`
 /// takes the point as a float array. `nlopt` selects NLopt's `bobyqb_` with
 /// the stops `ftol_rel`, `ftol_abs`, `maxeval`, `minf_max` and `maxtime`
-/// (seconds from this call), otherwise minqa's with `maxfun`. Returns
-/// `(x, f, nevals, code)`.
+/// (seconds from this call), otherwise minqa's with `maxfun`; `trace`, when
+/// given, is called as minqa's `minqit` with the new RHO, the evaluations so
+/// far, `FVAL(KOPT)` and `XBASE + XOPT`. Returns `(x, f, nevals, code)`.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (calfun, n, npt, x, xl, xu, rhobeg, rhoend, maxfun, sl, su,
-                    nlopt, ftol_rel, ftol_abs, maxeval, minf_max, maxtime=0.0))]
+                    nlopt, ftol_rel, ftol_abs, maxeval, minf_max, maxtime=0.0, trace=None))]
 pub fn bobyqa_bobyqb(
     py: Python<'_>,
     calfun: PyObject,
@@ -208,6 +209,7 @@ pub fn bobyqa_bobyqb(
     maxeval: i64,
     minf_max: f64,
     maxtime: f64,
+    trace: Option<PyObject>,
 ) -> PyResult<(Py<PyArray1<f64>>, f64, usize, i32)> {
     let start = std::time::Instant::now();
     let mut xv = x.as_array().to_vec();
@@ -240,8 +242,16 @@ pub fn bobyqa_bobyqb(
         let args = PyTuple::new(py, [xa])?;
         calfun.call1(py, args)?.extract::<f64>(py)
     };
+    let mut tr = |rho: f64, nf: usize, fopt: f64, xs: &[f64]| -> PyResult<()> {
+        if let Some(t) = &trace {
+            t.call1(py, (rho, nf, fopt, xs.to_vec().into_pyarray(py)))?;
+        }
+        Ok(())
+    };
+    let minqit: Option<bobyqa::Minqit<'_, PyErr>> =
+        if trace.is_some() { Some(&mut tr) } else { None };
     let (f, nevals, code) = bobyqa::bobyqb(
-        &mut cb, n, npt, &mut xv, &xlv, &xuv, rhobeg, rhoend, &stop, &slv, &suv,
+        &mut cb, n, npt, &mut xv, &xlv, &xuv, rhobeg, rhoend, &stop, &slv, &suv, minqit,
     )?;
     Ok((xv.into_pyarray(py).unbind(), f, nevals, code))
 }

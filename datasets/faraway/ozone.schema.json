@@ -1,0 +1,14 @@
+{
+  "storage": {
+    "O3": "double",
+    "vh": "double",
+    "wind": "double",
+    "humidity": "double",
+    "temp": "double",
+    "ibh": "double",
+    "dpg": "double",
+    "ibt": "double",
+    "vis": "double",
+    "doy": "double"
+  }
+}

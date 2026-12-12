@@ -41,10 +41,14 @@ extern "C" {
         c: *const c_double,
         s: *const c_double,
     );
+    #[cfg_attr(not(accelerate), link_name = "scipy_drotg_")]
+    fn drotg_(a: *mut c_double, b: *mut c_double, c: *mut c_double, s: *mut c_double);
     #[cfg_attr(not(accelerate), link_name = "scipy_idamax_")]
     fn idamax_(n: *const c_int, x: *const c_double, incx: *const c_int) -> c_int;
     #[cfg_attr(not(accelerate), link_name = "scipy_dnrm2_")]
     fn dnrm2_(n: *const c_int, x: *const c_double, incx: *const c_int) -> c_double;
+    #[cfg_attr(not(accelerate), link_name = "scipy_dasum_")]
+    fn dasum_(n: *const c_int, x: *const c_double, incx: *const c_int) -> c_double;
     #[cfg_attr(not(accelerate), link_name = "scipy_ddot_")]
     fn ddot_(
         n: *const c_int,
@@ -171,6 +175,17 @@ extern "C" {
         b: *mut c_double,
         ldb: *const c_int,
     );
+    #[cfg_attr(not(accelerate), link_name = "scipy_dtrsv_")]
+    fn dtrsv_(
+        uplo: *const c_char,
+        trans: *const c_char,
+        diag: *const c_char,
+        n: *const c_int,
+        a: *const c_double,
+        lda: *const c_int,
+        x: *mut c_double,
+        incx: *const c_int,
+    );
     #[cfg_attr(not(accelerate), link_name = "scipy_dtrmv_")]
     fn dtrmv_(
         uplo: *const c_char,
@@ -219,12 +234,24 @@ pub(crate) unsafe fn drot(n: i32, x: *mut f64, incx: i32, y: *mut f64, incy: i32
     drot_(&n, x, &incx, y, &incy, &c, &s);
 }
 
+/// `drotg(a, b, c, s)`: the plane rotation zeroing `b` against `a`, with
+/// `a` overwritten by `r` and `b` by `z`.
+pub(crate) unsafe fn drotg(a: &mut f64, b: &mut f64) -> (f64, f64) {
+    let (mut c, mut s) = (0.0, 0.0);
+    drotg_(a, b, &mut c, &mut s);
+    (c, s)
+}
+
 pub(crate) unsafe fn idamax(n: i32, x: *const f64, incx: i32) -> i32 {
     idamax_(&n, x, &incx)
 }
 
 pub(crate) unsafe fn dnrm2(n: i32, x: *const f64, incx: i32) -> f64 {
     dnrm2_(&n, x, &incx)
+}
+
+pub(crate) unsafe fn dasum(n: i32, x: *const f64, incx: i32) -> f64 {
+    dasum_(&n, x, &incx)
 }
 
 pub(crate) unsafe fn ddot(n: i32, x: *const f64, incx: i32, y: *const f64, incy: i32) -> f64 {
@@ -413,6 +440,20 @@ pub(crate) unsafe fn dtrmv(
     incx: i32,
 ) {
     dtrmv_(&ch(uplo), &ch(trans), &ch(diag), &n, a, &lda, x, &incx);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dtrsv(
+    uplo: u8,
+    trans: u8,
+    diag: u8,
+    n: i32,
+    a: *const f64,
+    lda: i32,
+    x: *mut f64,
+    incx: i32,
+) {
+    dtrsv_(&ch(uplo), &ch(trans), &ch(diag), &n, a, &lda, x, &incx);
 }
 
 #[allow(clippy::too_many_arguments)]

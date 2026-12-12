@@ -5,11 +5,15 @@
 //! product, its snap of XNEW onto a bound in `altmov_`, and its unconditional
 //! final X, against minqa's MAXFUN count and IERR codes.
 //!
-//! Every routine keeps the C's one-based indexing through [`v!`] and [`m!`], its
-//! operation order (NLopt builds with `-ffp-contract=off`, and Rust never fuses
-//! a multiply and an add), and `MIN2`/`MAX2` as [`min2`]/[`max2`], which differ
-//! from `f64::min`/`f64::max` on NaN. `bobyqb_`'s scratch array `W` is shared
-//! by `trsbox_`, `altmov_`, `rescue_` and `update_` at the C's offsets.
+//! Every routine keeps the C's one-based indexing through [`v!`] and [`m!`] and
+//! its operation order. NLopt builds with `-ffp-contract=off` and its
+//! `MIN2`/`MAX2` are C conditionals. R's arm64 build of minqa (gfortran, `-O2`)
+//! contracts multiply-adds, and compiles `DMIN1`/`DMAX1` to `fminnm`/`fmaxnm`:
+//! each statement its GIMPLE computes as `.FMA`/`.FMS`/`.FNMA`/`.FNMS` is
+//! written with [`fma`] and each `DMIN1`/`DMAX1` with [`min2`]/[`max2`], both
+//! taking that build's arithmetic when [`Stop::r_arm64`]. `bobyqb_`'s scratch
+//! array `W` is shared by `trsbox_`, `altmov_`, `rescue_` and `update_` at the
+//! C's offsets.
 
 /// `a(i)` of a one-based vector held in a zero-based slice.
 macro_rules! v {
@@ -25,23 +29,47 @@ macro_rules! m {
     };
 }
 
-/// `MIN2` of `bobyqa.c`: the first argument on ties, the second if either is NaN.
+/// `MIN2` of `bobyqa.c` (the first argument on ties, the second if either is
+/// NaN), or with `rb` the `fminnm` of minqa's arm64 build: a NaN loses to a
+/// number, and -0 < +0.
 #[inline(always)]
-fn min2(a: f64, b: f64) -> f64 {
-    if a <= b {
+fn min2(rb: bool, a: f64, b: f64) -> f64 {
+    if !rb {
+        return if a <= b { a } else { b };
+    }
+    if a.is_nan() {
+        b
+    } else if b.is_nan() || a < b || (a == b && a.is_sign_negative()) {
         a
     } else {
         b
     }
 }
 
-/// `MAX2` of `bobyqa.c`.
+/// `MAX2` of `bobyqa.c`, or with `rb` the `fmaxnm` of minqa's arm64 build.
 #[inline(always)]
-fn max2(a: f64, b: f64) -> f64 {
-    if a >= b {
+fn max2(rb: bool, a: f64, b: f64) -> f64 {
+    if !rb {
+        return if a >= b { a } else { b };
+    }
+    if a.is_nan() {
+        b
+    } else if b.is_nan() || a > b || (a == b && a.is_sign_positive()) {
         a
     } else {
         b
+    }
+}
+
+/// `a*b + c`, rounded once when `rb` (a statement gfortran contracts in
+/// minqa's arm64 build) and twice otherwise. Its `.FMS`, `.FNMA` and `.FNMS`
+/// are this with `c` or `a` negated, which is exact either way.
+#[inline(always)]
+fn fma(rb: bool, a: f64, b: f64, c: f64) -> f64 {
+    if rb {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
     }
 }
 
@@ -71,6 +99,14 @@ pub struct Stop {
 }
 
 impl Stop {
+    /// Whether the arithmetic is R's arm64 build of minqa, which contracts
+    /// multiply-adds and compiles `DMIN1`/`DMAX1` to `fminnm`/`fmaxnm`.
+    /// NLopt's build (`-ffp-contract=off`) and the x86-64 builds (no FMA in
+    /// the baseline ISA) do not contract.
+    fn r_arm64(&self) -> bool {
+        !self.nlopt && cfg!(target_arch = "aarch64")
+    }
+
     /// `nlopt_stop_evals` (stop.c).
     fn evals(&self, nevals: usize) -> bool {
         self.maxeval > 0 && nevals as i64 >= self.maxeval
@@ -111,6 +147,7 @@ fn update(
     denom: f64,
     knew: usize,
     w: &mut [f64],
+    rb: bool,
 ) {
     let zd = npt;
     let bd = ndim;
@@ -120,7 +157,7 @@ fn update(
     let mut ztest = zero;
     for k in 1..=npt {
         for j in 1..=nptm {
-            ztest = max2(ztest, m!(zmat, k, j, zd).abs());
+            ztest = max2(rb, ztest, m!(zmat, k, j, zd).abs());
         }
     }
     ztest *= 1e-20;
@@ -128,12 +165,13 @@ fn update(
         if m!(zmat, knew, j, zd).abs() > ztest {
             let d1 = m!(zmat, knew, 1, zd);
             let d2 = m!(zmat, knew, j, zd);
-            let temp = (d1 * d1 + d2 * d2).sqrt();
+            let temp = fma(rb, d1, d1, d2 * d2).sqrt();
             let tempa = m!(zmat, knew, 1, zd) / temp;
             let tempb = m!(zmat, knew, j, zd) / temp;
             for i in 1..=npt {
-                let temp = tempa * m!(zmat, i, 1, zd) + tempb * m!(zmat, i, j, zd);
-                m!(zmat, i, j, zd) = tempa * m!(zmat, i, j, zd) - tempb * m!(zmat, i, 1, zd);
+                let temp = fma(rb, tempa, m!(zmat, i, 1, zd), tempb * m!(zmat, i, j, zd));
+                m!(zmat, i, j, zd) =
+                    fma(rb, tempa, m!(zmat, i, j, zd), -(tempb * m!(zmat, i, 1, zd)));
                 m!(zmat, i, 1, zd) = temp;
             }
         }
@@ -149,15 +187,20 @@ fn update(
     let tempb = m!(zmat, knew, 1, zd) / temp;
     let tempa = tau / temp;
     for i in 1..=npt {
-        m!(zmat, i, 1, zd) = tempa * m!(zmat, i, 1, zd) - tempb * v!(vlag, i);
+        m!(zmat, i, 1, zd) = fma(rb, tempa, m!(zmat, i, 1, zd), -(tempb * v!(vlag, i)));
     }
     for j in 1..=n {
         let jp = npt + j;
         v!(w, jp) = m!(bmat, knew, j, bd);
-        let tempa = (alpha * v!(vlag, jp) - tau * v!(w, jp)) / denom;
-        let tempb = (-beta * v!(w, jp) - tau * v!(vlag, jp)) / denom;
+        let tempa = fma(rb, alpha, v!(vlag, jp), -(tau * v!(w, jp))) / denom;
+        let tempb = fma(rb, -beta, v!(w, jp), -(tau * v!(vlag, jp))) / denom;
         for i in 1..=jp {
-            m!(bmat, i, j, bd) = m!(bmat, i, j, bd) + tempa * v!(vlag, i) + tempb * v!(w, i);
+            m!(bmat, i, j, bd) = fma(
+                rb,
+                tempb,
+                v!(w, i),
+                fma(rb, tempa, v!(vlag, i), m!(bmat, i, j, bd)),
+            );
             if i > npt {
                 m!(bmat, jp, i - npt, bd) = m!(bmat, i, j, bd);
             }
@@ -169,7 +212,8 @@ fn update(
 /// and the Cauchy step XALT. Returns `(alpha, cauchy)`. `nlopt` keeps the snap
 /// of XNEW onto the bound the chosen line search ended on, which minqa's
 /// `altmov.f` disables by zeroing IBDSAV. `xbase_n` is XBASE(N), the element
-/// before XPT in `bobyqa()`'s workspace (see the use below).
+/// before XPT in `bobyqa()`'s workspace (see the use below). `rb` fuses
+/// minqa's contracted statements ([`Stop::fused`]).
 #[allow(clippy::too_many_arguments)]
 fn altmov(
     n: usize,
@@ -191,6 +235,7 @@ fn altmov(
     w: &mut [f64],
     nlopt: bool,
     xbase_n: f64,
+    rb: bool,
 ) -> (f64, f64) {
     let xd = npt;
     let zd = npt;
@@ -205,7 +250,7 @@ fn altmov(
     for j in 1..=(npt - n - 1) {
         let temp = m!(zmat, knew, j, zd);
         for k in 1..=npt {
-            v!(hcol, k) += temp * m!(zmat, k, j, zd);
+            v!(hcol, k) = fma(rb, temp, m!(zmat, k, j, zd), v!(hcol, k));
         }
     }
     let alpha = v!(hcol, knew);
@@ -216,11 +261,11 @@ fn altmov(
     for k in 1..=npt {
         let mut temp = zero;
         for j in 1..=n {
-            temp += m!(xpt, k, j, xd) * v!(xopt, j);
+            temp = fma(rb, m!(xpt, k, j, xd), v!(xopt, j), temp);
         }
         temp = v!(hcol, k) * temp;
         for i in 1..=n {
-            v!(glag, i) += temp * m!(xpt, k, i, xd);
+            v!(glag, i) = fma(rb, temp, m!(xpt, k, i, xd), v!(glag, i));
         }
     }
     let mut presav = zero;
@@ -236,14 +281,14 @@ fn altmov(
         let mut distsq = zero;
         for i in 1..=n {
             let temp = m!(xpt, k, i, xd) - v!(xopt, i);
-            dderiv += v!(glag, i) * temp;
-            distsq += temp * temp;
+            dderiv = fma(rb, v!(glag, i), temp, dderiv);
+            distsq = fma(rb, temp, temp, distsq);
         }
         let mut subd = adelt / distsq.sqrt();
         let mut slbd = -subd;
         let mut ilbd: isize = 0;
         let mut iubd: isize = 0;
-        let sumin = min2(one, subd);
+        let sumin = min2(rb, one, subd);
         for i in 1..=n {
             let temp = m!(xpt, k, i, xd) - v!(xopt, i);
             if temp > zero {
@@ -252,7 +297,7 @@ fn altmov(
                     ilbd = -(i as isize);
                 }
                 if subd * temp > v!(su, i) - v!(xopt, i) {
-                    subd = max2(sumin, (v!(su, i) - v!(xopt, i)) / temp);
+                    subd = max2(rb, sumin, (v!(su, i) - v!(xopt, i)) / temp);
                     iubd = i as isize;
                 }
             } else if temp < zero {
@@ -261,7 +306,7 @@ fn altmov(
                     ilbd = i as isize;
                 }
                 if subd * temp < v!(sl, i) - v!(xopt, i) {
-                    subd = max2(sumin, (v!(sl, i) - v!(xopt, i)) / temp);
+                    subd = max2(rb, sumin, (v!(sl, i) - v!(xopt, i)) / temp);
                     iubd = -(i as isize);
                 }
             }
@@ -308,7 +353,8 @@ fn altmov(
             vlag *= dderiv;
         }
         let temp = step * (one - step) * distsq;
-        let predsq = vlag * vlag * (vlag * vlag + ha * temp * temp);
+        let vlagsq = vlag * vlag;
+        let predsq = vlagsq * fma(rb, ha * temp, temp, vlagsq);
         if predsq > presav {
             presav = predsq;
             ksav = k;
@@ -327,8 +373,8 @@ fn altmov(
         } else {
             m!(xpt, npt, i - 1, xd)
         };
-        let temp = v!(xopt, i) + stpsav * (xk - v!(xopt, i));
-        v!(xnew, i) = max2(v!(sl, i), min2(v!(su, i), temp));
+        let temp = fma(rb, stpsav, xk - v!(xopt, i), v!(xopt, i));
+        v!(xnew, i) = max2(rb, v!(sl, i), min2(rb, v!(su, i), temp));
     }
     if !nlopt {
         ibdsav = 0;
@@ -351,12 +397,12 @@ fn altmov(
         let mut ggfree = zero;
         for i in 1..=n {
             v!(w, i) = zero;
-            let tempa = min2(v!(xopt, i) - v!(sl, i), v!(glag, i));
-            let tempb = max2(v!(xopt, i) - v!(su, i), v!(glag, i));
+            let tempa = min2(rb, v!(xopt, i) - v!(sl, i), v!(glag, i));
+            let tempb = max2(rb, v!(xopt, i) - v!(su, i), v!(glag, i));
             if tempa > zero || tempb < zero {
                 v!(w, i) = bigstp;
                 let d1 = v!(glag, i);
-                ggfree += d1 * d1;
+                ggfree = fma(rb, d1, d1, ggfree);
             }
         }
         if ggfree == zero {
@@ -371,18 +417,18 @@ fn altmov(
                 ggfree = zero;
                 for i in 1..=n {
                     if v!(w, i) == bigstp {
-                        let temp = v!(xopt, i) - step * v!(glag, i);
+                        let temp = fma(rb, -step, v!(glag, i), v!(xopt, i));
                         if temp <= v!(sl, i) {
                             v!(w, i) = v!(sl, i) - v!(xopt, i);
                             let d1 = v!(w, i);
-                            wfixsq += d1 * d1;
+                            wfixsq = fma(rb, d1, d1, wfixsq);
                         } else if temp >= v!(su, i) {
                             v!(w, i) = v!(su, i) - v!(xopt, i);
                             let d1 = v!(w, i);
-                            wfixsq += d1 * d1;
+                            wfixsq = fma(rb, d1, d1, wfixsq);
                         } else {
                             let d1 = v!(glag, i);
-                            ggfree += d1 * d1;
+                            ggfree = fma(rb, d1, d1, ggfree);
                         }
                     }
                 }
@@ -396,7 +442,7 @@ fn altmov(
         for i in 1..=n {
             if v!(w, i) == bigstp {
                 v!(w, i) = -step * v!(glag, i);
-                v!(xalt, i) = max2(v!(sl, i), min2(v!(su, i), v!(xopt, i) + v!(w, i)));
+                v!(xalt, i) = max2(rb, v!(sl, i), min2(rb, v!(su, i), v!(xopt, i) + v!(w, i)));
             } else if v!(w, i) == zero {
                 v!(xalt, i) = v!(xopt, i);
             } else if v!(glag, i) > zero {
@@ -404,15 +450,15 @@ fn altmov(
             } else {
                 v!(xalt, i) = v!(su, i);
             }
-            gw += v!(glag, i) * v!(w, i);
+            gw = fma(rb, v!(glag, i), v!(w, i), gw);
         }
         let mut curv = zero;
         for k in 1..=npt {
             let mut temp = zero;
             for j in 1..=n {
-                temp += m!(xpt, k, j, xd) * v!(w, j);
+                temp = fma(rb, m!(xpt, k, j, xd), v!(w, j), temp);
             }
-            curv += v!(hcol, k) * temp * temp;
+            curv = fma(rb, v!(hcol, k) * temp, temp, curv);
         }
         if iflag == 1 {
             curv = -curv;
@@ -420,13 +466,15 @@ fn altmov(
         if curv > -gw && curv < -const_ * gw {
             let scale = -gw / curv;
             for i in 1..=n {
-                let temp = v!(xopt, i) + scale * v!(w, i);
-                v!(xalt, i) = max2(v!(sl, i), min2(v!(su, i), temp));
+                let temp = fma(rb, scale, v!(w, i), v!(xopt, i));
+                v!(xalt, i) = max2(rb, v!(sl, i), min2(rb, v!(su, i), temp));
             }
             let d1 = half * gw * scale;
             cauchy = d1 * d1;
         } else {
-            let d1 = gw + half * curv;
+            // gfortran's PRE moves HALF*CURV into its own block on the first
+            // pass's CURV <= -GW branch, out of reach of the contraction.
+            let d1 = fma(rb && (iflag == 1 || curv > -gw), half, curv, gw);
             cauchy = d1 * d1;
         }
         if iflag == 0 {
@@ -462,7 +510,8 @@ enum T {
 }
 
 /// `trsbox_`: the truncated conjugate gradient step in the trust region and
-/// the box. Returns `(dsq, crvmin)`.
+/// the box. Returns `(dsq, crvmin)`. `rb` fuses minqa's contracted
+/// statements ([`Stop::fused`]).
 #[allow(clippy::too_many_arguments)]
 fn trsbox(
     n: usize,
@@ -482,6 +531,7 @@ fn trsbox(
     s: &mut [f64],
     hs: &mut [f64],
     hred: &mut [f64],
+    rb: bool,
 ) -> (f64, f64) {
     let xd = npt;
     let half = 0.5;
@@ -539,7 +589,7 @@ fn trsbox(
                     } else if beta == zero {
                         v!(s, i) = -v!(gnew, i);
                     } else {
-                        v!(s, i) = beta * v!(s, i) - v!(gnew, i);
+                        v!(s, i) = fma(rb, beta, v!(s, i), -v!(gnew, i));
                     }
                     let d1 = v!(s, i);
                     stepsq += d1 * d1;
@@ -565,16 +615,16 @@ fn trsbox(
                 for i in 1..=n {
                     if v!(xbdi, i) == zero {
                         let d1 = v!(d, i);
-                        resid -= d1 * d1;
-                        ds += v!(s, i) * v!(d, i);
-                        shs += v!(s, i) * v!(hs, i);
+                        resid = fma(rb, -d1, d1, resid);
+                        ds = fma(rb, v!(s, i), v!(d, i), ds);
+                        shs = fma(rb, v!(s, i), v!(hs, i), shs);
                     }
                 }
                 if resid <= zero {
                     st = T::L90;
                     continue;
                 }
-                let temp = (stepsq * resid + ds * ds).sqrt();
+                let temp = fma(rb, stepsq, resid, ds * ds).sqrt();
                 let blen = if ds < zero {
                     (temp - ds) / stepsq
                 } else {
@@ -582,7 +632,7 @@ fn trsbox(
                 };
                 let mut stplen = blen;
                 if shs > zero {
-                    stplen = min2(blen, gredsq / shs);
+                    stplen = min2(rb, blen, gredsq / shs);
                 }
                 iact = 0;
                 for i in 1..=n {
@@ -604,7 +654,7 @@ fn trsbox(
                     iterc += 1;
                     let temp = shs / stepsq;
                     if iact == 0 && temp > zero {
-                        crvmin = min2(crvmin, temp);
+                        crvmin = min2(rb, crvmin, temp);
                         if crvmin == onemin {
                             crvmin = temp;
                         }
@@ -612,14 +662,14 @@ fn trsbox(
                     ggsav = gredsq;
                     gredsq = zero;
                     for i in 1..=n {
-                        v!(gnew, i) += stplen * v!(hs, i);
+                        v!(gnew, i) = fma(rb, stplen, v!(hs, i), v!(gnew, i));
                         if v!(xbdi, i) == zero {
                             let d1 = v!(gnew, i);
-                            gredsq += d1 * d1;
+                            gredsq = fma(rb, d1, d1, gredsq);
                         }
-                        v!(d, i) += stplen * v!(s, i);
+                        v!(d, i) = fma(rb, stplen, v!(s, i), v!(d, i));
                     }
-                    sdec = max2(stplen * (ggsav - half * stplen * shs), zero);
+                    sdec = max2(rb, stplen * fma(rb, -(half * stplen), shs, ggsav), zero);
                     qred += sdec;
                 }
                 if iact > 0 {
@@ -629,7 +679,7 @@ fn trsbox(
                         v!(xbdi, iact) = onemin;
                     }
                     let d1 = v!(d, iact);
-                    delsq -= d1 * d1;
+                    delsq = fma(rb, -d1, d1, delsq);
                     st = if delsq <= zero { T::L90 } else { T::L20 };
                     continue;
                 }
@@ -659,10 +709,10 @@ fn trsbox(
                 for i in 1..=n {
                     if v!(xbdi, i) == zero {
                         let d1 = v!(d, i);
-                        dredsq += d1 * d1;
-                        dredg += v!(d, i) * v!(gnew, i);
+                        dredsq = fma(rb, d1, d1, dredsq);
+                        dredg = fma(rb, v!(d, i), v!(gnew, i), dredg);
                         let d1 = v!(gnew, i);
-                        gredsq += d1 * d1;
+                        gredsq = fma(rb, d1, d1, gredsq);
                         v!(s, i) = v!(d, i);
                     } else {
                         v!(s, i) = zero;
@@ -673,7 +723,7 @@ fn trsbox(
             }
             T::L120 => {
                 iterc += 1;
-                let mut temp = gredsq * dredsq - dredg * dredg;
+                let mut temp = fma(rb, gredsq, dredsq, -(dredg * dredg));
                 if temp <= qred * 1e-4 * qred {
                     st = T::L190;
                     continue;
@@ -681,7 +731,7 @@ fn trsbox(
                 temp = temp.sqrt();
                 for i in 1..=n {
                     if v!(xbdi, i) == zero {
-                        v!(s, i) = (dredg * v!(d, i) - dredsq * v!(gnew, i)) / temp;
+                        v!(s, i) = fma(rb, dredg, v!(d, i), -(dredsq * v!(gnew, i))) / temp;
                     } else {
                         v!(s, i) = zero;
                     }
@@ -707,9 +757,9 @@ fn trsbox(
                         }
                         let d1 = v!(d, i);
                         let d2 = v!(s, i);
-                        let ssq = d1 * d1 + d2 * d2;
+                        let ssq = fma(rb, d1, d1, d2 * d2);
                         let d1 = v!(xopt, i) - v!(sl, i);
-                        let temp = ssq - d1 * d1;
+                        let temp = fma(rb, -d1, d1, ssq);
                         if temp > zero {
                             let temp = temp.sqrt() - v!(s, i);
                             if angbd * temp > tempa {
@@ -719,7 +769,7 @@ fn trsbox(
                             }
                         }
                         let d1 = v!(su, i) - v!(xopt, i);
-                        let temp = ssq - d1 * d1;
+                        let temp = fma(rb, -d1, d1, ssq);
                         if temp > zero {
                             let temp = temp.sqrt() + v!(s, i);
                             if angbd * temp > tempb {
@@ -737,20 +787,20 @@ fn trsbox(
                 let mut dhd = zero;
                 for i in 1..=n {
                     if v!(xbdi, i) == zero {
-                        shs += v!(s, i) * v!(hs, i);
-                        dhs += v!(d, i) * v!(hs, i);
-                        dhd += v!(d, i) * v!(hred, i);
+                        shs = fma(rb, v!(s, i), v!(hs, i), shs);
+                        dhs = fma(rb, v!(d, i), v!(hs, i), dhs);
+                        dhd = fma(rb, v!(d, i), v!(hred, i), dhd);
                     }
                 }
                 let mut redmax = zero;
                 let mut isav = 0usize;
                 let mut redsav = zero;
-                let iu = (angbd * 17.0 + 3.1) as usize;
+                let iu = fma(rb, angbd, 17.0, 3.1) as usize;
                 for i in 1..=iu {
                     angt = angbd * i as f64 / iu as f64;
                     let sth = (angt + angt) / (one + angt * angt);
-                    let temp = shs + angt * (angt * dhd - dhs - dhs);
-                    let rednew = sth * (angt * dredg - sredg - half * sth * temp);
+                    let temp = fma(rb, angt, fma(rb, angt, dhd, -dhs) - dhs, shs);
+                    let rednew = sth * fma(rb, -(half * sth), temp, fma(rb, angt, dredg, -sredg));
                     if rednew > redmax {
                         redmax = rednew;
                         isav = i;
@@ -765,13 +815,14 @@ fn trsbox(
                     continue;
                 }
                 if isav < iu {
-                    let temp = (rdnext - rdprev) / (redmax + redmax - rdprev - rdnext);
-                    angt = angbd * (isav as f64 + half * temp) / iu as f64;
+                    // gfortran writes REDMAX+REDMAX as REDMAX*2 and fuses it.
+                    let temp = (rdnext - rdprev) / (fma(rb, redmax, 2.0, -rdprev) - rdnext);
+                    angt = angbd * fma(rb, half, temp, isav as f64) / iu as f64;
                 }
                 let cth = (one - angt * angt) / (one + angt * angt);
                 let sth = (angt + angt) / (one + angt * angt);
-                let temp = shs + angt * (angt * dhd - dhs - dhs);
-                let sdec = sth * (angt * dredg - sredg - half * sth * temp);
+                let temp = fma(rb, angt, fma(rb, angt, dhd, -dhs) - dhs, shs);
+                let sdec = sth * fma(rb, -(half * sth), temp, fma(rb, angt, dredg, -sredg));
                 if sdec <= zero {
                     st = T::L190;
                     continue;
@@ -779,14 +830,16 @@ fn trsbox(
                 dredg = zero;
                 gredsq = zero;
                 for i in 1..=n {
-                    v!(gnew, i) = v!(gnew, i) + (cth - one) * v!(hred, i) + sth * v!(hs, i);
+                    // STH*HS(I) is rounded: gfortran shares it with HRED's line.
+                    let sths = sth * v!(hs, i);
+                    v!(gnew, i) = fma(rb, cth - one, v!(hred, i), v!(gnew, i)) + sths;
                     if v!(xbdi, i) == zero {
-                        v!(d, i) = cth * v!(d, i) + sth * v!(s, i);
-                        dredg += v!(d, i) * v!(gnew, i);
+                        v!(d, i) = fma(rb, cth, v!(d, i), sth * v!(s, i));
+                        dredg = fma(rb, v!(d, i), v!(gnew, i), dredg);
                         let d1 = v!(gnew, i);
-                        gredsq += d1 * d1;
+                        gredsq = fma(rb, d1, d1, gredsq);
                     }
-                    v!(hred, i) = cth * v!(hred, i) + sth * v!(hs, i);
+                    v!(hred, i) = fma(rb, cth, v!(hred, i), sths);
                 }
                 qred += sdec;
                 if iact > 0 && isav == iu {
@@ -800,7 +853,7 @@ fn trsbox(
             T::L190 => {
                 let mut dsq = zero;
                 for i in 1..=n {
-                    v!(xnew, i) = max2(min2(v!(xopt, i) + v!(d, i), v!(su, i)), v!(sl, i));
+                    v!(xnew, i) = max2(rb, min2(rb, v!(xopt, i) + v!(d, i), v!(su, i)), v!(sl, i));
                     if v!(xbdi, i) == onemin {
                         v!(xnew, i) = v!(sl, i);
                     }
@@ -809,7 +862,7 @@ fn trsbox(
                     }
                     v!(d, i) = v!(xnew, i) - v!(xopt, i);
                     let d1 = v!(d, i);
-                    dsq += d1 * d1;
+                    dsq = fma(rb, d1, d1, dsq);
                 }
                 return (dsq, crvmin);
             }
@@ -820,20 +873,20 @@ fn trsbox(
                     for i in 1..=j {
                         ih += 1;
                         if i < j {
-                            v!(hs, j) += v!(hq, ih) * v!(s, i);
+                            v!(hs, j) = fma(rb, v!(hq, ih), v!(s, i), v!(hs, j));
                         }
-                        v!(hs, i) += v!(hq, ih) * v!(s, j);
+                        v!(hs, i) = fma(rb, v!(hq, ih), v!(s, j), v!(hs, i));
                     }
                 }
                 for k in 1..=npt {
                     if v!(pq, k) != zero {
                         let mut temp = zero;
                         for j in 1..=n {
-                            temp += m!(xpt, k, j, xd) * v!(s, j);
+                            temp = fma(rb, m!(xpt, k, j, xd), v!(s, j), temp);
                         }
                         temp *= v!(pq, k);
                         for i in 1..=n {
-                            v!(hs, i) += temp * m!(xpt, k, i, xd);
+                            v!(hs, i) = fma(rb, temp, m!(xpt, k, i, xd), v!(hs, i));
                         }
                     }
                 }
@@ -879,6 +932,7 @@ fn prelim<E, F: FnMut(&[f64]) -> Result<f64, E>>(
     su: &[f64],
     kopt: &mut usize,
 ) -> Result<i32, E> {
+    let rb = stop.r_arm64();
     let xd = npt;
     let zd = npt;
     let bd = ndim;
@@ -929,10 +983,10 @@ fn prelim<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 stepa = m!(xpt, nf - n, nfx, xd);
                 stepb = -rhobeg;
                 if v!(sl, nfx) == zero {
-                    stepb = min2(two * rhobeg, v!(su, nfx));
+                    stepb = min2(rb, two * rhobeg, v!(su, nfx));
                 }
                 if v!(su, nfx) == zero {
-                    stepb = max2(-two * rhobeg, v!(sl, nfx));
+                    stepb = max2(rb, -two * rhobeg, v!(sl, nfx));
                 }
                 m!(xpt, nf, nfx, xd) = stepb;
             }
@@ -950,7 +1004,8 @@ fn prelim<E, F: FnMut(&[f64]) -> Result<f64, E>>(
         }
         for j in 1..=n {
             v!(x, j) = min2(
-                max2(v!(xl, j), v!(xbase, j) + m!(xpt, nf, j, xd)),
+                rb,
+                max2(rb, v!(xl, j), v!(xbase, j) + m!(xpt, nf, j, xd)),
                 v!(xu, j),
             );
             if m!(xpt, nf, j, xd) == v!(sl, j) {
@@ -983,7 +1038,7 @@ fn prelim<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 let temp = (f - fbeg) / stepb;
                 let diff = stepb - stepa;
                 v!(hq, ih) = two * (temp - v!(gopt, nfx)) / diff;
-                v!(gopt, nfx) = (v!(gopt, nfx) * stepb - temp * stepa) / diff;
+                v!(gopt, nfx) = fma(rb, v!(gopt, nfx), stepb, -(temp * stepa)) / diff;
                 if stepa * stepb < zero && f < v!(fval, nf - n) {
                     v!(fval, nf) = v!(fval, nf - n);
                     v!(fval, nf - n) = f;
@@ -1070,6 +1125,7 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
     let np = n + 1;
     let sfrac = half / np as f64;
     let nptm = npt - np;
+    let rb = stop.r_arm64();
     let mut sumpq = zero;
     let mut winc = zero;
     for k in 1..=npt {
@@ -1077,11 +1133,11 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
         for j in 1..=n {
             m!(xpt, k, j, xd) -= v!(xopt, j);
             let d1 = m!(xpt, k, j, xd);
-            distsq += d1 * d1;
+            distsq = fma(rb, d1, d1, distsq);
         }
         sumpq += v!(pq, k);
         v!(w, ndim + k) = distsq;
-        winc = max2(winc, distsq);
+        winc = max2(rb, winc, distsq);
         for j in 1..=nptm {
             m!(zmat, k, j, zd) = zero;
         }
@@ -1090,11 +1146,16 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
     for j in 1..=n {
         v!(w, j) = half * sumpq * v!(xopt, j);
         for k in 1..=npt {
-            v!(w, j) += v!(pq, k) * m!(xpt, k, j, xd);
+            v!(w, j) = fma(rb, v!(pq, k), m!(xpt, k, j, xd), v!(w, j));
         }
         for i in 1..=j {
             ih += 1;
-            v!(hq, ih) = v!(hq, ih) + v!(w, i) * v!(xopt, j) + v!(w, j) * v!(xopt, i);
+            v!(hq, ih) = fma(
+                rb,
+                v!(w, j),
+                v!(xopt, i),
+                fma(rb, v!(w, i), v!(xopt, j), v!(hq, ih)),
+            );
         }
     }
     for j in 1..=n {
@@ -1102,8 +1163,8 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
         v!(sl, j) -= v!(xopt, j);
         v!(su, j) -= v!(xopt, j);
         v!(xopt, j) = zero;
-        m!(ptsaux, 1, j, 2) = min2(delta, v!(su, j));
-        m!(ptsaux, 2, j, 2) = max2(-delta, v!(sl, j));
+        m!(ptsaux, 1, j, 2) = min2(rb, delta, v!(su, j));
+        m!(ptsaux, 2, j, 2) = max2(rb, -delta, v!(sl, j));
         if m!(ptsaux, 1, j, 2) + m!(ptsaux, 2, j, 2) < zero {
             let temp = m!(ptsaux, 1, j, 2);
             m!(ptsaux, 1, j, 2) = m!(ptsaux, 2, j, 2);
@@ -1178,7 +1239,7 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             let temp = v!(vlag, kold);
             v!(vlag, kold) = v!(vlag, knew);
             v!(vlag, knew) = temp;
-            update(n, npt, bmat, zmat, ndim, vlag, beta, denom, knew, w);
+            update(n, npt, bmat, zmat, ndim, vlag, beta, denom, knew, w, rb);
             if nrem == 0 {
                 return Ok(NLOPT_SUCCESS);
             }
@@ -1206,17 +1267,22 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 if k == *kopt {
                 } else if v!(ptsid, k) == zero {
                     for j in 1..=n {
-                        sum += v!(w, npt + j) * m!(xpt, k, j, xd);
+                        sum = fma(rb, v!(w, npt + j), m!(xpt, k, j, xd), sum);
                     }
                 } else {
                     let ip = v!(ptsid, k) as i64;
                     if ip > 0 {
                         sum = v!(w, npt + ip as usize) * m!(ptsaux, 1, ip as usize, 2);
                     }
-                    let iq = (np as f64 * v!(ptsid, k) - (ip * np as i64) as f64) as i64;
+                    let iq = fma(rb, np as f64, v!(ptsid, k), -((ip * np as i64) as f64)) as i64;
                     if iq > 0 {
                         let iw = if ip == 0 { 2 } else { 1 };
-                        sum += v!(w, npt + iq as usize) * m!(ptsaux, iw, iq as usize, 2);
+                        sum = fma(
+                            rb,
+                            v!(w, npt + iq as usize),
+                            m!(ptsaux, iw, iq as usize, 2),
+                            sum,
+                        );
                     }
                 }
                 v!(w, k) = half * sum * sum;
@@ -1224,7 +1290,7 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             for k in 1..=npt {
                 let mut sum = zero;
                 for j in 1..=n {
-                    sum += m!(bmat, k, j, bd) * v!(w, npt + j);
+                    sum = fma(rb, m!(bmat, k, j, bd), v!(w, npt + j), sum);
                 }
                 v!(vlag, k) = sum;
             }
@@ -1232,11 +1298,11 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             for j in 1..=nptm {
                 let mut sum = zero;
                 for k in 1..=npt {
-                    sum += m!(zmat, k, j, zd) * v!(w, k);
+                    sum = fma(rb, m!(zmat, k, j, zd), v!(w, k), sum);
                 }
-                beta -= sum * sum;
+                beta = fma(rb, -sum, sum, beta);
                 for k in 1..=npt {
-                    v!(vlag, k) += sum * m!(zmat, k, j, zd);
+                    v!(vlag, k) = fma(rb, sum, m!(zmat, k, j, zd), v!(vlag, k));
                 }
             }
             let mut bsum = zero;
@@ -1244,17 +1310,17 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             for j in 1..=n {
                 let mut sum = zero;
                 for k in 1..=npt {
-                    sum += m!(bmat, k, j, bd) * v!(w, k);
+                    sum = fma(rb, m!(bmat, k, j, bd), v!(w, k), sum);
                 }
                 let jp = j + npt;
                 bsum += sum * v!(w, jp);
                 for ip in (npt + 1)..=ndim {
-                    sum += m!(bmat, ip, j, bd) * v!(w, ip);
+                    sum = fma(rb, m!(bmat, ip, j, bd), v!(w, ip), sum);
                 }
                 bsum += sum * v!(w, jp);
                 v!(vlag, jp) = sum;
                 let d1 = m!(xpt, knew, j, xd);
-                distsq += d1 * d1;
+                distsq = fma(rb, d1, d1, distsq);
             }
             beta = half * distsq * distsq + beta - bsum;
             v!(vlag, *kopt) += one;
@@ -1265,17 +1331,17 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     let mut hdiag = zero;
                     for j in 1..=nptm {
                         let d1 = m!(zmat, k, j, zd);
-                        hdiag += d1 * d1;
+                        hdiag = fma(rb, d1, d1, hdiag);
                     }
                     let d1 = v!(vlag, k);
-                    let den = beta * hdiag + d1 * d1;
+                    let den = fma(rb, beta, hdiag, d1 * d1);
                     if den > denom {
                         kold = k;
                         denom = den;
                     }
                 }
                 let d3 = v!(vlag, k);
-                vlmxsq = max2(vlmxsq, d3 * d3);
+                vlmxsq = max2(rb, vlmxsq, d3 * d3);
             }
             if denom <= vlmxsq * 0.01 {
                 v!(w, ndim + knew) = -v!(w, ndim + knew) - winc;
@@ -1309,12 +1375,12 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             let temp = v!(pq, kpt) * v!(w, j);
             for i in 1..=j {
                 ih += 1;
-                v!(hq, ih) += temp * v!(w, i);
+                v!(hq, ih) = fma(rb, temp, v!(w, i), v!(hq, ih));
             }
         }
         v!(pq, kpt) = zero;
         let ip = v!(ptsid, kpt) as i64;
-        let iq = (np as f64 * v!(ptsid, kpt) - (ip * np as i64) as f64) as i64;
+        let iq = fma(rb, np as f64, v!(ptsid, kpt), -((ip * np as i64) as f64)) as i64;
         if ip > 0 {
             xp = m!(ptsaux, 1, ip as usize, 2);
             m!(xpt, kpt, ip as usize, xd) = xp;
@@ -1329,29 +1395,40 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
         let mut vquad = fbase;
         if ip > 0 {
             ihp = (ip + ip * ip) / 2;
-            vquad += xp * (v!(gopt, ip as usize) + half * xp * v!(hq, ihp as usize));
+            vquad = fma(
+                rb,
+                xp,
+                fma(rb, half * xp, v!(hq, ihp as usize), v!(gopt, ip as usize)),
+                vquad,
+            );
         }
         if iq > 0 {
             let ihq = (iq + iq * iq) / 2;
-            vquad += xq * (v!(gopt, iq as usize) + half * xq * v!(hq, ihq as usize));
+            vquad = fma(
+                rb,
+                xq,
+                fma(rb, half * xq, v!(hq, ihq as usize), v!(gopt, iq as usize)),
+                vquad,
+            );
             if ip > 0 {
                 let iw = ihp.max(ihq) - (ip - iq).abs();
-                vquad += xp * xq * v!(hq, iw as usize);
+                vquad = fma(rb, xp * xq, v!(hq, iw as usize), vquad);
             }
         }
         for k in 1..=npt {
             let mut temp = zero;
             if ip > 0 {
-                temp += xp * m!(xpt, k, ip as usize, xd);
+                temp = fma(rb, xp, m!(xpt, k, ip as usize, xd), temp);
             }
             if iq > 0 {
-                temp += xq * m!(xpt, k, iq as usize, xd);
+                temp = fma(rb, xq, m!(xpt, k, iq as usize, xd), temp);
             }
-            vquad += half * v!(pq, k) * temp * temp;
+            vquad = fma(rb, half * v!(pq, k) * temp, temp, vquad);
         }
         for i in 1..=n {
             v!(w, i) = min2(
-                max2(v!(xl, i), v!(xbase, i) + m!(xpt, kpt, i, xd)),
+                rb,
+                max2(rb, v!(xl, i), v!(xbase, i) + m!(xpt, kpt, i, xd)),
                 v!(xu, i),
             );
             if m!(xpt, kpt, i, xd) == v!(sl, i) {
@@ -1380,33 +1457,37 @@ fn rescue<E, F: FnMut(&[f64]) -> Result<f64, E>>(
         }
         let diff = f - vquad;
         for i in 1..=n {
-            v!(gopt, i) += diff * m!(bmat, kpt, i, bd);
+            v!(gopt, i) = fma(rb, diff, m!(bmat, kpt, i, bd), v!(gopt, i));
         }
         for k in 1..=npt {
             let mut sum = zero;
             for j in 1..=nptm {
-                sum += m!(zmat, k, j, zd) * m!(zmat, kpt, j, zd);
+                sum = fma(rb, m!(zmat, k, j, zd), m!(zmat, kpt, j, zd), sum);
             }
             let temp = diff * sum;
             if v!(ptsid, k) == zero {
                 v!(pq, k) += temp;
             } else {
                 let ip = v!(ptsid, k) as i64;
-                let iq = (np as f64 * v!(ptsid, k) - (ip * np as i64) as f64) as i64;
+                let iq = fma(rb, np as f64, v!(ptsid, k), -((ip * np as i64) as f64)) as i64;
                 let ihq = (iq * iq + iq) / 2;
                 if ip == 0 {
                     let d1 = m!(ptsaux, 2, iq as usize, 2);
-                    v!(hq, ihq as usize) += temp * (d1 * d1);
+                    v!(hq, ihq as usize) = fma(rb, temp, d1 * d1, v!(hq, ihq as usize));
                 } else {
                     ihp = (ip * ip + ip) / 2;
                     let d1 = m!(ptsaux, 1, ip as usize, 2);
-                    v!(hq, ihp as usize) += temp * (d1 * d1);
+                    v!(hq, ihp as usize) = fma(rb, temp, d1 * d1, v!(hq, ihp as usize));
                     if iq > 0 {
                         let d1 = m!(ptsaux, 1, iq as usize, 2);
-                        v!(hq, ihq as usize) += temp * (d1 * d1);
+                        v!(hq, ihq as usize) = fma(rb, temp, d1 * d1, v!(hq, ihq as usize));
                         let iw = ihp.max(ihq) - (iq - ip).abs();
-                        v!(hq, iw as usize) +=
-                            temp * m!(ptsaux, 1, ip as usize, 2) * m!(ptsaux, 1, iq as usize, 2);
+                        v!(hq, iw as usize) = fma(
+                            rb,
+                            temp * m!(ptsaux, 1, ip as usize, 2),
+                            m!(ptsaux, 1, iq as usize, 2),
+                            v!(hq, iw as usize),
+                        );
                     }
                 }
             }
@@ -1430,10 +1511,15 @@ enum B {
     L720,
 }
 
+/// The callback of minqa's `minqit`: the new RHO, the evaluations so far,
+/// `FVAL(KOPT)` and `XBASE + XOPT`.
+pub type Minqit<'a, E> = &'a mut dyn FnMut(f64, usize, f64, &[f64]) -> Result<(), E>;
+
 /// `bobyqb_` (NLopt) or `BOBYQB` (minqa). `x`, `xl`, `xu`, `sl` and `su` are
 /// `bobyqa()`'s arrays after its bound check; `x` comes back as the returned
-/// point. Returns `(f, nevals, code)`: `code` is NLopt's `nlopt_result`, or
-/// minqa's IERR (0, 320, 390 or 430).
+/// point. `minqit`, when given, is called where `bobyqb.f` calls `minqit`,
+/// after each reduction of RHO. Returns `(f, nevals, code)`: `code` is
+/// NLopt's `nlopt_result`, or minqa's IERR (0, 320, 390 or 430).
 #[allow(clippy::too_many_arguments)]
 pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
     calfun: &mut F,
@@ -1447,8 +1533,10 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
     stop: &Stop,
     sl_in: &[f64],
     su_in: &[f64],
+    mut minqit: Option<Minqit<'_, E>>,
 ) -> Result<(f64, usize, i32), E> {
     let nlopt = stop.nlopt;
+    let rb = stop.r_arm64();
     let half = 0.5;
     let one = 1.0;
     let ten = 10.0;
@@ -1509,7 +1597,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
     for i in 1..=n {
         v!(xopt, i) = m!(xpt, kopt, i, xd);
         let d1 = v!(xopt, i);
-        xoptsq += d1 * d1;
+        xoptsq = fma(rb, d1, d1, xoptsq);
     }
     let mut fsave = v!(fval, 1);
     let mut rc = if nlopt { NLOPT_SUCCESS } else { 0 };
@@ -1555,20 +1643,20 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                         for i in 1..=j {
                             ih += 1;
                             if i < j {
-                                v!(gopt, j) += v!(hq, ih) * v!(xopt, i);
+                                v!(gopt, j) = fma(rb, v!(hq, ih), v!(xopt, i), v!(gopt, j));
                             }
-                            v!(gopt, i) += v!(hq, ih) * v!(xopt, j);
+                            v!(gopt, i) = fma(rb, v!(hq, ih), v!(xopt, j), v!(gopt, i));
                         }
                     }
                     if nevals > npt {
                         for k in 1..=npt {
                             let mut temp = zero;
                             for j in 1..=n {
-                                temp += m!(xpt, k, j, xd) * v!(xopt, j);
+                                temp = fma(rb, m!(xpt, k, j, xd), v!(xopt, j), temp);
                             }
                             temp = v!(pq, k) * temp;
                             for i in 1..=n {
-                                v!(gopt, i) += temp * m!(xpt, k, i, xd);
+                                v!(gopt, i) = fma(rb, temp, m!(xpt, k, i, xd), v!(gopt, i));
                             }
                         }
                     }
@@ -1584,10 +1672,10 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     let hred = &mut rest[..n];
                     (dsq, crvmin) = trsbox(
                         n, npt, &xpt, &xopt, &gopt, &hq, &pq, &sl, &su, delta, &mut xnew, &mut d,
-                        gnew, xbdi, s, hs, hred,
+                        gnew, xbdi, s, hs, hred, rb,
                     );
                 }
-                dnorm = min2(delta, dsq.sqrt());
+                dnorm = min2(rb, delta, dsq.sqrt());
                 if dnorm < half * rho {
                     ntrits = -1;
                     let d1 = ten * rho;
@@ -1596,7 +1684,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                         st = B::L650;
                         continue;
                     }
-                    let errbig = max2(max2(diffa, diffb), diffc);
+                    let errbig = max2(rb, max2(rb, diffa, diffb), diffc);
                     let frhosq = rho * 0.125 * rho;
                     if crvmin > zero && errbig > frhosq * crvmin {
                         st = B::L650;
@@ -1616,9 +1704,9 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                             let mut curv = v!(hq, (j + j * j) / 2);
                             for k in 1..=npt {
                                 let d1 = m!(xpt, k, j, xd);
-                                curv += v!(pq, k) * (d1 * d1);
+                                curv = fma(rb, v!(pq, k), d1 * d1, curv);
                             }
-                            bdtest += half * curv * rho;
+                            bdtest = fma(rb, half * curv, rho, bdtest);
                             if bdtest < bdtol {
                                 st = B::L650;
                                 break;
@@ -1638,18 +1726,21 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                         sumpq += v!(pq, k);
                         let mut sum = -half * xoptsq;
                         for i in 1..=n {
-                            sum += m!(xpt, k, i, xd) * v!(xopt, i);
+                            sum = fma(rb, m!(xpt, k, i, xd), v!(xopt, i), sum);
                         }
                         v!(w, npt + k) = sum;
-                        let temp = fracsq - half * sum;
+                        let temp = fma(rb, -half, sum, fracsq);
                         for i in 1..=n {
                             v!(w, i) = m!(bmat, k, i, bd);
-                            v!(vlag, i) = sum * m!(xpt, k, i, xd) + temp * v!(xopt, i);
+                            v!(vlag, i) = fma(rb, sum, m!(xpt, k, i, xd), temp * v!(xopt, i));
                             let ip = npt + i;
                             for j in 1..=i {
-                                m!(bmat, ip, j, bd) = m!(bmat, ip, j, bd)
-                                    + v!(w, i) * v!(vlag, j)
-                                    + v!(vlag, i) * v!(w, j);
+                                m!(bmat, ip, j, bd) = fma(
+                                    rb,
+                                    v!(vlag, i),
+                                    v!(w, j),
+                                    fma(rb, v!(w, i), v!(vlag, j), m!(bmat, ip, j, bd)),
+                                );
                             }
                         }
                     }
@@ -1662,20 +1753,21 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                             sumw += v!(vlag, k);
                         }
                         for j in 1..=n {
-                            let mut sum = (fracsq * sumz - half * sumw) * v!(xopt, j);
+                            let mut sum = fma(rb, fracsq, sumz, -(half * sumw)) * v!(xopt, j);
                             for k in 1..=npt {
-                                sum += v!(vlag, k) * m!(xpt, k, j, xd);
+                                sum = fma(rb, v!(vlag, k), m!(xpt, k, j, xd), sum);
                             }
                             v!(w, j) = sum;
                             for k in 1..=npt {
-                                m!(bmat, k, j, bd) += sum * m!(zmat, k, jj, zd);
+                                m!(bmat, k, j, bd) =
+                                    fma(rb, sum, m!(zmat, k, jj, zd), m!(bmat, k, j, bd));
                             }
                         }
                         for i in 1..=n {
                             let ip = i + npt;
                             let temp = v!(w, i);
                             for j in 1..=i {
-                                m!(bmat, ip, j, bd) += temp * v!(w, j);
+                                m!(bmat, ip, j, bd) = fma(rb, temp, v!(w, j), m!(bmat, ip, j, bd));
                             }
                         }
                     }
@@ -1683,13 +1775,17 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     for j in 1..=n {
                         v!(w, j) = -half * sumpq * v!(xopt, j);
                         for k in 1..=npt {
-                            v!(w, j) += v!(pq, k) * m!(xpt, k, j, xd);
+                            v!(w, j) = fma(rb, v!(pq, k), m!(xpt, k, j, xd), v!(w, j));
                             m!(xpt, k, j, xd) -= v!(xopt, j);
                         }
                         for i in 1..=j {
                             ih += 1;
-                            v!(hq, ih) =
-                                v!(hq, ih) + v!(w, i) * v!(xopt, j) + v!(xopt, i) * v!(w, j);
+                            v!(hq, ih) = fma(
+                                rb,
+                                v!(xopt, i),
+                                v!(w, j),
+                                fma(rb, v!(w, i), v!(xopt, j), v!(hq, ih)),
+                            );
                             m!(bmat, npt + i, j, bd) = m!(bmat, npt + j, i, bd);
                         }
                     }
@@ -1743,7 +1839,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     for i in 1..=n {
                         v!(xopt, i) = m!(xpt, kopt, i, xd);
                         let d1 = v!(xopt, i);
-                        xoptsq += d1 * d1;
+                        xoptsq = fma(rb, d1, d1, xoptsq);
                     }
                 }
                 if rc2 != NLOPT_SUCCESS {
@@ -1783,6 +1879,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                         wa,
                         nlopt,
                         v!(xbase, n),
+                        rb,
                     );
                 }
                 for i in 1..=n {
@@ -1796,11 +1893,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     let mut sumb = zero;
                     let mut sum = zero;
                     for j in 1..=n {
-                        suma += m!(xpt, k, j, xd) * v!(d, j);
-                        sumb += m!(xpt, k, j, xd) * v!(xopt, j);
-                        sum += m!(bmat, k, j, bd) * v!(d, j);
+                        suma = fma(rb, m!(xpt, k, j, xd), v!(d, j), suma);
+                        sumb = fma(rb, m!(xpt, k, j, xd), v!(xopt, j), sumb);
+                        sum = fma(rb, m!(bmat, k, j, bd), v!(d, j), sum);
                     }
-                    v!(w, k) = suma * (half * suma + sumb);
+                    v!(w, k) = suma * fma(rb, half, suma, sumb);
                     v!(vlag, k) = sum;
                     v!(w, npt + k) = suma;
                 }
@@ -1808,11 +1905,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 for jj in 1..=nptm {
                     let mut sum = zero;
                     for k in 1..=npt {
-                        sum += m!(zmat, k, jj, zd) * v!(w, k);
+                        sum = fma(rb, m!(zmat, k, jj, zd), v!(w, k), sum);
                     }
-                    beta -= sum * sum;
+                    beta = fma(rb, -sum, sum, beta);
                     for k in 1..=npt {
-                        v!(vlag, k) += sum * m!(zmat, k, jj, zd);
+                        v!(vlag, k) = fma(rb, sum, m!(zmat, k, jj, zd), v!(vlag, k));
                     }
                 }
                 dsq = zero;
@@ -1820,25 +1917,27 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 let mut dx = zero;
                 for j in 1..=n {
                     let d1 = v!(d, j);
-                    dsq += d1 * d1;
+                    dsq = fma(rb, d1, d1, dsq);
                     let mut sum = zero;
                     for k in 1..=npt {
-                        sum += v!(w, k) * m!(bmat, k, j, bd);
+                        sum = fma(rb, v!(w, k), m!(bmat, k, j, bd), sum);
                     }
-                    bsum += sum * v!(d, j);
+                    bsum = fma(rb, sum, v!(d, j), bsum);
                     let jp = npt + j;
                     for i in 1..=n {
-                        sum += m!(bmat, jp, i, bd) * v!(d, i);
+                        sum = fma(rb, m!(bmat, jp, i, bd), v!(d, i), sum);
                     }
                     v!(vlag, jp) = sum;
-                    bsum += sum * v!(d, j);
-                    dx += v!(d, j) * v!(xopt, j);
+                    bsum = fma(rb, sum, v!(d, j), bsum);
+                    dx = fma(rb, v!(d, j), v!(xopt, j), dx);
                 }
-                beta = dx * dx + dsq * (xoptsq + dx + dx + half * dsq) + beta - bsum;
+                // The fused product is DSQ*(...): gfortran's PRE keeps DX*DX
+                // in a separate block.
+                beta = fma(rb, dsq, xoptsq + dx + dx + half * dsq, dx * dx) + beta - bsum;
                 v!(vlag, kopt) += one;
                 if ntrits == 0 {
                     let d1 = v!(vlag, knew);
-                    denom = d1 * d1 + alpha * beta;
+                    denom = fma(rb, alpha, beta, d1 * d1);
                     if denom < cauchy && cauchy > zero {
                         for i in 1..=n {
                             v!(xnew, i) = v!(xalt, i);
@@ -1869,24 +1968,24 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                         let mut hdiag = zero;
                         for jj in 1..=nptm {
                             let d1 = m!(zmat, k, jj, zd);
-                            hdiag += d1 * d1;
+                            hdiag = fma(rb, d1, d1, hdiag);
                         }
                         let d1 = v!(vlag, k);
-                        let den = beta * hdiag + d1 * d1;
+                        let den = fma(rb, beta, hdiag, d1 * d1);
                         distsq = zero;
                         for j in 1..=n {
                             let d1 = m!(xpt, k, j, xd) - v!(xopt, j);
-                            distsq += d1 * d1;
+                            distsq = fma(rb, d1, d1, distsq);
                         }
                         let d3 = distsq / delsq;
-                        let temp = max2(one, d3 * d3);
+                        let temp = max2(rb, one, d3 * d3);
                         if temp * den > scaden {
                             scaden = temp * den;
                             knew = k;
                             denom = den;
                         }
                         let d3 = v!(vlag, k);
-                        biglsq = max2(biglsq, temp * (d3 * d3));
+                        biglsq = max2(rb, biglsq, temp * (d3 * d3));
                     }
                     if scaden <= half * biglsq {
                         if nevals > nresc {
@@ -1902,7 +2001,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             }
             B::L360 => {
                 for i in 1..=n {
-                    v!(x, i) = min2(max2(v!(xl, i), v!(xbase, i) + v!(xnew, i)), v!(xu, i));
+                    v!(x, i) = min2(
+                        rb,
+                        max2(rb, v!(xl, i), v!(xbase, i) + v!(xnew, i)),
+                        v!(xu, i),
+                    );
                     if v!(xnew, i) == v!(sl, i) {
                         v!(x, i) = v!(xl, i);
                     }
@@ -1946,19 +2049,19 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 vquad = zero;
                 let mut ih = 0usize;
                 for j in 1..=n {
-                    vquad += v!(d, j) * v!(gopt, j);
+                    vquad = fma(rb, v!(d, j), v!(gopt, j), vquad);
                     for i in 1..=j {
                         ih += 1;
                         let mut temp = v!(d, i) * v!(d, j);
                         if i == j {
                             temp = half * temp;
                         }
-                        vquad += v!(hq, ih) * temp;
+                        vquad = fma(rb, v!(hq, ih), temp, vquad);
                     }
                 }
                 for k in 1..=npt {
                     let d1 = v!(w, npt + k);
-                    vquad += half * v!(pq, k) * (d1 * d1);
+                    vquad = fma(rb, half * v!(pq, k), d1 * d1, vquad);
                 }
                 let diff = f - fopt - vquad;
                 diffc = diffb;
@@ -1975,11 +2078,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     }
                     ratio = (f - fopt) / vquad;
                     if ratio <= tenth {
-                        delta = min2(half * delta, dnorm);
+                        delta = min2(rb, half * delta, dnorm);
                     } else if ratio <= 0.7 {
-                        delta = max2(half * delta, dnorm);
+                        delta = max2(rb, half * delta, dnorm);
                     } else {
-                        delta = max2(half * delta, dnorm + dnorm);
+                        delta = max2(rb, half * delta, dnorm + dnorm);
                     }
                     if delta <= rho * 1.5 {
                         delta = rho;
@@ -1995,24 +2098,24 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                             let mut hdiag = zero;
                             for jj in 1..=nptm {
                                 let d1 = m!(zmat, k, jj, zd);
-                                hdiag += d1 * d1;
+                                hdiag = fma(rb, d1, d1, hdiag);
                             }
                             let d1 = v!(vlag, k);
-                            let den = beta * hdiag + d1 * d1;
+                            let den = fma(rb, beta, hdiag, d1 * d1);
                             distsq = zero;
                             for j in 1..=n {
                                 let d1 = m!(xpt, k, j, xd) - v!(xnew, j);
-                                distsq += d1 * d1;
+                                distsq = fma(rb, d1, d1, distsq);
                             }
                             let d3 = distsq / delsq;
-                            let temp = max2(one, d3 * d3);
+                            let temp = max2(rb, one, d3 * d3);
                             if temp * den > scaden {
                                 scaden = temp * den;
                                 knew = k;
                                 denom = den;
                             }
                             let d3 = v!(vlag, k);
-                            biglsq = max2(biglsq, temp * (d3 * d3));
+                            biglsq = max2(rb, biglsq, temp * (d3 * d3));
                         }
                         if scaden <= half * biglsq {
                             knew = ksav;
@@ -2021,7 +2124,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     }
                 }
                 update(
-                    n, npt, &mut bmat, &mut zmat, ndim, &mut vlag, beta, denom, knew, &mut w,
+                    n, npt, &mut bmat, &mut zmat, ndim, &mut vlag, beta, denom, knew, &mut w, rb,
                 );
                 let mut ih = 0usize;
                 let pqold = v!(pq, knew);
@@ -2030,13 +2133,13 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     let temp = pqold * m!(xpt, knew, i, xd);
                     for j in 1..=i {
                         ih += 1;
-                        v!(hq, ih) += temp * m!(xpt, knew, j, xd);
+                        v!(hq, ih) = fma(rb, temp, m!(xpt, knew, j, xd), v!(hq, ih));
                     }
                 }
                 for jj in 1..=nptm {
                     let temp = diff * m!(zmat, knew, jj, zd);
                     for k in 1..=npt {
-                        v!(pq, k) += temp * m!(zmat, k, jj, zd);
+                        v!(pq, k) = fma(rb, temp, m!(zmat, k, jj, zd), v!(pq, k));
                     }
                 }
                 v!(fval, knew) = f;
@@ -2048,7 +2151,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 for k in 1..=npt {
                     let mut suma = zero;
                     for jj in 1..=nptm {
-                        suma += m!(zmat, knew, jj, zd) * m!(zmat, k, jj, zd);
+                        suma = fma(rb, m!(zmat, knew, jj, zd), m!(zmat, k, jj, zd), suma);
                     }
                     if nlopt && suma.is_infinite() {
                         singular = true;
@@ -2056,11 +2159,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     }
                     let mut sumb = zero;
                     for j in 1..=n {
-                        sumb += m!(xpt, k, j, xd) * v!(xopt, j);
+                        sumb = fma(rb, m!(xpt, k, j, xd), v!(xopt, j), sumb);
                     }
                     let temp = suma * sumb;
                     for i in 1..=n {
-                        v!(w, i) += temp * m!(xpt, k, i, xd);
+                        v!(w, i) = fma(rb, temp, m!(xpt, k, i, xd), v!(w, i));
                     }
                 }
                 if singular {
@@ -2069,7 +2172,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     continue;
                 }
                 for i in 1..=n {
-                    v!(gopt, i) += diff * v!(w, i);
+                    v!(gopt, i) = fma(rb, diff, v!(w, i), v!(gopt, i));
                 }
                 if f < fopt {
                     kopt = knew;
@@ -2078,23 +2181,23 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     for j in 1..=n {
                         v!(xopt, j) = v!(xnew, j);
                         let d1 = v!(xopt, j);
-                        xoptsq += d1 * d1;
+                        xoptsq = fma(rb, d1, d1, xoptsq);
                         for i in 1..=j {
                             ih += 1;
                             if i < j {
-                                v!(gopt, j) += v!(hq, ih) * v!(d, i);
+                                v!(gopt, j) = fma(rb, v!(hq, ih), v!(d, i), v!(gopt, j));
                             }
-                            v!(gopt, i) += v!(hq, ih) * v!(d, j);
+                            v!(gopt, i) = fma(rb, v!(hq, ih), v!(d, j), v!(gopt, i));
                         }
                     }
                     for k in 1..=npt {
                         let mut temp = zero;
                         for j in 1..=n {
-                            temp += m!(xpt, k, j, xd) * v!(d, j);
+                            temp = fma(rb, m!(xpt, k, j, xd), v!(d, j), temp);
                         }
                         temp = v!(pq, k) * temp;
                         for i in 1..=n {
-                            v!(gopt, i) += temp * m!(xpt, k, i, xd);
+                            v!(gopt, i) = fma(rb, temp, m!(xpt, k, i, xd), v!(gopt, i));
                         }
                     }
                     if nlopt && stop.ftol(f, fopt) {
@@ -2111,16 +2214,16 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     for j in 1..=nptm {
                         let mut sum = zero;
                         for k in 1..=npt {
-                            sum += m!(zmat, k, j, zd) * v!(vlag, k);
+                            sum = fma(rb, m!(zmat, k, j, zd), v!(vlag, k), sum);
                         }
                         for k in 1..=npt {
-                            v!(w, k) += sum * m!(zmat, k, j, zd);
+                            v!(w, k) = fma(rb, sum, m!(zmat, k, j, zd), v!(w, k));
                         }
                     }
                     for k in 1..=npt {
                         let mut sum = zero;
                         for j in 1..=n {
-                            sum += m!(xpt, k, j, xd) * v!(xopt, j);
+                            sum = fma(rb, m!(xpt, k, j, xd), v!(xopt, j), sum);
                         }
                         v!(w, k + npt) = v!(w, k);
                         v!(w, k) = sum * v!(w, k);
@@ -2130,24 +2233,27 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     for i in 1..=n {
                         let mut sum = zero;
                         for k in 1..=npt {
-                            sum = sum
-                                + m!(bmat, k, i, bd) * v!(vlag, k)
-                                + m!(xpt, k, i, xd) * v!(w, k);
+                            sum = fma(
+                                rb,
+                                m!(xpt, k, i, xd),
+                                v!(w, k),
+                                fma(rb, m!(bmat, k, i, bd), v!(vlag, k), sum),
+                            );
                         }
                         if v!(xopt, i) == v!(sl, i) {
-                            let d1 = min2(zero, v!(gopt, i));
-                            gqsq += d1 * d1;
-                            let d1 = min2(zero, sum);
-                            gisq += d1 * d1;
+                            let d1 = min2(rb, zero, v!(gopt, i));
+                            gqsq = fma(rb, d1, d1, gqsq);
+                            let d1 = min2(rb, zero, sum);
+                            gisq = fma(rb, d1, d1, gisq);
                         } else if v!(xopt, i) == v!(su, i) {
-                            let d1 = max2(zero, v!(gopt, i));
-                            gqsq += d1 * d1;
-                            let d1 = max2(zero, sum);
-                            gisq += d1 * d1;
+                            let d1 = max2(rb, zero, v!(gopt, i));
+                            gqsq = fma(rb, d1, d1, gqsq);
+                            let d1 = max2(rb, zero, sum);
+                            gisq = fma(rb, d1, d1, gisq);
                         } else {
                             let d1 = v!(gopt, i);
-                            gqsq += d1 * d1;
-                            gisq += sum * sum;
+                            gqsq = fma(rb, d1, d1, gqsq);
+                            gisq = fma(rb, sum, sum, gisq);
                         }
                         v!(vlag, npt + i) = sum;
                     }
@@ -2170,13 +2276,13 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                         }
                     }
                 }
-                if ntrits == 0 || f <= fopt + tenth * vquad {
+                if ntrits == 0 || f <= fma(rb, tenth, vquad, fopt) {
                     st = B::L60;
                     continue;
                 }
                 let d3 = two * delta;
                 let d4 = ten * rho;
-                distsq = max2(d3 * d3, d4 * d4);
+                distsq = max2(rb, d3 * d3, d4 * d4);
                 st = B::L650;
             }
             B::L650 => {
@@ -2185,7 +2291,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     let mut sum = zero;
                     for j in 1..=n {
                         let d1 = m!(xpt, k, j, xd) - v!(xopt, j);
-                        sum += d1 * d1;
+                        sum = fma(rb, d1, d1, sum);
                     }
                     if sum > distsq {
                         knew = k;
@@ -2195,13 +2301,13 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 if knew > 0 {
                     let dist = distsq.sqrt();
                     if ntrits == -1 {
-                        delta = min2(tenth * delta, half * dist);
+                        delta = min2(rb, tenth * delta, half * dist);
                         if delta <= rho * 1.5 {
                             delta = rho;
                         }
                     }
                     ntrits = 0;
-                    adelt = max2(min2(tenth * dist, delta), rho);
+                    adelt = max2(rb, min2(rb, tenth * dist, delta), rho);
                     dsq = adelt * adelt;
                     st = B::L90;
                     continue;
@@ -2210,7 +2316,7 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     st = B::L680;
                     continue;
                 }
-                if ratio > zero || max2(delta, dnorm) > rho {
+                if ratio > zero || max2(rb, delta, dnorm) > rho {
                     st = B::L60;
                     continue;
                 }
@@ -2227,7 +2333,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                     } else {
                         rho = tenth * rho;
                     }
-                    delta = max2(delta, rho);
+                    delta = max2(rb, delta, rho);
+                    if let Some(trace) = minqit.as_mut() {
+                        let xs: Vec<f64> = (1..=n).map(|i| v!(xbase, i) + v!(xopt, i)).collect();
+                        trace(rho, nevals, v!(fval, kopt), &xs)?;
+                    }
                     ntrits = 0;
                     nfsav = nevals;
                     st = B::L60;
@@ -2238,7 +2348,11 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
             B::L720 => {
                 if nlopt || v!(fval, kopt) <= fsave {
                     for i in 1..=n {
-                        v!(x, i) = min2(max2(v!(xl, i), v!(xbase, i) + v!(xopt, i)), v!(xu, i));
+                        v!(x, i) = min2(
+                            rb,
+                            max2(rb, v!(xl, i), v!(xbase, i) + v!(xopt, i)),
+                            v!(xu, i),
+                        );
                         if v!(xopt, i) == v!(sl, i) {
                             v!(x, i) = v!(xl, i);
                         }
@@ -2250,6 +2364,34 @@ pub fn bobyqb<E, F: FnMut(&[f64]) -> Result<f64, E>>(
                 }
                 return Ok((f, nevals, rc));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{max2, min2};
+
+    /// `fminnm`/`fmaxnm` as the arm64 build of minqa compiles `DMIN1`/`DMAX1`,
+    /// and NLopt's conditionals, on the pairs where they part.
+    #[test]
+    fn min2_max2() {
+        let nan = f64::NAN;
+        let bits = |x: f64| if x.is_nan() { u64::MAX } else { x.to_bits() };
+        let cases: [(f64, f64, f64, f64, f64, f64); 6] = [
+            // a, b, fminnm, fmaxnm, MIN2, MAX2
+            (0.0, -0.0, -0.0, 0.0, 0.0, 0.0),
+            (-0.0, 0.0, -0.0, 0.0, -0.0, -0.0),
+            (1.0, nan, 1.0, 1.0, nan, nan),
+            (nan, 1.0, 1.0, 1.0, 1.0, 1.0),
+            (nan, nan, nan, nan, nan, nan),
+            (-2.5, 1.0, -2.5, 1.0, -2.5, 1.0),
+        ];
+        for (a, b, mn, mx, mn2, mx2) in cases {
+            assert_eq!(bits(min2(true, a, b)), bits(mn), "fminnm({a}, {b})");
+            assert_eq!(bits(max2(true, a, b)), bits(mx), "fmaxnm({a}, {b})");
+            assert_eq!(bits(min2(false, a, b)), bits(mn2), "MIN2({a}, {b})");
+            assert_eq!(bits(max2(false, a, b)), bits(mx2), "MAX2({a}, {b})");
         }
     }
 }

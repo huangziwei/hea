@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..aes import FromTheme
 from .path import GeomPath
 from .polygon import GeomPolygon
 
@@ -19,9 +20,9 @@ class GeomContour(GeomPath):
     default_aes: dict = field(
         default_factory=lambda: {
             "weight": 1.0,
-            "colour": "#3366FF",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% accent"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )

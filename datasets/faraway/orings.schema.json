@@ -1,0 +1,6 @@
+{
+  "storage": {
+    "temp": "double",
+    "damage": "double"
+  }
+}

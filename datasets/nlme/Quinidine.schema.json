@@ -24,5 +24,12 @@
       "levels": ["< 50", ">= 50"],
       "ordered": true
     }
+  },
+  "storage": {
+    "dose": "double",
+    "interval": "double",
+    "Age": "double",
+    "Height": "double",
+    "Weight": "double"
   }
 }

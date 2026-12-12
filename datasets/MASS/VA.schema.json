@@ -12,5 +12,12 @@
       "levels": ["0", "10"],
       "ordered": false
     }
+  },
+  "storage": {
+    "stime": "double",
+    "status": "double",
+    "age": "double",
+    "Karn": "double",
+    "diag.time": "double"
   }
 }

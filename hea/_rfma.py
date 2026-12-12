@@ -30,6 +30,7 @@ _R_FMA = platform.machine().lower() in ("arm64", "aarch64") and hasattr(math, "f
 _rfma_vec_rs = rs_fn("rfma_vec")
 _rfma_dot_rs = rs_fn("rfma_dot")
 _rfma_acc_rs = rs_fn("rfma_acc")
+_rfma_csr_dense_rs = rs_fn("rfma_csr_dense")
 
 if _R_FMA:
 
@@ -132,6 +133,14 @@ def _rfma_csr_dense(a, x) -> np.ndarray:
     x = np.asarray(x, dtype=np.float64)
     vec = x.ndim == 1
     x2 = x[:, None] if vec else x
+    if _rfma_csr_dense_rs is not None:
+        out = _rfma_csr_dense_rs(
+            a.indptr.astype(np.int64),
+            a.indices.astype(np.int64),
+            np.asarray(a.data, dtype=np.float64),
+            np.ascontiguousarray(x2),
+        )
+        return out[:, 0] if vec else out
     out = np.zeros((a.shape[0], x2.shape[1]))
     counts = np.diff(a.indptr)
     for t in range(int(counts.max(initial=0))):

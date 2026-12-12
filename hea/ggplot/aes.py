@@ -166,6 +166,106 @@ def after_scale(expr) -> AfterScale:
     return AfterScale(expr)
 
 
+class FromTheme:
+    """ggplot2's ``from_theme()``: an aesthetic computed from the theme's
+    ``geom`` element, an R expression (a string) in its properties
+    (``ink``, ``paper``, ``accent``, ``linewidth``, ``borderwidth``,
+    ``linetype``, ``bordertype``, ``family``, ``fontsize``, ``pointsize``,
+    ``pointshape``, ``colour``, ``fill``) or a function of them."""
+
+    __slots__ = ("expr",)
+
+    def __init__(self, expr):
+        self.expr = expr
+
+    def __repr__(self) -> str:
+        return f"from_theme({self.expr})"
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, FromTheme) and other.expr == self.expr
+
+    def __hash__(self) -> int:
+        return hash(("from_theme", self.expr))
+
+    def evaluate(self, props: dict):
+        """The value with the element's properties as the data mask
+        (``eval_tidy(expr, data = props)``): a property left ``NULL`` and
+        ``NA`` are ``None``, ``%||%`` takes its right side for ``None``,
+        and a call finds hea.ggplot's exports, scales' ``col_mix`` and the
+        expression functions; a value of length one is that element."""
+        if callable(self.expr):
+            return self.expr(props)
+        from ..formula import parse
+
+        return _eval_themed(parse(f"~ {self.expr}").rhs, props)
+
+
+def _eval_themed(node, props: dict):
+    """One node of a ``from_theme()`` expression (:meth:`FromTheme.evaluate`)."""
+    import operator
+
+    from ..formula import BinOp, Call, Literal, Name, Paren, UnaryOp
+
+    if isinstance(node, Paren):
+        return _eval_themed(node.expr, props)
+    if isinstance(node, Literal):
+        return None if node.kind == "NA" else node.value
+    if isinstance(node, Name):
+        if node.ident in props:
+            return props[node.ident]
+        if node.ident == "NULL":
+            return None
+        raise NameError(f"object '{node.ident}' not found")
+    if isinstance(node, BinOp):
+        left = _eval_themed(node.left, props)
+        if node.op == "%||%":
+            return _eval_themed(node.right, props) if left is None else left
+        right = _eval_themed(node.right, props)
+        ops = {
+            "+": operator.add,
+            "-": operator.sub,
+            "*": operator.mul,
+            "/": operator.truediv,
+        }
+        if node.op not in ops:
+            raise ValueError(f"unsupported operator {node.op!r} in from_theme()")
+        if left is None or right is None:
+            return None
+        return ops[node.op](left, right)
+    if isinstance(node, UnaryOp) and node.op in ("-", "+"):
+        value = _eval_themed(node.operand, props)
+        return value if value is None or node.op == "+" else -value
+    if isinstance(node, Call):
+        fn = _themed_functions().get(node.fn)
+        if fn is None:
+            raise NameError(f'could not find function "{node.fn}"')
+        args = [_eval_themed(a, props) for a in node.args]
+        kwargs = {k: _eval_themed(v, props) for k, v in (node.kwargs or {}).items()}
+        out = fn(*args, **kwargs)
+        if isinstance(out, (list, tuple)) and len(out) == 1:
+            return out[0]
+        return out
+    raise ValueError(f"unsupported expression in from_theme(): {node!r}")
+
+
+def _themed_functions() -> dict:
+    """The functions a ``from_theme()`` expression calls: hea.ggplot's
+    exports and the expression functions, with scales' ``col_mix``."""
+    from .. import ggplot as ggplot2
+    from ..plot.formula_eval import DEFAULT_ENV
+    from .scales._palettes import col_mix
+
+    return {
+        **DEFAULT_ENV,
+        **{name: getattr(ggplot2, name) for name in ggplot2.__all__},
+        "col_mix": col_mix,
+    }
+
+
+def from_theme(expr) -> FromTheme:
+    return FromTheme(expr)
+
+
 class Unlabelled(Aes):
     """ggplot2's ``unlabelled`` mapping (``aes_all()``'s): a layer that maps
     with it and does not inherit the plot's mapping gives the plot no

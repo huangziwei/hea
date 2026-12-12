@@ -87,6 +87,9 @@ class PlotGrid:
     heights: list | None = None
     annotation: PlotAnnotation | None = None
     guides: str | None = None
+    # ``plot_layout(tag_level =)``: "keep" (None) continues the parent's
+    # tags in a nested patchwork, "new" starts the next level
+    tag_level: str | None = None
 
     def __or__(self, other):
         from .core import ggplot
@@ -166,18 +169,19 @@ class PlotGrid:
         return dataclasses.replace(self, children=new_children, annotation=annotation)
 
     def _with_layout(self, layout: PlotLayout) -> PlotGrid:
-        """Return a copy with layout fields overridden by ``layout`` (only
-        non-None fields take effect)."""
-        return PlotGrid(
-            children=list(self.children),
-            nrow=layout.nrow if layout.nrow is not None else self.nrow,
-            ncol=layout.ncol if layout.ncol is not None else self.ncol,
-            byrow=layout.byrow if layout.byrow is not None else self.byrow,
-            widths=layout.widths if layout.widths is not None else self.widths,
-            heights=layout.heights if layout.heights is not None else self.heights,
-            annotation=self.annotation,
-            guides=layout.guides if layout.guides is not None else self.guides,
-        )
+        """``ggplot_add.plot_layout``: a copy whose layout takes each of
+        ``layout``'s fields that is not a waiver (None restores the
+        default)."""
+        changes = {}
+        for f in ("nrow", "ncol", "byrow", "widths", "heights", "guides", "tag_level"):
+            value = getattr(layout, f)
+            if not is_waiver(value):
+                changes[f] = value
+        if changes.get("byrow", True) is None:
+            changes["byrow"] = True
+        if changes.get("guides") == "auto":
+            changes["guides"] = None
+        return dataclasses.replace(self, children=list(self.children), **changes)
 
     def _with_annotation(self, annotation: PlotAnnotation) -> PlotGrid:
         """``ggplot_add.plot_annotation``: a copy whose annotation takes
@@ -259,7 +263,7 @@ class PlotGrid:
         from ._block import compose_super_block, render_super_block
         from .core import _resolve_figsize
 
-        sb = compose_super_block(self)
+        sb = compose_super_block(self._tagged())
         target = _resolve_figsize(
             width=width, height=height, units=units, figsize=figsize
         )
@@ -268,8 +272,7 @@ class PlotGrid:
         fig_h = target[1] if target is not None else sb.total_h_in
         fig = plt.figure(figsize=(fig_w, fig_h))
 
-        tag_iter = self._make_tag_iter()
-        render_super_block(sb, fig, parent_subspec=None, tag_iter=tag_iter)
+        render_super_block(sb, fig, parent_subspec=None)
         from .render import _apply_plot_background
         from .theme import plot_theme
 
@@ -279,17 +282,26 @@ class PlotGrid:
         _apply_plot_background(plot_theme(a.theme if a is not None else None), fig)
         return fig
 
-    def _make_tag_iter(self):
-        """If ``annotation.tag_levels`` is set, generate tags up front for
-        every leaf and return an iterator. Otherwise return ``None``."""
+    def _tagged(self) -> PlotGrid:
+        """``print.patchwork``'s ``recurse_tags`` under the annotation's
+        ``tag_levels``, ``tag_prefix``, ``tag_suffix`` and ``tag_sep``
+        (``default_annotation``'s where unset)."""
         a = self.annotation
-        if a is None or a.tag_levels is None:
-            return None
-        n = len(self.leaves())
-        tags = _generate_tags(a.tag_levels, n)
-        prefix = a.tag_prefix or ""
-        suffix = a.tag_suffix or ""
-        return iter(f"{prefix}{t}{suffix}" for t in tags)
+
+        def given(name, default):
+            value = None if a is None else getattr(a, name)
+            return default if value is None or is_waiver(value) else value
+
+        levels = given("tag_levels", [])
+        if isinstance(levels, (str, int, float)):
+            levels = [levels]
+        return recurse_tags(
+            self,
+            list(levels),
+            given("tag_prefix", ""),
+            given("tag_suffix", ""),
+            given("tag_sep", ""),
+        )[0]
 
     def leaves(self) -> list:
         """Return the depth-first list of leaf plots (reading order).
@@ -430,41 +442,77 @@ def wrap_plots(
 
 @dataclass
 class PlotLayout:
-    """Layout overrides for a :class:`PlotGrid`. Added via ``+`` on a
-    composition: ``(p1 + p2) + plot_layout(widths=[1, 2])``. Only non-None
-    fields take effect; everything else inherits from the grid.
-    """
+    """patchwork's ``plot_layout``: layout settings added to a
+    :class:`PlotGrid` with ``+``. A waiver keeps the patchwork's setting,
+    None restores the default."""
 
-    widths: list | None = None
-    heights: list | None = None
-    nrow: int | None = None
-    ncol: int | None = None
-    byrow: bool | None = None
-    guides: str | None = None
+    ncol: Any = _WAIVER
+    nrow: Any = _WAIVER
+    byrow: Any = _WAIVER
+    widths: Any = _WAIVER
+    heights: Any = _WAIVER
+    guides: Any = _WAIVER
+    tag_level: Any = _WAIVER
+    design: Any = _WAIVER
+    axes: Any = _WAIVER
+    axis_titles: Any = _WAIVER
 
 
 def plot_layout(
-    *, widths=None, heights=None, nrow=None, ncol=None, byrow=None, guides=None
+    ncol=_WAIVER,
+    nrow=_WAIVER,
+    byrow=_WAIVER,
+    widths=_WAIVER,
+    heights=_WAIVER,
+    guides=_WAIVER,
+    tag_level=_WAIVER,
+    design=_WAIVER,
+    axes=_WAIVER,
+    axis_titles=None,
 ) -> PlotLayout:
-    """Patchwork-style layout config. Combine with a :class:`PlotGrid` via
-    ``+``::
+    """patchwork's ``plot_layout``, added to a composition with ``+``::
 
         (p1 + p2) + plot_layout(widths=[1, 2])
         wrap_plots([p1, p2, p3, p4]) + plot_layout(heights=[2, 1])
         ((guide_area() / (p1 + p2))
             + plot_layout(guides="collect", heights=[1, 4]))
-    """
-    if guides is not None and guides not in ("collect", "keep"):
-        raise ValueError(
-            f"plot_layout: guides must be 'collect', 'keep', or None — got {guides!r}"
-        )
+
+    ``guides`` is one of "auto", "collect" and "keep", ``tag_level`` one
+    of "keep" and "new", ``axes`` and ``axis_titles`` (by default
+    ``axes``) one of "keep", "collect", "collect_x" and "collect_y".
+    ``design`` and collected axes are not drawn: they raise
+    NotImplementedError."""
+    from ._util import arg_match0
+
+    if axis_titles is None:
+        axis_titles = axes
+    if guides is not None and not is_waiver(guides):
+        guides = arg_match0(guides, ["auto", "collect", "keep"], "guides")
+    if tag_level is not None and not is_waiver(tag_level):
+        tag_level = arg_match0(tag_level, ["keep", "new"], "tag_level")
+    collect = ["keep", "collect", "collect_x", "collect_y"]
+    if axes is not None and not is_waiver(axes):
+        axes = arg_match0(axes, collect, "axes")
+    if axis_titles is not None and not is_waiver(axis_titles):
+        arg_match0(axis_titles, collect, "axis_titles")
+    if design is not None and not is_waiver(design):
+        raise NotImplementedError("plot_layout(design =) is not supported")
+    for name, value in (("axes", axes), ("axis_titles", axis_titles)):
+        if value not in (None, "keep") and not is_waiver(value):
+            raise NotImplementedError(
+                f"plot_layout({name} = {value!r}) is not supported"
+            )
     return PlotLayout(
+        ncol=ncol,
+        nrow=nrow,
+        byrow=byrow,
         widths=widths,
         heights=heights,
-        nrow=nrow,
-        ncol=ncol,
-        byrow=byrow,
         guides=guides,
+        tag_level=tag_level,
+        design=design,
+        axes=axes,
+        axis_titles=axis_titles,
     )
 
 
@@ -532,24 +580,8 @@ def _waived_annotation(**given) -> PlotAnnotation:
     return PlotAnnotation(**{**fields, **given})
 
 
-def _attach_tag_to_axes(ax, tag: str) -> None:
-    """Block-engine path: tag at upper-left of the panel axes, rendered as
-    a Text artist outside the data area (above the panel's top edge)."""
-    ax.text(
-        0.0,
-        1.0,
-        tag,
-        transform=ax.transAxes,
-        ha="left",
-        va="bottom",
-        fontsize="large",
-        fontweight="bold",
-    )
-
-
-def _to_roman(n: int) -> str:
-    if n <= 0:
-        raise ValueError(f"can't render {n} as a Roman numeral")
+def _as_roman(n: int) -> str:
+    """utils' ``.numeric2roman`` of a positive whole number."""
     vals = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
     syms = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
     out = []
@@ -560,32 +592,80 @@ def _to_roman(n: int) -> str:
     return "".join(out)
 
 
-def _generate_tags(spec, n: int) -> list[str]:
-    """Map a ``tag_levels`` spec onto ``n`` leaves."""
-    if isinstance(spec, (list, tuple)):
-        if len(spec) < n:
-            raise ValueError(
-                f"plot_annotation: tag_levels list has {len(spec)} entries "
-                f"but the grid has {n} leaves"
-            )
-        return [str(s) for s in spec[:n]]
-    if not isinstance(spec, str):
-        raise TypeError(
-            f"tag_levels must be a string or list, got {type(spec).__name__}"
-        )
-    if spec == "a":
-        return [chr(ord("a") + i) for i in range(n)]
-    if spec == "A":
-        return [chr(ord("A") + i) for i in range(n)]
-    if spec == "1":
-        return [str(i + 1) for i in range(n)]
-    if spec == "I":
-        return [_to_roman(i + 1) for i in range(n)]
-    if spec == "i":
-        return [_to_roman(i + 1).lower() for i in range(n)]
-    raise ValueError(
-        f"unknown tag_levels {spec!r}; expected 'a'/'A'/'1'/'i'/'I' or a list"
-    )
+def get_level(x) -> list[str]:
+    """patchwork's ``get_level``: the tags of one level. A list's first
+    element when it is not one of the codes below, else that code;
+    ``"a"``/``"A"`` the letters, ``"1"`` the numbers 1 to 100, ``"i"``/
+    ``"I"`` the Roman numerals 1 to 100."""
+    from ._util import with_call
+
+    if isinstance(x, list):
+        first = x[0]
+        one = [first] if isinstance(first, (str, int, float)) else list(first)
+        if len(one) == 1 and _as_character(one[0]) in ("a", "A", "1", "i", "I"):
+            x = one[0]
+        else:
+            return [_as_character(v) for v in one]
+    code = _as_character(x)
+    if code == "a":
+        return [chr(ord("a") + i) for i in range(26)]
+    if code == "A":
+        return [chr(ord("A") + i) for i in range(26)]
+    if code == "1":
+        return [str(i) for i in range(1, 101)]
+    if code == "i":
+        return [_as_roman(i).lower() for i in range(1, 101)]
+    if code == "I":
+        return [_as_roman(i) for i in range(1, 101)]
+    raise with_call(ValueError(f'Unknown tag type: "{code}"'), "get_level")
+
+
+def _as_character(v) -> str:
+    """``as.character`` of one tag code or tag."""
+    from hea.R.coerce import as_character
+
+    return v if isinstance(v, str) else str(as_character(v))
+
+
+def _has_tag(x) -> bool:
+    """patchwork's ``has_tag``: a plot takes a tag, a guide area does
+    not."""
+    return not isinstance(x, GuideArea)
+
+
+def recurse_tags(x, levels: list, prefix: str, suffix: str, sep: str, offset: int = 1):
+    """patchwork's ``recurse_tags``: each plot of the patchwork ``x`` in
+    turn gets the next tag of the first level as its ``labs(tag =)``, with
+    ``prefix`` and ``suffix``; a nested patchwork continues the sequence
+    (``tag_level = "keep"``) or, given more levels, takes the next tag as
+    the prefix of its own (``"new"``), ``sep`` between. Returns the tagged
+    patchwork and the next tag's index."""
+    from .labels import labs
+
+    if not levels:
+        return x, offset
+    # R's `levels[1]`: a custom sequence stays inside its list
+    first = levels[0]
+    level = get_level(levels[:1] if isinstance(first, (list, tuple)) else first)
+    tag_ind = offset
+    children = list(x.children)
+    for i, child in enumerate(children):
+        this_level = "" if len(level) < tag_ind else level[tag_ind - 1]
+        if isinstance(child, PlotGrid):
+            tag_level = child.tag_level or "keep"
+            if tag_level == "keep":
+                children[i], tag_ind = recurse_tags(
+                    child, levels, prefix, suffix, sep, tag_ind
+                )
+            elif len(levels) > 1:
+                children[i] = recurse_tags(
+                    child, levels[1:], f"{prefix}{this_level}{sep}", suffix, sep
+                )[0]
+                tag_ind += 1
+        elif _has_tag(child):
+            children[i] = child + labs(tag=f"{prefix}{this_level}{suffix}")
+            tag_ind += 1
+    return dataclasses.replace(x, children=children), tag_ind
 
 
 def _register_ggplot_add() -> None:

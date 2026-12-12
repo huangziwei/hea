@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from ..._rmath1 import r_asin, r_cos, r_sin
 from .coord import Coord
 
 
@@ -83,14 +84,14 @@ def dist_central_angle(lon, lat) -> list[float]:
     lon = [v * math.pi / 180 for v in lon]
 
     def hav(x):
-        return math.sin(x / 2) ** 2
+        return r_sin(x / 2) ** 2
 
     return [
         2
-        * math.asin(
+        * r_asin(
             math.sqrt(
                 hav(lat[i + 1] - lat[i])
-                + math.cos(lat[i]) * math.cos(lat[i + 1]) * hav(lon[i + 1] - lon[i])
+                + r_cos(lat[i]) * r_cos(lat[i + 1]) * hav(lon[i + 1] - lon[i])
             )
         )
         for i in range(len(lat) - 1)

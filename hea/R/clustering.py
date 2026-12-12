@@ -988,7 +988,7 @@ class Kmeans:
 
 def _kmns_rs(x, centers, k, iter_max):
     """Rust ``kmns`` (Hartigan-Wong) → the same dict shape as :func:`_kmns`.
-    The pure-Python :func:`_kmns` stays the spec/oracle (A/B'd in test_kmeans)."""
+    The pure-Python :func:`_kmns` stays the spec/oracle (A/B'd in tests/test_R.py)."""
     ifault, cluster, cen_flat, nc, wss, it = _rs_kmns(
         np.ascontiguousarray(x, dtype=float),
         np.ascontiguousarray(centers, dtype=float),

@@ -12,6 +12,7 @@ import math
 import numpy as np
 import polars as pl
 
+from .._rformat import NA_REAL
 from .._rquantile import r_median, r_quantile
 from .._rsum import r_corcov, r_mean, r_var, r_var_complete
 
@@ -239,50 +240,151 @@ def quantile(x, probs=(0, 0.25, 0.5, 0.75, 1.0), na_rm=True, type=7):
     return float(q[0]) if is_scalar else q
 
 
-def cor(x, y=None, na_rm=True, use=None):
-    """R: Pearson correlation. ``cor(matrix)`` or ``cor(x, y)``.
+def cor(x, y=None, na_rm=True, use=None, method="pearson"):
+    """R: ``cor(x, y, use, method)``. ``cor(matrix)`` or ``cor(x, y)``.
 
     ``use`` is R's (``"everything"``, ``"all.obs"``, ``"complete.obs"``,
     ``"na.or.complete"``, ``"pairwise.complete.obs"``, partially matched);
     left ``None`` it follows ``na_rm``, ``"na.or.complete"`` when true (the
-    house default — see :func:`mean`) and ``"everything"`` when false. The
+    house default — see :func:`mean`) and ``"everything"`` when false.
+    ``method`` is ``"pearson"``, ``"kendall"`` or ``"spearman"``, partially
+    matched: the rank methods rank each column (``rank(na.last = "keep")``)
+    on the rows ``use`` keeps, and Kendall's tau is cov.c's sign sums. The
     eager paths are stats' C ``cor`` (:func:`hea._rsum.r_corcov`), bit for
     bit: two vectors give a float, a matrix or data frame (or a matrix
     ``y``) the correlation matrix. Two ``pl.Expr`` dispatch to
-    ``pl.corr``.
+    ``pl.corr``, Pearson only.
     """
     if isinstance(x, pl.Expr) or isinstance(y, pl.Expr):
+        if _match_cor_method(method) != "pearson":
+            raise NotImplementedError("cor(Expr): method must be 'pearson'")
         a = x if isinstance(x, pl.Expr) else pl.lit(pl.Series(x))
         b = y if isinstance(y, pl.Expr) else pl.lit(pl.Series(y))
         if na_rm:
             mask = ~(a.is_null() | b.is_null())
             a, b = a.filter(mask), b.filter(mask)
         return pl.corr(a, b, method="pearson")
-    return _corcov(x, y, na_rm, use, cor=True)
+    return _corcov(x, y, na_rm, use, cor=True, method=method)
 
 
-def cov(x, y=None, na_rm=True, use=None):
-    """R: sample covariance, N-1 denominator. Eager-only — polars has no
-    top-level covariance expression. For an Expr-context covariance use
-    ``((x - x.mean()) * (y - y.mean())).sum() / (n - 1)``.
+def cov(x, y=None, na_rm=True, use=None, method="pearson"):
+    """R: ``cov(x, y, use, method)``, the N-1 denominator. Eager-only —
+    polars has no top-level covariance expression. For an Expr-context
+    covariance use ``((x - x.mean()) * (y - y.mean())).sum() / (n - 1)``.
 
-    ``use`` and ``na_rm`` as in :func:`cor`; stats' C ``cov``
+    ``use``, ``na_rm`` and ``method`` as in :func:`cor`, but a rank method
+    refuses ``"pairwise.complete.obs"`` as R does; Kendall's is the sum of
+    sign products over ordered pairs of rows. stats' C ``cov``
     (:func:`hea._rsum.r_corcov`), bit for bit.
     """
-    return _corcov(x, y, na_rm, use, cor=False)
+    return _corcov(x, y, na_rm, use, cor=False, method=method)
 
 
-def _corcov(x, y, na_rm, use, *, cor: bool):
+def _match_cor_method(method: str) -> str:
+    """``match.arg(method)`` against R's ``c("pearson", "kendall",
+    "spearman")``."""
+    hits = [m for m in ("pearson", "kendall", "spearman") if m.startswith(method)]
+    if not method or len(hits) != 1:
+        raise ValueError("'arg' should be one of “pearson”, “kendall”, “spearman”")
+    return hits[0]
+
+
+def _rank_keep(v: np.ndarray) -> np.ndarray:
+    """``rank(v, na.last = "keep")``: the average ranks of the values that
+    are not NA, NA left in place."""
+    from .htest import _avg_rank
+
+    out = np.full(v.shape, np.nan)
+    ok = ~np.isnan(v)
+    out[ok] = _avg_rank(v[ok])
+    return out
+
+
+def _cor_rank(u: np.ndarray) -> np.ndarray:
+    """``cor``'s ``Rank``: each column of a matrix ranked, but a one-row
+    matrix is its ``row()``, ones."""
+    if u.size == 0:
+        return u
+    if u.ndim == 2:
+        if u.shape[0] > 1:
+            return np.column_stack([_rank_keep(u[:, j]) for j in range(u.shape[1])])
+        return np.ones(u.shape)
+    return _rank_keep(u)
+
+
+def _corcov(x, y, na_rm, use, *, cor: bool, method: str = "pearson"):
     """R's ``cor``/``cov`` wrapper: data frames as matrices, the refusal of
-    a lone vector, then the C routine; a length-1 result as a float."""
+    a lone vector, the rank transform of a rank method on the rows ``use``
+    keeps, then the C routine; a length-1 result as a float."""
     if use is None:
         use = "na.or.complete" if na_rm else "everything"
+    from .._rsum import _COR_USES
+
+    hits = [k for k, u in enumerate(_COR_USES) if u == use] or [
+        k for k, u in enumerate(_COR_USES) if use and u.startswith(use)
+    ]
+    if len(hits) != 1:
+        raise ValueError("invalid 'use' argument")
+    na_method = hits[0] + 1
+    method = _match_cor_method(method)
     xa = _as_numeric(x)
     ya = None if y is None else _as_numeric(y)
     if ya is None and xa.ndim != 2:
         raise ValueError("supply both 'x' and 'y' or a matrix-like 'x'")
-    out = r_corcov(xa, ya, use=use, cor=cor)
+    kendall = method == "kendall"
+    if method == "pearson":
+        out = r_corcov(xa, ya, use=use, cor=cor)
+    elif na_method in (2, 5):
+        if ya is None:
+            xa = _cor_rank(xa[~np.isnan(xa).any(axis=1)])
+        else:
+            keep = ~np.isnan(xa.reshape(len(xa), -1)).any(axis=1)
+            keep &= ~np.isnan(ya.reshape(len(ya), -1)).any(axis=1)
+            xa, ya = _cor_rank(xa[keep]), _cor_rank(ya[keep])
+        out = r_corcov(xa, ya, use=use, cor=cor, kendall=kendall)
+    elif na_method != 3:
+        xa = _cor_rank(xa)
+        ya = None if ya is None else _cor_rank(ya)
+        out = r_corcov(xa, ya, use=use, cor=cor, kendall=kendall)
+    elif not cor:
+        raise ValueError("cannot handle 'pairwise.complete.obs'")
+    else:
+        out = _cor_rank_pairwise(xa, ya, kendall)
     return float(out[0]) if out.ndim == 1 and out.size == 1 else out
+
+
+def _cor_rank_pairwise(xa: np.ndarray, ya, kendall: bool) -> np.ndarray:
+    """``cor``'s rank correlations with ``"pairwise.complete.obs"``: each
+    pair of columns on its complete rows, ranked there, then C ``cor`` with
+    ``"all.obs"``; NA where no row is complete. With ``y`` absent the lower
+    triangle is filled and mirrored (``r + t(r) - diag(diag(r))``)."""
+
+    def one(a, b):
+        ok = ~(np.isnan(a) | np.isnan(b))
+        if not ok.any():
+            return NA_REAL
+        return float(
+            r_corcov(_rank_keep(a[ok]), _rank_keep(b[ok]), "all.obs", True, kendall)[0]
+        )
+
+    if ya is None:
+        ncx = xa.shape[1]
+        if ncx == 0:
+            raise ValueError("'x' is empty")
+        r = np.zeros((ncx, ncx))
+        for i in range(ncx):
+            for j in range(i + 1):
+                r[i, j] = one(xa[:, i], xa[:, j])
+        return r + r.T - np.diag(np.diag(r))
+    if xa.size == 0 or ya.size == 0:
+        raise ValueError("both 'x' and 'y' must be non-empty")
+    matrix_result = xa.ndim == 2 or ya.ndim == 2
+    X = xa if xa.ndim == 2 else xa.reshape(-1, 1)
+    Y = ya if ya.ndim == 2 else ya.reshape(-1, 1)
+    r = np.array(
+        [[one(X[:, i], Y[:, j]) for j in range(Y.shape[1])] for i in range(X.shape[1])]
+    ).reshape(X.shape[1], Y.shape[1])
+    return r if matrix_result else r.ravel()
 
 
 def _as_numeric(v) -> np.ndarray:

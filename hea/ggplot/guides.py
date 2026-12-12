@@ -15,6 +15,7 @@ from typing import Any
 import numpy as np
 import polars as pl
 
+from .._rmath1 import r_cos, r_sin
 from ._util import (
     _WAIVER,
     DEPRECATED,
@@ -361,7 +362,9 @@ def _layer_keys(plot, build_output, group) -> list[tuple[int, LayerKey]]:
             if aes_size(v) == 1
         }
         modifiers = _layer_list(getattr(build_output, "modifiers", None), i)
-        key = _use_defaults(key, layer.geom, single, modifiers, plot.plot_env)
+        key = _use_defaults(
+            key, layer.geom, single, modifiers, plot.plot_env, _plot_theme(plot)
+        )
         draw = None
         if matched:
             unmapped = getattr(build_output, "unmapped", None)
@@ -915,7 +918,7 @@ def _label_angle_heuristic(element, position, angle):
         r = round(v, 3)
         return (0.0 if r == 0 else math.copysign(1.0, r)) / 2 + 0.5
 
-    cosine, sine = snap(math.cos(radian)), snap(math.sin(radian))
+    cosine, sine = snap(r_cos(radian)), snap(r_sin(radian))
     hjust = {"left": cosine, "right": 1 - cosine, "top": 1 - sine}.get(position, sine)
     vjust = {"left": 1 - sine, "right": sine, "top": 1 - cosine}.get(position, cosine)
     return element.replace(angle=angle, hjust=hjust, vjust=vjust)

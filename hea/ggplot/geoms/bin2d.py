@@ -30,7 +30,8 @@ from .._util import (
     is_mapped_discrete,
     resolution,
 )
-from .geom import Geom, mix
+from ..aes import FromTheme
+from .geom import Geom
 
 
 @dataclass
@@ -38,10 +39,10 @@ class GeomHex(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": None,
-            "fill": mix(0.5),
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% NA"),
+            "fill": FromTheme("fill %||% col_mix(ink, paper)"),
+            "linewidth": FromTheme("borderwidth"),
+            "linetype": FromTheme("bordertype"),
             "alpha": None,
         }
     )

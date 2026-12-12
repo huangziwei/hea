@@ -8,5 +8,8 @@
       "levels": ["Male", "Female"],
       "ordered": false
     }
+  },
+  "storage": {
+    "age": "double"
   }
 }

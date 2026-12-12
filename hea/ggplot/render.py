@@ -1202,6 +1202,191 @@ def title_row_height(theme, name: str, label) -> float:
     return title_extent(element, str(label))[1]
 
 
+_TAG_POSITIONS = [
+    "topleft",
+    "top",
+    "topright",
+    "left",
+    "right",
+    "bottomleft",
+    "bottom",
+    "bottomright",
+]
+
+
+@dataclass
+class PlotTag:
+    """``table_add_tag``'s resolved tag: its element and label, its
+    position (a string, or two numbers in npc), its location, the sides a
+    string position touches, and the grob's width and height in inches."""
+
+    element: object
+    label: str
+    position: object
+    location: str
+    top: bool
+    left: bool
+    right: bool
+    bottom: bool
+    width: float
+    height: float
+
+
+def plot_tag(plot) -> PlotTag | None:
+    """``table_add_tag``'s tag of ``plot``: None without a ``tag`` label
+    or for a blank ``plot.tag``. The position is ``plot.tag.position``
+    (``"topleft"``), the location ``plot.tag.location``, by default
+    ``"plot"`` for a numeric position and ``"margin"`` for a string. A
+    numeric position in the margin, one of other than two numbers and an
+    unknown string are R's errors, called ``theme()``."""
+    from ._guide_legend import title_extent
+    from ._util import AsIs, arg_match0, check_length, with_call
+
+    label = (plot.labels or {}).get("tag")
+    if label is None or (not isinstance(label, str) and len(label) < 1):
+        return None
+    theme = plot.theme
+    element = theme.get("plot.tag")
+    if not isinstance(element, element_text):
+        return None
+    position = theme.get("plot.tag.position")
+    if position is None:
+        position = "topleft"
+    numeric = not isinstance(position, str)
+    location = theme.get("plot.tag.location")
+    if location is None:
+        location = "plot" if numeric else "margin"
+    try:
+        if numeric:
+            if location == "margin":
+                raise ValueError(
+                    "A <numeric> `plot.tag.position` cannot be used with "
+                    '`"margin"` as `plot.tag.location`.'
+                )
+            check_length(position, 2, arg=AsIs("A <numeric> `plot.tag.position`"))
+            position = (float(position[0]), float(position[1]))
+            top = left = right = bottom = False
+        else:
+            position = arg_match0(position, _TAG_POSITIONS, "plot.tag.position")
+            top = position in ("topleft", "top", "topright")
+            left = position in ("topleft", "left", "bottomleft")
+            right = position in ("topright", "right", "bottomright")
+            bottom = position in ("bottomleft", "bottom", "bottomright")
+    except ValueError as e:
+        raise with_call(e, "theme") from None
+    if isinstance(label, str):
+        text = label
+    else:
+        text = "\n".join(str(v) for v in label)
+    width, height = title_extent(element, text)
+    return PlotTag(
+        element, text, position, location, top, left, right, bottom, width, height
+    )
+
+
+def tag_margins(plot) -> dict:
+    """The inches ``table_add_tag`` gives the tag in the plot's table by
+    side: in the margin location, its height above or below the table
+    and its width left or right of it, by the sides its position
+    touches; nothing elsewhere."""
+    out = {"top": 0.0, "left": 0.0, "right": 0.0, "bottom": 0.0}
+    tag = plot_tag(plot)
+    if tag is None or tag.location in ("plot", "panel"):
+        return out
+    if tag.top:
+        out["top"] = tag.height
+    if tag.left:
+        out["left"] = tag.width
+    if tag.right:
+        out["right"] = tag.width
+    if tag.bottom:
+        out["bottom"] = tag.height
+    return out
+
+
+def draw_plot_tag(plot, fig, panel_axes, table_bbox) -> None:
+    """``table_add_tag``'s tag drawn in the plot's table, ``table_bbox``
+    (left, bottom, right, top in figure fraction, inside ``plot.margin``):
+    in the margin location in the cell its sides give (the corner, or the
+    row or column along the table), justified there; in the plot (or the
+    panels) location at its own place in the table (or in the panels' top
+    or bottom row and left or right column), ``hjust`` and ``vjust`` of
+    its size in from the sides it touches. Drawn with gid ``tag``."""
+    from ._guide_legend import element_text_grob
+    from ._util import with_call
+
+    tag = plot_tag(plot)
+    if tag is None or not panel_axes:
+        return
+    fig_w, fig_h = fig.get_figwidth(), fig.get_figheight()
+    x0, y0, x1, y1 = table_bbox
+    x0, x1, y0, y1 = x0 * fig_w, x1 * fig_w, y0 * fig_h, y1 * fig_h
+    x = y = None
+    if tag.location in ("plot", "panel"):
+        if tag.location == "panel":
+            boxes = [ax.get_position() for ax in panel_axes]
+            x0 = min(b.x0 for b in boxes) * fig_w
+            x1 = max(b.x1 for b in boxes) * fig_w
+            y0 = min(b.y0 for b in boxes) * fig_h
+            y1 = max(b.y1 for b in boxes) * fig_h
+            # the panels' top (bottom) row and left (right) column
+            if tag.top:
+                y0 = min(b.y0 for b in boxes if b.y1 * fig_h >= y1 - 1e-9) * fig_h
+            if tag.bottom:
+                y1 = max(b.y1 for b in boxes if b.y0 * fig_h <= y0 + 1e-9) * fig_h
+            if tag.left:
+                x1 = max(b.x1 for b in boxes if b.x0 * fig_w <= x0 + 1e-9) * fig_w
+            if tag.right:
+                x0 = min(b.x0 for b in boxes if b.x1 * fig_w >= x1 - 1e-9) * fig_w
+        if isinstance(tag.position, tuple):
+            x = x0 + tag.position[0] * (x1 - x0)
+            y = y0 + tag.position[1] * (y1 - y0)
+        else:
+            hjust = 0.5 if tag.element.hjust is None else float(tag.element.hjust)
+            if tag.right or tag.left:
+                x = (
+                    x1 - (1 - hjust) * tag.width
+                    if tag.right
+                    else x0 + (1 - hjust) * tag.width
+                )
+            else:
+                x = x0 + hjust * (x1 - x0)
+            if not (tag.top or tag.bottom):
+                # R's `unit(vjust, "npc")` reads a `vjust` its branch never
+                # set
+                raise with_call(ValueError("object 'vjust' not found"), "table_add_tag")
+            vjust = 0.5 if tag.element.vjust is None else float(tag.element.vjust)
+            y = (
+                y1 - (1 - vjust) * tag.height
+                if tag.top
+                else y0 + (1 - vjust) * tag.height
+            )
+    else:
+        if tag.top:
+            y0 = y1 - tag.height
+        if tag.bottom:
+            y1 = y0 + tag.height
+        if tag.left:
+            x1 = x0 + tag.width
+        if tag.right:
+            x0 = x1 - tag.width
+    artist = element_text_grob(
+        panel_axes[0],
+        tag.element,
+        tag.label,
+        x0,
+        y0,
+        x1,
+        y1,
+        3.0,
+        x=None if x is None else [x],
+        y=None if y is None else [y],
+        transform=fig.dpi_scale_trans,
+    )
+    if artist is not None:
+        artist.set_gid("tag")
+
+
 def draw_plot_titles(plot, fig, panel_axes, table_bbox=(0.0, 0.0, 1.0, 1.0)) -> None:
     """``ggplot_gtable``'s title, subtitle and caption in the plot's
     table, ``table_bbox`` (left, bottom, right, top in figure fraction):

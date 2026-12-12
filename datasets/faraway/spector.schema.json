@@ -1,0 +1,7 @@
+{
+  "storage": {
+    "grade": "double",
+    "psi": "double",
+    "tuce": "double"
+  }
+}

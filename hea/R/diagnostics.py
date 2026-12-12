@@ -5,7 +5,9 @@
 For ``lm`` and ``glm`` each is R's method over ``lm.influence`` (R's
 ``lminfl`` on the fit's QR, for a glm the last IRLS step's), with
 ``influence.glm``'s Pearson and deviance residuals and ``estDisp`` choosing
-the glm branches. An mgcv fit (gam, bam) has methods for ``influence``
+the glm branches. An mlm (a ``cbind()`` response) takes the same methods on
+its ``n x q`` residuals: an ``n x q`` array per measure, ``hatvalues`` one
+vector, ``dfbeta`` an ``n x k x q`` and ``dfbetas`` an ``n x q x k`` array. An mgcv fit (gam, bam) has methods for ``influence``
 (its ``hat``) and ``cooks.distance`` only; R's other functions reach
 ``lm.influence`` or ``qr.lm``, or read ``$pear.res`` off the hat vector,
 and stop there with R's message.
@@ -22,6 +24,10 @@ from ._shared import match_arg
 
 def _is_lm(model) -> bool:
     return model.__class__.__name__ == "lm" and not getattr(model, "_is_mlm", False)
+
+
+def _is_mlm(model) -> bool:
+    return getattr(model, "_is_mlm", False)
 
 
 def _is_glm(model) -> bool:
@@ -88,7 +94,7 @@ def hatvalues(model):
     """R: ``hatvalues()`` — leverage ``h_ii`` (hat-matrix diagonal)."""
     if model.__class__.__name__ == "gmm":  # mixed model
         return np.asarray(model.hatvalues())
-    if _is_lm(model) or _is_glm(model):
+    if _is_lm(model) or _is_glm(model) or _is_mlm(model):
         return model.lm_influence(do_coef=False)["hat"]
     if _is_mgcv(model):  # hatvalues.lm: lm.influence(model)$hat
         _mgcv_lm_influence(model)
@@ -105,8 +111,11 @@ def rstandard(model, type=None):
     deviance residuals of ``influence.glm`` over ``sigma(model) * sqrt(1 -
     hat)``, infinite values NaN. ``rstandard.glm`` on an mgcv fit takes
     ``$pear.res`` or ``$dev.res`` off ``influence.gam``'s hat vector, where
-    R stops; a general-family fit has no hat and gets an empty vector.
+    R stops; a general-family fit has no hat and gets an empty vector. A
+    GLMM takes lme4's ``rstandard.glmerMod``.
     """
+    if model.__class__.__name__ == "gmm":  # mixed model
+        return np.asarray(model.rstandard("pearson" if type is None else type))
     if _is_glm(model):
         if type not in (None, "pearson", "deviance"):
             raise ValueError(
@@ -117,18 +126,25 @@ def rstandard(model, type=None):
         with np.errstate(divide="ignore", invalid="ignore"):
             res = res / (_sigma_glm(model) * np.sqrt(1 - infl["hat"]))
         return _nan_inf(res)
-    if _is_lm(model):
+    if _is_lm(model) or _is_mlm(model):
         if type not in (None, "sd.1", "predictive"):
             raise ValueError(
                 f"rstandard(): type={type!r} not recognized (use 'sd.1' or 'predictive')"
             )
         infl = model.lm_influence(do_coef=False)
         h = infl["hat"]
+        if _is_mlm(model):  # sd = sigma.mlm, one per response
+            from .lm_aov_extras import sigma
+
+            h = h[:, None]
+            sd = np.sqrt(1 - h) * np.asarray(sigma(model))[None, :]
+        else:
+            sd = np.sqrt(1 - h) * model._sigma_default()
         with np.errstate(divide="ignore", invalid="ignore"):
             if type == "predictive":
                 res = infl["wt.res"] / (1 - h)
             else:
-                res = infl["wt.res"] / (np.sqrt(1 - h) * model._sigma_default())
+                res = infl["wt.res"] / sd
         return _nan_inf(res)
     if _is_mgcv(model):
         match_arg(type, ("pearson", "deviance"))
@@ -148,10 +164,11 @@ def rstudent(model):
     """
     if model.__class__.__name__ == "gmm":  # mixed model
         return np.asarray(model.rstudent())
-    if _is_lm(model):
+    if _is_lm(model) or _is_mlm(model):
         infl = model.lm_influence(do_coef=False)
+        h = infl["hat"][:, None] if _is_mlm(model) else infl["hat"]
         with np.errstate(divide="ignore", invalid="ignore"):
-            res = infl["wt.res"] / (infl["sigma"] * np.sqrt(1 - infl["hat"]))
+            res = infl["wt.res"] / (infl["sigma"] * np.sqrt(1 - h))
         return _nan_inf(res)
     if _is_glm(model):
         if not _est_disp(model.family):
@@ -176,11 +193,17 @@ def cooks_distance(model):
     """
     if model.__class__.__name__ in ("gmm", "Influence"):
         return np.asarray(model.cooks_distance())
-    if _is_lm(model):
+    if _is_lm(model) or _is_mlm(model):
         hat = model.lm_influence(do_coef=False)["hat"]
-        res = model._weighted_residuals()
+        if _is_mlm(model):  # sd = sqrt(deviance.mlm / df.residual), per response
+            res = model._mlm_weighted_residuals()
+            hat = hat[:, None]
+            dev = np.asarray(model._mlm_deviance())[None, :]
+        else:
+            res = model._weighted_residuals()
+            dev = np.float64(model._deviance())
         with np.errstate(divide="ignore", invalid="ignore"):
-            sd = np.sqrt(np.float64(model._deviance()) / model.df_residuals)
+            sd = np.sqrt(dev / model.df_residuals)
             x = res / ((1 - hat) * sd)
             out = ((x * x) * hat) / model.rank
         return _nan_inf(out)
@@ -203,12 +226,16 @@ def dffits(model):
     ``sigma_i`` at a fixed dispersion. Infinite values NaN. On an mgcv fit R
     stops in ``lm.influence``.
     """
-    if _is_lm(model):
+    if _is_lm(model) or _is_mlm(model):
         # dffits.lm: res * sqrt(hat)/(sigma * (1 - hat)), res the weighted
         # residuals.
         infl = model.lm_influence(do_coef=False)
         h = infl["hat"]
-        res = model._weighted_residuals()
+        if _is_mlm(model):
+            h = h[:, None]
+            res = model._mlm_weighted_residuals()
+        else:
+            res = model._weighted_residuals()
         with np.errstate(divide="ignore", invalid="ignore"):
             out = res * np.sqrt(h) / (infl["sigma"] * (1 - h))
         return _nan_inf(out)
@@ -238,6 +265,18 @@ def dfbetas(model):
     """
     if model.__class__.__name__ == "Influence":  # deletion object
         return model.dfbetas()
+    if _is_mlm(model):
+        # aperm(dfbeta, c(1, 3, 2)) / outer(sigma, sqrt(diag(xxi)))
+        from .._rlinalg import r_chol2inv
+
+        qrm = model._mlm_models[model._response_names[0]]._qr_list()
+        xxi = r_chol2inv(qrm["qr"], qrm["rank"])
+        infl = model.lm_influence(do_coef=True)
+        db = np.transpose(infl["coefficients"], (0, 2, 1))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            return db / (
+                infl["sigma"][:, :, None] * np.sqrt(np.diag(xxi))[None, None, :]
+            )
     if _is_lm(model) or _is_glm(model):
         # dfbetas.lm: dfbeta / outer(sigma, sqrt(diag(chol2inv(qr, rank))));
         # dfbetas.glm at a fixed dispersion divides each column by
@@ -274,7 +313,7 @@ def dfbeta(model):
     """
     if model.__class__.__name__ == "Influence":  # deletion object
         return model.dfbeta()
-    if _is_lm(model) or _is_glm(model):
+    if _is_lm(model) or _is_glm(model) or _is_mlm(model):
         return model.lm_influence(do_coef=True)["coefficients"]
     if _is_mgcv(model):
         _mgcv_lm_influence(model)
@@ -300,7 +339,7 @@ def influence(model, groups=None, **kwargs):
     """
     if model.__class__.__name__ == "gmm":  # → Influence object
         return model.influence(groups=groups, **kwargs)
-    if _is_lm(model):
+    if _is_lm(model) or _is_mlm(model):
         return model.lm_influence(do_coef=True)
     if _is_glm(model):
         return model.influence_glm(do_coef=True)

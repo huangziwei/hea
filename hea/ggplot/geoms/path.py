@@ -25,6 +25,7 @@ from .._util import (
     linewidth_points,
     with_call,
 )
+from ..aes import FromTheme
 from .geom import Geom
 
 
@@ -33,9 +34,9 @@ class GeomPath(Geom):
     rename_size: ClassVar[bool] = True
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "linewidth": 0.5,
-            "linetype": 1,
+            "colour": FromTheme("colour %||% ink"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
             "alpha": None,
         }
     )

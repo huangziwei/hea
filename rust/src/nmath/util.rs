@@ -240,6 +240,165 @@ pub fn tanh_vec<'py>(
     Ok(out.into_pyarray(py))
 }
 
+mod libm_hyp {
+    // std's `asinh`, `acosh` and `atanh` are formulas of its own; R calls
+    // the C library's.
+    extern "C" {
+        pub fn asinh(x: f64) -> f64;
+        pub fn acosh(x: f64) -> f64;
+        pub fn atanh(x: f64) -> f64;
+    }
+}
+
+/// `sqrt(DBL_EPSILON)`, `Rexp`'s bound.
+pub const R_EXP_SMALL: f64 = 1.4901161193847656e-08;
+/// `sqrt(3. * DBL_EPSILON)`, the bound of `Rsin` and `Rasin`.
+pub const R_SIN_SMALL: f64 = 2.5809568279517847e-08;
+/// `sqrt(1.5 * DBL_EPSILON)`, the bound of `Rtan` and `Ratan`.
+pub const R_TAN_SMALL: f64 = 1.8250120749944284e-08;
+/// `sqrt(sqrt(12. * DBL_EPSILON))`, `Rcos`'s bound.
+pub const R_COS_SMALL: f64 = 0.000_227_198_451_929_223_52;
+
+/// arithmetic.c `math1_ari`'s element: `res` where `x == arg`, else `f(x)`,
+/// an incoming NaN kept as it came.
+#[inline(always)]
+fn math1_ari(x: f64, arg: f64, res: f64, f: impl Fn(f64) -> f64) -> f64 {
+    if x == arg {
+        return res;
+    }
+    let y = f(x);
+    if y.is_nan() && x.is_nan() {
+        x
+    } else {
+        y
+    }
+}
+
+/// arithmetic.c `f_x_x`: `x` where `|x| <= m`, else `f(x)`.
+#[inline(always)]
+fn f_x_x(x: f64, f: impl Fn(f64) -> f64, m: f64) -> f64 {
+    if x.abs() <= m {
+        x
+    } else {
+        f(x)
+    }
+}
+
+/// The functions [`r_math1_vec`] maps, numbered as `hea._rmath1` numbers
+/// them.
+pub const R_MATH1_OPS: u8 = 15;
+
+/// R's one-argument math as R code calls it: arithmetic.c `do_math1`'s
+/// table (`MATH1_EXP` ... `MATH1_10`) over the wrappers `Rexp`, `Rexpm1`,
+/// `Rlog1p`, `Rcos`, `Rsin`, `Rtan`, `Rasin` and `Ratan`, the others the C
+/// library's own. `op` numbers them: exp, expm1, log1p, cos, sin, tan,
+/// acos, asin, atan, cosh, sinh, tanh, acosh, asinh, atanh.
+#[inline(always)]
+pub fn r_math1(op: u8, x: f64) -> f64 {
+    match op {
+        // `1 + x` at ±0 is `math1_ari`'s 1; the library's value is taken
+        // whatever the branch, which keeps the loop free of a second one.
+        0 => {
+            let y = x.exp();
+            if x.abs() <= R_EXP_SMALL {
+                1.0 + x
+            } else if y.is_nan() && x.is_nan() {
+                x
+            } else {
+                y
+            }
+        }
+        1 => math1_ari(x, 0.0, 0.0, |t| f_x_x(t, f64::exp_m1, f64::EPSILON)),
+        2 => math1_ari(x, 0.0, 0.0, |t| f_x_x(t, f64::ln_1p, f64::EPSILON)),
+        3 => math1_ari(x, 0.0, 1.0, |t| {
+            if t.abs() < R_COS_SMALL {
+                1.0 - t * t * 0.5
+            } else {
+                t.cos()
+            }
+        }),
+        4 => math1_ari(x, 0.0, 0.0, |t| f_x_x(t, f64::sin, R_SIN_SMALL)),
+        5 => math1_ari(x, 0.0, 0.0, |t| f_x_x(t, f64::tan, R_TAN_SMALL)),
+        6 => math1_ari(x, 1.0, 0.0, f64::acos),
+        7 => math1_ari(x, 0.0, 0.0, |t| f_x_x(t, f64::asin, R_SIN_SMALL)),
+        8 => math1_ari(x, 0.0, 0.0, |t| f_x_x(t, f64::atan, R_TAN_SMALL)),
+        9 => math1_ari(x, 0.0, 1.0, f64::cosh),
+        10 => math1_ari(x, 0.0, 0.0, f64::sinh),
+        11 => math1_ari(x, 0.0, 0.0, f64::tanh),
+        // SAFETY: the C library's pure functions of a double.
+        12 => math1_ari(x, 1.0, 0.0, |t| unsafe { libm_hyp::acosh(t) }),
+        13 => math1_ari(x, 0.0, 0.0, |t| unsafe { libm_hyp::asinh(t) }),
+        14 => math1_ari(x, 0.0, 0.0, |t| unsafe { libm_hyp::atanh(t) }),
+        _ => f64::NAN,
+    }
+}
+
+/// [`r_math1`] of `xs` into `out`, one loop per function so that `op` is a
+/// constant inside it.
+fn r_math1_fill(op: u8, xs: &[f64], out: &mut [f64]) {
+    macro_rules! arms {
+        ($($k:literal)*) => {
+            match op {
+                $($k => {
+                    for (o, &v) in out.iter_mut().zip(xs) {
+                        *o = r_math1($k, v);
+                    }
+                })*
+                _ => out.fill(f64::NAN),
+            }
+        };
+    }
+    arms!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14)
+}
+
+/// Length from which [`r_math1_vec`] maps function `op` in parallel, in
+/// chunks of a quarter of it: later for `exp`, the cheapest of them, since
+/// waking the pool costs as much as a few thousand elements.
+fn r_math1_par(op: u8) -> usize {
+    if op == 0 {
+        32768
+    } else {
+        16384
+    }
+}
+
+/// [`r_math1`] of function `op` over `x`, an array of any shape, into a new
+/// array of that shape; in parallel over long vectors (each element on its
+/// own).
+#[pyo3::pyfunction]
+pub fn r_math1_vec<'py>(
+    py: pyo3::Python<'py>,
+    x: numpy::PyReadonlyArrayDyn<'py, f64>,
+    op: u8,
+) -> pyo3::PyResult<pyo3::Bound<'py, numpy::PyArrayDyn<f64>>> {
+    use numpy::{PyArrayDyn, PyArrayMethods};
+    use rayon::prelude::*;
+    if op >= R_MATH1_OPS {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "op is not one of R's one-argument functions",
+        ));
+    }
+    let x = x.as_array();
+    // SAFETY: every element of the new array is written below before it is
+    // returned, and nothing else holds it.
+    let out = unsafe { PyArrayDyn::<f64>::new(py, x.shape(), false) };
+    let o = unsafe { out.as_slice_mut() }?;
+    let par = r_math1_par(op);
+    match x.as_slice() {
+        Some(xs) if xs.len() >= par => py.allow_threads(|| {
+            o.par_chunks_mut(par / 4)
+                .zip(xs.par_chunks(par / 4))
+                .for_each(|(oc, xc)| r_math1_fill(op, xc, oc))
+        }),
+        Some(xs) => r_math1_fill(op, xs, o),
+        None => {
+            let xs: Vec<f64> = x.iter().copied().collect();
+            r_math1_fill(op, &xs, o)
+        }
+    }
+    Ok(out)
+}
+
 /// Elementwise [`r_pow`] over two arrays of one length: R's `x ^ y` when the
 /// exponent is a vector too, mapped in parallel over long vectors (each
 /// element on its own).
@@ -468,6 +627,78 @@ pub fn sum_inorder(x: numpy::PyReadonlyArray1<'_, f64>) -> f64 {
     s
 }
 
+/// The sum of each segment `data[indptr[j]..indptr[j + 1]]` in order from
+/// 0.0 with plain double additions: the column sums of a compressed matrix
+/// over its stored entries in storage order.
+#[pyo3::pyfunction]
+pub fn segment_sums_inorder<'py>(
+    py: pyo3::Python<'py>,
+    indptr: numpy::PyReadonlyArray1<'py, i64>,
+    data: numpy::PyReadonlyArray1<'py, f64>,
+) -> pyo3::PyResult<pyo3::Bound<'py, numpy::PyArray1<f64>>> {
+    use numpy::IntoPyArray;
+    let (p, x) = (indptr.as_slice()?, data.as_slice()?);
+    if p.windows(2).any(|w| w[0] < 0 || w[0] > w[1])
+        || p.last().is_some_and(|&e| e as usize > x.len())
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "segment_sums_inorder: indptr does not index data",
+        ));
+    }
+    let out: Vec<f64> = p
+        .windows(2)
+        .map(|w| {
+            x[w[0] as usize..w[1] as usize]
+                .iter()
+                .fold(0.0f64, |s, &v| s + v)
+        })
+        .collect();
+    Ok(out.into_pyarray(py))
+}
+
+/// `a @ x` for the CSR `a` (`indptr`, `indices`, `data`, `ncol` columns) and
+/// the dense `x` of `ncol` rows: each output row a fold over its row of `a`
+/// in storage order from zero, `acc = rfma(a[i, k], x[k, :], acc)`, the order
+/// of CHOLMOD's `cholmod_sdmult` (Matrix's sparse `%*%` dense) and of Eigen's
+/// row-major sparse × dense product.
+#[pyo3::pyfunction]
+pub fn rfma_csr_dense<'py>(
+    py: pyo3::Python<'py>,
+    indptr: numpy::PyReadonlyArray1<'py, i64>,
+    indices: numpy::PyReadonlyArray1<'py, i64>,
+    data: numpy::PyReadonlyArray1<'py, f64>,
+    x: numpy::PyReadonlyArray2<'py, f64>,
+) -> pyo3::PyResult<pyo3::Bound<'py, numpy::PyArray2<f64>>> {
+    use numpy::{IntoPyArray, PyUntypedArrayMethods};
+    let (ap, aj, av) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
+    let (k, m) = (x.shape()[0], x.shape()[1]);
+    let x = x.as_slice()?;
+    if aj.len() != av.len()
+        || ap.last().is_some_and(|&e| e as usize > aj.len())
+        || aj.iter().any(|&j| j < 0 || j as usize >= k)
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "rfma_csr_dense: inconsistent CSR arrays",
+        ));
+    }
+    let n = ap.len().saturating_sub(1);
+    let mut out = vec![0.0f64; n * m];
+    py.allow_threads(|| {
+        for i in 0..n {
+            let row = &mut out[i * m..(i + 1) * m];
+            for q in ap[i] as usize..ap[i + 1] as usize {
+                let (a, xr) = (av[q], &x[aj[q] as usize * m..(aj[q] as usize + 1) * m]);
+                for (o, &xv) in row.iter_mut().zip(xr) {
+                    *o = rfma(a, xv, *o);
+                }
+            }
+        }
+    });
+    Ok(numpy::ndarray::Array2::from_shape_vec((n, m), out)
+        .unwrap()
+        .into_pyarray(py))
+}
+
 /// `s = 0; for (i) s += x[i]*y[i];` -- the in-order dot product of a plain
 /// C loop, each step contracted like R's build (`rfma`).
 #[pyo3::pyfunction]
@@ -486,4 +717,34 @@ pub fn rfma_dot(
         s = rfma(x[i], y[i], s);
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod r_math1_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_are_rs() {
+        assert_eq!(R_EXP_SMALL, f64::EPSILON.sqrt());
+        assert_eq!(R_SIN_SMALL, (3.0 * f64::EPSILON).sqrt());
+        assert_eq!(R_TAN_SMALL, (1.5 * f64::EPSILON).sqrt());
+        assert_eq!(R_COS_SMALL, (12.0 * f64::EPSILON).sqrt().sqrt());
+    }
+
+    #[test]
+    fn wrappers_and_fixed_points() {
+        assert_eq!(r_math1(0, 1e-9), 1.0 + 1e-9);
+        assert_eq!(r_math1(3, 1e-5), 1.0 - 1e-5 * 1e-5 * 0.5);
+        assert_eq!(r_math1(3, R_COS_SMALL), R_COS_SMALL.cos());
+        assert!(r_math1(4, -0.0).is_sign_positive());
+        assert!(r_math1(10, -0.0).is_sign_positive());
+        assert_eq!(r_math1(6, 1.0), 0.0);
+        assert_eq!(r_math1(12, 1.0), 0.0);
+        assert_eq!(r_math1(1, 1e-17), 1e-17);
+        assert!(r_math1(2, -2.0).is_nan());
+        assert!(r_math1(15, 1.0).is_nan());
+        let mut v = [0.0; 2];
+        r_math1_fill(9, &[0.0, 2.0], &mut v);
+        assert_eq!(v, [1.0, 2.0f64.cosh()]);
+    }
 }

@@ -4,5 +4,8 @@
       "levels": ["control", "ozone"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Time": "double"
   }
 }

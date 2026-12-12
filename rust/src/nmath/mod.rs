@@ -27,8 +27,11 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(util::r_pow_vec, m)?)?;
     m.add_function(wrap_pyfunction!(util::r_pow_vv, m)?)?;
     m.add_function(wrap_pyfunction!(util::tanh_vec, m)?)?;
+    m.add_function(wrap_pyfunction!(util::r_math1_vec, m)?)?;
     m.add_function(wrap_pyfunction!(util::rfma_acc, m)?)?;
     m.add_function(wrap_pyfunction!(util::rfma_dot, m)?)?;
+    m.add_function(wrap_pyfunction!(util::rfma_csr_dense, m)?)?;
+    m.add_function(wrap_pyfunction!(util::segment_sums_inorder, m)?)?;
     m.add_function(wrap_pyfunction!(util::sum_cols_inorder, m)?)?;
     m.add_function(wrap_pyfunction!(util::rowsums_prod, m)?)?;
     m.add_function(wrap_pyfunction!(util::all_abs_below, m)?)?;
@@ -92,6 +95,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(exp::pexp, m)?)?;
     m.add_function(wrap_pyfunction!(exp::qexp, m)?)?;
     m.add_function(wrap_pyfunction!(contin::dcauchy, m)?)?;
+    m.add_function(wrap_pyfunction!(contin::df, m)?)?;
     m.add_function(wrap_pyfunction!(contin::pcauchy, m)?)?;
     m.add_function(wrap_pyfunction!(contin::qcauchy, m)?)?;
     m.add_function(wrap_pyfunction!(contin::dlogis, m)?)?;

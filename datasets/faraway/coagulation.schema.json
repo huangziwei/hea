@@ -4,5 +4,8 @@
       "levels": ["A", "B", "C", "D"],
       "ordered": false
     }
+  },
+  "storage": {
+    "coag": "double"
   }
 }

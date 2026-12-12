@@ -32,5 +32,18 @@
       "levels": ["0", "1"],
       "ordered": false
     }
+  },
+  "storage": {
+    "aritPRET": "double",
+    "classNR": "double",
+    "aritPOST": "double",
+    "langPRET": "double",
+    "langPOST": "double",
+    "ses": "double",
+    "schoolSES": "double",
+    "percmino": "double",
+    "aritdiff": "double",
+    "classsiz": "double",
+    "groupsiz": "double"
   }
 }

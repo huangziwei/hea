@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 
 import numpy as np
@@ -71,6 +72,82 @@ def test_formula_arithmetic_is_r_arithmetic():
     np.testing.assert_array_equal(
         d2.y.to_numpy(), [math.pow(abs(u), 0.5) + v for u, v in zip(y, x)]
     )
+
+
+# ---------------------------------------------------------------------------
+# Namespaced calls (``pkg::fn``, ``pkg:::fn``) and the variables of a model
+# frame as R reads them.
+
+
+def test_namespaced_call_parses_and_is_no_special():
+    """``::`` and ``:::`` bind a package to a function, keep their text
+    (string sides included) when deparsed, and leave ``a:b`` an
+    interaction. A namespaced ``s()`` or ``offset()`` is an ordinary term:
+    R finds a special by its bare function name and an offset by its text
+    starting ``offset(``."""
+    for src in (
+        "y ~ splines::ns(x, 3) + a:b",
+        'y ~ "splines"::ns(x) + splines::"ns"(x)',
+        "y ~ -stats::poly(x, 2) + splines:::bs(x)",
+        "y ~ datasets::women + x:::z",
+    ):
+        f = parse(src)
+        assert f"{deparse(f.lhs)} ~ {deparse(f.rhs)}" == src
+    call = parse("y ~ splines::ns(x, 3)").rhs
+    assert isinstance(call, Call) and call.fn == "ns" and call.ns.pkg == "splines"
+    e = expand(parse("y ~ mgcv::s(x) + s(z) + stats::offset(w) + offset(v)"))
+    assert [t.label for t in e.terms] == ["mgcv::s(x)", "stats::offset(w)"]
+    assert [deparse(s) for s in e.smooths] == ["s(z)"]
+    assert [deparse(o) for o in e.offsets] == ["v"]
+
+
+def test_namespaced_call_evaluates_from_its_namespace():
+    """A namespaced call evaluates the function it names, its columns named
+    by its text; a function the package does not hold is R's error."""
+    rng = np.random.default_rng(5)
+    df = pl.DataFrame({"y": rng.normal(size=20), "x": rng.uniform(size=20)})
+    bare = prepare_design("y ~ ns(x, 3) + log(x)", df).X
+    ns = prepare_design("y ~ splines::ns(x, 3) + base:::log(x)", df).X
+    np.testing.assert_array_equal(ns.to_numpy(), bare.to_numpy())
+    assert ns.columns == [
+        "(Intercept)",
+        "splines::ns(x, 3)1",
+        "splines::ns(x, 3)2",
+        "splines::ns(x, 3)3",
+        "base:::log(x)",
+    ]
+    for src, msg in (
+        ("y ~ stats::log(x)", "'log' is not an exported object from 'namespace:stats'"),
+        ("y ~ base::poly(x, 2)", "object 'poly' not found"),
+        ("y ~ stats:::ns(x)", "object 'ns' not found"),
+        ("y ~ mgcv::s(x)", "invalid type (list) for variable 'mgcv::s(x)'"),
+    ):
+        with pytest.raises(ValueError, match=re.escape(msg)):
+            prepare_design(src, df)
+
+
+def test_model_frame_variables_as_r_reads_them():
+    """``C()`` reads a bare ``sum``, ``helmert``, ... as that contrast; a
+    variable that is a single value (``I(2)``, ``pi``, ``x[1]``) is
+    model.frame's length error unless the data has one row; and ``.``
+    expansion keeps a call's arguments in the order written."""
+    df = pl.DataFrame(
+        {
+            "y": [1.0, 3.0, 2.0, 5.0],
+            "x": [4.0, 5.0, 7.0, 6.0],
+            "f": ["a", "a", "b", "b"],
+        }
+    )
+    X = prepare_design("y ~ C(f, sum) + C(f, contr = helmert)", df).X
+    assert X["C(f, sum)1"].to_list() == [1.0, 1.0, -1.0, -1.0]
+    assert X["C(f, contr = helmert)1"].to_list() == [-1.0, -1.0, 1.0, 1.0]
+    for term in ("I(2)", "pi", "x[1]", "base::pi"):
+        with pytest.raises(ValueError, match=re.escape(f"(found for '{term}')")):
+            prepare_design(f"y ~ x + {term}", df)
+    assert prepare_design("y ~ x + I(2)", df.head(1)).X.columns[-1] == "I(2)"
+    assert prepare_design("y ~ I(x - x[1])", df).X[:, 1].to_list() == [0, 1, 3, 2]
+    e = expand(parse("y ~ . + poly(degree = 2, x)"), data_columns=["y", "x"])
+    assert [t.label for t in e.terms] == ["x", "poly(degree = 2, x)"]
 
 
 # ---------------------------------------------------------------------------
@@ -151,8 +228,7 @@ def test_wr_expand_matches_R(fx_id: str):
 # Compare hea.formula.materialize() against R's X.csv fixture by fixture.
 #
 # Per WR fixture: parse + expand + materialize, then assert shape and values
-# match R's stats::model.matrix output. Replaces the legacy
-# test_wr_fixtures.py, which compared formulaic against R.
+# match R's stats::model.matrix output.
 
 
 def _load_X_ref(fx_id: str, n_rows: int) -> pl.DataFrame:
@@ -1338,7 +1414,7 @@ def test_t2_prediction_map_matches_mgcv():
 # Why resolved-knot parity is sufficient for X/S parity: hea's basis builders
 # (``_cc_basis``/``_cp_basis``/``_cr_basis``/``_ps_basis``/``_bs_design`` and the
 # penalties) are pure functions of ``(x, knots)`` and are already matched against
-# mgcv's ``smoothCon`` for the default-knot path in ``test_smooths.py``. The only
+# mgcv's ``smoothCon`` for the default-knot path by the smooth tests above. The only
 # thing ``knots=`` changes is the knot vector, so matching the resolved knots here
 # (+ that corpus) pins X and S under ``knots=`` too. The end-to-end test below
 # corroborates this: the full REML fit reproduces mgcv to ~1e-11.

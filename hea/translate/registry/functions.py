@@ -36,6 +36,12 @@ class Func:
     drop_kwargs: frozenset[str] = frozenset()  # R-only kwargs to skip at emit time
 
 
+# readr arguments hea's readers do not take: column types and locale are
+# polars' guesses, and the rest only change what readr shows or how fast
+_READR_DROP = frozenset(
+    {"col_types", "id", "locale", "show_col_types", "progress", "lazy", "num_threads"}
+)
+
 # fmt: off
 FUNCTION_TABLE: dict[str, Func] = {
     "mean":     Func("mean",     "method"),
@@ -119,9 +125,9 @@ FUNCTION_TABLE: dict[str, Func] = {
 
     "tribble":        Func("__tribble__", "function"),
 
-    "read_csv":     Func("read_csv", "function", drop_kwargs=frozenset({"col_types", "id", "locale", "trim_ws", "show_col_types"})),
-    "read_tsv":     Func("read_csv", "function", drop_kwargs=frozenset({"col_types", "id", "locale", "trim_ws", "show_col_types"})),
-    "read_delim":   Func("read_csv", "function", drop_kwargs=frozenset({"col_types", "id", "locale", "trim_ws", "show_col_types"})),
+    "read_csv":     Func("read_csv", "function", drop_kwargs=_READR_DROP),
+    "read_tsv":     Func("read_tsv", "function", drop_kwargs=_READR_DROP),
+    "read_delim":   Func("read_delim", "function", drop_kwargs=_READR_DROP),
 
     "fct_infreq":      Func("fct_infreq",      "function", Slot.COLUMN_NAME),
     "fct_relevel":     Func("fct_relevel",     "function", Slot.COLUMN_NAME),

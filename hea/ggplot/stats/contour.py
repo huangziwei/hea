@@ -21,6 +21,7 @@ from typing import ClassVar
 import numpy as np
 import polars as pl
 
+from ..._rmath1 import r_cos, r_sin
 from .._util import user_stacklevel
 from .stat import Stat
 
@@ -165,7 +166,7 @@ def rotate_xy(x: np.ndarray, y: np.ndarray, angle: float):
 
     if angle == 0:
         return x, y
-    c, s = math.cos(angle), math.sin(angle)
+    c, s = r_cos(angle), r_sin(angle)
     return r_zapsmall(c * x - s * y, 13), r_zapsmall(s * x + c * y, 13)
 
 

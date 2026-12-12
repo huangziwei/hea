@@ -2788,6 +2788,14 @@ def test_multinom_components_and_validation():
         fam.initialize_coef(y + 5, X, lpi)
     assert multinom(4).n_lp == 4
 
+    # the null model is the class frequencies of the classes observed,
+    # tabulate(y + 1): an unobserved top class leaves K = max(y)
+    for yy in (np.array([0, 1, 2, 2, 1, 0, 2.0]), np.array([0, 1, 1, 0, 1.0])):
+        nj = np.bincount(yy.astype(int)).astype(float)
+        want = -2.0 * float(np.sum(nj * np.log(nj / nj.sum())))
+        got = fam.postproc(yy, None, None, None, None, True)["null_deviance"]
+        assert got == pytest.approx(want, rel=1e-13)
+
 
 # ---------------------------------------------------------------------------
 # twlss (Tweedie location-scale-shape, gamlss.r:2493-2662) — mgcv 1.9-4
@@ -4284,7 +4292,7 @@ def test_mvn_components_and_validation():
 
     with pytest.raises(ValueError, match="2 or more"):
         mvn(d=1)
-    with pytest.raises(NotImplementedError, match="offset"):
+    with pytest.raises(ValueError, match="mvn does not yet handle offsets"):
         fam.ll(Y, X, beta, lpi=lpi, deriv=1, offset=[np.ones(12), None])
 
 
@@ -5852,7 +5860,7 @@ def test_cpois_components_match_mgcv():
         atol=1e-300,
     )
 
-    dd = fam.dDeta(y, mu, wt, np.zeros(0), level=2, dd=D)
+    dd = fam.dDeta(y, mu, wt, np.zeros(0), level=2)
     assert dd["Dth"] is None and dd["Detath"] is None
     assert dd["Dth2"] is None and dd["Deta3th"] is None
     assert np.all(np.isfinite(dd["Deta3"])) and np.all(np.isfinite(dd["Deta4"]))

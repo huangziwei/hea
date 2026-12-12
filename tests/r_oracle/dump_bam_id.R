@@ -16,8 +16,7 @@
 ## sp.criterion, n_work, n_slots, n).
 ##
 ## bam(discrete = TRUE) sets each smooth with an id up on its own data
-## (idLinksBases = !discretize, bam.r:2402);
-## tests/test_id_linked_bases_r_parity.py compares those fits with live R.
+## (idLinksBases = !discretize, bam.r:2402).
 
 suppressMessages(library(mgcv))
 

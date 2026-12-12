@@ -8,5 +8,8 @@
       "levels": ["8", "5", "4", "9", "6", "3", "7", "1", "2"],
       "ordered": true
     }
+  },
+  "storage": {
+    "effort": "double"
   }
 }

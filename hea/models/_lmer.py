@@ -29,8 +29,8 @@ import numpy as np
 from scipy.sparse import csc_array
 
 from hea._dispatch import rs_fn
+from hea._libm import c_log
 from hea._rfma import _rfma
-from hea.R.nmath import _c_log
 from hea.sparse import cho_factor
 
 __all__ = ["LmerDevPy", "lamtut_pattern", "lmer_factor", "make_lmer_dev"]
@@ -43,9 +43,24 @@ _TRI_BLOCK = 4
 _PANEL = 8
 
 
+_lamtut_pattern_rs = rs_fn("lamtut_pattern")
+
+
 def lamtut_pattern(lt_p, lt_i, zt_p, zt_i, q):
     """The structural product ``Lambdat %*% Ut``: per column of ``Zt``, the
-    sorted union of ``Lambdat``'s columns its rows name."""
+    sorted union of ``Lambdat``'s columns its rows name. The compiled
+    ``hea._rs.lamtut_pattern`` when the extension is there, else
+    :func:`_lamtut_pattern_py`."""
+    if _lamtut_pattern_rs is not None:
+        lt_p, lt_i, zt_p, zt_i = (
+            np.ascontiguousarray(a, dtype=np.int64) for a in (lt_p, lt_i, zt_p, zt_i)
+        )
+        return _lamtut_pattern_rs(lt_p, lt_i, zt_p, zt_i, int(q))
+    return _lamtut_pattern_py(lt_p, lt_i, zt_p, zt_i, q)
+
+
+def _lamtut_pattern_py(lt_p, lt_i, zt_p, zt_i, q):
+    """:func:`lamtut_pattern` in Python."""
     n = len(zt_p) - 1
     lu_p = np.zeros(n + 1, dtype=np.int64)
     rows = []
@@ -63,10 +78,11 @@ def lmer_factor(lu_p, lu_i, q, n):
     """CHOLMOD's symbolic analysis of the formed ``LamtUt LamtUt'``, lower
     stored half (``merPredD``'s ``analyzePattern``); the values handed in are
     the pattern's product plus the identity, which only makes the first
-    numeric factorization defined."""
+    numeric factorization defined. A supernodal factor issues its dense calls
+    as R's CHOLMOD does (``r_blas``)."""
     ones = csc_array((np.ones(lu_i.size), lu_i, lu_p), shape=(q, n))
     M = (ones @ ones.T + csc_array(np.eye(q))).tocsc()
-    return cho_factor(M, lower=True)
+    return cho_factor(M, lower=True, r_blas=True)
 
 
 def _blocking_sizes(k, m, n, kc_factor=1):
@@ -226,6 +242,18 @@ def _rank_update_lower(out, A, alpha):
                     for i1 in range(j1, bs):
                         out[c0 + i1, c0 + j1] = out[c0 + i1, c0 + j1] + buf[i1, j1]
                 _gebp(out, A, k2, akc, range(c1, i2 + amc), range(c0, c1), alpha)
+
+
+def _unsc(rx):
+    """``merPredD::unsc()``: ``tcrossprod(RXi)`` with ``RXi =
+    RX.matrixU().solve(I)`` for the ``LLT`` factor ``rx`` (lower triangle),
+    the unscaled covariance of the fixed effects; the lower triangle from
+    Eigen's ``rankUpdate``, mirrored to the upper."""
+    p = rx.shape[0]
+    rxi = _trsm_upper_inverse(rx)
+    out = np.zeros((p, p))
+    _rank_update_lower(out, np.ascontiguousarray(rxi.T), 1.0)
+    return np.tril(out) + np.tril(out, -1).T
 
 
 def _trsm_upper_inverse(L):
@@ -460,10 +488,10 @@ def _ldet_a(F):
     ans = 0.0
     if F.is_super:
         for x in d.tolist():
-            ans += 2.0 * _c_log(abs(x))
+            ans += 2.0 * c_log(abs(x))
     else:
         for x in d.tolist():
-            ans += _c_log(x * x)
+            ans += c_log(x * x)
     return ans
 
 
@@ -496,10 +524,10 @@ class LmerDevPy:
         self._reml = int(reml)
         self.X = np.asarray(x, dtype=float).reshape((self.n, self.p), order="F")
         self.y = np.asarray(y, dtype=float)
-        self.offset = np.asarray(offset, dtype=float)
+        self._offset = np.asarray(offset, dtype=float)
         w = np.asarray(weights, dtype=float)
         self.sqrtrwt = np.sqrt(w)
-        lw = np.array([_c_log(v) for v in w.tolist()])
+        lw = np.array([c_log(v) for v in w.tolist()])
         self._ldw = _seq_sum(lw[0], lw[1:]) if lw.size else 0.0
         self.zt_p, self.zt_i = np.asarray(zt_p), np.asarray(zt_i)
         self.zt_x = np.asarray(zt_x, dtype=float)
@@ -548,7 +576,7 @@ class LmerDevPy:
             for k in range(self.zt_p[j], self.zt_p[j + 1]):
                 tmp = _rfma(self.zt_x[k], b[self.zt_i[k]], tmp)
             zb[j] = _rfma(1.0, tmp, 0.0)
-        mu = self.offset + (xb + zb)
+        mu = self._offset + (xb + zb)
         wtres = self.sqrtrwt * (self.y - mu)
         return mu, wtres, _sum_sq(wtres)
 
@@ -592,7 +620,7 @@ class LmerDevPy:
             if _llt_blocked(m) >= 0:
                 raise ValueError("Downdated VtV is not positive definite")
             self._rx = m
-            logs = np.array([_c_log(abs(v)) for v in np.diag(m).tolist()])
+            logs = np.array([c_log(abs(v)) for v in np.diag(m).tolist()])
             self._ldrx2 = 2.0 * _seq_sum(logs[0], logs[1:])
         self._rzx = rzx
         if np.all(np.isfinite(self._delb)) and np.all(np.isfinite(self._delu)):
@@ -626,13 +654,11 @@ class LmerDevPy:
 
     def _laplace(self):
         n = float(self.n)
-        lnum = _c_log(2.0 * math.pi * (self._wrss + self._sqrl))
+        lnum = c_log(2.0 * math.pi * (self._wrss + self._sqrl))
         if self._reml == 0:
-            return _rfma(n, 1.0 + lnum - _c_log(n), self._ldl2 - self._ldw)
+            return _rfma(n, 1.0 + lnum - c_log(n), self._ldl2 - self._ldw)
         nmp = n - self._reml
-        return _rfma(
-            nmp, 1.0 + lnum - _c_log(nmp), self._ldl2 - self._ldw + self._ldrx2
-        )
+        return _rfma(nmp, 1.0 + lnum - c_log(nmp), self._ldl2 - self._ldw + self._ldrx2)
 
     def dev(self, theta):
         """``lmer_dev(theta)``."""
@@ -648,6 +674,24 @@ class LmerDevPy:
     def reml(self, value):
         """``lmerResp::setReml``."""
         self._reml = int(value)
+
+    @property
+    def offset(self):
+        """The offset the linear predictor adds, ``lmResp::offset``."""
+        return self._offset.copy()
+
+    @offset.setter
+    def offset(self, value):
+        """``lmResp::setOffset``: replaces the offset, and with it the
+        residual at ``linPred(0)`` (the offset alone) that ``dev`` starts
+        each solve from."""
+        o = np.asarray(value, dtype=float).ravel()
+        if o.shape != self._offset.shape:
+            raise ValueError("setOffset: Size mismatch")
+        self._offset = o.copy()
+        self._wtres0 = self._lin_pred_mu(0.0)[1]
+        self._vtr0 = np.zeros(self.p)
+        _gemv_row_t(self.V, self._wtres0, self._vtr0, 1.0)
 
     ldl2 = property(lambda self: self._ldl2)
     ldrx2 = property(lambda self: self._ldrx2)
@@ -665,13 +709,8 @@ class LmerDevPy:
     rx = property(lambda self: self._rx.ravel(order="F").copy())
 
     def unsc(self):
-        """``merPredD::unsc()``: ``tcrossprod(RXi)``, column-major."""
-        p = self.p
-        rxi = _trsm_upper_inverse(self._rx)
-        out = np.zeros((p, p))
-        _rank_update_lower(out, np.ascontiguousarray(rxi.T), 1.0)
-        out = np.tril(out) + np.tril(out, -1).T
-        return out.ravel(order="F")
+        """``merPredD::unsc()`` (:func:`_unsc`), column-major."""
+        return _unsc(self._rx).ravel(order="F")
 
     lamtut = property(lambda self: self.lu_x.copy())
     lambdat = property(lambda self: self.lt_x.copy())

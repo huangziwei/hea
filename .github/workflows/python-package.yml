@@ -154,7 +154,7 @@ jobs:
 
   build:
 
-    # the live-R oracles (tests/test_r_optimize.py) need R on the unfused
+    # the live-R oracles (tests/test_R.py's nlm/optim) need R on the unfused
     # reference BLAS; Ubuntu 26.04 installs an x86-64-v3 libblas3 that fuses
     runs-on: ubuntu-24.04
     needs: bench-gate

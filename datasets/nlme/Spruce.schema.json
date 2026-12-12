@@ -8,5 +8,8 @@
       "levels": ["1", "2", "3", "4"],
       "ordered": false
     }
+  },
+  "storage": {
+    "days": "double"
   }
 }

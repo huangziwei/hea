@@ -3,9 +3,9 @@
 * polars top-level *readers* (``read_csv``, ``read_parquet``, …) and
   *scanners* (``scan_csv``, ``scan_parquet``, …), re-exported and
   wrapped so the result is the hea subclass instead of bare polars.
-  Plus a readr-friendly :func:`read_csv` shim that accepts the R
-  kwargs (``na=``, ``skip=``, ``comment=``, ``col_names=``) common in
-  translated R scripts.
+  Plus readr's :func:`read_csv`, :func:`read_tsv` and :func:`read_delim`
+  over polars ``read_csv``: readr's argument names and defaults, vroom's
+  field rules and readr's double parser.
 * :func:`data` — fetch a named dataset. Pulls from the bundled
   ``rdatasets`` Python package when the ``(package, name)`` pair is
   covered there (``R``/``datasets``, ``MASS``, ``lme4``, ``nlme``);
@@ -29,6 +29,7 @@ Usage:
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import functools as _functools
 import json
@@ -97,31 +98,152 @@ for _name in (*_READERS, *_SCANNERS):
 
 _polars_read_csv = globals()["read_csv"]
 
+# polars arguments that set column types: the text re-read drops them and
+# reads every column as a string
+_SCHEMA_KWARGS = (
+    "schema",
+    "schema_overrides",
+    "dtypes",
+    "infer_schema",
+    "infer_schema_length",
+    "try_parse_dates",
+)
 
-def read_csv(source, *args, **kwargs):
-    """readr-kwarg-friendly wrapper around polars ``read_csv``.
 
-    Accepted readr aliases (translated to the polars equivalent):
+def _readr_doubles(out, source, args, kwargs):
+    """``out`` with each Float64 column parsed from its text as readr parses
+    a double column (vroom's ``bsd_strtod``, :mod:`hea._vroom`), where polars
+    rounds correctly. A field ``bsd_strtod`` cannot read becomes null, with
+    readr's warning."""
+    import warnings
 
-    * ``na=`` → ``null_values=``
-    * ``skip=`` → ``skip_rows=``
-    * ``comment=`` → ``comment_prefix=``
-    * ``col_names=False`` → ``has_header=False``, with the columns named
-      ``X1``…``Xn`` as ``readr::read_csv(col_names = FALSE)`` names them,
-      in place of polars' own placeholders
-    * ``col_names=["a", "b", ...]`` → ``has_header=False`` + ``new_columns=...``
+    import numpy as np
 
-    Translator-stripped readr kwargs (so the .py never carries them):
-    ``col_types=`` (use polars ``schema_overrides=`` for column-type
-    hints), ``id=`` (multi-file id-column — port if needed).
-    """
+    from ._vroom import parse_column
+
+    cols = [c for c, t in out.schema.items() if t == _pl.Float64]
+    if not cols:
+        return out
+    kw = {k: v for k, v in kwargs.items() if k not in _SCHEMA_KWARGS}
+    raw = _polars_read_csv(source, *args, infer_schema=False, **kw)
+    mark = ord(",") if kwargs.get("decimal_comma") else ord(".")
+    bad = 0
+    new = []
+    for c in cols:
+        vals, ok, nbad = parse_column(raw[c], mark)
+        bad += nbad
+        miss = np.flatnonzero(~ok)
+        col = _pl.Series(c, vals, dtype=_pl.Float64)
+        new.append(col.scatter(miss, None) if miss.size else col)
+    if bad:
+        warnings.warn(
+            f"One or more parsing issues: {bad} field(s) of a double column read as NA",
+            stacklevel=3,
+        )
+    return out.with_columns(new)
+
+
+# readr's renamings of polars arguments, and read_delim.R's `na` default
+_READR_ALIASES = (
+    ("na", "null_values"),
+    ("skip", "skip_rows"),
+    ("comment", "comment_prefix"),
+    ("n_max", "n_rows"),
+    ("guess_max", "infer_schema_length"),
+    ("quote", "quote_char"),
+)
+_READR_NA = ("", "NA")
+# the leading bytes of the gzip, zstd and zlib streams polars decompresses
+_COMPRESSED = (
+    b"\x1f\x8b",
+    b"\x28\xb5\x2f\xfd",
+    b"\x78\x01",
+    b"\x78\x5e",
+    b"\x78\x9c",
+    b"\x78\xda",
+)
+
+
+@contextlib.contextmanager
+def _text_buffer(src):
+    """The bytes of ``src`` when it is text in memory or a local file (mapped,
+    not read), else ``None``."""
+    import io as _io
+    import mmap
+
+    if isinstance(src, (bytes, bytearray, memoryview)):
+        yield src
+    elif isinstance(src, _io.BytesIO):
+        with src.getbuffer() as mv:
+            yield mv
+    elif isinstance(src, (str, os.PathLike)) and os.path.isfile(src):
+        with open(src, "rb") as f:
+            if os.fstat(f.fileno()).st_size == 0:
+                yield None
+                return
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                yield mm
+    else:
+        yield None
+
+
+def _readr_fields(src, kwargs, trim_ws, skip_empty_rows):
+    """``src`` and the polars arguments to read it with, as vroom splits and
+    trims its fields (:func:`hea._vroom.fields_pass`): a rewritten text, read
+    with no rows or comments left to skip, where vroom's rules change what
+    polars would read; ``src`` itself otherwise, and for anything other than
+    a local uncompressed file or text in memory."""
+    import io as _io
+
+    from ._vroom import fields_pass
+
+    sep = kwargs.get("separator", ",")
+    quote = kwargs.get("quote_char", '"')
+    comment = kwargs.get("comment_prefix") or ""
+    if (
+        kwargs.get("eol_char", "\n") != "\n"
+        or len(sep.encode()) != 1
+        or (quote is not None and len(quote.encode()) != 1)
+    ):
+        return src, kwargs
+    with _text_buffer(src) as buf:
+        if buf is None or bytes(buf[:4]).startswith(_COMPRESSED):
+            return src, kwargs
+        text = fields_pass(
+            buf,
+            ord(sep),
+            ord(quote) if quote else 0,
+            comment.encode(),
+            int(kwargs.get("skip_lines", 0)),
+            int(kwargs.get("skip_rows", 0)),
+            trim_ws,
+            skip_empty_rows,
+        )
+    if text is None:
+        return src, kwargs
+    drop = ("skip_rows", "skip_lines", "comment_prefix")
+    return _io.BytesIO(text), {k: v for k, v in kwargs.items() if k not in drop}
+
+
+def _read_delimited(source, args, kwargs, trim_ws):
+    """readr's ``read_delim`` family over polars ``read_csv``: readr's
+    argument names and defaults, vroom's field rules, readr's doubles."""
+    import io as _io
+    import math
+
     readr_names = kwargs.get("col_names") is False and "new_columns" not in kwargs
-    if "na" in kwargs:
-        kwargs["null_values"] = kwargs.pop("na")
-    if "skip" in kwargs:
-        kwargs["skip_rows"] = kwargs.pop("skip")
-    if "comment" in kwargs:
-        kwargs["comment_prefix"] = kwargs.pop("comment")
+    trim_ws = bool(kwargs.pop("trim_ws", trim_ws))
+    skip_empty_rows = bool(kwargs.pop("skip_empty_rows", True))
+    for r, p in _READR_ALIASES:
+        if r in kwargs:
+            kwargs[p] = kwargs.pop(r)
+    if kwargs.get("comment_prefix") == "":
+        del kwargs["comment_prefix"]
+    if kwargs.get("quote_char") == "":
+        kwargs["quote_char"] = None
+    if isinstance(kwargs.get("n_rows"), float) and math.isinf(kwargs["n_rows"]):
+        del kwargs["n_rows"]
+    kwargs.setdefault("null_values", list(_READR_NA))
     if "col_names" in kwargs:
         col_names = kwargs.pop("col_names")
         if col_names is False:
@@ -129,18 +251,98 @@ def read_csv(source, *args, **kwargs):
         elif isinstance(col_names, (list, tuple)):
             kwargs["has_header"] = False
             kwargs["new_columns"] = list(col_names)
-    if isinstance(source, str) and "\n" in source:
-        import io as _io
 
-        source = _io.StringIO(source)
+    if isinstance(source, str) and "\n" in source:
+        source = _io.BytesIO(source.encode())
+    elif hasattr(source, "read"):
+        data = source.read()
+        source = _io.BytesIO(data.encode() if isinstance(data, str) else data)
+
+    def one(src):
+        src, kw = _readr_fields(src, kwargs, trim_ws, skip_empty_rows)
+        out = _polars_read_csv(src, *args, **kw)
+        if isinstance(src, _io.BytesIO):
+            src.seek(0)
+        return _readr_doubles(out, src, args, kw)
+
     if isinstance(source, (list, tuple)):
-        frames = [_polars_read_csv(p, *args, **kwargs) for p in source]
-        out = _pl.concat(frames, how="vertical_relaxed")
+        out = _pl.concat([one(p) for p in source], how="vertical_relaxed")
     else:
-        out = _polars_read_csv(source, *args, **kwargs)
+        out = one(source)
     if readr_names:
         out.columns = [f"X{i}" for i in range(1, out.width + 1)]
     return out
+
+
+def read_csv(source, *args, **kwargs):
+    """``readr::read_csv`` over polars ``read_csv``.
+
+    readr's argument names are taken for polars' (``na=`` for
+    ``null_values=``, ``skip=`` for ``skip_rows=``, ``comment=`` for
+    ``comment_prefix=``, ``n_max=`` for ``n_rows=``, ``guess_max=`` for
+    ``infer_schema_length=``, ``quote=`` for ``quote_char=``), and
+    ``col_names=False`` reads no header and names the columns ``X1``…``Xn``
+    as readr does, ``col_names=[...]`` names them; any other argument is
+    polars'. readr's defaults hold: ``""`` and ``"NA"`` are missing, quoted
+    or not (``na``); fields are trimmed of spaces and tabs (``trim_ws=True``);
+    lines of only whitespace are dropped (``skip_empty_rows=True``); and, with
+    ``comment=``, so is the rest of a line from the comment on, as vroom reads
+    each field (:func:`hea._vroom.fields_pass`). Translated R scripts drop
+    readr's ``col_types=`` and ``id=``.
+
+    Column types are polars' guesses. The values of a double column are
+    readr's: vroom's ``bsd_strtod``, which keeps 18 significant digits and
+    clamps the exponent to 307 (``hea._vroom``), so the same file gives the
+    same numbers in R and hea, where polars' correctly rounded parse differs
+    from readr's in the last bit for about one value in six.
+
+    A compressed file, a URL or a glob goes to polars as it is, without
+    vroom's field rules.
+    """
+    return _read_delimited(source, args, kwargs, True)
+
+
+def read_tsv(source, *args, **kwargs):
+    """``readr::read_tsv``: :func:`read_csv` on tab-separated text."""
+    kwargs["separator"] = "\t"
+    return _read_delimited(source, args, kwargs, True)
+
+
+def read_delim(source, delim=None, *args, **kwargs):
+    """``readr::read_delim``: :func:`read_csv` with the separator ``delim``,
+    fields untrimmed unless ``trim_ws=True``. Without ``delim``, vroom's
+    guess (:func:`hea._vroom.guess_delim`) over the first 20 lines."""
+    import io as _io
+
+    from ._vroom import guess_delim
+
+    if delim is not None and not delim:
+        raise ValueError(
+            "`delim` must be at least one character, use `read_table()` for "
+            "whitespace delimited input."
+        )
+    if delim is None:
+        src = source
+        if isinstance(src, str) and "\n" in src:
+            src = source = _io.BytesIO(src.encode())
+        elif hasattr(src, "read") and not isinstance(src, _io.BytesIO):
+            data = src.read()
+            src = source = _io.BytesIO(data.encode() if isinstance(data, str) else data)
+        quote = kwargs.get("quote", kwargs.get("quote_char", '"'))
+        with _text_buffer(src) as buf:
+            if buf is None:
+                raise ValueError(
+                    "`delim` is needed for a source that is not local text"
+                )
+            delim = guess_delim(
+                buf,
+                int(kwargs.get("skip", kwargs.get("skip_rows", 0))),
+                (kwargs.get("comment", kwargs.get("comment_prefix")) or "").encode(),
+                ord(quote) if quote else 0,
+                bool(kwargs.get("skip_empty_rows", True)),
+            )
+    kwargs["separator"] = delim
+    return _read_delimited(source, args, kwargs, False)
 
 
 __all__ = [  # noqa: PLE0604 - _READERS/_SCANNERS are the source of truth
@@ -149,6 +351,8 @@ __all__ = [  # noqa: PLE0604 - _READERS/_SCANNERS are the source of truth
     "read_ipc_schema",
     "read_parquet_metadata",
     "read_parquet_schema",
+    "read_tsv",
+    "read_delim",
     "data",
     "map_data",
 ]
@@ -209,26 +413,47 @@ def _apply_ts_metadata(df: DataFrame, package: str, name: str) -> DataFrame:
     return df
 
 
-def _find_bundled_dataset(package: str, name: str) -> Path | None:
-    """Walk up from CWD looking for a bundled ``datasets/{package}/{name}.csv``."""
-    rel = Path("datasets") / package / f"{name}.csv"
+# The source tree's ``datasets/``, beside the ``hea`` package in a checkout
+# or an editable install (a wheel does not carry it).
+_SOURCE_DATASETS = Path(__file__).resolve().parent.parent / "datasets"
+
+
+def _datasets_roots() -> list[Path]:
+    """The ``datasets/`` directories walked up from CWD, then the source
+    tree's, each once."""
+    roots: list[Path] = []
+    seen: set[Path] = set()
     cwd = Path.cwd()
-    for ancestor in (cwd, *cwd.parents):
-        candidate = ancestor / rel
+    for root in (*(a / "datasets" for a in (cwd, *cwd.parents)), _SOURCE_DATASETS):
+        if not root.is_dir():
+            continue
+        try:
+            real = root.resolve()
+        except OSError:
+            real = root
+        if real not in seen:
+            seen.add(real)
+            roots.append(root)
+    return roots
+
+
+def _find_datasets_file(*parts: str) -> Path | None:
+    """The first ``datasets/<parts>`` among :func:`_datasets_roots`."""
+    for root in _datasets_roots():
+        candidate = root.joinpath(*parts)
         if candidate.is_file():
             return candidate
     return None
+
+
+def _find_bundled_dataset(package: str, name: str) -> Path | None:
+    """A bundled ``datasets/{package}/{name}.csv`` (:func:`_find_datasets_file`)."""
+    return _find_datasets_file(package, f"{name}.csv")
 
 
 def _find_schema(package: str, name: str) -> Path | None:
-    """Walk up from CWD looking for ``datasets/{package}/{name}.schema.json``."""
-    rel = Path("datasets") / package / f"{name}.schema.json"
-    cwd = Path.cwd()
-    for ancestor in (cwd, *cwd.parents):
-        candidate = ancestor / rel
-        if candidate.is_file():
-            return candidate
-    return None
+    """``datasets/{package}/{name}.schema.json`` (:func:`_find_datasets_file`)."""
+    return _find_datasets_file(package, f"{name}.schema.json")
 
 
 def _normalize_rownames(df: pl.DataFrame) -> pl.DataFrame:
@@ -281,14 +506,56 @@ def _try_load_rdatasets(package: str, name: str) -> pl.DataFrame | None:
 _data_ordered_cols: set[str] = set()
 
 
+def _schema_prefers_bundled(package: str, name: str) -> bool:
+    """Whether the dataset's schema sidecar puts its bundled CSV ahead of
+    rdatasets (``"bundled": true``)."""
+    path = _find_schema(package, name)
+    if path is None:
+        return False
+    try:
+        return bool(json.loads(path.read_text()).get("bundled"))
+    except (OSError, json.JSONDecodeError):
+        return False
+
+
+_STORAGE_DTYPES = {"double": pl.Float64, "integer": pl.Int64, "character": pl.String}
+
+
+def _storage_expr(col: str, mode: str, dtype: pl.DataType) -> pl.Expr | None:
+    """The cast giving column ``col`` (now ``dtype``) R's storage mode
+    ``mode``, or ``None`` when it has it already: a double R stores whole
+    numbers in reads back as integer, an integer with NAs as a float (its
+    NaNs become nulls), a character column of numbers as a number."""
+    target = _STORAGE_DTYPES.get(mode)
+    if target is None or dtype == target:
+        return None
+    if mode == "integer" and not dtype.is_integer():
+        return pl.col(col).fill_nan(None).cast(target) if dtype.is_float() else None
+    if mode == "double" and dtype.is_float():
+        return None
+    return pl.col(col).cast(target)
+
+
 def _apply_dataset_schema(df: pl.DataFrame, schema_path: Path | None) -> pl.DataFrame:
-    """Apply the JSON schema sidecar at ``schema_path``, if present."""
+    """Apply the JSON schema sidecar at ``schema_path``, if present: its
+    ``factors`` become ``pl.Enum`` columns, and its ``storage`` columns are
+    cast to R's storage mode (``double`` to ``Float64``, ``integer`` to
+    ``Int64``, ``character`` to ``String``)."""
     if schema_path is None or not schema_path.is_file():
         return df
     try:
         sch = json.loads(schema_path.read_text())
     except (OSError, json.JSONDecodeError):
         return df
+    storage = sch.get("storage") or {}
+    casts = [
+        e
+        for col, mode in storage.items()
+        if col in df.columns
+        and (e := _storage_expr(col, mode, df.schema[col])) is not None
+    ]
+    if casts:
+        df = df.with_columns(casts)
     factors = sch.get("factors") or {}
     if not factors:
         return df
@@ -328,21 +595,10 @@ def _rdatasets_index() -> dict[str, frozenset[str]]:
 
 
 def _bundled_index() -> dict[str, set[str]]:
-    """``{name: {packages}}`` from local ``datasets/`` (CWD-walk)."""
+    """``{name: {packages}}`` from the ``datasets/`` trees of
+    :func:`_datasets_roots`."""
     index: dict[str, set[str]] = {}
-    seen_roots: set[Path] = set()
-    cwd = Path.cwd()
-    for ancestor in (cwd, *cwd.parents):
-        root = ancestor / "datasets"
-        if not root.is_dir():
-            continue
-        try:
-            real = root.resolve()
-        except OSError:
-            real = root
-        if real in seen_roots:
-            continue
-        seen_roots.add(real)
+    for root in _datasets_roots():
         for pkg_dir in root.iterdir():
             if not pkg_dir.is_dir():
                 continue
@@ -396,23 +652,30 @@ def data(
        rdatasets's ``"datasets"`` (R's built-in data). Offline,
        deterministic, ships with the package. The ``rownames`` column
        rdatasets injects is dropped.
-    2. Bundled ``datasets/{package}/{name}.csv`` walked up from CWD —
+    2. Bundled ``datasets/{package}/{name}.csv`` walked up from CWD, then
+       in the source tree beside the package —
        used for ``faraway``/``gamair``/``mgcv``/``rstanarm``/``synthetic``
        (not in rdatasets) and the few items rdatasets doesn't carry
        (e.g. ``lme4::ergoStool``).
     3. CSV download into ``save_to/{package}/{name}.csv`` — last resort,
        used when ``hea`` is installed outside the source repo and no
        bundled CSV exists. Pass ``overwrite=True`` to force a re-fetch.
-       Now raises a clearer error than the bare 404 when the GitHub URL
-       doesn't exist.
+       A dataset the GitHub mirror does not have raises an error naming
+       it rather than the bare 404.
 
     A JSON schema sidecar (``datasets/{package}/{name}.schema.json``) is
-    loaded next and used to restore R's factor type — columns listed
-    under ``factors`` are cast to ``pl.Enum``, and ones with
-    ``ordered: true`` are registered for poly contrasts. The sidecar is
-    looked up via the same CWD-walk as the bundled CSV, so it applies
+    loaded next and used to restore R's types: columns listed under
+    ``storage`` are cast to R's storage mode (``double`` to ``Float64``,
+    ``integer`` to ``Int64``, ``character`` to ``String``), so a numeric
+    column R holds as double is not read as integers from whole-number
+    values; columns listed under ``factors`` are cast to ``pl.Enum``, and
+    ones with ``ordered: true`` are registered for poly contrasts. The sidecar is
+    looked up as the bundled CSV is, so it applies
     even when the data itself came from rdatasets (which strips factor
-    info on the way out of pandas).
+    info on the way out of pandas). A sidecar with ``"bundled": true``
+    puts the bundled CSV ahead of rdatasets, for a dataset whose rdatasets
+    copy does not hold R's values exactly (``lme4::grouseticks``'s
+    ``cHEIGHT``, rounded to 16 significant digits there).
     """
     if package is None:
         idx = _dataset_index()
@@ -445,11 +708,11 @@ def data(
     df: pl.DataFrame | None = None
 
     if not overwrite:
-        df = _try_load_rdatasets(package, name)
-        if df is None:
-            bundled = _find_bundled_dataset(package, name)
-            if bundled is not None:
-                df = pl.read_csv(bundled, null_values="NA")
+        bundled = _find_bundled_dataset(package, name)
+        if bundled is None or not _schema_prefers_bundled(package, name):
+            df = _try_load_rdatasets(package, name)
+        if df is None and bundled is not None:
+            df = pl.read_csv(bundled, null_values="NA")
 
     if df is None:
         datapath = os.path.join(save_to, package)
@@ -520,14 +783,8 @@ _MAP_DATA_NAMES = (
 
 
 def _find_bundled_map(name: str) -> Path | None:
-    """Walk up from CWD looking for ``datasets/maps/{name}.parquet``."""
-    rel = Path("datasets") / "maps" / f"{name}.parquet"
-    cwd = Path.cwd()
-    for ancestor in (cwd, *cwd.parents):
-        candidate = ancestor / rel
-        if candidate.is_file():
-            return candidate
-    return None
+    """``datasets/maps/{name}.parquet`` (:func:`_find_datasets_file`)."""
+    return _find_datasets_file("maps", f"{name}.parquet")
 
 
 def map_data(
@@ -546,7 +803,7 @@ def map_data(
     II — public domain).
 
     Resolution mirrors :func:`data`: bundled ``datasets/maps/`` walked
-    up from CWD first; on miss, a parquet download into
+    up from CWD, then in the source tree; on miss, a parquet download into
     ``save_to/maps/{name}.parquet`` (set ``overwrite=True`` to refetch).
     """
     if name not in _MAP_DATA_NAMES:

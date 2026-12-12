@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from ..aes import FromTheme
 from .ribbon import GeomArea, _outline_type
 
 
@@ -14,12 +15,12 @@ from .ribbon import GeomArea, _outline_type
 class GeomDensity(GeomArea):
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "fill": None,
+            "colour": FromTheme("colour %||% ink"),
+            "fill": FromTheme("fill %||% NA"),
             "weight": 1.0,
             "alpha": None,
-            "linewidth": 0.5,
-            "linetype": 1,
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
         }
     )
     key_glyph: str = "polygon"

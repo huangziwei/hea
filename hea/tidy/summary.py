@@ -105,20 +105,24 @@ def summary_default(x, *, digits: int = 4, width: int | None = None) -> SummaryD
 
 def _summary_matrix(blocks: list[_SummaryBlock]) -> tuple[list[str], list[list[str]]]:
     """``summary.data.frame``'s character matrix: each cell ``label:value``
-    plus two spaces, the labels padded to the column's widest, short columns
+    plus two spaces, the labels padded to the column's widest display width
+    (``format``, which pads by ``Rstrlen`` and does not escape), short columns
     padded with NA (printed blank); each column name moved right to centre
-    on the label part."""
+    on the label part, by display width (``ncw``)."""
+    from .._rlocale import rstrwid, wcswidth
+
     nr = max((len(b.entries) for b in blocks), default=0)
     cols, lw = [], []
     for b in blocks:
         labels = [lbl for lbl, _ in b.entries]
-        w = max(map(len, labels)) if labels else 2
-        cells = [f"{lbl:<{w}}:{val}  " for lbl, val in b.entries]
+        w = max(map(rstrwid, labels)) if labels else 0
+        lbs = [lbl + " " * max(w - rstrwid(lbl), 0) for lbl in labels]
+        cells = [f"{lbl}:{val}  " for lbl, (_, val) in zip(lbs, b.entries, strict=True)]
         cols.append(cells + [""] * (nr - len(cells)))
-        lw.append(w)
+        lw.append(wcswidth(lbs[0]) if lbs else 2)
     blanks = " " * (max(lw, default=0) + 1)
     names = [
-        blanks[: max(0, math.floor(w - len(b.name) / 2))] + b.name
+        blanks[: max(0, math.floor(w - wcswidth(b.name) / 2))] + b.name
         for b, w in zip(blocks, lw, strict=True)
     ]
     return names, cols
@@ -129,12 +133,17 @@ def _render_summary(blocks: list[_SummaryBlock], width: int) -> str:
     ``printMatrix`` of strings, left-justified, each column ``gap = 1``
     space from the last and as wide as its widest cell or name, the
     columns split into blocks that fit ``width``."""
+    from .._rformat import _encode_string, _label_text, _label_width, _string_width
+
     names, cols = _summary_matrix(blocks)
     nv = len(cols)
     nr = len(cols[0]) if cols else 0
     if nv == 0 or nr == 0:
         return f"< table of extent {nr} x {nv} >"
-    w = [max(len(n), *map(len, c)) for n, c in zip(names, cols, strict=True)]
+    w = [
+        max(_label_width(n), *(_string_width(t, False) for t in c))
+        for n, c in zip(names, cols, strict=True)
+    ]
     gap = 1
     out: list[str] = []
     jmin = 0
@@ -147,9 +156,19 @@ def _render_summary(blocks: list[_SummaryBlock], width: int) -> str:
             if not (jmax < nv and tot + w[jmax] + gap < width):
                 break
         span = range(jmin, jmax)
-        out.append("".join(" " * gap + names[j].ljust(w[j]) for j in span))
+        out.append(
+            "".join(
+                " " * gap
+                + _label_text(names[j])
+                + " " * (w[j] - _label_width(names[j]))
+                for j in span
+            )
+        )
         out.extend(
-            "".join(" " * gap + cols[j][i].ljust(w[j]) for j in span) for i in range(nr)
+            "".join(
+                " " * gap + _encode_string(cols[j][i], w[j], False, False) for j in span
+            )
+            for i in range(nr)
         )
         jmin = jmax
     return "\n".join(out)

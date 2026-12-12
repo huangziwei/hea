@@ -1,16 +1,20 @@
 #!/usr/bin/env Rscript
-# Emit sidecar <name>.schema.json next to every datasets/<pkg>/<name>.csv that
-# originates from an R data.frame with factor columns. CSV round-trips lose
-# factor type (quoted numeric-ish levels re-parse as integer, character levels
-# as character), so downstream code has no way to know which columns R treated
-# as factors unless we write it explicitly.
+# Emit sidecar datasets/<pkg>/<name>.schema.json for every R data.frame hea
+# loads (a bundled CSV or rdatasets' copy) whose column types a CSV round trip
+# loses: factor type (quoted numeric-ish levels re-parse as integer, character
+# levels as character), and the storage mode of columns a reader re-types — a
+# double whose values are all whole numbers reads as integer, an integer with
+# NAs reads as double (pandas), a character column of numbers reads as a
+# number, a logical with NAs reads as something else.
 #
-# Strategy: for each CSV on disk, re-fetch the source data.frame from R, look
-# at is.factor() / is.ordered() per column, and dump {factors: {col: {levels,
-# ordered}}}. Datasets that aren't found in `data()` and aren't in the
-# `special` list are skipped silently — schemas only exist where needed.
+# Strategy: re-fetch each data.frame from R and dump {factors: {col: {levels,
+# ordered}}, storage: {col: "double" | "integer" | "character" | "logical"}}
+# for the columns at risk. Any other key already in a sidecar ("bundled") is
+# kept. Datasets that aren't found in `data()` and aren't in the `special`
+# list are skipped silently — schemas only exist where needed.
 #
-# Idempotent: re-running overwrites schemas; no-op for CSVs with no factors.
+# Idempotent: re-running overwrites schemas; a sidecar left with nothing to
+# say is removed.
 
 suppressPackageStartupMessages({
   library(tools)
@@ -46,15 +50,31 @@ schema_path <- function(pkg, name) {
   file.path(OUT_ROOT, pkg_dir(pkg), paste0(name, ".schema.json"))
 }
 
-# Emit (or delete) schema for df at (pkg, name). Returns TRUE if any factors.
+# R's storage mode of each column a CSV round trip would re-type.
+storage_at_risk <- function(df) {
+  out <- list()
+  for (col in names(df)) {
+    v <- df[[col]]
+    if (is.factor(v) || is.matrix(v) || !is.atomic(v) || !is.null(oldClass(v))) next
+    mode <- switch(typeof(v),
+      double = if (all(is.na(v) | (is.finite(v) & v == round(v)))) "double",
+      integer = if (anyNA(v)) "integer",
+      character = if (all(is.na(v) | !is.na(suppressWarnings(as.numeric(v))))) "character",
+      logical = if (anyNA(v)) "logical",
+      NULL)
+    if (!is.null(mode)) out[[col]] <- mode
+  }
+  out
+}
+
+# Emit (or delete) schema for df at (pkg, name). Returns TRUE if written.
 emit_schema <- function(df, pkg, name) {
   fac_cols <- names(df)[vapply(df, is.factor, logical(1))]
   path <- schema_path(pkg, name)
-  if (length(fac_cols) == 0L) {
-    # Keep tree tidy: no schema file means "no factors".
-    if (file.exists(path)) file.remove(path)
-    return(FALSE)
-  }
+  keep <- if (file.exists(path)) {
+    old <- jsonlite::fromJSON(path, simplifyVector = FALSE)
+    old[setdiff(names(old), c("factors", "storage"))]
+  } else list()
   facs <- list()
   for (col in fac_cols) {
     facs[[col]] <- list(
@@ -62,10 +82,17 @@ emit_schema <- function(df, pkg, name) {
       ordered = is.ordered(df[[col]])
     )
   }
-  writeLines(
-    toJSON(list(factors = facs), auto_unbox = TRUE, pretty = TRUE),
-    path
-  )
+  sch <- keep
+  if (length(facs)) sch$factors <- facs
+  storage <- storage_at_risk(df)
+  if (length(storage)) sch$storage <- storage
+  if (length(sch) == 0L) {
+    # Keep tree tidy: no schema file means "nothing to restore".
+    if (file.exists(path)) file.remove(path)
+    return(FALSE)
+  }
+  dir.create(dirname(path), showWarnings = FALSE, recursive = TRUE)
+  writeLines(toJSON(sch, auto_unbox = TRUE, pretty = TRUE), path)
   TRUE
 }
 
@@ -80,13 +107,13 @@ for (pkg in PKGS) {
   if (is.null(idx) || nrow(idx) == 0) next
 
   for (i in seq_len(nrow(idx))) {
-    name <- sub(" \\(.*$", "", idx[i, "Item"])
-    csv  <- file.path(OUT_ROOT, pkg_dir(pkg), paste0(name, ".csv"))
-    if (!file.exists(csv)) next
+    item <- idx[i, "Item"]
+    name <- sub(" \\(.*$", "", item)
+    file <- if (grepl("\\(", item)) sub("^.*\\((.*)\\)$", "\\1", item) else name
 
     df <- tryCatch({
       e <- new.env()
-      data(list = name, package = pkg, envir = e)
+      data(list = file, package = pkg, envir = e)
       get(name, envir = e)
     }, error = function(err) NULL, warning = function(w) NULL)
     if (is.null(df) || !is.data.frame(df)) { n_missing <- n_missing + 1; next }
@@ -105,5 +132,5 @@ for (sp in special) {
   if (emit_schema(df, sp$pkg, sp$name)) n_emitted <- n_emitted + 1 else n_nofac <- n_nofac + 1
 }
 
-cat(sprintf("schemas: %d emitted (factor cols), %d skipped (no factors), %d not-fetchable\n",
+cat(sprintf("schemas: %d emitted, %d skipped (nothing to restore), %d not-fetchable\n",
             n_emitted, n_nofac, n_missing))

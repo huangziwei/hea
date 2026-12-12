@@ -1,0 +1,15 @@
+{
+  "factors": {
+    "region": {
+      "levels": ["Arctic", "Atlantic", "Continental", "Pacific"],
+      "ordered": false
+    },
+    "place": {
+      "levels": ["Arvida", "Bagottville", "Calgary", "Charlottvl", "Churchill", "Dawson", "Edmonton", "Fredericton", "Halifax", "Inuvik", "Iqaluit", "Kamloops", "London", "Montreal", "Ottawa", "Pr. Albert", "Pr. George", "Pr. Rupert", "Quebec", "Regina", "Resolute", "Scheffervll", "Sherbrooke", "St. Johns", "Sydney", "The Pas", "Thunder Bay", "Toronto", "Uranium City", "Vancouver", "Victoria", "Whitehorse", "Winnipeg", "Yarmouth", "Yellowknife"],
+      "ordered": false
+    }
+  },
+  "storage": {
+    "time": "double"
+  }
+}

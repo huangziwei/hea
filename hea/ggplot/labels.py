@@ -195,7 +195,8 @@ def _cli_val(value) -> str:
     """The value as ``setup_plot_labels`` lists it in its message: a
     function as ``<function>``, else ``as.character`` of the value
     (a vector deparsed) quoted as cli's ``.val`` quotes a string."""
-    from ..formula import _deparse_num, _encode_string
+    from .._rformat import r_encode_string
+    from ..formula import _deparse_num
 
     if callable(value):
         return "<function>"
@@ -211,12 +212,12 @@ def _cli_val(value) -> str:
 
     if isinstance(value, (list, tuple)):
         inner = [
-            _encode_string(v, '"') if isinstance(v, str) else text(v) for v in value
+            r_encode_string(v, '"') if isinstance(v, str) else text(v) for v in value
         ]
         body = f"c({', '.join(inner)})"
     else:
         body = text(value)
-    return _encode_string(body, '"')
+    return r_encode_string(body, '"')
 
 
 def setup_plot_labels(plot, layers, mappings, aes_params, data) -> dict:

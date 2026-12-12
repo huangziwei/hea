@@ -36,5 +36,8 @@
       "levels": ["Acura Integra", "Acura Legend", "Audi 100", "Audi 90", "BMW 535i", "Buick Century", "Buick LeSabre", "Buick Riviera", "Buick Roadmaster", "Cadillac DeVille", "Cadillac Seville", "Chevrolet Astro", "Chevrolet Camaro", "Chevrolet Caprice", "Chevrolet Cavalier", "Chevrolet Corsica", "Chevrolet Corvette", "Chevrolet Lumina", "Chevrolet Lumina_APV", "Chrylser Concorde", "Chrysler Imperial", "Chrysler LeBaron", "Dodge Caravan", "Dodge Colt", "Dodge Dynasty", "Dodge Shadow", "Dodge Spirit", "Dodge Stealth", "Eagle Summit", "Eagle Vision", "Ford Aerostar", "Ford Crown_Victoria", "Ford Escort", "Ford Festiva", "Ford Mustang", "Ford Probe", "Ford Taurus", "Ford Tempo", "Geo Metro", "Geo Storm", "Honda Accord", "Honda Civic", "Honda Prelude", "Hyundai Elantra", "Hyundai Excel", "Hyundai Scoupe", "Hyundai Sonata", "Infiniti Q45", "Lexus ES300", "Lexus SC300", "Lincoln Continental", "Lincoln Town_Car", "Mazda 323", "Mazda 626", "Mazda MPV", "Mazda Protege", "Mazda RX-7", "Mercedes-Benz 190E", "Mercedes-Benz 300E", "Mercury Capri", "Mercury Cougar", "Mitsubishi Diamante", "Mitsubishi Mirage", "Nissan Altima", "Nissan Maxima", "Nissan Quest", "Nissan Sentra", "Oldsmobile Achieva", "Oldsmobile Cutlass_Ciera", "Oldsmobile Eighty-Eight", "Oldsmobile Silhouette", "Plymouth Laser", "Pontiac Bonneville", "Pontiac Firebird", "Pontiac Grand_Prix", "Pontiac LeMans", "Pontiac Sunbird", "Saab 900", "Saturn SL", "Subaru Justy", "Subaru Legacy", "Subaru Loyale", "Suzuki Swift", "Toyota Camry", "Toyota Celica", "Toyota Previa", "Toyota Tercel", "Volkswagen Corrado", "Volkswagen Eurovan", "Volkswagen Fox", "Volkswagen Passat", "Volvo 240", "Volvo 850"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Luggage.room": "integer"
   }
 }

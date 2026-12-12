@@ -1,8 +1,9 @@
 """quantreg's ``rq`` (quantreg 6.1, GPL >= 2): linear quantile regression
 by ``method = "br"``, ``rq.fit.br``'s Barrodale-Roberts simplex
 (:mod:`hea.models._rqbr`), with its quantile process and its rank-inversion
-confidence intervals; ``rq.fit``, ``rq.wfit``, ``bandwidth.rq`` and
-``predict.rq``."""
+confidence intervals, or ``method = "fn"``, ``rq.fit.fnb``'s Frisch-Newton
+interior point method (:mod:`hea.models._rqfnb`); ``rq.fit``, ``rq.wfit``,
+``bandwidth.rq``, ``predict.rq``, ``print.rq`` and ``summary.rq``."""
 
 from __future__ import annotations
 
@@ -15,22 +16,29 @@ from .._rformat import r_as_character_double, r_format_num
 from .._rlinalg import r_crossprod, r_matprod, r_matvec, r_solve
 from .._rpow import _r_pow_scalar
 from .._rsum import r_sum
-from ..formula import materialize, prepare_design
+from ..formula import materialize, prepare_design, with_contrasts
 from ..R import nmath as _nmath
 from ..R.linalg import dqrls_rank
 from ._rqbr import rqbr
 from .lm import _lm_fit, _model_frame_na_keep
 
-__all__ = ["bandwidth_rq", "rq", "rq_fit", "rq_fit_br", "rq_wfit"]
+__all__ = [
+    "SummaryRq",
+    "SummaryRqs",
+    "bandwidth_rq",
+    "rq",
+    "rq_fit",
+    "rq_fit_br",
+    "rq_fit_fnb",
+    "rq_wfit",
+]
 
 # .Machine$double.eps and .Machine$double.xmax
 _EPS = 2.0**-52
 _BIG = sys.float_info.max
 
-# rq.fit's methods besides "br", none of them ported
+# rq.fit's methods besides "br", "fn" and "fnb", none of them ported
 _OTHER_METHODS = (
-    "fn",
-    "fnb",
     "fnc",
     "sfn",
     "conquer",
@@ -200,10 +208,60 @@ def rq_fit_br(
     }
 
 
+def rq_fit_fnb(
+    x,
+    y,
+    tau: float = 0.5,
+    rhs=None,
+    beta: float = 0.99995,
+    eps: float = 1e-06,
+    *,
+    names=None,
+) -> dict:
+    """quantreg's ``rq.fit.fnb`` (``method = "fn"`` or ``"fnb"``): the
+    ``tau`` regression quantile by the Frisch-Newton interior point method
+    (:mod:`hea.models._rqfnb`), with the dual's right-hand side ``rhs``
+    (by default ``(1 - tau) * colSums(x)``), the step damping ``beta``
+    and the duality-gap tolerance ``eps``. Warns, as quantreg does, when a
+    Cholesky factorization fails; ``nit`` counts the iterations, the
+    corrector steps and the observations."""
+    from ._rqfnb import rqfnb
+
+    x = np.asarray(x, dtype=float)
+    if x.ndim == 1:
+        x = x.reshape(-1, 1)
+    y = np.asarray(y, dtype=float).ravel()
+    n, p = len(y), x.shape[1]
+    if n != x.shape[0]:
+        raise _stop("x and y don't match n", "rq.fit.fnb")
+    if tau < eps or tau > 1 - eps:
+        raise _stop(
+            "No parametric Frisch-Newton method.  Set tau in (0,1)", "rq.fit.fnb"
+        )
+    if rhs is None:
+        rhs = (1 - tau) * np.array([r_sum(x[:, j]) for j in range(p)])
+    wp, nit, info = rqfnb(x, -y, rhs, 1 - tau, beta, eps)
+    if info != 0:
+        warnings.warn(
+            f"Error info =  {info} in stepy: possibly singular design",
+            UserWarning,
+            stacklevel=3,
+        )
+    coef = -np.asarray(wp, dtype=float)[:p]
+    return {
+        "coefficients": coef,
+        "tau": tau,
+        "residuals": y - r_matvec(x, coef),
+        "nit": nit,
+    }
+
+
 def _fit_method(x, y, tau, method, names, kwargs, where: str) -> dict:
     """``rq.fit``'s and ``rq.wfit``'s ``switch(method, ...)``."""
     if method == "br":
         return rq_fit_br(x, y, tau=tau, names=names, **kwargs)
+    if method in ("fn", "fnb"):
+        return rq_fit_fnb(x, y, tau=tau, names=names, **kwargs)
     if method in _OTHER_METHODS:
         raise NotImplementedError(
             f"rq(method = {method!r}) is not ported; only 'br' is"
@@ -223,7 +281,7 @@ def _first_tau(tau, where: str) -> float:
 
 
 def rq_fit(x, y, tau=0.5, method: str = "br", *, names=None, **kwargs) -> dict:
-    """quantreg's ``rq.fit``: the fit of ``method`` (only "br" is ported)
+    """quantreg's ``rq.fit``: the fit of ``method`` ("br", "fn" or "fnb")
     and ``fitted.values = y - residuals``."""
     tau = _first_tau(tau, "rq.fit") if method != "ppro" else tau
     fit = _fit_method(x, y, tau, method, names, kwargs, "rq.fit")
@@ -268,7 +326,8 @@ def _rho(u, tau) -> float:
 
 class rq:
     """quantreg's ``rq(formula, tau, data, weights, method = "br")``: the
-    ``tau`` regression quantile(s) of the formula's response.
+    ``tau`` regression quantile(s) of the formula's response, by the
+    simplex (``"br"``) or the interior point method (``"fn"``, ``"fnb"``).
 
     ``tau`` is sorted and made unique, a 0 or 1 nudged in by
     ``.Machine$double.eps^(2/3)``; one ``tau`` in [0, 1] gives ``rq``'s
@@ -276,22 +335,30 @@ class rq:
     ``fitted_values``, ``dual`` and ``rho``, the objective; several give
     the ``rqs`` matrices, one column per ``tau`` (``tau_labels``); one
     outside [0, 1] the ``rq.process`` (``sol``, ``dsol``). ``weights``
-    (an array) give ``rq.wfit``'s fit. ``kwargs`` go to ``rq.fit.br``."""
+    (an array) give ``rq.wfit``'s fit. ``kwargs`` go to the method's
+    fitter (``rq.fit.br`` or ``rq.fit.fnb``)."""
 
     def __init__(
         self,
         formula: str,
         data,
-        tau=0.5,
+        tau=None,
         weights=None,
-        method: str = "br",
+        method: str | None = None,
         na_action: str = "omit",
         contrasts=None,
         **kwargs,
     ):
+        from .._rcall import call_arg_names
         from ..formula import normalize_data
         from ..R import NamedVector
 
+        self._call_given = {"tau": tau, "method": method, "kwargs": dict(kwargs)}
+        self._call_args = call_arg_names(
+            data=data, weights=None if isinstance(weights, str) else weights
+        )
+        tau = 0.5 if tau is None else tau
+        method = "br" if method is None else method
         if method == "model.frame":
             raise NotImplementedError("rq(method = 'model.frame') is not ported")
         data = normalize_data(data)
@@ -323,6 +390,8 @@ class rq:
         )
         y = np.asarray(d.y.to_numpy(), dtype=float).ravel()
         self.weights = w
+        self._x, self._y = x, y
+        self.na_action = na_action
 
         taus = np.unique(np.atleast_1d(np.asarray(tau, dtype=float)))
         eps = _r_pow_scalar(_EPS, 2 / 3)
@@ -393,6 +462,80 @@ class rq:
                         setattr(self, key, fit[key])
         self.tau = taus if taus.size > 1 else float(taus[0])
 
+    def _call_lines(self) -> list[str]:
+        """``dput(x$call)``: ``rq(formula = ...)`` with the arguments the
+        call gave, in rq's formals order (``tau``, ``data``, ``weights``,
+        ``na.action``, ``method``, ``contrasts``, then ``...``)."""
+        from .._rcall import call_lines
+        from ..formula import Literal, Name, parse
+
+        given = self._call_given
+        ca = self._call_args
+        args = [("formula", parse(self.formula))]
+        if given["tau"] is not None:
+            args.append(("tau", _value_node(given["tau"])))
+        if "data" in ca:
+            args.append(("data", Name(ca["data"][0])))
+        if "weights" in ca:
+            args.append(("weights", Name(ca["weights"][0])))
+        if self.na_action != "omit":
+            args.append(("na.action", Name("na." + self.na_action)))
+        if given["method"] is not None:
+            args.append(("method", Literal(given["method"], "str")))
+        for k, v in given["kwargs"].items():
+            args.append((k, _value_node(v)))
+        return call_lines("rq", args)
+
+    def _print_text(self) -> str:
+        """``print.rq`` (``print.rqs`` for several taus): the call, the
+        coefficients printed as R prints them, and the degrees of
+        freedom, ``n`` total and ``n - p`` residual."""
+        from .._rformat import r_print_matrix, r_print_named_vector
+
+        out = "Call:\n" + "\n".join(self._call_lines()) + "\n"
+        coef = np.asarray(self.coefficients, dtype=float)
+        out += "\nCoefficients:\n"
+        if self.kind == "rqs":
+            out += r_print_matrix(coef, self.column_names, self.tau_labels)
+            nobs = self.residuals.shape[0]
+            p = coef.shape[0]
+        else:
+            if coef.ndim == 1:
+                out += r_print_named_vector(coef, self.column_names)
+            else:
+                out += r_print_matrix(coef, self.column_names, self.coef_colnames)
+            nobs = len(np.asarray(self.residuals).reshape(len(self._y), -1))
+            p = coef.shape[0]
+        return out + f"\nDegrees of freedom: {nobs} total; {nobs - p} residual\n"
+
+    def __repr__(self) -> str:
+        if self.kind == "rq.process":
+            return object.__repr__(self)
+        return self._print_text().removesuffix("\n")
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+    def summary(self, se=None, covariance=False, hs=True, U=None, gamma=0.7, **kwargs):
+        """quantreg's ``summary.rq`` (``summary.rqs`` for several taus, a
+        list of one summary per tau): the coefficient table by ``se``
+        (by default ``"rank"`` below 1001 observations without
+        ``covariance``, else ``"nid"``): ``"rank"`` the rank-inversion
+        confidence intervals of ``rq.fit.br`` (``kwargs`` go to it),
+        ``"iid"`` the iid sparsity, ``"nid"`` the Huber sandwich with a
+        local sparsity, ``"ker"`` Powell's kernel sandwich; with
+        ``covariance`` the covariance matrix and its parts."""
+        if self.kind == "rqs":
+            return SummaryRqs(
+                [
+                    SummaryRq(self, se, covariance, hs, U, gamma, kwargs, column=i)
+                    for i in range(len(self.tau))
+                ]
+            )
+        if self.kind != "rq":
+            raise NotImplementedError(f"summary of an {self.kind} fit is not ported")
+        return SummaryRq(self, se, covariance, hs, U, gamma, kwargs)
+
     def predict(self, newdata=None):
         """quantreg's ``predict.rq`` (``interval = "none"``): the fitted
         values, or ``drop(X %*% coefficients)`` for the design of
@@ -405,15 +548,246 @@ class rq:
         from ..formula import normalize_data
 
         newdata = normalize_data(newdata)
-        x = (
-            materialize(self._expanded, newdata, basis_state=self._basis_state)
-            .select(self.column_names)
-            .to_numpy()
-            .astype(float)
-        )
+        with with_contrasts(self.contrasts):
+            X = materialize(self._expanded, newdata, basis_state=self._basis_state)
+        x = X.select(self.column_names).to_numpy().astype(float)
         if coef.ndim == 1:
             return r_matvec(x, coef)
         return r_matprod(x, coef)
+
+
+def _value_node(v):
+    """A Python value as the expression ``match.call`` keeps for it: a
+    number, string or logical literal, or ``c(...)`` of several."""
+    from ..formula import Call, Literal
+
+    def one(x):
+        if isinstance(x, (bool, np.bool_)):
+            return Literal(bool(x), "bool")
+        if isinstance(x, str):
+            return Literal(x, "str")
+        return Literal(float(x), "num")
+
+    if isinstance(v, (list, tuple, np.ndarray)):
+        vals = list(np.asarray(v).ravel()) if isinstance(v, np.ndarray) else list(v)
+        if len(vals) == 1:
+            return one(vals[0])
+        return Call("c", [one(x) for x in vals])
+    return one(v)
+
+
+class SummaryRq:
+    """quantreg's ``summary.rq`` of one tau (see :meth:`rq.summary`):
+    ``coefficients`` (a matrix with ``coef_rownames`` and
+    ``coef_colnames``), ``residuals``, ``rdf``, ``tau``, and with
+    ``covariance`` ``cov`` and, by ``se``, ``scale``, ``Hinv`` and
+    ``J``."""
+
+    def __init__(self, fit, se, covariance, hs, U, gamma, kwargs, column=None):
+        if fit.method == "lasso":
+            raise _stop(
+                "no inference for lasso'd rq fitting: try rqss (if brave, or credulous)",
+                "summary.rq",
+            )
+        self._fit = fit
+        x, y = fit._x, fit._y
+        vnames = list(fit.column_names)
+        wt = fit.weights
+        tau = float(fit.tau[column]) if column is not None else float(fit.tau)
+        eps = _r_pow_scalar(_EPS, 1 / 2)
+        coef = np.asarray(fit.coefficients, dtype=float)
+        if column is not None:
+            coef = coef[:, column]
+        elif coef.ndim == 2:
+            coef = coef[:, 0]
+        resid = np.asarray(fit.residuals, dtype=float)
+        if column is not None:
+            resid = resid[:, column]
+        resid = resid.ravel()
+        n = len(y)
+        p = len(coef)
+        rdf = n - p
+        if wt is not None:
+            resid = resid * wt
+            x = x * wt[:, None]
+            y = y * wt
+        if se is None:
+            se = "rank" if (n < 1001 and not covariance) else "nid"
+        cov = scale = fxxinv = None
+        if se == "rank":
+            f = rq_fit_br(x, y, tau=tau, ci=True, names=vnames, **kwargs)
+        elif se == "iid":
+            xxinv = _qr_r_inverse(x, p)
+            xxinv = r_matprod(xxinv, np.ascontiguousarray(xxinv.T))
+            pz = int(np.sum(np.abs(resid) < eps))
+            h = max(p + 1, int(np.ceil(n * bandwidth_rq(tau, n, hs=hs))))
+            ir = np.arange(pz + 1, h + pz + 2)
+            ranked = resid[np.argsort(np.abs(resid), kind="stable")]
+            picked = ranked[ir[ir <= n] - 1]
+            if len(picked) < len(ir):
+                raise _stop(
+                    "variable lengths differ (found for 'xt')", "model.frame.default"
+                )
+            ord_resid = np.sort(picked)
+            xt = ir / (n - p)
+            sparsity = float(
+                rq_fit_br(np.column_stack([np.ones(len(xt)), xt]), ord_resid, 0.5)[
+                    "coefficients"
+                ][1]
+            )
+            cov = (((sparsity * sparsity) * xxinv) * tau) * (1 - tau)
+            scale = 1 / sparsity
+            serr = np.sqrt(np.diag(cov))
+        elif se == "nid":
+            h = bandwidth_rq(tau, n, hs=hs)
+            while (tau - h < 0) or (tau + h > 1):
+                h = h / 2
+            method = fit.method
+            bhi = np.asarray(rq_fit(x, y, tau=tau + h, method=method)["coefficients"])
+            blo = np.asarray(rq_fit(x, y, tau=tau - h, method=method)["coefficients"])
+            dyhat = r_matvec(x, bhi - blo)
+            if (dyhat <= 0).any():
+                warnings.warn(
+                    f"{int(np.sum(dyhat <= 0))} non-positive fis",
+                    UserWarning,
+                    stacklevel=3,
+                )
+            f = np.maximum(0.0, (2 * h) / (dyhat - eps))
+            fxxinv = _qr_r_inverse(np.sqrt(f)[:, None] * x, p)
+            fxxinv = r_matprod(fxxinv, np.ascontiguousarray(fxxinv.T))
+            xx = r_matprod(np.ascontiguousarray(x.T), x)
+            cov = (tau * (1 - tau)) * r_matprod(r_matprod(fxxinv, xx), fxxinv)
+            scale = r_mean(f)
+            serr = np.sqrt(np.diag(cov))
+        elif se == "ker":
+            from .._rquantile import r_quantile
+            from ..R import nmath
+
+            h = bandwidth_rq(tau, n, hs=hs)
+            while (tau - h < 0) or (tau + h > 1):
+                h = h / 2
+            uhat = y - r_matvec(x, coef)
+            spread = min(
+                float(np.sqrt(r_var(uhat))),
+                float(r_quantile(uhat, 0.75)[0] - r_quantile(uhat, 0.25)[0]) / 1.34,
+            )
+            h = (
+                nmath.qnorm5(tau + h, 0.0, 1.0, True, False)
+                - nmath.qnorm5(tau - h, 0.0, 1.0, True, False)
+            ) * spread
+            f = np.array([nmath.dnorm5(u / h, 0.0, 1.0, False) for u in uhat]) / h
+            fxxinv = _qr_r_inverse(np.sqrt(f)[:, None] * x, p)
+            fxxinv = r_matprod(fxxinv, np.ascontiguousarray(fxxinv.T))
+            cov = (tau * (1 - tau)) * r_matprod(
+                r_matprod(fxxinv, r_crossprod(x)), fxxinv
+            )
+            scale = r_mean(f)
+            serr = np.sqrt(np.diag(cov))
+        elif se in ("boot", "BLB", "extreme", "conquer"):
+            raise NotImplementedError(f"summary.rq(se = {se!r}) is not ported")
+        else:
+            serr = None
+        if se == "rank":
+            c = np.asarray(f["coefficients"], dtype=float)
+            self.coefficients = c
+            self.coef_colnames = f.get("coef_colnames")
+        else:
+            if serr is None:
+                # R's `coef[, 2] <- serr` with no `serr`
+                raise _stop("object 'serr' not found", "summary.rq")
+            table = np.column_stack([coef, coef, coef, coef])
+            table[:, 1] = serr
+            table[:, 2] = table[:, 0] / table[:, 1]
+            if rdf > 0:
+                table[:, 3] = 2 * (
+                    1
+                    - np.array(
+                        [_nmath.pt(abs(t), rdf, True, False) for t in table[:, 2]]
+                    )
+                )
+            else:
+                table[:, 3] = np.nan
+            self.coefficients = table
+            self.coef_colnames = ["Value", "Std. Error", "t value", "Pr(>|t|)"]
+        self.coef_rownames = vnames
+        if covariance:
+            if se != "rank":
+                self.cov = cov
+            if se == "iid":
+                self.scale = scale
+            if se in ("nid", "ker"):
+                self.Hinv = fxxinv
+                self.J = r_crossprod(x)
+                self.scale = scale
+        self.residuals = resid
+        self.rdf = rdf
+        self.tau = tau
+        self.se = se
+
+    def _print_text(self, digits: int = 5) -> str:
+        """``print.summary.rq``: the call, ``tau`` and the coefficient
+        table, each ``format(round(., digits))`` printed unquoted."""
+        from .._rformat import (
+            r_format_num,
+            r_print_named_vector,
+            r_print_string_matrix,
+        )
+
+        out = "\nCall: " + "\n".join(self._fit._call_lines()) + "\n"
+        out += f"\ntau: [1] {r_format_num(_r_round([self.tau], digits))[0]}\n"
+        out += "\nCoefficients:\n"
+        c = self.coefficients
+        cells = r_format_num(_r_round(c, digits).ravel(order="C"))
+        if c.ndim == 1:
+            return out + r_print_named_vector(cells, self.coef_rownames)
+        k = c.shape[1]
+        rows = [cells[i * k : (i + 1) * k] for i in range(c.shape[0])]
+        return out + r_print_string_matrix(rows, self.coef_rownames, self.coef_colnames)
+
+    def __repr__(self) -> str:
+        return self._print_text().removesuffix("\n")
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+class SummaryRqs(list):
+    """quantreg's ``summary.rqs``: one :class:`SummaryRq` per tau,
+    printed one after another (``print.summary.rqs``)."""
+
+    def _print_text(self) -> str:
+        return "".join(s._print_text() for s in self)
+
+    def __repr__(self) -> str:
+        return self._print_text().removesuffix("\n")
+
+    def __str__(self) -> str:
+        return self.__repr__()
+
+
+def _qr_r_inverse(x: np.ndarray, p: int) -> np.ndarray:
+    """``backsolve(qr(x)$qr[1:p, 1:p, drop = FALSE], diag(p))``: the
+    inverse of LINPACK's R factor (``dqrdc2`` at R's default tolerance,
+    its pivoting kept as R keeps it)."""
+    from .._rlinalg import r_backsolve
+    from ..R.linalg import dqrdc2
+
+    qr = dqrdc2(np.asarray(x, dtype=float), 1e-7)[0]
+    return r_backsolve(np.asarray(qr)[:p, :p], np.eye(p))
+
+
+def r_mean(x) -> float:
+    """base's ``mean`` of a double vector."""
+    from ..R.stats_summary import mean
+
+    return float(mean(np.asarray(x, dtype=float), na_rm=False))
+
+
+def r_var(x) -> float:
+    """stats' ``var`` of one double vector."""
+    from ..R.stats_summary import var
+
+    return float(var(np.asarray(x, dtype=float), na_rm=False))
 
 
 def _r_round(x, digits: int) -> np.ndarray:

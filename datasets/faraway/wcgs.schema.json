@@ -20,5 +20,8 @@
       "levels": ["absent", "present"],
       "ordered": false
     }
+  },
+  "storage": {
+    "chol": "integer"
   }
 }

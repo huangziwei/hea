@@ -7,7 +7,7 @@ from typing import ClassVar
 
 import numpy as np
 
-from ..aes import split_layer_kwargs
+from ..aes import FromTheme, split_layer_kwargs
 from .geom import Geom
 
 
@@ -15,12 +15,12 @@ from .geom import Geom
 class GeomPoint(Geom):
     default_aes: dict = field(
         default_factory=lambda: {
-            "shape": 19,
-            "colour": "black",
-            "fill": None,
-            "size": 1.5,
+            "shape": FromTheme("pointshape"),
+            "colour": FromTheme("colour %||% ink"),
+            "fill": FromTheme("fill %||% NA"),
+            "size": FromTheme("pointsize"),
             "alpha": None,
-            "stroke": 0.5,
+            "stroke": FromTheme("borderwidth"),
         }
     )
     required_aes: tuple = ("x", "y")
@@ -38,7 +38,7 @@ class GeomPoint(Geom):
         def col(name):
             if name in data.columns:
                 return data[name].to_list()
-            return [self.default_aes.get(name)] * n
+            return [self.default_value(name)] * n
 
         draw_points(
             ax,

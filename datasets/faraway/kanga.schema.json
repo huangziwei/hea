@@ -8,5 +8,17 @@
       "levels": ["Female", "Male"],
       "ordered": false
     }
+  },
+  "storage": {
+    "basilar.length": "integer",
+    "occipitonasal.length": "integer",
+    "palate.length": "integer",
+    "palate.width": "integer",
+    "nasal.length": "integer",
+    "squamosal.depth": "integer",
+    "zygomatic.width": "integer",
+    "rostral.width": "integer",
+    "occipital.depth": "integer",
+    "mandible.length": "integer"
   }
 }

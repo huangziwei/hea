@@ -8,5 +8,8 @@
       "levels": ["best", "second", "third", "worst"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

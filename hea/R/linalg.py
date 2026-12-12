@@ -153,27 +153,138 @@ def dqrdc2(x: np.ndarray, tol: float = 1e-7):
     return np.ascontiguousarray(qr), qraux, jpvt, k
 
 
-def kappa(z: np.ndarray) -> float:
-    """R ``kappa(z)`` with ``kappa.default``'s defaults (``exact = FALSE``,
-    ``method = "qr"``, ``norm = NULL``): ``kappa.qr(qr(z))``. That is R's
-    LINPACK ``qr`` (``dqrdc2``, ``tol = 1e-7``) of ``z``, or of ``t(z)`` when
-    ``z`` is wide, then ``.kappa_tri`` on the leading square block of the
-    triangular factor with its ``LINPACK = TRUE`` default:
-    ``1/dtrco(R, job = 1)``, the reciprocal of LINPACK's 1-norm
-    reciprocal-condition estimate. An exactly singular factor gives
-    ``rcond = 0`` and so ``Inf``, as in R."""
+def _kappa_tri(z, exact: bool = False, norm=None, uplo: str = "U") -> float:
+    """R's ``.kappa_tri`` (kappa.R) with ``LINPACK = TRUE``: 0 for an empty
+    ``z``. ``exact``: the 2-norm ratio of the largest to the smallest
+    singular value (``Inf`` when the largest is 0), or for another
+    ``norm`` ``norm(z) * norm(solve(z))``. Otherwise ``1/dtrco(z, job)``
+    for the triangle ``uplo`` (``job = 1`` for ``"U"``): ``norm`` the
+    1-norm, the infinity norm (``"I"``, on ``t(z)``) or, with R's warnings,
+    the 1-norm in place of ``"2"`` or of any other."""
+    import warnings
+
+    from .._rlinalg import r_norm, r_solve, r_svd
     from ._linpack import _dtrco
 
     z = np.asarray(z, dtype=float)
-    if z.ndim != 2 or 0 in z.shape:
+    if 0 in z.shape:
         return 0.0
-    if z.shape[0] < z.shape[1]:
+    if exact:
+        if norm is None or norm == "2":
+            sv = np.asarray(r_svd(z, 0, 0)["d"], dtype=float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return float(sv[0] / sv[-1]) if sv[0] else math.inf
+        return r_norm(z, norm) * r_norm(r_solve(z), norm)
+    p = z.shape[0]
+    if p != z.shape[1]:
+        raise ValueError("triangular matrix should be square")
+    if norm is None:
+        norm = "1"
+    elif norm == "2":
+        warnings.warn("using 1-norm approximation for approximate 2-norm", stacklevel=3)
+        norm = "1"
+    elif str(norm).upper() not in ("1", "O", "I"):
+        warnings.warn(f'norm="{norm}" not available here; using norm="1"', stacklevel=3)
+        norm = "1"
+    if norm == "I":
         z = z.T
-    qr, _qraux, _jpvt, _rank = dqrdc2(z, tol=1e-7)
-    p = qr.shape[1]
-    R = np.triu(qr[:p, :p])
-    rcond = _dtrco(R, p, 1)
+    rcond = _dtrco(z, p, 1 if uplo == "U" else 0)
     return math.inf if rcond == 0.0 else 1.0 / rcond
+
+
+def kappa_qr(q: dict, exact: bool = False, norm=None) -> float:
+    """R's ``kappa.qr``: :func:`_kappa_tri` of the leading square block of
+    the triangle of ``q$qr`` (R's ``qr`` list), the part below the diagonal
+    set to 0."""
+    qr = np.asarray(q["qr"], dtype=float)
+    n, p = qr.shape
+    R = qr[:p, :] if n > p else (qr[:, :n] if n < p else qr)
+    return _kappa_tri(np.triu(R), exact=exact, norm=norm)
+
+
+def kappa(
+    z,
+    exact: bool = False,
+    norm=None,
+    method: str = "qr",
+    triangular: bool = False,
+    uplo: str = "U",
+) -> float:
+    """R ``kappa.default(z, exact, norm, method, triangular, uplo)``: 0 for
+    an empty matrix. ``exact``: the 2-norm condition number from the
+    singular values, or ``norm(z) * norm(solve(z))`` for another ``norm``.
+    Otherwise, by default, :func:`kappa_qr` of R's LINPACK ``qr``
+    (``dqrdc2``, ``tol = 1e-7``) of ``z``, or of ``t(z)`` when ``z`` is
+    wide: ``1/dtrco(R, job = 1)``, the reciprocal of LINPACK's 1-norm
+    reciprocal-condition estimate, ``Inf`` for an exactly singular factor.
+    ``method = "direct"`` on a square ``z``: :func:`_kappa_tri` when
+    ``triangular``, else ``1/La_dgecon(z, norm)``, the LAPACK estimate
+    in the 1-norm or the infinity norm from the LU factors (``Inf`` when a
+    pivot is zero)."""
+    from .._rlinalg import r_norm, r_solve, r_svd
+    from .._rlinalg import r_qr as _r_qr
+    from ._shared import match_arg
+
+    z = np.asarray(z, dtype=float)
+    if z.ndim < 2:
+        z = z.reshape(-1, 1)
+    if 0 in z.shape:
+        return 0.0
+    if exact:
+        if norm is None or norm == "2":
+            sv = np.asarray(r_svd(z, 0, 0)["d"], dtype=float)
+            with np.errstate(divide="ignore", invalid="ignore"):
+                return float(sv[0] / sv[-1]) if sv[0] else math.inf
+        return r_norm(z, norm) * r_norm(r_solve(z), norm)
+    method = match_arg(method, ["qr", "direct"])
+    if method == "qr" or z.shape[0] != z.shape[1]:
+        return kappa_qr(_r_qr(z.T if z.shape[0] < z.shape[1] else z, 1e-7), norm=norm)
+    if triangular:
+        return _kappa_tri(z, norm=norm, uplo=uplo)
+    rcond = _la_dgecon(z, "1" if norm is None else norm)
+    return math.inf if rcond == 0.0 else 1.0 / rcond
+
+
+def _la_rcond_type(typstr) -> str:
+    """Lapack.c's ``La_rcond_type``: ``"O"`` for ``"1"``/``"O"``, ``"I"``
+    for ``"I"`` (either case), else R's error."""
+    s = str(typstr)
+    if len(s) != 1:
+        raise ValueError(
+            f"argument type[1]='{s}' must be a character string of string length 1"
+        )
+    t = s.upper()
+    if t == "1":
+        return "O"
+    if t not in ("O", "I"):
+        raise ValueError(f"argument type[1]='{s}' must be one of '1','O', or 'I'")
+    return t
+
+
+def _la_dgecon(z, norm) -> float:
+    """Lapack.c's ``La_dgecon`` (R's ``rcond`` of a square matrix):
+    ``dlange(norm, A)``, the LU factors of ``duplicate(A)`` by ``dgetrf``
+    (``rcond = 0`` when a pivot is exactly zero), then ``dgecon(norm)``."""
+    from .. import _rlapack
+    from .._rlinalg import _dgesv_twin, _r_dgecon_rs, _r_dgesv_rs, r_norm
+
+    z = np.asarray(z, dtype=float)
+    t = _la_rcond_type(norm)
+    n = z.shape[1]
+    anorm = r_norm(z, t)
+    _xt, lut, _ipiv, info = (_r_dgesv_rs or _dgesv_twin)(
+        np.ascontiguousarray(z.T), np.zeros((0, n))
+    )
+    if info < 0:
+        raise ValueError(f"error code {info} from Lapack routine 'dgetrf()'")
+    if info > 0:
+        return 0.0
+    rcond, info = (_r_dgecon_rs or _rlapack.r_dgecon)(
+        np.ascontiguousarray(np.asarray(lut)[:, :n]), anorm, t, True
+    )
+    if info:
+        raise ValueError(f"error code {info} from Lapack routine 'dgecon()'")
+    return rcond
 
 
 def _job_flags(job: int):
@@ -304,19 +415,22 @@ def dqrsl(
 def lminfl(
     qr: np.ndarray, qraux: np.ndarray, k: int, resid: np.ndarray, tol: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """R's ``influence`` (stats ``influence.c``) over ``lminfl.f`` for one
-    response: ``(hat, sigma)``. The hat diagonal sums the squares of the
-    first ``k`` columns of ``Q``, each from ``dqrsl`` (job 10000) on a unit
-    vector in the first column of ``sigma``; entries at or above ``1 -
-    tol`` become 1. ``sigma[i]`` is ``sqrt((sum - r_i^2/(1 - h_i))/(n - k -
-    1))``, or ``sqrt(sum/(n - k - 1))`` where ``h_i`` is 1, with ``sum`` the
-    residuals' sum of squares. R's arm64 build fuses ``hat + s*s`` and ``sum
-    + r*r`` (one ``fmadd`` each) and loops in order."""
+    """R's ``influence`` (stats ``influence.c``) over ``lminfl.f``: ``(hat,
+    sigma)`` for the residual vector or ``n x q`` matrix ``resid``. The hat
+    diagonal sums the squares of the first ``k`` columns of ``Q``, each from
+    ``dqrsl`` (job 10000) on a unit vector in the first column of ``sigma``;
+    entries at or above ``1 - tol`` become 1. ``sigma[i, j]`` is ``sqrt((sum
+    - r_ij^2/(1 - h_i))/(n - k - 1))``, or ``sqrt(sum/(n - k - 1))`` where
+    ``h_i`` is 1, with ``sum`` the sum of squares of residual column ``j``;
+    ``sigma`` has ``resid``'s shape. R's arm64 build fuses ``hat + s*s`` and
+    ``sum + r*r`` (one ``fmadd`` each) and loops in order."""
     qr = np.asarray(qr, dtype=float)
     resid = np.asarray(resid, dtype=float)
     n = qr.shape[0]
+    R = resid.reshape(n, 1) if resid.ndim == 1 else resid
+    q = R.shape[1]
     hat = np.zeros(n)
-    sigma = r_vector_like((n, 1))
+    sigma = r_vector_like((n, max(q, 1)))
     col = sigma[:, 0]
     for j in range(k):
         col[:] = 0.0
@@ -325,19 +439,20 @@ def lminfl(
         hat = _rfma_vec(col, col, hat)
     hat[hat >= 1.0 - tol] = 1.0
     denom = np.float64(n - k - 1)
-    ssq = 0.0
-    for r in resid:
-        ssq = _rfma(float(r), float(r), ssq)
-    ssq = np.float64(ssq)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        out = np.where(
-            hat < 1.0,
-            np.sqrt((ssq - resid * resid / (1.0 - hat)) / denom),
-            np.sqrt(ssq / denom),
-        )
-    col[:] = out
+    for j in range(q):
+        r = R[:, j]
+        ssq = 0.0
+        for v in r:
+            ssq = _rfma(float(v), float(v), ssq)
+        ssq = np.float64(ssq)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            sigma[:, j] = np.where(
+                hat < 1.0,
+                np.sqrt((ssq - r * r / (1.0 - hat)) / denom),
+                np.sqrt(ssq / denom),
+            )
     hat[hat > 1.0 - tol] = 1.0
-    return hat, np.array(col)
+    return hat, (np.array(sigma[:, 0]) if resid.ndim == 1 else np.array(sigma[:, :q]))
 
 
 def dqrls(x: np.ndarray, y: np.ndarray, tol: float = 1e-7):
