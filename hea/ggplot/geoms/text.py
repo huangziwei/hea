@@ -1,82 +1,128 @@
-"""``geom_text()`` and ``geom_label()`` — text annotations at (x, y).
+"""``geom_text()`` and ``geom_label()`` (ggplot2's geom-text.R and
+geom-label.R), drawn as grid's ``textGrob`` and ggplot2's ``labelGrob``;
+and ``geom_text_repel()``/``geom_label_repel()`` after ggrepel.
 
-Smaller surface than ggplot2's full geom_text: we ship the common
-arguments (``hjust``, ``vjust``, ``angle``, ``size``, ``colour``,
-``family``, ``fontface``). ``geom_label`` adds a rounded background
-box; surface mirrors ggplot2's: ``fill``, ``label_padding``, ``label_r``
-(corner radius), ``label_size`` (border line width).
-
-``geom_label_repel`` ports ggrepel's ``geom_label_repel``: a force
-simulation pushes overlapping labels apart and away from data points,
-with connector segments back to each anchor. The simulation runs in
-display coordinates after the figure's first draw (when matplotlib's
-renderer can report accurate text bboxes); a one-shot draw_event
-callback handles this transparently.
+The repel geoms place labels with a force simulation that pushes
+overlapping labels apart and away from data points, with connector
+segments back to each anchor. The simulation runs in display coordinates
+after the figure's first draw (when matplotlib's renderer can report
+accurate text bboxes); a one-shot draw_event callback handles this.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 
 import numpy as np
 
-from ..aes import split_layer_kwargs
+from ..._rformat import r_as_character_double
+from .._util import DEPRECATED, PT, arg_match0, linewidth_points
+from ..aes import FromTheme, split_layer_kwargs
 from .geom import Geom
 
+
+def _label_text(label) -> str:
+    """A label as R draws it: ``as.character`` of the value (a double with
+    15 significant digits, a logical as ``TRUE``/``FALSE``)."""
+    if isinstance(label, bool):
+        return "TRUE" if label else "FALSE"
+    if isinstance(label, float):
+        return r_as_character_double(label)
+    return str(label)
+
+
 _PT_PER_MM = 72.27 / 25.4
+
+_TEXT_UNITS = {"mm": PT, "pt": 1.0, "cm": PT * 10, "in": 72.27, "pc": 12.0}
+
+
+def resolve_text_unit(unit: str) -> float:
+    """ggplot2's ``resolve_text_unit``: the font size in points of one
+    ``size`` unit."""
+    return _TEXT_UNITS[arg_match0(unit, _TEXT_UNITS, "unit")]
 
 
 @dataclass
 class GeomText(Geom):
+    """ggplot2's ``GeomText`` (geom-text.R): each row's ``label`` at
+    ``(x, y)``, drawn as grid's ``textGrob``."""
+
+    key_glyph: str = "text"
+
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "size": 3.88,
+            "colour": FromTheme("colour %||% ink"),
+            "family": FromTheme("family"),
+            "size": FromTheme("fontsize"),
             "angle": 0.0,
             "hjust": 0.5,
             "vjust": 0.5,
-            "alpha": 1.0,
-            "family": "",
-            "fontface": "plain",
+            "alpha": None,
+            "fontface": 1,
             "lineheight": 1.2,
         }
     )
     required_aes: tuple = ("x", "y", "label")
+    non_missing_aes: ClassVar[tuple[str, ...]] = ("angle",)
+
+    def draw_layer(self, data, ax, params: dict) -> None:
+        self.draw_text(
+            data,
+            ax,
+            parse=bool(params.get("parse", False)),
+            check_overlap=bool(params.get("check_overlap", False)),
+            size_unit=params.get("size_unit", "mm"),
+        )
 
     def draw_panel(self, data, ax) -> None:
-        from .._util import r_color
+        self.draw_text(data, ax)
+
+    def draw_text(self, data, ax, *, parse=False, check_overlap=False, size_unit="mm"):
+        """``GeomText$draw_panel``: the labels (``as.character``), their
+        colour with its ``alpha``, ``size`` in ``size_unit`` as the font
+        size, ``family``, ``fontface`` and ``lineheight``, justified by
+        ``compute_just`` and rotated by ``angle``."""
+        from .._util import scales_alpha
+        from ._textgrob import TextGrob, font_properties
 
         if len(data) == 0:
             return
-        x = data["x"].to_numpy()
-        y = data["y"].to_numpy()
-        labels = data["label"].to_list()
+        if parse:
+            raise NotImplementedError(
+                "`parse = TRUE` labels are R plotmath expressions, which hea does "
+                "not draw."
+            )
+        unit = resolve_text_unit(size_unit)
+        n = len(data)
 
-        colour = data["colour"].to_list() if "colour" in data.columns else None
-        size = data["size"].to_numpy() if "size" in data.columns else None
-        angle = data["angle"].to_numpy() if "angle" in data.columns else None
-        hjust = data["hjust"].to_numpy() if "hjust" in data.columns else None
-        vjust = data["vjust"].to_numpy() if "vjust" in data.columns else None
+        def col(name):
+            if name in data.columns:
+                return data[name].to_list()
+            return [self.default_value(name)] * n
 
-        x_range, y_range = _axis_ranges_for_inward(ax, x, y, hjust, vjust)
-
-        for i, label in enumerate(labels):
-            if label is None:
-                continue
-            h_raw = hjust[i] if hjust is not None else self.default_aes["hjust"]
-            v_raw = vjust[i] if vjust is not None else self.default_aes["vjust"]
-            kwargs = {
-                "color": r_color(colour[i]) if colour else self.default_aes["colour"],
-                "fontsize": float(size[i]) * _PT_PER_MM
-                if size is not None
-                else self.default_aes["size"] * _PT_PER_MM,
-                "rotation": float(angle[i])
-                if angle is not None
-                else self.default_aes["angle"],
-                "ha": _hjust_to_ha(_resolve_just(h_raw, x[i], x_range, axis="h")),
-                "va": _vjust_to_va(_resolve_just(v_raw, y[i], y_range, axis="v")),
-            }
-            ax.text(x[i], y[i], str(label), **kwargs)
+        size = col("size")
+        family = col("family")
+        face = col("fontface")
+        ax.add_artist(
+            TextGrob(
+                [_label_text(v) for v in data["label"].to_list()],
+                data["x"].cast(float).to_numpy(),
+                data["y"].cast(float).to_numpy(),
+                hjust=col("hjust"),
+                vjust=col("vjust"),
+                rot=col("angle"),
+                colours=[
+                    scales_alpha(c, a) for c, a in zip(col("colour"), col("alpha"))
+                ],
+                fontprops=[
+                    font_properties(family[i], face[i], float(size[i]) * unit)
+                    for i in range(n)
+                ],
+                lineheights=col("lineheight"),
+                check_overlap=check_overlap,
+            )
+        )
 
 
 _HJUST_ALIASES = {
@@ -167,122 +213,156 @@ def geom_text(
     data=None,
     *,
     stat="identity",
-    position="identity",
+    position="nudge",
+    parse=False,
+    check_overlap=False,
+    size_unit="mm",
     na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
+    """ggplot2's ``geom_text``: each row's ``label`` at ``(x, y)``; with
+    ``check_overlap``, a label that overlaps an earlier one is not drawn.
+    ``nudge_x``/``nudge_y`` set the default nudge position's offsets."""
+    from ..layer import Layer, validate_subclass
 
     aes_params, geom_params = split_layer_kwargs(kwargs)
-
     return Layer(
         geom=GeomText(),
-        stat=resolve_stat(stat),
-        position=resolve_position(position),
+        stat=validate_subclass(stat, "Stat"),
+        position=validate_subclass(position, "Position"),
         mapping=mapping,
         data=data,
         aes_params=aes_params,
-        geom_params=geom_params,
+        geom_params={
+            "parse": parse,
+            "check_overlap": check_overlap,
+            "size_unit": size_unit,
+            **geom_params,
+        },
         na_rm=na_rm,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
     )
 
 
 @dataclass
 class GeomLabel(GeomText):
-    """``geom_text`` plus a rounded background box (ggplot2 ``geom_label``).
+    """ggplot2's ``GeomLabel`` (geom-label.R): each row's ``label`` in a
+    rounded box, drawn as its ``labelGrob``."""
 
-    Mirrors ggplot2's ``GeomLabel$default_aes`` (R/geom-label.R) — adds
-    ``fill = "white"``, ``linewidth = 0.5 * borderwidth = 0.25``,
-    ``linetype = "solid"`` to ``GeomText``'s defaults.
-    """
+    key_glyph: str = "label"
 
+    non_missing_aes: ClassVar[tuple[str, ...]] = ()
+    required_aes: tuple = ("x", "y", "label")
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "black",
-            "fill": "white",
-            "size": 3.88,
+            "colour": FromTheme("colour %||% ink"),
+            "fill": FromTheme("fill %||% paper"),
+            "family": FromTheme("family"),
+            "size": FromTheme("fontsize"),
             "angle": 0.0,
             "hjust": 0.5,
             "vjust": 0.5,
-            "alpha": 1.0,
-            "family": "",
-            "fontface": "plain",
+            "alpha": None,
+            "fontface": 1,
             "lineheight": 1.2,
-            "linewidth": 0.25,
-            "linetype": "solid",
+            "linewidth": FromTheme("borderwidth * 0.5"),
+            "linetype": FromTheme("bordertype"),
         }
     )
-    label_padding: float = 0.25  # ggplot2 default in lines; we treat as box pad
-    label_r: float = 0.15  # corner radius
-    label_size: float = 0.25  # border line width (mm)
+
+    def draw_layer(self, data, ax, params: dict) -> None:
+        self.draw_label(
+            data,
+            ax,
+            parse=bool(params.get("parse", False)),
+            label_padding=params.get("label_padding", 0.25),
+            label_r=params.get("label_r", 0.15),
+            border_colour=params.get("border_colour"),
+            text_colour=params.get("text_colour"),
+            size_unit=params.get("size_unit", "mm"),
+        )
 
     def draw_panel(self, data, ax) -> None:
-        from .._util import r_color
+        self.draw_label(data, ax)
+
+    def draw_label(
+        self,
+        data,
+        ax,
+        *,
+        parse=False,
+        label_padding=0.25,
+        label_r=0.15,
+        border_colour=None,
+        text_colour=None,
+        size_unit="mm",
+    ):
+        """``GeomLabel$draw_panel``: the text in ``text_colour`` (else its
+        ``colour``), the box filled with its ``fill`` at its ``alpha`` and
+        edged in ``border_colour`` (else its ``colour``; none when the
+        ``linewidth`` is 0), ``label_padding`` lines (one number or top,
+        right, bottom, left) around the text and corners of ``label_r``
+        lines."""
+        from ...plot._util import lty_style
+        from .._util import scales_alpha
+        from ._textgrob import LabelGrob, font_properties
 
         if len(data) == 0:
             return
-        x = data["x"].to_numpy()
-        y = data["y"].to_numpy()
-        labels = data["label"].to_list()
-        n = len(labels)
-
-        colour = (
-            data["colour"].to_list()
-            if "colour" in data.columns
-            else [self.default_aes["colour"]] * n
-        )
-        fill = (
-            data["fill"].to_list()
-            if "fill" in data.columns
-            else [self.default_aes["fill"]] * n
-        )
-        size = (
-            data["size"].to_numpy()
-            if "size" in data.columns
-            else [self.default_aes["size"]] * n
-        )
-        angle = (
-            data["angle"].to_numpy()
-            if "angle" in data.columns
-            else [self.default_aes["angle"]] * n
-        )
-        hjust = (
-            data["hjust"].to_numpy()
-            if "hjust" in data.columns
-            else [self.default_aes["hjust"]] * n
-        )
-        vjust = (
-            data["vjust"].to_numpy()
-            if "vjust" in data.columns
-            else [self.default_aes["vjust"]] * n
-        )
-
-        border_pt = float(self.label_size) * _PT_PER_MM
-
-        x_range, y_range = _axis_ranges_for_inward(ax, x, y, hjust, vjust)
-
-        for i, label in enumerate(labels):
-            if label is None:
-                continue
-            ax.text(
-                x[i],
-                y[i],
-                str(label),
-                color=r_color(colour[i]),
-                fontsize=float(size[i]) * _PT_PER_MM,
-                rotation=float(angle[i]),
-                ha=_hjust_to_ha(_resolve_just(hjust[i], x[i], x_range, axis="h")),
-                va=_vjust_to_va(_resolve_just(vjust[i], y[i], y_range, axis="v")),
-                bbox={
-                    "boxstyle": f"round,pad={float(self.label_padding)},"
-                    f"rounding_size={float(self.label_r)}",
-                    "facecolor": r_color(fill[i]),
-                    "edgecolor": r_color(colour[i]),
-                    "linewidth": border_pt,
-                },
+        if parse:
+            raise NotImplementedError(
+                "`parse = TRUE` labels are R plotmath expressions, which hea does "
+                "not draw."
             )
+        unit = resolve_text_unit(size_unit)
+        n = len(data)
+
+        def col(name):
+            if name in data.columns:
+                return data[name].to_list()
+            return [self.default_value(name)] * n
+
+        padding = (
+            list(label_padding) * (4 // len(label_padding))
+            if isinstance(label_padding, (list, tuple))
+            else [label_padding] * 4
+        )
+        colour = col("colour")
+        text_col = [scales_alpha(text_colour or c, None) for c in colour]
+        linewidth = col("linewidth")
+        border = [
+            (0.0, 0.0, 0.0, 0.0) if lw == 0 else scales_alpha(border_colour or c, None)
+            for c, lw in zip(colour, linewidth)
+        ]
+        lw_pt = [linewidth_points(float(lw)) for lw in linewidth]
+        size = col("size")
+        family = col("family")
+        face = col("fontface")
+        ax.add_artist(
+            LabelGrob(
+                [_label_text(v) for v in data["label"].to_list()],
+                data["x"].cast(float).to_numpy(),
+                data["y"].cast(float).to_numpy(),
+                hjust=col("hjust"),
+                vjust=col("vjust"),
+                rot=col("angle"),
+                text_colours=text_col,
+                fontprops=[
+                    font_properties(family[i], face[i], float(size[i]) * unit)
+                    for i in range(n)
+                ],
+                lineheights=col("lineheight"),
+                padding=padding,
+                r=label_r,
+                border_colours=border,
+                fills=[scales_alpha(f, a) for f, a in zip(col("fill"), col("alpha"))],
+                linewidths=lw_pt,
+                linestyles=[lty_style(lt, w) for lt, w in zip(col("linetype"), lw_pt)],
+            )
+        )
 
 
 def geom_label(
@@ -290,30 +370,58 @@ def geom_label(
     data=None,
     *,
     stat="identity",
-    position="identity",
-    na_rm=False,
+    position="nudge",
+    parse=False,
     label_padding=0.25,
     label_r=0.15,
-    label_size=0.25,
+    label_size=DEPRECATED,
+    border_colour=None,
+    border_color=None,
+    text_colour=None,
+    text_color=None,
+    size_unit="mm",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
+    """ggplot2's ``geom_label``: each row's ``label`` in a rounded box,
+    padded by ``label_padding`` lines with corners of ``label_r`` lines;
+    ``label_size``, deprecated, is the ``linewidth``."""
 
+    from .._util import deprecate_warn
+    from ..layer import Layer, validate_subclass
+
+    if label_size is not DEPRECATED:
+        msg = (
+            "The `label.size` argument of `geom_label()` is deprecated as of "
+            "ggplot2 3.5.0.\nℹ Please use the `linewidth` argument instead."
+        )
+        deprecate_warn(msg, stacklevel=2)
+        if kwargs.get("linewidth") is None:
+            kwargs["linewidth"] = label_size
     aes_params, geom_params = split_layer_kwargs(kwargs)
-
     return Layer(
-        geom=GeomLabel(
-            label_padding=label_padding, label_r=label_r, label_size=label_size
-        ),
-        stat=resolve_stat(stat),
-        position=resolve_position(position),
+        geom=GeomLabel(),
+        stat=validate_subclass(stat, "Stat"),
+        position=validate_subclass(position, "Position"),
         mapping=mapping,
         data=data,
         aes_params=aes_params,
-        geom_params=geom_params,
+        geom_params={
+            "parse": parse,
+            "label_padding": label_padding,
+            "label_r": label_r,
+            "size_unit": size_unit,
+            "border_colour": border_color
+            if border_color is not None
+            else border_colour,
+            "text_colour": text_color if text_color is not None else text_colour,
+            **geom_params,
+        },
         na_rm=na_rm,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
     )
 
 
@@ -337,6 +445,31 @@ class GeomLabelRepel(GeomLabel):
     portable; matplotlib supports its own mathtext with ``$...$``.
     """
 
+    # ggrepel's own defaults, which the theme does not set
+    default_aes: dict = field(
+        default_factory=lambda: {
+            "colour": "black",
+            "fill": "white",
+            "size": 3.88,
+            "angle": 0.0,
+            "alpha": None,
+            "family": "",
+            "fontface": 1,
+            "lineheight": 1.2,
+            "hjust": 0.5,
+            "vjust": 0.5,
+            "linewidth": 0.25,
+            "linetype": 1,
+        }
+    )
+
+    key_glyph: str = "label"
+
+    non_missing_aes: ClassVar[tuple[str, ...]] = ()
+
+    label_padding: float = 0.25
+    label_r: float = 0.15
+    label_size: float = 0.25
     nudge_x: float = 0.0
     nudge_y: float = 0.0
     force: float = 1.0
@@ -360,15 +493,18 @@ class GeomLabelRepel(GeomLabel):
     ylim: tuple | None = None
     verbose: bool = False
 
+    def draw_layer(self, data, ax, params: dict) -> None:
+        self.draw_panel(data, ax)
+
     def _make_text_artist(self, ax, x, y, label, *, colour, fill, size, angle, ha, va):
         """Render this label as text inside a rounded box (geom_label style)."""
         from .._util import r_color
 
-        border_pt = float(self.label_size) * _PT_PER_MM
+        border_pt = linewidth_points(float(self.label_size))
         return ax.text(
             x,
             y,
-            str(label),
+            _label_text(label),
             color=r_color(colour),
             fontsize=float(size) * _PT_PER_MM,
             rotation=float(angle),
@@ -521,9 +657,7 @@ def geom_label_repel(
     verbose=False,
     **kwargs,
 ):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
+    from ..layer import Layer, validate_subclass
 
     aes_params, geom_params = split_layer_kwargs(kwargs)
 
@@ -555,8 +689,8 @@ def geom_label_repel(
             ylim=ylim,
             verbose=verbose,
         ),
-        stat=resolve_stat(stat),
-        position=resolve_position(position),
+        stat=validate_subclass(stat, "Stat"),
+        position=validate_subclass(position, "Position"),
         mapping=mapping,
         data=data,
         aes_params=aes_params,
@@ -571,6 +705,24 @@ class GeomTextRepel(GeomText):
     connector machinery as :class:`GeomLabelRepel`, but the labels render
     as bare text (no rounded background box). Useful when you want repel
     behaviour without the visual weight of a fill/border."""
+
+    # ggrepel's own defaults, which the theme does not set
+    default_aes: dict = field(
+        default_factory=lambda: {
+            "colour": "black",
+            "size": 3.88,
+            "angle": 0.0,
+            "alpha": None,
+            "family": "",
+            "fontface": 1,
+            "lineheight": 1.2,
+            "hjust": 0.5,
+            "vjust": 0.5,
+        }
+    )
+    key_glyph: str = "text"
+
+    non_missing_aes: ClassVar[tuple[str, ...]] = ()
 
     nudge_x: float = 0.0
     nudge_y: float = 0.0
@@ -602,7 +754,7 @@ class GeomTextRepel(GeomText):
         return ax.text(
             x,
             y,
-            str(label),
+            _label_text(label),
             color=r_color(colour),
             fontsize=float(size) * _PT_PER_MM,
             rotation=float(angle),
@@ -612,6 +764,7 @@ class GeomTextRepel(GeomText):
         )
 
     draw_panel = GeomLabelRepel.draw_panel
+    draw_layer = GeomLabelRepel.draw_layer
 
 
 def geom_text_repel(
@@ -645,9 +798,7 @@ def geom_text_repel(
     verbose=False,
     **kwargs,
 ):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
+    from ..layer import Layer, validate_subclass
 
     aes_params, geom_params = split_layer_kwargs(kwargs)
 
@@ -676,8 +827,8 @@ def geom_text_repel(
             ylim=ylim,
             verbose=verbose,
         ),
-        stat=resolve_stat(stat),
-        position=resolve_position(position),
+        stat=validate_subclass(stat, "Stat"),
+        position=validate_subclass(position, "Position"),
         mapping=mapping,
         data=data,
         aes_params=aes_params,
@@ -740,7 +891,7 @@ def _do_repel(
 
     from matplotlib.patches import FancyArrowPatch
 
-    from ...plot._util import r_lty
+    from ...plot._util import lty_style
     from .._util import r_color
 
     n = len(text_artists)
@@ -888,10 +1039,10 @@ def _do_repel(
             continue
         ta.set_position((float(new_data[i, 0]), float(new_data[i, 1])))
 
-    linestyle = r_lty(segment_linetype)
+    seg_lw = linewidth_points(segment_size_mm)
+    linestyle = lty_style(segment_linetype, seg_lw)
     arrowstyle = "-|>" if arrow else "-"
     connstyle = f"arc3,rad={float(segment_curvature)}"
-    seg_lw = segment_size_mm * _PT_PER_MM
     for i in range(n):
         if hide_mask[i]:
             continue

@@ -4,5 +4,9 @@
       "levels": ["g", "r"],
       "ordered": false
     }
+  },
+  "storage": {
+    "x": "double",
+    "y": "double"
   }
 }

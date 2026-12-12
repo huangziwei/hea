@@ -32,7 +32,7 @@ worktrees/
 
 # Rust / maturin
 /target/
-rust/target/
+rust/target*
 .cargo-home/
 hea/_rs*.so
 hea/_rs*.pyd

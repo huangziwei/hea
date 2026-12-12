@@ -1,0 +1,15 @@
+{
+  "storage": {
+    "incomegp": "double",
+    "house": "double",
+    "children": "double",
+    "singpar": "double",
+    "agegp": "double",
+    "bankacc": "double",
+    "bsocacc": "double",
+    "manage": "double",
+    "ccarduse": "double",
+    "cigbuy": "double",
+    "xmasbuy": "double"
+  }
+}

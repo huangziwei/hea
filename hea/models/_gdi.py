@@ -877,12 +877,15 @@ def gdi1(a: SimpleNamespace) -> None:
         n, m, deriv != 0, deriv2,
     )  # fmt: skip
     if reml != 0:
-        j = float(n - mp)
-        a.p0 /= j
-        if deriv != 0:
-            a.p1[:m] /= j
-        if deriv > 1:
-            a.p2[: m * m] /= j
+        # IEEE division, as gdi.c's: n == Mp (no penalties on a p-row
+        # problem) gives NaN or Inf, not an error
+        j = np.float64(n - mp)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a.p0 = float(np.float64(a.p0) / j)
+            if deriv != 0:
+                a.p1[:m] /= j
+            if deriv > 1:
+                a.p2[: m * m] /= j
 
     piv = pk.pivot1[:rank]
     if deriv != 0:

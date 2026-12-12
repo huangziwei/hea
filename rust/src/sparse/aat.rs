@@ -11,9 +11,10 @@
 //! `C = CHOLMOD(aat) (A, fset, fsize, -2, Common)` at `cholmod_amd.c:122` —
 //! and the numeric factorization then consumes `A` and `A'` directly.
 //!
-//! **Scope: pattern only, `fset == NULL`.** Upstream builds seven numeric
-//! instantiations and a pattern one; only the pattern one is reachable from
-//! here, because the only caller wants an ordering. The `A(:,f)` column-subset
+//! **Scope: `fset == NULL`.** Upstream builds seven numeric instantiations
+//! and a pattern one. [`aat`] is the pattern one, which the ordering wants;
+//! [`crossprod_dense`] is the real one as Matrix's `crossprod` reaches it,
+//! with its result held dense. The `A(:,f)` column-subset
 //! variant has no consumer either — `cholmod_analyze` passes `fset` straight
 //! through from its own argument, and nothing in this crate supplies one.
 //!
@@ -33,6 +34,7 @@
 use std::borrow::Cow;
 
 use super::symbolic::{transpose_unsym, Sparse};
+use crate::nmath::util::rfma;
 
 pub fn aat(a: &Sparse, mode: i32) -> Sparse<'static> {
     debug_assert!(a.stype == 0, "cholmod_aat wants an unsymmetric A");
@@ -109,6 +111,46 @@ pub fn aat(a: &Sparse, mode: i32) -> Sparse<'static> {
         stype: 0,
         sorted: false,
     }
+}
+
+/// Matrix's `crossprod(x)` for a sparse `x` with `ncol` columns, held as CSR
+/// (`xp`, `xj`, `xv`) with no column stored twice in a row: `cholmod_aat` of `t(x)` with its values
+/// (`t_cholmod_aat_worker.c`), returned dense, row-major, with the stored
+/// pattern beside it. Entry `(i, j)` folds the rows `t` of `x` that store
+/// both columns, in ascending order, as the worker meets them: the first
+/// product rounded alone (`MULT`), each later one a multiply-add (`MULTADD`,
+/// contracted as R's build compiles it). The products are symmetric in their
+/// operands, so the upper triangle is formed and mirrored.
+pub fn crossprod_dense(ncol: usize, xp: &[i64], xj: &[i64], xv: &[f64]) -> (Vec<f64>, Vec<bool>) {
+    let mut c = vec![0.0f64; ncol * ncol];
+    let mut seen = vec![false; ncol * ncol];
+    for t in 0..xp.len().saturating_sub(1) {
+        let (lo, hi) = (xp[t] as usize, xp[t + 1] as usize);
+        let (idx, v) = (&xj[lo..hi], &xv[lo..hi]);
+        for (u, &a) in idx.iter().enumerate() {
+            let va = v[u];
+            for (w, &b) in idx.iter().enumerate() {
+                let (i, j) = (a as usize, b as usize);
+                if i > j {
+                    continue;
+                }
+                let pos = i * ncol + j;
+                c[pos] = if seen[pos] {
+                    rfma(va, v[w], c[pos])
+                } else {
+                    seen[pos] = true;
+                    va * v[w]
+                };
+            }
+        }
+    }
+    for i in 0..ncol {
+        for j in i + 1..ncol {
+            c[j * ncol + i] = c[i * ncol + j];
+            seen[j * ncol + i] = seen[i * ncol + j];
+        }
+    }
+    (c, seen)
 }
 
 #[cfg(test)]

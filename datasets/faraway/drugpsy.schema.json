@@ -8,5 +8,8 @@
       "levels": ["no", "yes"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

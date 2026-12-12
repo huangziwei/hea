@@ -12,5 +12,8 @@
       "levels": ["A", "B", "C", "D"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

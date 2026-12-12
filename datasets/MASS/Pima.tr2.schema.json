@@ -4,5 +4,9 @@
       "levels": ["No", "Yes"],
       "ordered": false
     }
+  },
+  "storage": {
+    "bp": "integer",
+    "skin": "integer"
   }
 }

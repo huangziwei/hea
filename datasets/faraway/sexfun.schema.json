@@ -8,5 +8,8 @@
       "levels": ["never", "fairly", "very", "always"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

@@ -957,10 +957,15 @@ pub fn rowfac(
                 stack,
                 flag,
                 wx,
+                &mut 0.0,
             ),
             Some(f) => {
-                /* one column of A per nonzero of F(:,k): W += A(:,t) * F(t,k) */
+                /* one column of A per nonzero of F(:,k): W += A(:,t) * F(t,k),
+                 * W [k] summed in a register and stored once the column is
+                 * done: the same updates in the same order, without each
+                 * waiting on the store of the one before. */
                 let mut top = n_i;
+                let mut wkk = wx[k];
                 for pf in f.p[k as usize] as usize..f.p[k as usize + 1] as usize {
                     let t = f.i[pf] as usize;
                     let fx = f.x[pf];
@@ -979,8 +984,10 @@ pub fn rowfac(
                         stack,
                         flag,
                         wx,
+                        &mut wkk,
                     );
                 }
+                wx[k] = wkk;
                 top
             }
         };
@@ -1112,7 +1119,8 @@ pub fn rowfac(
 /// `W [i] += Ax [p] * fk` for `stype == 0` (`:227`), where the caller is
 /// walking one column of `A` per nonzero of `F(:,k)` and `fk` is that entry.
 /// `multadds` counts the second form's operations, which is what upstream adds
-/// into `Common->rowfacfl`.
+/// into `Common->rowfacfl`. In the second form `W [k]` is accumulated in
+/// `wkk`, which the caller stores into `W [k]` after the last column.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn subtree<const UNSYM: bool>(
@@ -1130,15 +1138,20 @@ fn subtree<const UNSYM: bool>(
     stack: &mut Ws,
     flag: &mut Ws,
     wx: &mut Ws<f64>,
+    wkk: &mut f64,
 ) -> i64 {
     let (lp, lnz, li) = (Ws::new_ref(&l.p), Ws::new_ref(&l.nz), Ws::new_ref(&l.i));
 
     for pa in p..pend {
         let i = ai[pa];
         if i <= k {
-            /* scatter the column of A into Wx */
+            /* scatter the column of A into Wx; W [k] is the caller's `wkk` */
             if UNSYM {
-                wx[i] = rfma(ax[pa], fk, wx[i]);
+                if i == k {
+                    *wkk = rfma(ax[pa], fk, *wkk);
+                } else {
+                    wx[i] = rfma(ax[pa], fk, wx[i]);
+                }
                 *multadds += 1.0;
             } else {
                 wx[i] = ax[pa];
@@ -1255,7 +1268,21 @@ pub fn factorize(
         a2 = Some(super::symbolic::transpose_unsym(&a1, VALUES, None));
         (a2.as_ref().unwrap(), Some(&a1))
     };
+    factorize_permuted(s, f, beta, l, params, work)
+}
 
+/// [`factorize`] from the point where `S` (and, for an unsymmetric `A`, `F`)
+/// have been formed: `rowfac` on `beta*I + S` (or `beta*I + S*F`) and the
+/// conversion to the final form.
+pub fn factorize_permuted(
+    s: &Sparse,
+    f: Option<&Sparse>,
+    beta: f64,
+    l: &mut Factor,
+    params: &Params,
+    work: &mut Work,
+) -> Result<f64, NumericError> {
+    let nrow = s.nrow;
     /* factorize beta*I+S */
     let mut facparams = *params;
     l.is_ll = params.final_ll;

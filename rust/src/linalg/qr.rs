@@ -5,29 +5,6 @@ use rayon::prelude::*;
 
 use crate::ralign::RVec;
 
-pub(crate) fn dnrm2(v: &[f64]) -> f64 {
-    let mut scale = 0.0_f64;
-    let mut ssq = 1.0_f64;
-    for &xi in v {
-        if xi != 0.0 {
-            let absxi = xi.abs();
-            if scale < absxi {
-                let r = scale / absxi;
-                ssq = 1.0 + ssq * r * r;
-                scale = absxi;
-            } else {
-                let r = absxi / scale;
-                ssq += r * r;
-            }
-        }
-    }
-    if scale == 0.0 {
-        0.0
-    } else {
-        scale * ssq.sqrt()
-    }
-}
-
 /// The BLAS calls `dqrdc2.f` and `dqrsl.f` make (`dnrm2`, `ddot`, `daxpy`),
 /// issued to the vendor library R's BLAS is, on sub-vectors at the
 /// addresses the Fortran uses, and the norm downdate `1 - q**2` as one
@@ -62,7 +39,28 @@ mod rblas {
 /// Portable stand-ins for the BLAS calls when no vendor BLAS is linked.
 #[cfg(not(vendor_blas))]
 mod rblas {
-    pub(super) use super::dnrm2 as nrm2;
+    pub(super) fn nrm2(v: &[f64]) -> f64 {
+        let mut scale = 0.0_f64;
+        let mut ssq = 1.0_f64;
+        for &xi in v {
+            if xi != 0.0 {
+                let absxi = xi.abs();
+                if scale < absxi {
+                    let r = scale / absxi;
+                    ssq = 1.0 + ssq * r * r;
+                    scale = absxi;
+                } else {
+                    let r = absxi / scale;
+                    ssq += r * r;
+                }
+            }
+        }
+        if scale == 0.0 {
+            0.0
+        } else {
+            scale * ssq.sqrt()
+        }
+    }
 
     pub(super) fn dot(a: &[f64], b: &[f64]) -> f64 {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -272,22 +270,26 @@ fn dqrls_impl(
     y: &[f64],
     tol: f64,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, usize, Vec<usize>, Vec<f64>) {
-    // Cdqrls's coefficients, residuals and effects vectors, as R lays them out.
+    // Cdqrls's coefficients (p x ny) and its residuals and effects (copies of
+    // the n x ny y), as R lays them out; dqrls.f solves for each column of y.
+    let ny = y.len().checked_div(n).unwrap_or(0);
     let (qraux, jpvt, rank) = dqrdc2(xcol, n, p, tol);
-    let mut coef = RVec::zeros(p);
+    let mut coef = RVec::zeros(p * ny);
     let mut qty = RVec::from_slice(y);
     let mut rsd = RVec::from_slice(y);
     if rank > 0 {
-        rsd.as_mut_slice().fill(0.0);
-        dqrsl_1110(
-            xcol,
-            n,
-            rank,
-            &qraux,
-            qty.as_mut_slice(),
-            coef.as_mut_slice(),
-            rsd.as_mut_slice(),
-        );
+        let (qs, cs, rs) = (qty.as_mut_slice(), coef.as_mut_slice(), rsd.as_mut_slice());
+        for jj in 0..ny {
+            dqrsl_1110(
+                xcol,
+                n,
+                rank,
+                &qraux,
+                &mut qs[jj * n..(jj + 1) * n],
+                &mut cs[jj * p..(jj + 1) * p],
+                &mut rs[jj * n..(jj + 1) * n],
+            );
+        }
     }
     (
         coef.as_slice().to_vec(),

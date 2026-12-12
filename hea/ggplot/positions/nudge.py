@@ -1,35 +1,48 @@
-"""``position_nudge()`` — constant offset on x and/or y."""
+"""``position_nudge()``: a constant offset on x and/or y (ggplot2's
+position-nudge.R)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, ClassVar
 
+import numpy as np
 import polars as pl
 
-from .position import Position
+from .position import Position, transform_position
 
 
 @dataclass
 class PositionNudge(Position):
-    x: float = 0.0
-    y: float = 0.0
+    """ggplot2's ``PositionNudge``: every x aesthetic moved by ``x``, else
+    by the ``nudge_x`` aesthetic, and every y aesthetic by ``y``, else by
+    ``nudge_y``; an axis whose offsets are all 0 is left as it is."""
 
-    def compute_layer(self, data: pl.DataFrame) -> pl.DataFrame:
-        from .position import to_numeric_positions
+    x: Any = None
+    y: Any = None
+    default_aes: ClassVar[dict] = {"nudge_x": 0.0, "nudge_y": 0.0}
+    layer_wide: ClassVar[bool] = True
 
-        for axis, delta in (("x", self.x), ("y", self.y)):
-            if axis in data.columns and delta != 0:
-                col = data[axis]
-                if not col.dtype.is_numeric():
-                    data = data.with_columns(to_numeric_positions(col))
+    def setup_params(self, data: pl.DataFrame, scales: dict | None = None) -> dict:
+        def offset(given, col):
+            if given is not None:
+                return np.asarray(given, dtype=float)
+            if col in data.columns:
+                return data[col].cast(pl.Float64).to_numpy()
+            return None
 
-        out_cols = []
-        if "x" in data.columns and self.x != 0:
-            out_cols.append((pl.col("x") + self.x).alias("x"))
-        if "y" in data.columns and self.y != 0:
-            out_cols.append((pl.col("y") + self.y).alias("y"))
-        return data.with_columns(out_cols) if out_cols else data
+        return {"x": offset(self.x, "nudge_x"), "y": offset(self.y, "nudge_y")}
+
+    def compute_panel(self, data: pl.DataFrame, params: dict, scales) -> pl.DataFrame:
+        def shift(by):
+            if by is None or not np.any(by != 0):
+                return None
+            return lambda v: v + by
+
+        return transform_position(data, shift(params["x"]), shift(params["y"]))
 
 
-def position_nudge(*, x=0.0, y=0.0):
+def position_nudge(x=None, y=None) -> PositionNudge:
+    """Nudge every x aesthetic by ``x`` and every y aesthetic by ``y``;
+    left ``None``, the ``nudge_x``/``nudge_y`` aesthetics give the offsets."""
     return PositionNudge(x=x, y=y)

@@ -1,0 +1,7 @@
+{
+  "storage": {
+    "Species": "double",
+    "Endemics": "double",
+    "Elevation": "double"
+  }
+}

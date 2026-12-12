@@ -1,15 +1,11 @@
-"""``facet_grid()`` — split panels into a row × column matrix.
+"""``facet_grid()`` (facet-grid-.R): a table of panels, the rows by some
+facets and the columns by others.
 
-ggplot2's ``facet_grid(rows ~ cols)``. The matrix has one column per unique
-value of the column-grouping variable(s) and one row per unique value of
-the row-grouping variable(s). Empty (no-data) cells still get an axes.
-
-Differs from :class:`FacetWrap` in two places:
-
-* ``share_axes`` — ``"free_x"`` shares x within each *column*; ``"free_y"``
-  shares y within each *row* (matplotlib ``sharex='col'`` / ``sharey='row'``).
-* ``panel_labels`` — top strip on the first row only (column values),
-  right strip on the last column only (row values).
+The panels are every combination of the row facets' values with the column
+facets' values; each row of the table shares the strip of its row values
+(on the right, or the left with ``switch``) and each column that of its
+column values (on top, or below). ``scales = "free_x"`` frees the x scale
+per column, ``"free_y"`` the y scale per row.
 """
 
 from __future__ import annotations
@@ -18,21 +14,41 @@ from dataclasses import dataclass, field
 
 import polars as pl
 
-from .facet import Facet
+from .._util import DEPRECATED, arg_match0
+from .facet import (
+    Facet,
+    _vars_spec,
+    as_facets_list,
+    check_facet_vars,
+    combine_vars,
+    compact_facets,
+    df_grid,
+    layout_null,
+    map_facet_data,
+    plyr_id,
+    reshape_add_margins,
+    ulevels,
+)
+from .labeller import Labels, label_value, validate_labeller
 
 
 @dataclass
 class FacetGrid(Facet):
-    rows: list = field(default_factory=list)
-    cols: list = field(default_factory=list)
-    _nrow: int = field(default=1, init=False, repr=False)
-    _ncol: int = field(default=1, init=False, repr=False)
+    shrink: bool = True
+    rows: dict = field(default_factory=dict)
+    cols: dict = field(default_factory=dict)
+    margins: object = False
+    free: dict = field(default_factory=lambda: {"x": False, "y": False})
+    space_free: dict = field(default_factory=lambda: {"x": False, "y": False})
+    labeller: object = label_value
+    as_table: bool = True
+    switch: str | None = None
+    drop: bool = True
+    draw_axes: dict = field(default_factory=lambda: {"x": False, "y": False})
+    axis_labels: dict = field(default_factory=lambda: {"x": True, "y": True})
 
     def facet_vars(self) -> list[str]:
         return list(self.rows) + list(self.cols)
-
-    def grid_dims(self, n_panels: int) -> tuple[int, int]:
-        return (self._nrow, self._ncol)
 
     def share_axes(self) -> tuple:
         sharex = {"fixed": True, "free_y": True, "free_x": "col", "free": "col"}[
@@ -43,133 +59,220 @@ class FacetGrid(Facet):
         ]
         return (sharex, sharey)
 
-    def compute_layout(self, data: pl.DataFrame) -> pl.DataFrame:
-        if not self.rows and not self.cols:
-            self._nrow = 1
-            self._ncol = 1
-            return pl.DataFrame({"PANEL": [1], "ROW": [1], "COL": [1]})
+    def compute_layout(self, data: list, params: dict) -> pl.DataFrame:
+        rows, cols = self.rows, self.cols
+        check_facet_vars(*rows, *cols)
+        dups = [v for v in rows if v in cols]
+        if dups:
+            raise ValueError(
+                "Faceting variables can only appear in `rows` or `cols`, not both.\n"
+                "ℹ Duplicated variables: " + ", ".join(f'"{d}"' for d in dups)
+            )
+        env = params.get("plot_env")
+        base_rows = combine_vars(data, env, rows, drop=self.drop)
+        if not self.as_table:
+            base_rows = base_rows.with_columns(
+                [_rev_order(base_rows[c]) for c in base_rows.columns]
+            )
+        base_cols = combine_vars(data, env, cols, drop=self.drop)
+        base = df_grid(base_rows, base_cols)
+        if base is None or len(base) == 0:
+            return layout_null()
 
-        rows_u = self._unique_axis(data, self.rows, "ROW") if self.rows else None
-        cols_u = self._unique_axis(data, self.cols, "COL") if self.cols else None
+        base = reshape_add_margins(base, [list(rows), list(cols)], self.margins)
+        base = base.unique(maintain_order=True)
 
-        self._nrow = len(rows_u) if rows_u is not None else 1
-        self._ncol = len(cols_u) if cols_u is not None else 1
-
-        if rows_u is not None and cols_u is not None:
-            layout = rows_u.join(cols_u, how="cross")
-        elif rows_u is not None:
-            layout = rows_u.with_columns(COL=pl.lit(1, dtype=pl.Int64))
-        else:
-            layout = cols_u.with_columns(ROW=pl.lit(1, dtype=pl.Int64))
-
-        return layout.with_columns(
-            PANEL=((pl.col("ROW") - 1) * self._ncol + pl.col("COL")).cast(pl.Int64)
+        panel = plyr_id(base)
+        n = len(panel)
+        row_ids = plyr_id(base.select(list(rows))) if rows else [1] * n
+        col_ids = plyr_id(base.select(list(cols))) if cols else [1] * n
+        panels = pl.concat(
+            [
+                pl.DataFrame(
+                    {
+                        "PANEL": pl.Series(panel, dtype=pl.Int64),
+                        "ROW": pl.Series(row_ids, dtype=pl.Int64),
+                        "COL": pl.Series(col_ids, dtype=pl.Int64),
+                    }
+                ),
+                base,
+            ],
+            how="horizontal",
+        ).sort("PANEL")
+        return panels.with_columns(
+            SCALE_X=pl.col("COL") if self.free["x"] else pl.lit(1, dtype=pl.Int64),
+            SCALE_Y=pl.col("ROW") if self.free["y"] else pl.lit(1, dtype=pl.Int64),
         )
 
-    @staticmethod
-    def _unique_axis(
-        data: pl.DataFrame, vars_: list[str], idx_name: str
+    def map_data(
+        self, data: pl.DataFrame, layout: pl.DataFrame, params: dict
     ) -> pl.DataFrame:
-        return (
-            data.select(vars_)
-            .unique(maintain_order=True)
-            .sort(vars_)
-            .with_row_index(name="_idx")
-            .with_columns(**{idx_name: (pl.col("_idx") + 1).cast(pl.Int64)})
-            .drop("_idx")
-        )
-
-    def map_data(self, data: pl.DataFrame, layout: pl.DataFrame) -> pl.DataFrame:
-        if "PANEL" in data.columns or len(layout) == 0:
-            return data
-        if not self.rows and not self.cols:
-            return data.with_columns(PANEL=pl.lit(1, dtype=pl.Int64))
-        keys = [c for c in self.facet_vars() if c in data.columns]
-        if not keys:
-            return data.with_columns(PANEL=pl.lit(1, dtype=pl.Int64))
-        return data.join(layout.select(["PANEL", *keys]), on=keys, how="left")
+        vars_ = {**self.rows, **self.cols}
+        params = {
+            **params,
+            "rows": list(self.rows),
+            "cols": list(self.cols),
+            "margins": self.margins,
+        }
+        return map_facet_data(data, layout, vars_, params)
 
     def panel_labels(self, panel_row: dict, layout: pl.DataFrame) -> dict:
-        labels = {"top": "", "right": ""}
-        if panel_row.get("ROW") == 1 and self.cols:
-            labels["top"] = ", ".join(
-                f"{panel_row[v]}" for v in self.cols if v in panel_row
+        """The panel's strips: its column values on the first row's panels
+        (the last row's with ``switch`` ``"x"``/``"both"``), its row values
+        on the last column's (the first's with ``"y"``/``"both"``)."""
+        out: dict = {}
+        switch_x = self.switch in ("both", "x")
+        switch_y = self.switch in ("both", "y")
+        n_row = int(layout["ROW"].max())
+        n_col = int(layout["COL"].max())
+        cols = [c for c in self.cols if c in layout.columns]
+        if cols and panel_row["ROW"] == (n_row if switch_x else 1):
+            out["bottom" if switch_x else "top"] = self._strip(
+                layout, cols, "cols", "COL", panel_row["COL"]
             )
-        if panel_row.get("COL") == self._ncol and self.rows:
-            labels["right"] = ", ".join(
-                f"{panel_row[v]}" for v in self.rows if v in panel_row
+        rows = [r for r in self.rows if r in layout.columns]
+        if rows and panel_row["COL"] == (1 if switch_y else n_col):
+            out["left" if switch_y else "right"] = self._strip(
+                layout, rows, "rows", "ROW", panel_row["ROW"]
             )
-        return labels
+        return out
+
+    def _strip(self, layout, names, kind, index, at) -> list[str]:
+        """``format_strip_labels``: the labeller's lines of the unique
+        values of ``names``, the one at ``index`` ``at``."""
+        unique = layout.select([index, *names]).unique(
+            subset=names, maintain_order=True
+        )
+        lines = self.labeller(Labels(unique.select(names), facet="grid", type=kind))
+        i = unique[index].to_list().index(at)
+        return ["NA" if line[i] is None else str(line[i]) for line in lines]
 
 
-def facet_grid(formula=None, *, rows=None, cols=None, scales="fixed"):
-    """Split into a row × column grid of panels.
+def _rev_order(s: pl.Series) -> pl.Series:
+    """``factor(x, levels = rev(ulevels(x)))``."""
+    levels = ulevels(s)
+    labels = [_label(v) for v in levels.to_list() if v is not None][::-1]
+    values = [None if v is None else _label(v) for v in s.to_list()]
+    return pl.Series(s.name, values, dtype=pl.Enum(labels))
 
-    Two API forms accepted:
 
-    * **Formula string** — ``facet_grid("rows ~ cols")``. R-style. Use
-      ``"."`` on either side to omit (``". ~ year"`` for col-only;
-      ``"country ~ ."`` for row-only). Multi-var with ``+``:
-      ``"country + region ~ year"``.
-    * **Keyword** — ``facet_grid(rows="country", cols=["year", "month"])``.
-      Strings split on ``+`` like the formula form; lists are taken
-      literally.
+def _label(v) -> str:
+    from ..._rformat import r_as_character_double
 
-    ``scales`` controls axis sharing:
+    if isinstance(v, bool):
+        return "TRUE" if v else "FALSE"
+    if isinstance(v, float):
+        return r_as_character_double(v)
+    return str(v)
 
-    * ``"fixed"`` (default) — all panels share x and y.
-    * ``"free_x"`` — x scale varies between columns (panels in the same
-      column share x); y is shared across all panels.
-    * ``"free_y"`` — y scale varies between rows; x is shared across all.
-    * ``"free"`` — both directions independent (per column for x, per row
-      for y).
-    """
-    if formula is not None and (rows is not None or cols is not None):
-        raise ValueError("facet_grid: pass either a formula or rows=/cols=, not both")
 
-    if formula is not None:
-        if not isinstance(formula, str):
-            raise TypeError(
-                "facet_grid: formula must be a string like 'rows ~ cols'; "
-                f"got {type(formula).__name__}"
-            )
-        parts = formula.split("~")
-        if len(parts) != 2:
+def grid_as_facets_list(rows, cols) -> dict:
+    """ggplot2's ``grid_as_facets_list``: a formula's sides, or a list of up
+    to two sets, as the rows and the columns; ``rows``/``cols`` given as
+    ``vars()`` lists as they are."""
+    is_rows_vars = rows is None or isinstance(rows, dict)
+    if not is_rows_vars:
+        if cols is not None:
             raise ValueError(
-                f"facet_grid: formula must be 'rows ~ cols'; got {formula!r}"
+                "`rows` must be `NULL` or a `vars()` list if `cols` is a `vars()` list."
             )
-        row_list = _parse_side(parts[0])
-        col_list = _parse_side(parts[1])
+        facets_list = as_facets_list(rows)
+        if len(facets_list) > 2:
+            raise ValueError(
+                "A grid facet specification can't have more than two dimensions."
+            )
+        facets = [{}, {}]
+        facets[: len(facets_list)] = facets_list
+        return {"rows": facets[0], "cols": facets[1]}
+    return {"rows": compact_facets(rows), "cols": compact_facets(cols)}
+
+
+def facet_grid(
+    formula=None,
+    *,
+    rows=None,
+    cols=None,
+    scales="fixed",
+    space="fixed",
+    shrink=True,
+    labeller="label_value",
+    as_table=True,
+    switch=None,
+    drop=True,
+    margins=False,
+    axes="margins",
+    axis_labels="all",
+    facets=DEPRECATED,
+):
+    """ggplot2's ``facet_grid``: a table of panels, rows by some facets and
+    columns by others.
+
+    ``formula`` (R's positional ``rows``): ``"rows ~ cols"`` (``.`` or
+    nothing for a side without facets, ``+`` between facets), or a list of
+    one or two facet expressions. ``rows``/``cols``: R's ``vars()``, a
+    string of ``+``-separated facets or a list of expressions.
+    ``scales``/``space``: ``"fixed"``, ``"free_x"``, ``"free_y"`` or
+    ``"free"`` (``space`` sizes the panels by their scales). ``labeller``:
+    a labeller or its name. ``as_table``: the row values' first at the top
+    (``True``) or the bottom. ``switch``: ``"x"``, ``"y"`` or ``"both"``,
+    the strips moved to the bottom and/or the left. ``margins``: ``True``
+    or the facets to add ``"(all)"`` panels for. ``axes``/``axis_labels``:
+    ``"margins"``, ``"all_x"``, ``"all_y"`` or ``"all"``. ``shrink``,
+    ``drop``: as :func:`facet_wrap`.
+    """
+    if facets is not DEPRECATED:
+        raise RuntimeError(
+            "The `facets` argument of `facet_grid()` was deprecated in ggplot2 "
+            "2.2.0 and is now defunct.\nℹ Please use the `rows` argument instead."
+        )
+    if formula is not None and rows is not None:
+        raise TypeError("facet_grid() got multiple values for argument 'rows'")
+    if formula is not None:
+        rows = formula
     else:
-        row_list = _to_list(rows)
-        col_list = _to_list(cols)
+        rows = None if rows is None else _vars_spec(rows)
+    if isinstance(cols, bool):
+        margins, cols = cols, None
+    cols = None if cols is None else _vars_spec(cols)
 
-    if not row_list and not col_list:
-        raise ValueError(
-            "facet_grid: at least one of rows/cols must be non-empty "
-            "(use facet_null() for a single panel)"
-        )
+    scales = arg_match0(
+        "fixed" if scales is None else scales,
+        ("fixed", "free_x", "free_y", "free"),
+        'scales %||% "fixed"',
+    )
+    free = {"x": scales in ("free_x", "free"), "y": scales in ("free_y", "free")}
+    space = arg_match0(
+        "fixed" if space is None else space,
+        ("fixed", "free_x", "free_y", "free"),
+        'space %||% "fixed"',
+    )
+    space_free = {"x": space in ("free_x", "free"), "y": space in ("free_y", "free")}
 
-    if scales not in ("fixed", "free", "free_x", "free_y"):
-        raise ValueError(
-            f"scales must be one of 'fixed'/'free'/'free_x'/'free_y'; got {scales!r}"
-        )
+    draw = arg_match0(axes, ("margins", "all_x", "all_y", "all"), "axes")
+    draw_axes = {"x": draw in ("all_x", "all"), "y": draw in ("all_y", "all")}
+    lab = arg_match0(axis_labels, ("margins", "all_x", "all_y", "all"), "axis.labels")
+    axis_labels = {
+        "x": not draw_axes["x"] or lab in ("all_x", "all"),
+        "y": not draw_axes["y"] or lab in ("all_y", "all"),
+    }
+    if switch is not None:
+        arg_match0(switch, ("both", "x", "y"), "switch")
 
-    return FacetGrid(rows=row_list, cols=col_list, scales=scales)
+    facets_list = grid_as_facets_list(rows, cols)
+    labeller = validate_labeller(labeller)
 
-
-def _parse_side(s: str) -> list[str]:
-    s = s.strip()
-    if s in ("", "."):
-        return []
-    return [v.strip() for v in s.split("+") if v.strip()]
-
-
-def _to_list(value) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        return _parse_side(value)
-    if isinstance(value, (list, tuple)):
-        return [str(v) for v in value]
-    return [str(value)]
+    return FacetGrid(
+        rows=facets_list["rows"],
+        cols=facets_list["cols"],
+        scales=scales,
+        shrink=shrink,
+        margins=margins,
+        free=free,
+        space_free=space_free,
+        labeller=labeller,
+        as_table=as_table,
+        switch=switch,
+        drop=drop,
+        draw_axes=draw_axes,
+        axis_labels=axis_labels,
+    )

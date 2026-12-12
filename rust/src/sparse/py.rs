@@ -143,6 +143,7 @@ fn analyze_and_factorize(
     method: Method,
     mode: SuperMode,
     params: Params,
+    r_blas: bool,
     work: &mut Work,
 ) -> Result<(Kind, f64), String> {
     let s = symbolic::analyze_sparse(a, method, IntWidth::I64, work).map_err(|e| e.to_string())?;
@@ -199,6 +200,7 @@ fn analyze_and_factorize(
          * `parent`/`post` — the analysis's own scratch, which nothing numeric
          * reads — are freed here rather than at the end of the block. */
         let mut l = SuperFactor::new(s, sym);
+        l.r_blas = r_blas;
         let mut cwork = SuperWork::new();
         super_numeric::super_factorize(a, beta, &mut l, work, &mut cwork)
             .map_err(|e| e.to_string())?;
@@ -224,6 +226,13 @@ fn analyze_and_factorize(
     ))
 }
 
+/// What [`CholFactor::factorize_unsym`] keeps between factorizations of one
+/// fixed unsymmetric pattern: the placement of its two transposes.
+#[derive(Default)]
+pub(crate) struct UnsymCache {
+    t: Option<symbolic::UnsymTranspose>,
+}
+
 #[pyclass(module = "hea._rs")]
 pub struct CholFactor {
     ap: Vec<i64>,
@@ -237,6 +246,7 @@ pub struct CholFactor {
     method: Method,
     mode: SuperMode,
     params: Params,
+    r_blas: bool,
 }
 
 impl CholFactor {
@@ -327,6 +337,133 @@ impl CholFactor {
     }
 }
 
+impl CholFactor {
+    /// `cholmod_factorize_p (A, beta, NULL, 0, L)` against this factor's
+    /// symbolic analysis, `A` of any `stype`; the numeric half of
+    /// [`CholFactor::refactorize_from`] for callers inside the crate.
+    pub(crate) fn factorize_matrix(&mut self, a: &Sparse<'_>, beta: f64) -> Result<(), String> {
+        let CholFactor { kind, work, fl, .. } = self;
+        match kind {
+            Kind::Simplicial(k) => {
+                *fl = numeric::factorize(a, beta, &mut k.l, &k.params, work)
+                    .map_err(|e| e.to_string())?;
+            }
+            Kind::Supernodal(k) => {
+                super_numeric::super_factorize(a, beta, &mut k.l, work, &mut k.cwork)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::factorize_matrix`] for an unsymmetric `A` whose pattern the
+    /// caller keeps fixed between calls with the same `cache`: `S` and `F`
+    /// are gathered through the cached placement, which is rebuilt when it
+    /// was built for another shape, ordering or permutation.
+    pub(crate) fn factorize_unsym(
+        &mut self,
+        a: &Sparse<'_>,
+        beta: f64,
+        cache: &mut UnsymCache,
+    ) -> Result<(), String> {
+        if a.stype != 0 {
+            return self.factorize_matrix(a, beta);
+        }
+        let CholFactor { kind, work, fl, .. } = self;
+        let (ordering, perm, n) = match kind {
+            Kind::Simplicial(k) => (k.l.ordering, &k.l.perm, k.l.n),
+            Kind::Supernodal(k) => (k.l.ordering, &k.l.perm, k.l.n),
+        };
+        if a.nrow != n {
+            return Err("dimensions of A and L do not match".into());
+        }
+        if !cache.t.as_ref().is_some_and(|t| t.fits(a, ordering, perm)) {
+            cache.t = Some(symbolic::UnsymTranspose::new(a, ordering, perm));
+        }
+        let t = cache.t.as_mut().expect("built above");
+        t.fill(a);
+        let (s, f) = t.operands(a);
+        match kind {
+            Kind::Simplicial(k) => {
+                *fl = numeric::factorize_permuted(&s, Some(&f), beta, &mut k.l, &k.params, work)
+                    .map_err(|e| e.to_string())?;
+            }
+            Kind::Supernodal(k) => {
+                super_numeric::super_numeric(&s, Some(&f), beta, &mut k.l, work, &mut k.cwork)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `cholmod_solve (sys, L, B)` into `x`, `b` and `x` column-major
+    /// `n`-by-`nrhs`.
+    pub(crate) fn solve_into(
+        &mut self,
+        sys: Sys,
+        b: &[f64],
+        nrhs: usize,
+        x: &mut [f64],
+    ) -> Result<(), String> {
+        match &mut self.kind {
+            Kind::Simplicial(k) => solve::solve(sys, &k.l, b, nrhs, x, &mut k.ywork),
+            Kind::Supernodal(k) => super_solve::super_solve(sys, &k.l, b, nrhs, x, &mut k.ywork),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Matrix's `cholmod_factor_ldetA` (`cholmod-common.c`), the
+    /// `M_chm_factor_ldetL2` lme4 reads: `log det(L L')` summed column by
+    /// column, `2 log|d|` on a supernodal factor and `log(d*d)` on a
+    /// simplicial `LL'` one (`log d` on an `LDL'`).
+    pub(crate) fn ldet_a(&self) -> f64 {
+        let mut ans = 0.0f64;
+        match &self.kind {
+            Kind::Simplicial(k) => {
+                let l = &k.l;
+                let ll = self.is_ll();
+                for j in 0..l.n {
+                    let d = l.x[l.p[j] as usize];
+                    ans += (d * if ll { d } else { 1.0 }).ln();
+                }
+            }
+            Kind::Supernodal(k) => {
+                let l = &k.l;
+                for t in 0..l.sym.nsuper {
+                    let psx = l.sym.px[t] as usize;
+                    let nrp1 = (l.sym.pi[t + 1] - l.sym.pi[t]) as usize + 1;
+                    let nc = (l.sym.sup[t + 1] - l.sym.sup[t]) as usize;
+                    for jj in 0..nc {
+                        ans += 2.0 * l.x[psx + jj * nrp1].abs().ln();
+                    }
+                }
+            }
+        }
+        ans
+    }
+
+    /// The order `n` of the factor.
+    pub(crate) fn order_n(&self) -> usize {
+        self.n()
+    }
+
+    /// The factor, when it is simplicial.
+    pub(crate) fn simplicial(&self) -> Option<&Factor> {
+        match &self.kind {
+            Kind::Simplicial(k) => Some(&k.l),
+            Kind::Supernodal(_) => None,
+        }
+    }
+
+    /// The factor, when it is supernodal.
+    pub(crate) fn supernodal(&self) -> Option<&SuperFactor> {
+        match &self.kind {
+            Kind::Supernodal(k) => Some(&k.l),
+            Kind::Simplicial(_) => None,
+        }
+    }
+}
+
 #[pymethods]
 impl CholFactor {
     /// `cholmod_analyze` followed by `cholmod_factorize_p`.
@@ -342,9 +479,13 @@ impl CholFactor {
     /// factorizable at all (`rowfac` fails an `LL'` on any non-positive pivot
     /// and an `LDL'` only on a zero one), so that is a real choice and not a
     /// presentational one.
+    ///
+    /// `r_blas` makes a supernodal factor issue its dense calls the way R's
+    /// CHOLMOD does ([`SuperFactor::r_blas`]), for this factor and every
+    /// refactorization and solve of it.
     #[new]
     #[pyo3(signature = (nrow, ncol, indptr, indices, data, stype, beta=0.0, ordering="best",
-                        use_ll=false, supernodal="auto"))]
+                        use_ll=false, supernodal="auto", r_blas=false))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -358,6 +499,7 @@ impl CholFactor {
         ordering: &str,
         use_ll: bool,
         supernodal: &str,
+        r_blas: bool,
     ) -> PyResult<CholFactor> {
         let indptr = indptr.as_slice()?;
         let indices = indices.as_slice()?;
@@ -390,7 +532,8 @@ impl CholFactor {
             };
             let mut work = Work::new(nrow);
             let sorted = a.sorted;
-            let (kind, fl) = analyze_and_factorize(&a, beta, method, mode, params, &mut work)?;
+            let (kind, fl) =
+                analyze_and_factorize(&a, beta, method, mode, params, r_blas, &mut work)?;
             Ok(CholFactor {
                 ap: indptr[..ncol + 1].to_vec(),
                 ai: indices[..nz].to_vec(),
@@ -403,6 +546,7 @@ impl CholFactor {
                 method,
                 mode,
                 params,
+                r_blas,
             })
         })
         .map_err(PyValueError::new_err)
@@ -418,7 +562,8 @@ impl CholFactor {
         beta: f64,
     ) -> PyResult<()> {
         let (indptr, indices, data) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
-        let (method, mode, params, stype) = (self.method, self.mode, self.params, self.stype);
+        let (method, mode, params, stype, r_blas) =
+            (self.method, self.mode, self.params, self.stype, self.r_blas);
         let n = self.n();
         let ncol = self.ap.len() - 1;
         if indptr.len() != self.ap.len() {
@@ -485,7 +630,7 @@ impl CholFactor {
                 ai.extend_from_slice(&indices[..nz]);
             }
             if reanalyze {
-                let (k, f) = analyze_and_factorize(&a, beta, method, mode, params, work)?;
+                let (k, f) = analyze_and_factorize(&a, beta, method, mode, params, r_blas, work)?;
                 *kind = k;
                 *fl = f;
                 return Ok(());
@@ -501,6 +646,74 @@ impl CholFactor {
                 }
             }
             Ok(())
+        })
+        .map_err(PyValueError::new_err)
+    }
+
+    /// `cholmod_factorize_p (A, beta, NULL, 0, L)` with an `A` that is not the
+    /// matrix analyzed: its own `stype`, and for `stype == 0` its own column
+    /// count. CHOLMOD takes the ordering and the supernodes from `L` and reads
+    /// `stype` off `A` (`cholmod_factorize.c:201-250`), so the two need only
+    /// agree on the pattern of what is factorized — `A` for a symmetric `A`,
+    /// `A A'` for `stype == 0`. lme4's `merPredD` is the caller this serves: it
+    /// analyzes the formed `LamtUt LamtUt'` with `stype` -1 once and
+    /// factorizes `LamtUt` itself, `stype` 0 and `beta` 1, at every `theta`
+    /// (`predModule.cpp:65`, `:158`).
+    ///
+    /// The analyzed pattern is kept as it was, since it is the one the
+    /// symbolic factor describes.
+    #[pyo3(signature = (nrow, ncol, indptr, indices, data, stype, beta=0.0))]
+    #[allow(clippy::too_many_arguments)]
+    fn refactorize_from(
+        &mut self,
+        py: Python<'_>,
+        nrow: usize,
+        ncol: usize,
+        indptr: PyReadonlyArray1<'_, i64>,
+        indices: PyReadonlyArray1<'_, i64>,
+        data: PyReadonlyArray1<'_, f64>,
+        stype: i32,
+        beta: f64,
+    ) -> PyResult<()> {
+        let (indptr, indices, data) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
+        let n = self.n();
+        if nrow != n {
+            return Err(PyValueError::new_err(format!(
+                "A has {nrow} rows, expected n = {n}"
+            )));
+        }
+        if stype != 0 && ncol != nrow {
+            return Err(PyValueError::new_err(format!(
+                "a symmetric A must be square, got {nrow} x {ncol}"
+            )));
+        }
+        if indptr.len() != ncol + 1 {
+            return Err(PyValueError::new_err(format!(
+                "indptr has length {}, expected ncol + 1 = {}",
+                indptr.len(),
+                ncol + 1
+            )));
+        }
+        py.allow_threads(|| -> Result<(), String> {
+            let nz =
+                ws::validate_csc_rect(nrow, ncol, indptr, indices).map_err(|e| e.to_string())?;
+            if nz > data.len() {
+                return Err(format!(
+                    "data has length {}, expected at least indptr[ncol] = {nz}",
+                    data.len()
+                ));
+            }
+            let a = Sparse {
+                nrow,
+                n: ncol,
+                p: Cow::Borrowed(indptr),
+                i: Cow::Borrowed(&indices[..nz]),
+                x: Cow::Borrowed(&data[..nz]),
+                numeric: true,
+                stype,
+                sorted: ws::columns_are_sorted(ncol, indptr, indices),
+            };
+            self.factorize_matrix(&a, beta)
         })
         .map_err(PyValueError::new_err)
     }
@@ -533,6 +746,34 @@ impl CholFactor {
         })
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(x.into_pyarray(py).unbind())
+    }
+
+    /// `cholmod_spsolve (CHOLMOD_L, L, B)` for the CSC `B` of `n` rows:
+    /// `(indptr, indices, data)` of `L \ B`, exact zeros dropped. A
+    /// supernodal factor raises: its solves take four columns through dense
+    /// BLAS kernels, which [`solve`](Self::solve) on four-column blocks does.
+    fn spsolve_l(
+        &mut self,
+        py: Python<'_>,
+        indptr: PyReadonlyArray1<'_, i64>,
+        indices: PyReadonlyArray1<'_, i64>,
+        data: PyReadonlyArray1<'_, f64>,
+    ) -> PyResult<(Py<PyArray1<i64>>, Py<PyArray1<i64>>, Py<PyArray1<f64>>)> {
+        let (bp, bi, bx) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
+        let l = match &self.kind {
+            Kind::Simplicial(k) => &k.l,
+            Kind::Supernodal(_) => {
+                return Err(PyValueError::new_err("spsolve_l takes a simplicial factor"))
+            }
+        };
+        let (xp, xi, xx) = py
+            .allow_threads(|| solve::spsolve_l(l, bp, bi, bx))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            xp.into_pyarray(py).unbind(),
+            xi.into_pyarray(py).unbind(),
+            xx.into_pyarray(py).unbind(),
+        ))
     }
 
     /// `L` as a packed CSC lower-triangular matrix: `(indptr, indices, data)`.

@@ -1,0 +1,10 @@
+{
+  "storage": {
+    "cyl": "double",
+    "hp": "double",
+    "vs": "double",
+    "am": "double",
+    "gear": "double",
+    "carb": "double"
+  }
+}

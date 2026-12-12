@@ -19,5 +19,18 @@ export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 whl="$(ls -t target/wheels/hea-*.whl | head -1)"
 rm -rf target/wheel_extract
 .venv/bin/python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall('target/wheel_extract')" "$whl"
-cp target/wheel_extract/hea/_rs*.so hea/
+# macOS 27's dyld refuses a library built with the 27 SDK whose string table
+# is not 8-byte aligned, which that SDK's linker produces whenever the
+# extension imports an odd number of symbols; see align_strtab.py.
+if [ "$(uname)" = Darwin ]; then
+    .venv/bin/python rust/align_strtab.py target/wheel_extract/hea/_rs*.so
+fi
+# Install by rename, never by copying over the old file: a copy keeps the
+# inode, and macOS kills (SIGKILL, exit 137) every process that then maps the
+# library, because the kernel's cached code signature no longer matches it.
+for so in target/wheel_extract/hea/_rs*.so; do
+    tmp="hea/.$(basename "$so").new"
+    cp "$so" "$tmp"
+    mv -f "$tmp" "hea/$(basename "$so")"
+done
 echo "✓ installed $(ls hea/_rs*.so) from $(basename "$whl")"

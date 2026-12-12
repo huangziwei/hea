@@ -4,5 +4,8 @@
       "levels": ["placebo", "progabide"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

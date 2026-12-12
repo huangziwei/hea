@@ -6,7 +6,6 @@ only difference is the geom (line through bin midpoints instead of bars).
 
 from __future__ import annotations
 
-from ..aes import split_layer_kwargs
 from .bar import GeomBar
 from .path import GeomPath
 
@@ -16,42 +15,38 @@ def geom_histogram(
     data=None,
     *,
     stat="bin",
-    bins=None,
-    binwidth=None,
-    boundary=None,
-    center=None,
-    closed="right",
     position="stack",
+    binwidth=None,
+    bins=None,
+    orientation=None,
+    lineend="butt",
+    linejoin="mitre",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-    from ..stats.bin import StatBin
+    """ggplot2's ``geom_histogram``: bars as high as the count in each bin
+    (``stat_bin``), stacked."""
+    from ..layer import layer
 
-    if stat == "bin":
-        stat_obj = StatBin(
-            bins=bins,
-            binwidth=binwidth,
-            boundary=boundary,
-            center=center,
-            closed=closed,
-        )
-    elif isinstance(stat, str):
-        stat_obj = resolve_stat(stat)
-    else:
-        stat_obj = stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-
-    return Layer(
-        geom=GeomBar(),
-        stat=stat_obj,
-        position=resolve_position(position),
+    return layer(
         mapping=mapping,
         data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
+        geom=GeomBar(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "binwidth": binwidth,
+            "bins": bins,
+            "orientation": orientation,
+            "lineend": lineend,
+            "linejoin": linejoin,
+            **kwargs,
+        },
     )
 
 
@@ -60,63 +55,27 @@ def geom_freqpoly(
     data=None,
     *,
     stat="bin",
-    bins=None,
-    binwidth=None,
-    boundary=None,
-    center=None,
-    closed="right",
-    pad=True,
     position="identity",
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
     **kwargs,
 ):
-    """``geom_freqpoly()`` — frequency polygon.
+    """ggplot2's ``geom_freqpoly``: the counts in each bin (``stat_bin``)
+    joined by a line, padded with an empty bin at either end when the stat
+    is ``"bin"`` and no ``pad`` is given."""
+    from ..layer import layer
 
-    Same statistic as :func:`geom_histogram` (:class:`StatBin`) but
-    drawn as a line connecting bin midpoints — useful for overlaying
-    multiple distributions where stacked bars would be hard to read.
-    Uses :class:`GeomPath`, so ``aes(colour=group)`` produces one line
-    per group (sharing axes), and the legend key is a path glyph.
-
-    ``pad=True`` (default) prepends/appends a zero-count bin on each
-    side so the polygon returns to the baseline — matches ggplot2's
-    ``geom_freqpoly`` default. Set ``pad=False`` to terminate at the
-    outermost data bin instead.
-
-    The ``stat=`` parameter accepts any registered stat name (resolved
-    via :func:`resolve_stat`) or a stat instance — pass
-    ``stat="identity"`` to plot pre-binned data.
-
-    ``size`` (the layer's ``size`` aes) controls line width in mm; the
-    geom converts to matplotlib pt internally. Defaults to ``GeomPath``'s
-    ``size=0.5``.
-    """
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-    from ..stats.bin import StatBin
-
-    if stat == "bin":
-        stat_obj = StatBin(
-            bins=bins,
-            binwidth=binwidth,
-            boundary=boundary,
-            center=center,
-            closed=closed,
-            pad=pad,
-        )
-    elif isinstance(stat, str):
-        stat_obj = resolve_stat(stat)
-    else:
-        stat_obj = stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-
-    return Layer(
-        geom=GeomPath(),
-        stat=stat_obj,
-        position=resolve_position(position),
-        mapping=mapping,
+    params = {"na_rm": na_rm, **kwargs}
+    if isinstance(stat, str) and stat == "bin":
+        params.setdefault("pad", True)
+    return layer(
         data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
+        mapping=mapping,
+        stat=stat,
+        geom=GeomPath(),
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params=params,
     )

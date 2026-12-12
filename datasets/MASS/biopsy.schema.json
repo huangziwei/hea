@@ -4,5 +4,9 @@
       "levels": ["benign", "malignant"],
       "ordered": false
     }
+  },
+  "storage": {
+    "ID": "character",
+    "V6": "integer"
   }
 }

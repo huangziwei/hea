@@ -1,0 +1,7 @@
+{
+  "storage": {
+    "day": "double",
+    "time": "double",
+    "activ": "double"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "storage": {
+    "Sample Number": "double",
+    "Flipper Length (mm)": "double",
+    "Body Mass (g)": "double"
+  }
+}

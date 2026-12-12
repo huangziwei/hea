@@ -4,5 +4,8 @@
       "levels": ["A", "E", "M", "O", "U"],
       "ordered": false
     }
+  },
+  "storage": {
+    "age": "integer"
   }
 }

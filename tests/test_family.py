@@ -623,7 +623,10 @@ def test_family_link_unknown_raises():
 
 def test_tweedie_static_fields():
     f = Tweedie(p=1.5)
-    assert f.name == "Tweedie"
+    # paste("Tweedie(", p, ")", sep = "")
+    assert f.name == "Tweedie(1.5)"
+    assert Tweedie(p=2.0).name == "Tweedie(2)"
+    assert tw().name == "Tweedie"
     assert f.canonical_link_name == "log"
     assert f.scale_known is False
     assert f.link.name == "log"
@@ -632,19 +635,21 @@ def test_tweedie_static_fields():
 
 
 def test_tweedie_p_out_of_range_raises():
-    with pytest.raises(ValueError, match="1 < p < 2"):
-        Tweedie(p=1.0)
-    with pytest.raises(ValueError, match="1 < p < 2"):
-        Tweedie(p=2.0)
-    with pytest.raises(ValueError, match="1 < p < 2"):
-        Tweedie(p=0.5)
+    # mgcv's Tweedie takes 1 < p <= 2
+    for p in (1.0, 2.5, 0.5):
+        with pytest.raises(ValueError, match="Only 1<p<=2 supported"):
+            Tweedie(p=p)
+    assert Tweedie(p=2.0).p == 2.0
 
 
 def test_tweedie_validmu_and_initialize():
     f = Tweedie(p=1.5)
+    # Tweedie: all(mu >= 0); tw: all(mu > 0)
     assert f.validmu(np.array([0.1, 1.0, 5.0]))
-    assert not f.validmu(np.array([0.0, 1.0]))
+    assert f.validmu(np.array([0.0, 1.0]))
     assert not f.validmu(np.array([-0.1, 1.0]))
+    assert not tw().validmu(np.array([0.0, 1.0]))
+    assert tw().validmu(np.array([np.inf, 1.0]))
     y = np.array([0.0, 1.0, 2.5])
     # mgcv bumps only the zeros: mustart = y + 0.1·(y==0)
     # (Tweedie gam.fit3.r:3078, tw efam.r:3234).
@@ -2279,12 +2284,13 @@ def test_cox_ph_ll_derivatives_match_fd():
 
 
 def test_cox_ph_hazard_matches_mgcv_oracle():
-    from hea.family import _coxpp
+    from hea.family import _cox_hazard
 
+    # mgcv's hazard() takes the rows in decreasing time, as preinitialize
+    # leaves them
     time, d, X, beta, _, _ = _cox_oracle_inputs()
-    rng = np.random.default_rng(2)
-    perm = rng.permutation(time.size)
-    hz = _coxpp((X @ beta)[perm], X[perm], d[perm], time[perm])
+    order = np.argsort(-time, kind="stable")
+    hz = _cox_hazard(time[order], X[order], beta, d[order])
     np.testing.assert_allclose(
         hz["h"],
         [
@@ -2781,6 +2787,14 @@ def test_multinom_components_and_validation():
     with pytest.raises(ValueError, match="0\\.\\.2"):
         fam.initialize_coef(y + 5, X, lpi)
     assert multinom(4).n_lp == 4
+
+    # the null model is the class frequencies of the classes observed,
+    # tabulate(y + 1): an unobserved top class leaves K = max(y)
+    for yy in (np.array([0, 1, 2, 2, 1, 0, 2.0]), np.array([0, 1, 1, 0, 1.0])):
+        nj = np.bincount(yy.astype(int)).astype(float)
+        want = -2.0 * float(np.sum(nj * np.log(nj / nj.sum())))
+        got = fam.postproc(yy, None, None, None, None, True)["null_deviance"]
+        assert got == pytest.approx(want, rel=1e-13)
 
 
 # ---------------------------------------------------------------------------
@@ -4278,7 +4292,7 @@ def test_mvn_components_and_validation():
 
     with pytest.raises(ValueError, match="2 or more"):
         mvn(d=1)
-    with pytest.raises(NotImplementedError, match="offset"):
+    with pytest.raises(ValueError, match="mvn does not yet handle offsets"):
         fam.ll(Y, X, beta, lpi=lpi, deriv=1, offset=[np.ones(12), None])
 
 
@@ -5676,7 +5690,7 @@ def test_cnorm_components_match_mgcv():
 def test_cnorm_Dd_matches_fd():
     from scipy.special import log_ndtr
 
-    from hea.family import _cnorm_dpnorm, cnorm
+    from hea.family import _dpnorm, cnorm
 
     y, yat, mu, wt = _cnorm_dd_inputs()
     th0 = 0.3
@@ -5698,7 +5712,7 @@ def test_cnorm_Dd_matches_fd():
         y1 = max(y[i], yat[i])
         z0 = (y0 - mu_[i]) * eth[i]
         z1 = (y1 - mu_[i]) * eth[i]
-        out[i] = -2.0 * _cnorm_dpnorm(np.array([z0]), np.array([z1]))[0]
+        out[i] = -2.0 * _dpnorm(np.array([z0]), np.array([z1]))[0]
         out[3] = -2.0 * log_ndtr((y[3] - mu_[3]) * eth[3])  # left
         out[4] = -2.0 * log_ndtr(-(y[4] - mu_[4]) * eth[4])  # right
         return out
@@ -5846,7 +5860,7 @@ def test_cpois_components_match_mgcv():
         atol=1e-300,
     )
 
-    dd = fam.dDeta(y, mu, wt, np.zeros(0), level=2, dd=D)
+    dd = fam.dDeta(y, mu, wt, np.zeros(0), level=2)
     assert dd["Dth"] is None and dd["Detath"] is None
     assert dd["Dth2"] is None and dd["Deta3th"] is None
     assert np.all(np.isfinite(dd["Deta3"])) and np.all(np.isfinite(dd["Deta4"]))

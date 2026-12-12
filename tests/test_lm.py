@@ -20,6 +20,7 @@ from conftest import load_dataset
 from scipy.stats import f as f_dist
 
 from hea.models import lm
+from hea.R import na_action
 
 
 def _assert_coef(m, col, est, se=None, tval=None, pval=None):
@@ -412,7 +413,7 @@ def test_wood_2_1_1_stomata_rank_deficient_anova():
     assert m1.df_residuals == 18
     assert m0.df_residuals == 22
     assert len(m1._aliased_cols) == 1
-    assert "(1 not defined because of singularities)" in repr(m1)
+    assert "(1 not defined because of singularities)" in repr(m1.summary())
     np.testing.assert_allclose(m1.rss, 0.8604, atol=5e-3)
     np.testing.assert_allclose(m0.rss, 2.1348, atol=5e-3)
     f_stat = ((m0.rss - m1.rss) / 4) / (m1.rss / m1.df_residuals)
@@ -427,7 +428,7 @@ def test_wood_2_1_1_stomata_anova_single_model_sequential(capsys):
 
     df = load_dataset("gamair", "stomata")
     m = lm("area ~ CO2 + tree", data=df)
-    anova(m)
+    print(anova(m))
     out = capsys.readouterr().out
     assert "CO2" in out and "184.5452" in out and "6.686e-11" in out
     assert "tree" in out and "6.6654" in out and "0.001788" in out
@@ -510,7 +511,8 @@ def test_weighted_lm_predict_intervals_match_R():
     np.testing.assert_allclose(ci["lwr"][0], 19.949818, rtol=1e-5)
     np.testing.assert_allclose(ci["upr"][0], 21.95385, rtol=1e-5)
 
-    pi = m.predict(newdata=nd, interval="prediction")
+    with pytest.warns(UserWarning, match="constant prediction variance"):
+        pi = m.predict(newdata=nd, interval="prediction")
     np.testing.assert_allclose(pi["lwr"][0], 17.619351, rtol=1e-5)
     np.testing.assert_allclose(pi["upr"][0], 24.284317, rtol=1e-5)
 
@@ -522,13 +524,11 @@ def test_weighted_lm_anova_sequential_matches_R(capsys):
     mt = load_dataset("R", "mtcars")
     w = 1.0 / mt["wt"].to_numpy()
     m = lm("mpg ~ wt + hp", mt, weights=w)
-    anova(m)
+    print(anova(m))
     out = capsys.readouterr().out
-    assert "339.6128" in out  # wt Sum Sq (weighted)
-    assert "140.6327" in out  # wt F value
-    assert "25.0087" in out  # hp Sum Sq
-    assert "10.356" in out  # hp F value
-    assert "70.0319" in out  # Residuals SS == deviance(m)
+    assert "wt         1 339.61  339.61 140.633 1.207e-12 ***" in out
+    assert "hp         1  25.01   25.01  10.356  0.003169 ** " in out
+    assert "Residuals 29  70.03    2.41" in out
 
 
 def test_weighted_lm_anova_na_alignment_matches_R(capsys):
@@ -543,12 +543,12 @@ def test_weighted_lm_anova_na_alignment_matches_R(capsys):
     aq = load_dataset("R", "airquality")
     w = 1.0 / aq["Wind"].to_numpy()
     m = lm("Ozone ~ Solar.R + Wind + Temp", aq, weights=w)
-    anova(m)
+    print(anova(m))
     out = capsys.readouterr().out
-    assert "2833.9612" in out and "41.4256" in out  # Solar.R SS / F
-    assert "8071.6084" in out and "117.9872" in out  # Wind SS / F
-    assert "1667.1263" in out and "24.3693" in out  # Temp SS / F
-    assert "7319.966" in out  # Residuals SS (df 107)
+    assert "Solar.R     1 2834.0  2834.0  41.426 3.547e-09 ***" in out
+    assert "Wind        1 8071.6  8071.6 117.987 < 2.2e-16 ***" in out
+    assert "Temp        1 1667.1  1667.1  24.369 2.942e-06 ***" in out
+    assert "Residuals 107 7320.0    68.4" in out
 
 
 def test_lm_anova_rank_deficient_omits_aliased_term(capsys):
@@ -569,12 +569,12 @@ def test_lm_anova_rank_deficient_omits_aliased_term(capsys):
         .with_columns(pl.all().cast(pl.Float64))
         .with_columns((pl.col("x1") + pl.col("x2")).alias("x3"))
     )
-    anova(lm("y ~ x1 + x2 + x3", df))
+    print(anova(lm("y ~ x1 + x2 + x3", df)))
     out = capsys.readouterr().out
     assert "x3" not in out  # aliased term omitted
-    assert "36.2143" in out and "301.7857" in out  # x1 SS / F
-    assert "5.1857" in out and "43.2143" in out  # x2 SS / F
-    assert "0.6" in out  # Residuals SS (df 5)
+    assert "x1         1 36.214  36.214 301.786 1.158e-05 ***" in out
+    assert "x2         1  5.186   5.186  43.214  0.001222 ** " in out
+    assert "Residuals  5  0.600   0.120" in out
 
 
 def test_weighted_lm_zero_weights_match_R():
@@ -608,10 +608,17 @@ def test_weighted_lm_input_validation():
     with pytest.raises(ValueError, match="negative weights"):
         lm("Species ~ Area", gala, weights=-np.ones(n))
 
+    # an NA weight is an NA in the model frame: na.omit drops the row, and
+    # only under na.pass does it reach lm.wfit's check
     bad = np.ones(n)
     bad[0] = np.nan
+    m = lm("Species ~ Area", gala, weights=bad)
+    assert m.n == n - 1
+    assert list(na_action(m).names) == ["1"]
     with pytest.raises(ValueError, match="negative weights"):
-        lm("Species ~ Area", gala, weights=bad)
+        lm("Species ~ Area", gala, weights=bad, na_action="pass")
+    with pytest.raises(ValueError, match="missing values in object"):
+        lm("Species ~ Area", gala, weights=bad, na_action="fail")
 
     with pytest.raises(ValueError, match="Length of weights"):
         lm("Species ~ Area", gala, weights=np.ones(n + 1))
@@ -636,7 +643,8 @@ def test_lm_predict_se_fit_matches_R():
         p["se.fit"].to_numpy(), [0.52776628, 0.67550803], rtol=1e-5
     )
 
-    pi = m.predict(newdata=nd, interval="prediction", se_fit=True)
+    with pytest.warns(UserWarning, match="constant prediction variance"):
+        pi = m.predict(newdata=nd, interval="prediction", se_fit=True)
     assert {"fit", "se.fit", "lwr", "upr"}.issubset(pi.columns)
     np.testing.assert_allclose(pi["se.fit"].to_numpy(), p["se.fit"].to_numpy())
 
@@ -722,7 +730,7 @@ def test_rank_deficient_keeps_aliased_as_NA():
     assert "(1 not defined because of singularities)" in s
     assert "tree6" in s
     tree6_line = next(ln for ln in s.splitlines() if ln.startswith("tree6"))
-    assert tree6_line.split() == ["tree6", "NA", "NA", "NA", "NA", "NA", "NA"]
+    assert tree6_line.split() == ["tree6", "NA", "NA", "NA", "NA"]
 
     su = m.summary()
     assert su.aliased.tolist() == [False, False, False, False, False, False, True]
@@ -737,6 +745,8 @@ def test_lm_contrasts_argument_matches_R():
     assert list(m.bhat.columns) == ["(Intercept)", "group1", "group2"]
     np.testing.assert_allclose(m._bhat_arr, [5.073, -0.041, -0.412], rtol=1e-5)
     np.testing.assert_allclose(m.sigma, 0.62337463, rtol=1e-6)
+    # new data are coded with the fit's contrasts
+    np.testing.assert_allclose(m.predict(pg[[0, 10, 20]])["fit"], [5.032, 4.661, 5.526])
 
 
 def test_lm_na_action_exclude_pads_accessors():
@@ -796,8 +806,9 @@ def test_lm_subset_as_expression():
 
 
 def test_lm_saturated_fit_returns_nan_not_crash():
-    """df_residual == 0 (n == rank): R returns NaN sigma/SE/adj-R² and no
-    F-statistic rather than erroring (was a ZeroDivisionError in hea)."""
+    """df_residual == 0 (n == rank): R returns NaN sigma/SE/adj-R² and a NaN
+    F-statistic (``c(value = NaN, numdf = 1, dendf = 0)``) rather than
+    erroring."""
     g = load_dataset("faraway", "gala")
     m = lm("Species ~ Area", g, subset="Area > 10 & Elevation < 200")  # 2 rows
     assert m.df_residuals == 0
@@ -806,7 +817,8 @@ def test_lm_saturated_fit_returns_nan_not_crash():
     assert np.all(np.isnan(m._se_bhat_arr))
     assert np.isclose(m.r_squared, 1.0)  # perfect fit
     assert np.isnan(m.r_squared_adjusted)
-    assert m.fstats is None
+    assert np.isnan(m.fstats)
+    assert np.isnan(m.f_p_value)
     assert isinstance(repr(m.summary()), str)  # summary must not crash
 
 
@@ -1095,17 +1107,22 @@ def test_lm_method_model_frame_matches_R():
 
 
 def test_lm_summary_residual_block_small_n_and_saturated():
-    """print.summary.lm residual block has three forms keyed on residual df:
-    each residual for 0 < rdf ≤ 5, and a perfect-fit note for rdf == 0 (R
-    parity). rdf > 5 keeps the 5-number summary."""
+    """print.summary.lm's residual block has three forms keyed on residual
+    df: each residual under its row name for 0 < rdf <= 5, a perfect-fit
+    note for rdf == 0, the quartiles past 5. The text is R 4.6.0's."""
     ds = pl.DataFrame({"y": [1, 3, 2, 5], "x": [1, 2, 3, 4]}).with_columns(
         pl.all().cast(pl.Float64)
     )
-    lines = lm("y ~ x", ds)._residuals_lines()
-    assert lines[0] == "Residuals:"
-    assert lines[1].split() == ["0", "1", "2", "3"]  # 0-based (R: 1..4)
-    np.testing.assert_allclose(
-        [float(v) for v in lines[2].split()], [-0.1, 0.8, -1.3, 0.6], atol=1e-9
+    assert repr(lm("y ~ x", ds).summary()) == (
+        "\nCall:\nlm(formula = y ~ x, data = ds)\n\n"
+        "Residuals:\n   1    2    3    4 \n-0.1  0.8 -1.3  0.6 \n\n"
+        "Coefficients:\n"
+        "             Estimate Std. Error t value Pr(>|t|)\n"
+        "(Intercept) 3.331e-16  1.423e+00   0.000    1.000\n"
+        "x           1.100e+00  5.196e-01   2.117    0.168\n\n"
+        "Residual standard error: 1.162 on 2 degrees of freedom\n"
+        "Multiple R-squared:  0.6914,\tAdjusted R-squared:  0.5371 \n"
+        "F-statistic: 4.481 on 1 and 2 DF,  p-value: 0.1685\n"
     )
 
     sat = (
@@ -1113,12 +1130,18 @@ def test_lm_summary_residual_block_small_n_and_saturated():
         .with_columns(pl.all().cast(pl.Float64))
         .with_columns((pl.col("x") ** 2).alias("x2"))
     )
-    msat = lm("y ~ x + x2", sat)
-    assert msat._residuals_lines() == [
-        "Residuals:",
-        "ALL 3 residuals are 0: no residual degrees of freedom!",
-    ]
-    assert "ALL 3 residuals are 0" in repr(msat.summary())
+    assert repr(lm("y ~ x + x2", sat).summary()) == (
+        "\nCall:\nlm(formula = y ~ x + x2, data = sat)\n\n"
+        "Residuals:\nALL 3 residuals are 0: no residual degrees of freedom!\n\n"
+        "Coefficients:\n"
+        "            Estimate Std. Error t value Pr(>|t|)\n"
+        "(Intercept)     -4.0        NaN     NaN      NaN\n"
+        "x                6.5        NaN     NaN      NaN\n"
+        "x2              -1.5        NaN     NaN      NaN\n\n"
+        "Residual standard error: NaN on 0 degrees of freedom\n"
+        "Multiple R-squared:      1,\tAdjusted R-squared:    NaN \n"
+        "F-statistic:   NaN on 2 and 0 DF,  p-value: NA\n"
+    )
 
 
 def test_lm_predict_scale_df_and_se_fit_metadata_match_R():
@@ -1323,7 +1346,8 @@ def test_predict_uses_fit_xlevels_not_newdata_levels():
     (``model.frame(..., xlev=object$xlevels)``, lm.R:695-696), so a prediction
     frame that omits a factor level — or carries an unseen one — cannot silently
     re-code the contrast.
-    prediction. R raises ``factor g has new level zz`` (models.R:583-587).
+    prediction. R raises ``factor g has new level(s) zz``, the plural when the
+    new data hold more than one level (models.R:583-587).
     """
     from hea.family import Poisson
     from hea.models.glm import glm
@@ -1345,7 +1369,63 @@ def test_predict_uses_fit_xlevels_not_newdata_levels():
             np.testing.assert_allclose(solo[0], both[i], rtol=1e-12)
         narrow = pl.DataFrame({"g": pl.Series(["b"], dtype=pl.Enum(["b"])), "x": [0.5]})
         np.testing.assert_allclose(np.asarray(call(m, narrow))[0], both[1], rtol=1e-12)
-        with pytest.raises(ValueError, match="factor g has new level zz"):
+        # ngettext counts the new data's levels, not the new ones
+        with pytest.raises(ValueError, match="factor g has new levels zz"):
             call(m, pl.DataFrame({"g": ["b", "zz"], "x": [0.5, 0.5]}))
+        with pytest.raises(ValueError, match="factor g has new level zz"):
+            call(m, pl.DataFrame({"g": ["zz"], "x": [0.5]}))
         with pytest.raises(ValueError, match="factor g has new levels ww, zz"):
             call(m, pl.DataFrame({"g": ["ww", "zz"], "x": [0.5, 0.5]}))
+
+
+# ---------------------------------------------------------------------------
+# loess (stats::loess)
+
+
+def _loess_data(n=60, seed=1):
+    g = np.random.default_rng(seed)
+    x = np.linspace(0, 10, n)
+    return pl.DataFrame({"x": x, "y": np.sin(x) + 0.2 * g.standard_normal(n)})
+
+
+def test_loess_fit_predict_and_print():
+    from hea.models import loess
+
+    d = _loess_data()
+    f = loess("y ~ x", d)
+    np.testing.assert_allclose(f.fitted + f.residuals, d["y"].to_numpy())
+    np.testing.assert_array_equal(f.predict(d), f.fitted)
+    p = f.predict(pl.DataFrame({"x": [-1.0, 5.0, 11.0]}), se=True)
+    assert np.isnan(p["fit"][[0, 2]]).all() and np.isnan(p["se.fit"][[0, 2]]).all()
+    assert 0 < p["se.fit"][1] < p["residual.scale"]
+    assert p["df"] == f.one_delta**2 / f.two_delta
+    assert "Number of Observations: 60" in repr(f)
+    assert "Trace of smoother matrix:" in str(f.summary())
+
+
+def test_loess_symmetric_family_downweights_outlier():
+    from hea.models import loess
+
+    d = _loess_data(50, 3).with_columns(
+        y=pl.when(pl.int_range(pl.len()) == 10).then(100.0).otherwise(pl.col("y"))
+    )
+    g = loess("y ~ x", d, span=0.4, degree=1)
+    s = loess("y ~ x", d, span=0.4, degree=1, family="symmetric")
+    truth = np.sin(d["x"][10])
+    assert abs(s.fitted[10] - truth) < abs(g.fitted[10] - truth)
+
+
+def test_loess_argument_errors_and_smooth():
+    from hea.models import loess, loess_smooth
+
+    d = _loess_data()
+    with pytest.raises(ValueError, match="'degree' must be 0, 1 or 2"):
+        loess("y ~ x", d, degree=3)
+    with pytest.raises(ValueError, match="span is too small"):
+        loess("y ~ x", d, span=0.001)
+    d5 = d.with_columns(*(pl.col("x").alias(f"x{i}") for i in range(5)))
+    with pytest.raises(ValueError, match="only 1-4 predictors are allowed"):
+        loess("y ~ x0 + x1 + x2 + x3 + x4", d5)
+    s = loess_smooth(d["x"].to_numpy(), d["y"].to_numpy())
+    assert len(s["x"]) == len(s["y"]) == 50
+    assert (s["x"][0], s["x"][-1]) == (0.0, 10.0)

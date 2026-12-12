@@ -33,7 +33,7 @@ dependencies = [
     # `_from_pydf`/`_from_pyldf`/`_from_pyseries`, and `_collect_eager`, the
     # terminal call of polars' eager-via-lazy round-trip. Neither is public
     # API and either can move in any release, so the version is pinned and
-    # tests/test_dataframe_subclass.py is the tripwire. Nothing below polars
+    # tests/test_tidy.py's subclass checks are the tripwire. Nothing below polars
     # 1.44 works: `_collect_eager` and `Categories.to_series()` are absent.
     "polars==2.0.0",
     "scipy>=1.15.1",

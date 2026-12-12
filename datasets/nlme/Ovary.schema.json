@@ -4,5 +4,8 @@
       "levels": ["4", "2", "11", "7", "5", "9", "1", "6", "10", "3", "8"],
       "ordered": true
     }
+  },
+  "storage": {
+    "follicles": "double"
   }
 }

@@ -13,6 +13,7 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
+from .._rquantile import r_quantile
 from ..R import cut as _R_cut
 
 
@@ -142,11 +143,11 @@ def cut_number(x, n, *, closed="right"):
     """
 
     def _eager(arr):
-        finite = arr[np.isfinite(arr)]
-        if len(finite) == 0:
+        present = arr[~np.isnan(arr)]
+        if len(present) == 0:
             return pl.Series([], dtype=pl.Utf8)
         probs = np.linspace(0.0, 1.0, n + 1)
-        breaks = np.quantile(finite, probs)
+        breaks = r_quantile(present, probs)
         if np.any(np.diff(breaks) <= 0):
             raise ValueError(
                 f"cut_number: insufficient data values to produce {n} bins"

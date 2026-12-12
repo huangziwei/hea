@@ -12,5 +12,8 @@
       "levels": ["175", "185", "195", "205", "215", "225"],
       "ordered": true
     }
+  },
+  "storage": {
+    "temp": "double"
   }
 }

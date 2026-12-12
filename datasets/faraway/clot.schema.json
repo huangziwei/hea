@@ -4,5 +4,9 @@
       "levels": ["one", "two"],
       "ordered": false
     }
+  },
+  "storage": {
+    "time": "double",
+    "conc": "double"
   }
 }

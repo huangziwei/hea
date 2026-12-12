@@ -186,9 +186,8 @@ _current_ordered_cols: "set[str]" = set()
 
 
 def load_dataset(pkg: str, name: str) -> pl.DataFrame:
-    """Test-side dataset loader. Delegates to ``hea.data`` (which
-    routes to ``rdatasets`` when covered, bundled CSV otherwise) and caches
-    the result so repeated fixture loads are cheap.
+    """Test-side dataset loader. Delegates to ``hea.data`` and caches the
+    result so repeated fixture loads are cheap.
     """
     from hea import data as _data
 
@@ -248,6 +247,28 @@ _NMATH_R_ORACLE = Path(__file__).parent / "scripts" / "nmath_r_oracle.R"
 
 def have_rscript() -> bool:
     return shutil.which("Rscript") is not None
+
+
+_R_PACKAGES: dict[str, bool] = {}
+
+
+def have_r_package(pkg: str) -> bool:
+    """Whether Rscript is on PATH and loads the package ``pkg`` (from the
+    libraries in ``R_LIBS`` too)."""
+    if pkg not in _R_PACKAGES:
+        _R_PACKAGES[pkg] = have_rscript() and (
+            subprocess.run(
+                [
+                    "Rscript",
+                    "-e",
+                    f'quit(status = !requireNamespace("{pkg}", quietly = TRUE))',
+                ],
+                capture_output=True,
+                check=False,
+            ).returncode
+            == 0
+        )
+    return _R_PACKAGES[pkg]
 
 
 def r_scalar_values(exprs):
@@ -328,3 +349,83 @@ def run_rng_r_oracle(seed, cases, workdir) -> dict:
         case[0]: np.fromfile(os.path.join(workdir, f"{case[0]}.out.bin"), dtype="<f8")
         for case in cases
     }
+
+
+def axis_grob(ax, axis: str = "x", side: str | None = None):
+    """The axis grob a ggplot panel ``ax`` draws for its ``axis`` ("x"
+    horizontal): the one on ``side``, else the primary axis's; None when
+    that axis is not drawn."""
+    grobs = getattr(ax, "_hea_axis_grobs", {})
+    if side is not None:
+        return grobs.get(side)
+    primary = getattr(ax, "_hea_axis_guides", {}).get(axis, (None,))[0]
+    grob = grobs.get(primary)
+    if grob is not None and grob.spec.aes == axis:
+        return grob
+    return next((g for g in grobs.values() if g.spec.aes == axis), None)
+
+
+def axis_labels(ax, axis: str = "x", side: str | None = None) -> list:
+    """The labels :func:`axis_grob` draws (none when it draws no labels
+    or is hidden)."""
+    grob = axis_grob(ax, axis, side)
+    if grob is None or not grob.get_visible() or not grob.draw_labels:
+        return []
+    return grob.key()[1]
+
+
+def axis_breaks(ax, axis: str = "x", side: str | None = None) -> list:
+    """The major breaks' positions (the panel's data) :func:`axis_grob`
+    draws ticks at."""
+    grob = axis_grob(ax, axis, side)
+    if grob is None or not grob.get_visible():
+        return []
+    return grob.key()[0]
+
+
+def axis_title(fig, side: str):
+    """The text of the axis title drawn on ``side`` of the figure's
+    panels (``xlab-b``, ``ylab-l``, ...), None when there is none."""
+    gid = {"bottom": "xlab-b", "top": "xlab-t", "left": "ylab-l", "right": "ylab-r"}[
+        side
+    ]
+    for ax in fig.axes:
+        for artist in ax.get_children():
+            if artist.get_gid() == gid:
+                return artist.label
+    return None
+
+
+def _axis_title_grob(ax, axis: str):
+    """The axis title grob drawn for panel ``ax``'s ``axis`` on that
+    axis's primary side."""
+    side = getattr(ax, "_hea_axis_guides", {}).get(axis, (None,))[0]
+    for other in ax.figure.axes:
+        for artist in other.get_children():
+            panels = getattr(artist, "panel_axes", None)
+            if panels is None or ax not in panels:
+                continue
+            if artist.axis == axis and (side is None or artist.side == side):
+                return artist
+    return None
+
+
+def xlabel(ax) -> str:
+    """The x axis title drawn for ggplot panel ``ax`` ("" for none), or a
+    matplotlib axes' own x label where no title grob is drawn."""
+    grob = _axis_title_grob(ax, "x")
+    return grob.label if grob is not None else ax.get_xlabel()
+
+
+def ylabel(ax) -> str:
+    """:func:`xlabel` for the y axis."""
+    grob = _axis_title_grob(ax, "y")
+    return grob.label if grob is not None else ax.get_ylabel()
+
+
+def drawn_axis_texts(fig, ax, axis: str = "x", side: str | None = None) -> list:
+    """The label rows' text grobs :func:`axis_grob` draws, after drawing
+    ``fig``."""
+    fig.canvas.draw()
+    grob = axis_grob(ax, axis, side)
+    return [] if grob is None else list(grob.texts)

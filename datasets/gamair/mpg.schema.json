@@ -40,5 +40,11 @@
       "levels": ["1bbl", "2bbl", "4bbl", "idi", "mfi", "mpfi", "spdi", "spfi"],
       "ordered": false
     }
+  },
+  "storage": {
+    "loss": "integer",
+    "hp": "integer",
+    "rpm": "integer",
+    "price": "integer"
   }
 }

@@ -12,5 +12,8 @@
       "levels": ["Control", "Low", "High"],
       "ordered": true
     }
+  },
+  "storage": {
+    "Lsize": "double"
   }
 }

@@ -1,119 +1,58 @@
-"""Kernel density estimation — port of R's ``stats::density``.
+"""``density`` and ``plot.density`` for base graphics.
 
-``density(x)`` returns a small object holding the evaluation grid (``x``)
-and density values (``y``) — same shape as R, where ``density()`` returns
-a ``list`` with ``$x`` / ``$y`` / ``$bw`` / ``$n``. Call ``.plot(ax=)`` or
-pass the object to :func:`hea.plot.lines` to draw it onto a histogram.
+:func:`density` is stats' ``density.default``
+(:func:`hea.R.kernel_density.density`) of a vector, a one-column frame or
+a ``ts`` (its values); the result's ``.plot()``, or ``plot(d)``, is
+:func:`plot_density`. Pass the result to :func:`hea.plot.lines` to draw the
+curve onto a histogram.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import re
 
-import numpy as np
-import polars as pl
-from scipy.stats import gaussian_kde
-
+from .._rformat import r_formatC
+from ..R.kernel_density import Density
+from ..R.kernel_density import density as _density
 from ._util import to_value_series
 
-
-@dataclass
-class _Density:
-    """KDE result. Field names mirror R's ``density`` list elements."""
-
-    x: np.ndarray
-    y: np.ndarray
-    bw: float
-    n: int
-    data_name: str = ""
-
-    def __repr__(self) -> str:
-        return (
-            f"density({self.data_name or '<unnamed>'}): "
-            f"n={self.n}, bw={self.bw:.4g}, "
-            f"x in [{self.x[0]:.4g}, {self.x[-1]:.4g}]"
-        )
-
-    def plot(
-        self,
-        *,
-        ax=None,
-        xlab: str | None = None,
-        ylab: str | None = None,
-        main: str | None = None,
-        col: str = "black",
-        lty=None,
-    ):
-        """Draw this density curve. Mirrors R's ``plot.density``."""
-        from ._util import r_lty, resolve_ax
-
-        ax = resolve_ax(ax)
-        ax.plot(self.x, self.y, color=col, linestyle=r_lty(lty))
-        if xlab is None:
-            xlab = f"N = {self.n}   Bandwidth = {self.bw:.4g}"
-        if main is None:
-            main = f"density.default(x = {self.data_name})" if self.data_name else ""
-        if xlab:
-            ax.set_xlabel(xlab)
-        if ylab is not None:
-            ax.set_ylabel(ylab)
-        else:
-            ax.set_ylabel("Density")
-        if main is not None:
-            ax.set_title(main)
-        return ax
+_Density = Density
 
 
-def density(
-    x,
-    *,
-    bw="scott",
-    n: int = 512,
-    from_: float | None = None,
-    to: float | None = None,
-    cut: float = 3.0,
-) -> _Density:
-    """Gaussian kernel density estimate. Mirrors R's ``stats::density``.
-
-    Parameters
-    ----------
-    x
-        Numeric vector. Nulls / NaNs are dropped.
-    bw
-        Bandwidth. A positive float, or one of ``"scott"`` (default;
-        same as R's ``"nrd0"`` for typical samples) or ``"silverman"``.
-    n
-        Number of grid points (R's default is 512).
-    from_, to
-        Evaluation range. Defaults to a span of ``cut`` bandwidths
-        beyond the data range (matches R's ``cut=3`` default).
-    cut
-        Multiplier on the bandwidth used to extend the default range.
-
-    Returns
-    -------
-    _Density
-        With fields ``.x`` (grid), ``.y`` (density), ``.bw``, ``.n``,
-        and ``.data_name``. Call ``.plot(ax=)`` to draw.
-    """
+def density(x, *args, **kwargs) -> Density:
+    """``density(x, ...)``: :func:`hea.R.kernel_density.density` of ``x``
+    taken as a vector, ``data_name`` the Series' name. Missing values are
+    dropped unless ``na_rm=False``, where they raise as in R."""
     s = to_value_series(x, "density")
-    name = s.name or ""
-    vals = s.cast(pl.Float64).drop_nulls().to_numpy()
-    vals = vals[~np.isnan(vals)]
-    if vals.size < 2:
-        raise ValueError("density(): need at least 2 finite values.")
+    kwargs.setdefault("data_name", s.name or "x")
+    return _density(s, *args, **kwargs)
 
-    kde = gaussian_kde(vals, bw_method=bw)
-    bw_val = float(kde.factor * vals.std(ddof=1))
-    if from_ is None:
-        from_ = float(vals.min() - cut * bw_val)
-    if to is None:
-        to = float(vals.max() + cut * bw_val)
-    grid = np.linspace(from_, to, n)
-    return _Density(
-        x=grid,
-        y=kde(grid),
-        bw=bw_val,
-        n=int(vals.size),
-        data_name=name,
+
+def plot_density(
+    d: Density,
+    *,
+    ax=None,
+    main: str | None = None,
+    xlab: str | None = None,
+    ylab: str = "Density",
+    type: str = "l",
+    zero_line: bool = True,
+    **kwargs,
+):
+    """``plot.density``: ``plot.default`` of the curve, ``xlab`` ``N = <n>
+    Bandwidth = <formatC(bw)>`` and ``main`` the deparsed call without
+    ``.default``; then, with ``zero_line``, ``abline(h = 0, lwd = 0.25, col
+    = "gray")``. Other keywords go to ``plot.default``."""
+    from .annotate import abline
+    from .scatter import scatter
+
+    if xlab is None:
+        xlab = f"N = {d.n}   Bandwidth = {r_formatC([d.bw])[0]}"
+    if main is None:
+        main = "\n".join(re.sub(r"[.]default", "", line, count=1) for line in d.call)
+    ax = scatter(
+        d.x, d.y, ax=ax, main=main or None, xlab=xlab, ylab=ylab, type=type, **kwargs
     )
+    if zero_line:
+        abline(h=0, lwd=0.25, col="gray", ax=ax)
+    return ax

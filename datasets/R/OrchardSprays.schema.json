@@ -4,5 +4,10 @@
       "levels": ["A", "B", "C", "D", "E", "F", "G", "H"],
       "ordered": false
     }
+  },
+  "storage": {
+    "decrease": "double",
+    "rowpos": "double",
+    "colpos": "double"
   }
 }

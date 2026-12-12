@@ -1,191 +1,195 @@
-"""``stat_boxplot()`` — five-number summary + outlier detection per group.
-
-Algorithm (mirrors ggplot2's ``StatBoxplot.compute_group``):
-
-1. Compute quartiles ``Q0..Q4`` of y.
-2. ``IQR = Q3 - Q1``; outliers are points beyond ``Q1 - coef·IQR`` or
-   ``Q3 + coef·IQR`` (default ``coef = 1.5``).
-3. Whiskers extend to the most extreme non-outlier point on each side.
-4. Output one row per group with ``ymin`` (low whisker), ``lower`` (Q1),
-   ``middle`` (median), ``upper`` (Q3), ``ymax`` (high whisker), plus a
-   list-typed ``outliers`` column and ``width``.
-
-Notches (``notchupper``, ``notchlower``) are deferred — uncommon in
-practice and add ~30 lines of further bookkeeping.
-"""
+"""``stat_boxplot()`` — ggplot2's ``StatBoxplot`` (stat-boxplot.R): per
+group, the five quantiles of y (R's ``quantile``, ``type =
+quantile_type``, or with a ``weight`` the regression quantiles of
+quantreg's ``rq(y ~ 1, weights = weight)``), the whiskers pulled in to the
+data within ``coef`` IQRs of the hinges, the points beyond as
+``outliers``, the notches at the median ± 1.58 IQR / √n (n the summed
+weights when weighted), the box's x and width, and ``relvarwidth =
+√n``."""
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
+from typing import ClassVar
 
 import numpy as np
 import polars as pl
 
+from ..._rquantile import r_quantile
+from ..._rsum import r_mean, r_sum
+from .._util import (
+    flip_data,
+    has_flipped_aes,
+    is_mapped_discrete,
+    remove_missing,
+    resolution,
+)
 from .stat import Stat
 
-_DISCRETE_DTYPES = (pl.Utf8, pl.Categorical, pl.Enum, pl.Boolean)
-
-
-def _resolution(arr: np.ndarray) -> float:
-    """Smallest non-zero gap between unique sorted values; mirrors
-    ``ggplot2::resolution`` so the auto box width scales with the x
-    spacing (categorical at integer positions → 1; bin midpoints at 0.1
-    spacing → 0.1)."""
-    arr = arr[np.isfinite(arr)]
-    if len(arr) < 2:
-        return 1.0
-    u = np.unique(arr)
-    if len(u) < 2:
-        return 1.0
-    return float(np.diff(u).min())
+_NO_GROUP = -1
 
 
 @dataclass
 class StatBoxplot(Stat):
+    required_aes: ClassVar[tuple[str, ...]] = ("y|x",)
+    non_missing_aes: ClassVar[tuple[str, ...]] = ("weight",)
+    dropped_aes: ClassVar[tuple[str, ...]] = ("x", "y", "weight")  # stat-boxplot.R
     coef: float = 1.5
     width: float | None = None
+    quantile_type: int = 7
 
-    def compute_panel(self, data, params):
-        if len(data) == 0:
-            return pl.DataFrame()
-
-        has_x = "x" in data.columns
-        has_y = "y" in data.columns
-        if not has_x and not has_y:
-            return pl.DataFrame()
-
-        x_discrete = has_x and data["x"].dtype in _DISCRETE_DTYPES
-        y_discrete = has_y and data["y"].dtype in _DISCRETE_DTYPES
-        flipped = False
-        if has_x and not has_y:
-            flipped = True
-            data = data.rename({"x": "y"}).with_columns(
-                x=pl.lit(0.0).cast(pl.Float64),
-            )
-        elif has_y and not has_x:
-            data = data.with_columns(x=pl.lit(0.0).cast(pl.Float64))
-        elif y_discrete and not x_discrete:
-            flipped = True
-            data = data.rename({"x": "_swap_y", "y": "_swap_x"}).rename(
-                {"_swap_y": "y", "_swap_x": "x"}
-            )
-
-        x_is_discrete = data["x"].dtype in _DISCRETE_DTYPES
-
-        groupby_cols: list[str] = []
-        if x_is_discrete:
-            groupby_cols.append("x")
-        for aes in ("group", "fill", "colour"):
-            if aes in data.columns and aes not in groupby_cols:
-                groupby_cols.append(aes)
-
-        preserve_dtypes = {
-            col: data[col].dtype for col in groupby_cols if col in data.columns
-        }
-
-        if not groupby_cols:
-            row = self._row(
-                data, keys=None, groupby_cols=(), x_is_discrete=x_is_discrete
-            )
-            if row is None:
-                return pl.DataFrame()
-            out = row
-        else:
-            rows = []
-            for keys, sub in data.group_by(groupby_cols, maintain_order=True):
-                row = self._row(
-                    sub,
-                    keys=keys,
-                    groupby_cols=tuple(groupby_cols),
-                    x_is_discrete=x_is_discrete,
-                )
-                if row is not None:
-                    rows.append(row)
-            if not rows:
-                return pl.DataFrame()
-            out = pl.concat(rows)
-            for col, dtype in preserve_dtypes.items():
-                if col in out.columns and out[col].dtype != dtype:
-                    out = out.with_columns(
-                        out[col].cast(dtype, strict=False).alias(col)
-                    )
-
-        if self.width is not None:
-            final_width = float(self.width)
-        elif x_is_discrete:
-            final_width = 0.75
-        else:
-            xs = out["x"].to_numpy().astype(float)
-            final_width = _resolution(xs) * 0.75
-        out = out.with_columns(
-            width=pl.lit(final_width).cast(pl.Float64),
+    def setup_params(self, data, params, panel_vars=()):
+        """``StatBoxplot$setup_params``: the orientation (a lone x is
+        flipped; otherwise the discrete axis, else the axis each group has
+        one value of), x or y required, the width (else 0.75 of x's
+        resolution, 1 on a discrete axis), and ggplot2's warning for a
+        continuous x without groups."""
+        params = dict(params)
+        flipped = has_flipped_aes(
+            data, params, main_is_orthogonal=True, group_has_equal=True, default=None
         )
-
-        if flipped:
-            out = out.rename(
-                {
-                    "x": "y",
-                    "ymin": "xmin",
-                    "lower": "xlower",
-                    "middle": "xmiddle",
-                    "upper": "xupper",
-                    "ymax": "xmax",
-                }
+        if flipped is None and ("x" in data.columns or "y" in data.columns):
+            warnings.warn(
+                "Orientation is not uniquely specified when both the x and y "
+                "aesthetics are continuous. Picking default orientation 'x'.",
+                UserWarning,
+                stacklevel=3,
             )
-            out = out.with_columns(flipped_aes=pl.lit(True))
-        return out
+            flipped = False
+        flipped = bool(flipped)
+        params["flipped_aes"] = flipped
+        d = flip_data(data, flipped)
+        main = "y" if flipped else "x"
+        has_x = "x" in d.columns or params.get("x") is not None
+        has_y = "y" in d.columns or params.get("y") is not None
+        if not has_x and not has_y:
+            raise ValueError("`stat_boxplot()` requires an x or y aesthetic.")
+        mapped = is_mapped_discrete(data, params, main)
+        width = params.get("width", self.width)
+        if width is None:
+            x = d["x"] if "x" in d.columns else pl.Series([0.0])
+            width = resolution(x, discrete=True, mapped=mapped) * 0.75
+        params["width"] = width
+        if "x" in d.columns and not mapped and d["x"].dtype.is_float():
+            grouped = (
+                "group" in d.columns
+                and len(d)
+                and d["group"][0] is not None
+                and d["group"][0] != _NO_GROUP
+            )
+            x = d["x"].to_numpy()
+            with np.errstate(invalid="ignore"):
+                varies = bool(np.any(x != x[0])) if len(x) else False
+            if not grouped and varies:
+                warnings.warn(
+                    f"Continuous {main} aesthetic\n"
+                    "ℹ did you forget `aes(group = ...)`?",
+                    UserWarning,
+                    stacklevel=3,
+                )
+        return params
 
-    def _row(self, sub, *, keys, groupby_cols, x_is_discrete):
-        y = sub["y"].to_numpy().astype(float)
-        y = y[~np.isnan(y)]
-        if len(y) == 0:
-            return None
+    def setup_data(self, data, params):
+        """``StatBoxplot$setup_data``: x 0 when absent, and the rows with a
+        missing x dropped (``remove_missing``, warning unless ``na.rm``)."""
+        flipped = bool(params.get("flipped_aes", False))
+        d = flip_data(data, flipped)
+        if "x" not in d.columns:
+            d = d.with_columns(x=pl.lit(0.0))
+        d = remove_missing(d, bool(params.get("na_rm", False)), ["x"], "stat_boxplot")
+        return flip_data(d, flipped)
 
-        q = np.quantile(y, [0.0, 0.25, 0.5, 0.75, 1.0])
-        iqr = q[3] - q[1]
-        lo_bound = q[1] - self.coef * iqr
-        hi_bound = q[3] + self.coef * iqr
+    def compute_group(self, data, params):
+        """``StatBoxplot$compute_group``."""
+        if "flipped_aes" not in params:
+            params = self.setup_params(data, params)
+            data = self.setup_data(data, params)
+        flipped = bool(params["flipped_aes"])
+        d = flip_data(data, flipped)
+        y = d["y"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+        qs = [0.0, 0.25, 0.5, 0.75, 1.0]
+        w = None
+        if "weight" in d.columns:
+            from ...models.rq import rq
 
-        outliers = y[(y < lo_bound) | (y > hi_bound)]
-        non_out = y[(y >= lo_bound) & (y <= hi_bound)]
-        ymin = float(non_out.min()) if len(non_out) else float(q[0])
-        ymax = float(non_out.max()) if len(non_out) else float(q[4])
-
-        cols: dict = {}
-        if x_is_discrete and "x" in groupby_cols:
-            x_idx = groupby_cols.index("x")
-            keys_tuple = keys if isinstance(keys, tuple) else (keys,)
-            cols["x"] = [keys_tuple[x_idx]]
+            w = d["weight"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+            mod = rq("y ~ 1", pl.DataFrame({"y": y}), tau=qs, weights=w)
+            stats = np.asarray(mod.coefficients, dtype=float).ravel(order="F")
         else:
-            x_arr = sub["x"].to_numpy().astype(float)
-            x_arr = x_arr[np.isfinite(x_arr)]
-            if len(x_arr) == 0:
-                return None
-            cols["x"] = [float((x_arr.min() + x_arr.max()) / 2)]
-
-        if keys is not None:
-            keys_tuple = keys if isinstance(keys, tuple) else (keys,)
-            for col, key_val in zip(groupby_cols, keys_tuple):
-                if col == "x":
-                    continue
-                cols[col] = [key_val]
-        cols.update(
+            stats = np.asarray(r_quantile(y, qs, type=self.quantile_type), dtype=float)
+        iqr = stats[3] - stats[1]
+        with np.errstate(invalid="ignore"):
+            outliers = (y < (stats[1] - self.coef * iqr)) | (
+                y > (stats[3] + self.coef * iqr)
+            )
+        if outliers.any():
+            kept = np.concatenate([stats[1:4], y[~outliers]])
+            kept = kept[~np.isnan(kept)]
+            stats[0], stats[4] = kept.min(), kept.max()
+        x = d["x"].cast(pl.Float64).fill_null(np.nan).to_numpy()
+        width = params.get("width")
+        if "width" in d.columns and len(d):
+            width = d["width"][0]
+        elif d["x"].n_unique() > 1:
+            width = (x.max() - x.min()) * 0.9
+        if w is None:
+            n = int((~np.isnan(y)).sum())
+        else:
+            n = r_sum(w[~np.isnan(y) & ~np.isnan(w)])
+        notch = 1.58 * iqr / np.sqrt(n)
+        df = pl.DataFrame(
             {
-                "ymin": [ymin],
-                "lower": [float(q[1])],
-                "middle": [float(q[2])],
-                "upper": [float(q[3])],
-                "ymax": [ymax],
+                "ymin": [stats[0]],
+                "lower": [stats[1]],
+                "middle": [stats[2]],
+                "upper": [stats[3]],
+                "ymax": [stats[4]],
+                "outliers": pl.Series(
+                    [y[outliers].tolist()], dtype=pl.List(pl.Float64)
+                ),
+                "notchupper": [stats[2] + notch],
+                "notchlower": [stats[2] - notch],
+                "x": [r_mean(np.array([x.min(), x.max()]))],
+                "width": pl.Series([width], dtype=pl.Float64),
+                "relvarwidth": [float(np.sqrt(n))],
+                "flipped_aes": [flipped],
             }
         )
-        df = pl.DataFrame(cols)
-        df = df.with_columns(
-            outliers=pl.Series(
-                "outliers", [outliers.tolist()], dtype=pl.List(pl.Float64)
-            ),
-        )
-        return df
+        return flip_data(df, flipped)
 
 
-def stat_boxplot(*, coef=1.5, width=None):
-    return StatBoxplot(coef=coef, width=width)
+def stat_boxplot(
+    mapping=None,
+    data=None,
+    *,
+    geom="boxplot",
+    position="dodge2",
+    orientation=None,
+    coef=1.5,
+    quantile_type=7,
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
+):
+    """ggplot2's ``stat_boxplot``: the layer of :class:`StatBoxplot`,
+    drawn as dodged boxplots by default."""
+    from ..layer import Layer
+
+    return Layer(
+        geom=geom,
+        stat="boxplot",
+        position=position,
+        mapping=mapping,
+        data=data,
+        geom_params={
+            "orientation": orientation,
+            "coef": coef,
+            "quantile_type": quantile_type,
+            **kwargs,
+        },
+        na_rm=na_rm,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+    )

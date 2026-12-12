@@ -62,7 +62,7 @@ softplus_family <- function(base = poisson()) {
 ##
 ## The hea test fixtures draw their data through hea.R.rng (RMersenneTwister),
 ## which is bit-exact to R's RNG — runif AND rpois (R's rejection samplers are
-## fully ported + 3-way pinned, tests/test_rs_rng_parity.py). So the same
+## fully ported + 3-way pinned, tests/test_rs.py). So the same
 ## set.seed(k) + draw order reproduces the test data here exactly; the block
 ## below regenerates the two inline pins.
 

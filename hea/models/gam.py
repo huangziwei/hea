@@ -6,8 +6,9 @@ column names); each smooth call (``s``/``te``/``ti``/``t2``) is passed to
 ``materialize_smooths`` which mirrors mgcv's ``smoothCon(..., absorb.cons=
 TRUE, scale.penalty=TRUE)``. Identifiability across nested smooths
 (``s(x1) + te(x1, x2)``) is handled by a port of mgcv's ``gam.side`` /
-``fixDependence``; rank-deficient designs are dropped to identifiability
-like mgcv's ``pls_fit1`` (coef 0 / SE 0 reporting).
+``fixDependence``; a rank-deficient design keeps every column, and
+gam.fit3's rank detection zeroes the coefficients that are not
+identifiable, as mgcv's does.
 
 Fitting follows gam.fit3/gdi: an inner PIRLS loop (Fisher for canonical
 links, full Newton otherwise) whose every solve is the QR of the
@@ -35,24 +36,39 @@ Wood (2017), *Generalized Additive Models* (2nd ed.), ch. 6.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
+import itertools
 import math
-from typing import ClassVar
+import re
+import warnings
+from typing import NamedTuple
 
 import matplotlib.pyplot as plt
 import numpy as np
 import polars as pl
 from matplotlib.transforms import blended_transform_factory
-from scipy.linalg import cho_factor, cho_solve, solve_triangular
-from scipy.linalg.lapack import dgeqrf, dormqr
+from scipy.linalg import solve_triangular
 
 from .._dispatch import rs_fn
+from .._libm import c_div, c_exp, c_log1p
+from .._rcall import call_arg_names
 from .._rfma import _rfma, _rfma_dot, _rfma_vec
+from .._rformat import (
+    NA_REAL,
+    r_as_character_double,
+    r_print_coefmat,
+    r_sprintf_g,
+)
 from .._rlinalg import (
     r_backsolve,
     r_chol,
+    r_chol2inv,
     r_crossprod,
     r_matprod,
     r_matprod_safe,
+    r_matvec,
+    r_mgcv_symeig,
     r_norm,
     r_qr,
     r_qr_coef,
@@ -61,19 +77,24 @@ from .._rlinalg import (
     r_qr_qy,
     r_qr_qy_lapack,
     r_qr_R,
+    r_rowsums_xvx,
+    r_solve,
     r_svd,
     r_tcrossprod,
 )
-from .._rpow import _rpow
+from .._rmath1 import r_exp
+from .._rpow import _r_pow_scalar, _rpow, r_pmax
+from .._rquantile import r_quantile
+from .._rsort import revsort
 from .._rsum import r_all_equal, r_colsums, r_mean, r_mean_int, r_rowsums, r_sum, r_var
 from ..family import (
     Binomial,
     Family,
     Gaussian,
     GeneralFamily,
-    Quasi,
     QuasiBinomial,
     _coerce_response,
+    _r_eval_family,
 )
 from ..family import (
     DiscreteX as _DiscreteX,
@@ -91,9 +112,6 @@ from ..family import (
     cpois as _cpois_family,
 )
 from ..family import (
-    deterministic_xwx as _deterministic_xwx,
-)
-from ..family import (
     gfam as _gfam_family,
 )
 from ..family import (
@@ -102,12 +120,17 @@ from ..family import (
 from ..family import (
     tw as _tw_family,
 )
+from ..family import (
+    ziP as _ziP_family,
+)
 from ..formula import (
-    BasisSpec,
     Call,
     SmoothBlock,
     _eval_atom,
     _eval_lhs_series,
+    deparse_lines,
+    interpret_gam_literals,
+    is_matrix_col,
     materialize_smooths,
     normalize_data,
     parse,
@@ -115,20 +138,19 @@ from ..formula import (
 )
 from ..R import distributions as _dist
 from ..R import nmath as _nmath
+from ..R._shared import match_arg
 from ..R.linalg import kappa as _r_kappa
-from ..utils import (
-    _dig_tst,
-    format_df,
-    format_pval,
-    format_signif,
-    format_signif_jointly,
-    significance_code,
+from ..R.rng import RMersenneTwister
+from .lm import (
+    _NA_ACTIONS,
+    _label_top_n,
+    _lowess,
+    _model_frame_keep_mask,
+    _qq_plot,
+    _resolve_subset,
+    _subset_keep,
 )
-from .lm import _label_top_n, _lowess, _qq_plot
-
-_pls_fit1_rs = rs_fn("pls_fit1")
-_PLS_EMPTY = np.empty(0, dtype=np.float64)
-_PLS_RS_MIN_N = 1024
+from .lm import lm as _lm
 
 # plot.gam's 1-D confidence-band multiplier. mgcv sets ``clev <- .95`` for a
 # 1-D term (plots.r:952) and widens by ``se.mult <- -qnorm((1-clev)/2)``
@@ -170,8 +192,8 @@ def gam_control(
     Wired knobs: ``epsilon``/``maxit`` (inner PIRLS — newton caps the
     effective ε at conv_tol/100, gam.fit3.r:1308), the ``newton`` step
     controls, ``scale_est`` ("fletcher"/"pearson"/"deviance",
-    gam.fit3.r:596-606), ``edge_correct`` (was a gam() argument;
-    mgcv keeps it in control), ``efs_lspmax``/``efs_tol`` (general-
+    gam.fit3.r:596-606), ``edge_correct`` (a control setting, as in
+    mgcv's ``gam.control``), ``efs_lspmax``/``efs_tol`` (general-
     family EFS). ``efs_maxit`` caps the EFS outer loop (mgcv's
     ``efsud`` hard-codes ``for (iter in 1:200)``, gam.fit4.r:1493);
     it defaults to **200 to preserve mgcv parity** and is a hea-only
@@ -183,9 +205,10 @@ def gam_control(
     ``magic``'s ridge parameter, convergence tolerance, step-halving limit
     and rank tolerance on the Gaussian additive GCV/UBRE path (``am.fit``,
     mgcv.r:2620); gam.fit3 takes its rank tolerance as eps·100 whatever
-    ``rank_tol`` says (gam.fit3.r:133). ``nthreads``/``keepData``/``trace``
-    are accepted no-ops. Unported knobs raise (never silent):
-    ``idLinksBases=False``, ``scalePenalty=False``.
+    ``rank_tol`` says (gam.fit3.r:133). ``idLinksBases=False`` sets each
+    smooth with an ``id`` up on its own data, linking only its smoothing
+    parameters. ``nthreads``/``keepData``/``trace`` are accepted no-ops.
+    ``scalePenalty=False`` is unported and raises.
     """
     if scale_est not in ("fletcher", "pearson", "deviance"):
         raise ValueError(
@@ -213,11 +236,6 @@ def gam_control(
             stacklevel=2,
         )
         rank_tol = float(np.finfo(float).eps ** 0.5)
-    if idLinksBases is not True:
-        raise NotImplementedError(
-            "idLinksBases=False (id-linked smooths with own-data bases) "
-            "is not ported; hea always uses mgcv's default pooled bases."
-        )
     if scalePenalty is not True:
         raise NotImplementedError(
             "scalePenalty=FALSE is not ported; penalties are always "
@@ -289,7 +307,7 @@ def gam_control(
         "efs_lspmax": float(efs_lspmax),
         "efs_tol": float(efs_tol),
         "efs_maxit": int(efs_maxit),
-        "idLinksBases": True,
+        "idLinksBases": bool(idLinksBases),
         "scalePenalty": True,
         "nthreads": int(nthreads),
         "keepData": bool(keepData),
@@ -303,42 +321,47 @@ _GAM_CONTROL_DEFAULTS = gam_control()
 # ---------------------------------------------------------------------------
 # psum.chisq — distribution of a linear combination of chi-squared variables.
 #
-# Direct port of mgcv's ``psum.chisq`` (Wood, Feb 2020):
+# mgcv's ``psum.chisq`` (mgcv.r:3466) and its two engines:
 # - Davies, R. B. (1980) "The Distribution of a Linear Combination of chi^2
-#   Random Variables", AS 155, JRSS-C 29, 323-333.
+#   Random Variables", AS 155, JRSS-C 29, 323-333, as mgcv's davies.c
+#   computes it (Rust kernel ``davies``; the functions below are its twin).
+#   Each ``a*b + c`` that clang contracts in R's build of davies.c is one
+#   ``_rfma``, the ``pow(2, x)`` it rewrites is ``exp2``, and ``|lb|`` is
+#   ordered by R's heapsort ``revsort``, whose tie order ``cfe`` sees.
 # - Liu, H., Tang, Y., Zhang, H. H. (2009) "A new chi-square approximation
 #   to the distribution of non-negative definite quadratic forms in
-#   non-central normal variables", CSDA 53, 853-856 — fallback when Davies
-#   fails.
+#   non-central normal variables", CSDA 53, 853-856 (``liu2``), the
+#   fallback when Davies fails.
 #
-# mgcv exposes this as the R-callable ``psum.chisq``; it is the engine
-# behind ``reTest`` (Wood 2013) and the fractional-rank correction inside
-# ``testStat``.
+# It is the engine behind ``reTest`` (Wood 2013) and the fractional-rank
+# correction inside ``testStat``.
 # ---------------------------------------------------------------------------
+
+_davies_rs = rs_fn("davies")
+_DAVIES_PI = math.asin(1.0) * 2.0
 
 
 def _ln1(x: float, first: bool) -> float:
-    return math.log1p(x) if first else (math.log1p(x) - x)
+    """davies.c ``ln1``: ``log1p(x)``, or R's ``log1pmx(x)``."""
+    return c_log1p(x) if first else _nmath._log1pmx(x)
 
 
-def _errbd(
-    u: float, sigsq: float, n: np.ndarray, lb: np.ndarray, nc: np.ndarray
-) -> tuple[float, float]:
-    """mgcv davies::errbd — bound on tail probability, returns (errbd, cx)."""
+def _errbd(u: float, sigsq: float, n: list, lb: list, nc: list) -> tuple[float, float]:
+    """davies.c ``errbd``: a bound on the tail probability, and the cutoff it
+    leaves in ``cx``. Returns ``(bound, cx)``."""
     cx = u * sigsq
     sum1 = u * cx
-    u2 = u * 2.0
-    r = lb.size
-    for j in range(r - 1, -1, -1):
+    u = u * 2.0
+    for j in range(len(lb) - 1, -1, -1):
         nj = n[j]
         lj = lb[j]
         ncj = nc[j]
-        x = u2 * lj
+        x = u * lj
         y = 1.0 - x
-        cx += lj * (ncj / y + nj) / y
-        xy = x / y
-        sum1 += ncj * xy * xy + nj * (x * xy + _ln1(-x, False))
-    return math.exp(-0.5 * sum1), cx
+        cx += c_div(lj * (c_div(ncj, y) + nj), y)
+        xy = c_div(x, y)
+        sum1 = _rfma(nj, _rfma(x, xy, _ln1(-x, False)), _rfma(ncj * xy, xy, sum1))
+    return c_exp(-0.5 * sum1), cx
 
 
 def _ctff(
@@ -348,31 +371,28 @@ def _ctff(
     lmin: float,
     lmax: float,
     sigsq: float,
-    n: np.ndarray,
-    lb: np.ndarray,
-    nc: np.ndarray,
+    n: list,
+    lb: list,
+    nc: list,
 ) -> tuple[float, float]:
-    """mgcv davies::ctff — find ctff so Pr(qf>ctff)<accx (upn>0) or
-    Pr(qf<ctff)<accx (upn<0). Returns (cutoff, upn_out)."""
+    """davies.c ``ctff``: the cutoff with ``Pr(Q > ctff) < accx`` when
+    ``upn > 0``, else ``Pr(Q < ctff) < accx``. Returns ``(ctff, upn)``."""
     u2 = upn
     u1 = 0.0
     c1 = mean
     rb = 2.0 * lmax if u2 > 0 else 2.0 * lmin
     while True:
-        eb, c2 = _errbd(u2 / (1.0 + u2 * rb), sigsq, n, lb, nc)
+        eb, c2 = _errbd(u2 / _rfma(u2, rb, 1.0), sigsq, n, lb, nc)
         if eb <= accx:
             break
         u1 = u2
         c1 = c2
-        u2 *= 2.0
+        u2 = u2 * 2.0
     while True:
-        denom = c2 - mean
-        if denom == 0.0:
-            break
-        if (c1 - mean) / denom >= 0.9:
+        if c_div(c1 - mean, c2 - mean) >= 0.9:
             break
         u = (u1 + u2) * 0.5
-        eb, cst = _errbd(u / (1.0 + u * rb), sigsq, n, lb, nc)
+        eb, cst = _errbd(u / _rfma(u, rb, 1.0), sigsq, n, lb, nc)
         if eb > accx:
             u1 = u
             c1 = cst
@@ -383,19 +403,19 @@ def _ctff(
 
 
 def _truncation(
-    u: float, tausq: float, sigsq: float, n: np.ndarray, lb: np.ndarray, nc: np.ndarray
+    u: float, tausq: float, sigsq: float, n: list, lb: list, nc: list
 ) -> float:
-    """mgcv davies::truncation — bound integration error from cutoff."""
-    pi = math.pi
+    """davies.c ``truncation``: a bound on the integration error from
+    truncating at ``u``."""
+    pi = _DAVIES_PI
     sum1 = 0.0
     prod2 = 0.0
     prod3 = 0.0
     s = 0
     sum2 = (sigsq + tausq) * u * u
     prod1 = 2.0 * sum2
-    u = u * 2.0
-    r = lb.size
-    for j in range(r):
+    u = 2.0 * u
+    for j in range(len(lb)):
         lj = lb[j]
         ncj = nc[j]
         nj = n[j]
@@ -403,41 +423,39 @@ def _truncation(
         x = x * x
         sum1 += ncj * x / (1.0 + x)
         if x > 1.0:
-            prod2 += nj * math.log(x)
-            prod3 += nj * _ln1(x, True)
-            s += nj
+            prod2 = _rfma(nj, math.log(x), prod2)
+            prod3 = _rfma(nj, _ln1(x, True), prod3)
+            s = s + int(nj)
         else:
-            prod1 += nj * _ln1(x, True)
-    sum1 *= 0.5
+            prod1 = _rfma(nj, _ln1(x, True), prod1)
+    sum1 = sum1 * 0.5
     prod2 += prod1
     prod3 += prod1
-    x = math.exp(-sum1 - 0.25 * prod2) / pi
-    y = math.exp(-sum1 - 0.25 * prod3) / pi
+    x = c_exp(_rfma(prod2, -0.25, -sum1)) / pi
+    y = c_exp(_rfma(prod3, -0.25, -sum1)) / pi
     err1 = 1.0 if s == 0 else 2.0 * x / s
     err2 = 2.5 * y if prod3 > 1.0 else 1.0
     err1 = min(err1, err2)
     x = 0.5 * sum2
-    err2 = 1.0 if x <= y else y / x
+    err2 = 1.0 if x <= y else c_div(y, x)
     return min(err2, err1)
 
 
-def _findu(
-    utx: float, accx: float, sigsq: float, n: np.ndarray, lb: np.ndarray, nc: np.ndarray
-) -> float:
-    """mgcv davies::findu — locate u such that truncation(u) ~ accx."""
-    a = (2.0, 1.4, 1.2, 1.1)
+def _findu(utx: float, accx: float, sigsq: float, n: list, lb: list, nc: list) -> float:
+    """davies.c ``findu``: ``u`` with ``truncation(u) < accx`` and
+    ``truncation(u / 1.2) > accx``."""
     ut = utx
     u = ut * 0.25
     if _truncation(u, 0.0, sigsq, n, lb, nc) > accx:
         while _truncation(ut, 0.0, sigsq, n, lb, nc) > accx:
-            ut *= 4.0
+            ut = ut * 4.0
     else:
         ut = u
         u = u / 4.0
         while _truncation(u, 0.0, sigsq, n, lb, nc) <= accx:
             ut = u
             u = u / 4.0
-    for ai in a:
+    for ai in (2.0, 1.4, 1.2, 1.1):
         u = ut / ai
         if _truncation(u, 0.0, sigsq, n, lb, nc) <= accx:
             ut = u
@@ -451,16 +469,17 @@ def _integrate(
     main: bool,
     c: float,
     sigsq: float,
-    n: np.ndarray,
-    lb: np.ndarray,
-    nc: np.ndarray,
+    n: list,
+    lb: list,
+    nc: list,
     intl: float,
     ersm: float,
 ) -> tuple[float, float]:
-    """mgcv davies::integrate — running update of integral and error sums."""
-    pi = math.pi
-    inpi = interv / pi
-    r = lb.size
+    """davies.c ``integrate``: ``nterm + 1`` terms at step ``interv`` added
+    to ``intl`` and ``ersm``; unless ``main``, the integrand is multiplied by
+    ``1 - exp(-tausq u^2 / 2)``."""
+    inpi = interv / _DAVIES_PI
+    r = len(lb)
     for k in range(nterm, -1, -1):
         u = (k + 0.5) * interv
         sum1 = -2.0 * u * c
@@ -470,15 +489,15 @@ def _integrate(
             nj = n[j]
             x = 2.0 * lb[j] * u
             y = x * x
-            sum3 -= 0.25 * nj * _ln1(y, True)
+            sum3 = _rfma(nj * -0.25, _ln1(y, True), sum3)
             y = nc[j] * x / (1.0 + y)
-            z = nj * math.atan(x) + y
+            z = _rfma(nj, math.atan(x), y)
             sum1 += z
             sum2 += abs(z)
-            sum3 += -0.5 * x * y
-        x = inpi * math.exp(sum3) / u
+            sum3 = _rfma(x * -0.5, y, sum3)
+        x = inpi * c_exp(sum3) / u
         if not main:
-            x *= 1.0 - math.exp(-0.5 * tausq * u * u)
+            x = x * (1.0 - c_exp(-0.5 * tausq * u * u))
         sum1 = math.sin(0.5 * sum1) * x
         sum2 = 0.5 * sum2 * x
         intl += sum1
@@ -487,19 +506,19 @@ def _integrate(
 
 
 def _cfe(
-    x: float, th: np.ndarray, ln28: float, n: np.ndarray, lb: np.ndarray, nc: np.ndarray
+    x: float, th: list, ln28: float, n: list, lb: list, nc: list
 ) -> tuple[float, bool]:
-    """mgcv davies::cfe — coef of tausq in error from convergence factor."""
-    pi = math.pi
+    """davies.c ``cfe``: the coefficient of ``tausq`` in the error of the
+    convergence factor at ``x``. Returns ``(coef, fail)``; ``fail`` when its
+    exponent passes 100."""
     axl = abs(x)
-    sxl = -1 if x < 0 else 1
+    sxl = -1.0 if x < 0 else 1.0
     sum1 = 0.0
-    r = lb.size
-    for j in range(r - 1, -1, -1):
-        t = int(th[j])
+    for j in range(len(th) - 1, -1, -1):
+        t = th[j]
         if lb[t] * sxl > 0.0:
             lj = abs(lb[t])
-            axl1 = axl - lj * (n[t] + nc[t])
+            axl1 = _rfma(-lj, n[t] + nc[t], axl)
             axl2 = lj / ln28
             if axl1 > axl2:
                 axl = axl1
@@ -507,47 +526,57 @@ def _cfe(
                 axl = min(axl, axl2)
                 sum1 = (axl - axl1) / lj
                 for k in range(j - 1, -1, -1):
-                    sum1 += n[int(th[k])] + nc[int(th[k])]
+                    sum1 += n[th[k]] + nc[th[k]]
                 break
     if sum1 > 100.0:
         return 1.0, True
-    return (2.0 ** (sum1 * 0.25)) / (pi * axl * axl), False
+    return c_div(math.exp2(sum1 * 0.25), _DAVIES_PI * axl * axl), False
 
 
-def _davies(
-    lb: np.ndarray,
-    nc: np.ndarray,
-    n: np.ndarray,
-    sigma: float,
-    c: float,
-    lim: int,
-    acc: float,
+def _c_floor_int(x: float) -> int:
+    """C's ``(int) floor(x)`` on arm64 (``fcvtzs``): saturating at the
+    32-bit range, NaN to 0."""
+    if math.isnan(x):
+        return 0
+    if x >= 2147483647.0:
+        return 2147483647
+    if x <= -2147483648.0:
+        return -2147483648
+    return math.floor(x)
+
+
+def _i32(v: int) -> int:
+    """``v`` wrapped to C's 32-bit ``int``, as arm64's integer add wraps."""
+    return (v + 2147483648) % 4294967296 - 2147483648
+
+
+def _davies_py(
+    lb: list, nc: list, n: list, sigma: float, c: float, lim: int, acc: float
 ) -> tuple[float, int]:
-    """Direct port of mgcv davies(...). Computes Pr(Q < c) where
-    Q = sum_j lb[j] X_j + sigma X_0, X_j ~ chi^2_n[j](nc[j]), X_0 ~ N(0,1).
-    """
+    """davies.c ``davies``, the twin of the Rust kernel: ``(c, ifault)`` as it
+    leaves them (an invalid parameter leaves ``c`` as given)."""
     ln28 = math.log(2.0) / 8.0
-    pi = math.pi
+    pi = _DAVIES_PI
     intl = 0.0
     ersm = 0.0
-    acc1 = float(acc)
+    acc1 = acc
+    fail = False
+    r = len(lb)
+    alb = [abs(v) for v in lb]
+    th = list(range(r))
+    revsort(alb, th)
 
-    r = lb.size
-    th = np.argsort(-np.abs(lb)).astype(int)  # indices by descending |lb|
-
-    sd = sigma * sigma
-    sigsq = sd
-    lmax = 0.0
-    lmin = 0.0
+    sd = sigsq = sigma * sigma
+    lmax = lmin = 0.0
     mean = 0.0
     for j in range(r):
         nj = n[j]
         lj = lb[j]
         ncj = nc[j]
         if nj < 0 or ncj < 0:
-            return 0.0, 3
-        sd += lj * lj * (2.0 * nj + 4.0 * ncj)
-        mean += lj * (nj + ncj)
+            return c, 3
+        sd = _rfma(lj * lj, _rfma(nj, 2.0, 4.0 * ncj), sd)
+        mean = _rfma(lj, nj + ncj, mean)
         if lmax < lj:
             lmax = lj
         elif lmin > lj:
@@ -555,115 +584,150 @@ def _davies(
     if sd == 0.0:
         return (1.0 if c > 0.0 else 0.0), 0
     if lmin == 0.0 and lmax == 0.0 and sigma == 0.0:
-        return 0.0, 3
-
+        return c, 3
     sd = math.sqrt(sd)
     almx = max(lmax, -lmin)
 
     utx = 16.0 / sd
     up = 4.5 / sd
     un = -up
-
     utx = _findu(utx, 0.5 * acc1, sigsq, n, lb, nc)
-
     if c != 0.0 and almx > 0.07 * sd:
         cf, fail = _cfe(c, th, ln28, n, lb, nc)
         tausq = 0.25 * acc1 / cf
         if not fail and _truncation(utx, tausq, sigsq, n, lb, nc) < 0.2 * acc1:
             sigsq = sigsq + tausq
             utx = _findu(utx, 0.25 * acc1, sigsq, n, lb, nc)
-
     acc1 = 0.5 * acc1
 
-    ok = True
-    while ok:
-        d1, up = _ctff(acc1, up, mean, lmin, lmax, sigsq, n, lb, nc)
-        d1 -= c
+    while True:
+        cu, up = _ctff(acc1, up, mean, lmin, lmax, sigsq, n, lb, nc)
+        d1 = cu - c
         if d1 < 0.0:
             return 1.0, 0
-        d2_val, un = _ctff(acc1, un, mean, lmin, lmax, sigsq, n, lb, nc)
-        d2 = c - d2_val
+        cl, un = _ctff(acc1, un, mean, lmin, lmax, sigsq, n, lb, nc)
+        d2 = c - cl
         if d2 < 0.0:
             return 0.0, 0
-        intv = 2.0 * pi / (max(d2, d1))
-        x = utx / intv
-        nt = math.floor(x)
+        intv = c_div(2.0 * pi, max(d2, d1))
+        x = c_div(utx, intv)
+        nt = _c_floor_int(x)
         if x - nt > 0.5:
-            nt += 1
-        x = 3.0 / math.sqrt(acc1)
-        ntm = math.floor(x)
+            nt = _i32(nt + 1)
+        x = c_div(3.0, math.sqrt(acc1))
+        ntm = _c_floor_int(x)
         if x - ntm > 0.5:
-            ntm += 1
-        if nt > ntm * 1.5:
-            intv1 = utx / ntm
-            x = 2.0 * pi / intv1
-            if x <= abs(c):
-                break
-            cf1, fail1 = _cfe(c - x, th, ln28, n, lb, nc)
-            cf2, fail2 = _cfe(c + x, th, ln28, n, lb, nc)
-            tausq = 0.33 * acc1 / (1.1 * (cf1 + cf2))
-            if fail1 or fail2:
-                break
-            acc1 *= 0.67
-            if ntm > lim:
-                return 0.0, 1
-            intl, ersm = _integrate(
-                ntm, intv1, tausq, False, c, sigsq, n, lb, nc, intl, ersm
-            )
-            lim -= ntm
-            sigsq = sigsq + tausq
-            utx = _findu(utx, 0.25 * acc1, sigsq, n, lb, nc)
-            acc1 = 0.75 * acc1
-        else:
-            ok = False
+            ntm = _i32(ntm + 1)
+        if not nt > ntm * 1.5:
+            break
+        intv1 = c_div(utx, ntm)
+        x = c_div(2.0 * pi, intv1)
+        if x <= abs(c):
+            break
+        cf1, _ = _cfe(c - x, th, ln28, n, lb, nc)
+        cf2, fail = _cfe(c + x, th, ln28, n, lb, nc)
+        tausq = 0.33 * acc1 / (1.1 * (cf1 + cf2))
+        if fail:
+            break
+        acc1 = acc1 * 0.67
+        if ntm > lim:
+            return -1.0, 0
+        intl, ersm = _integrate(
+            ntm, intv1, tausq, False, c, sigsq, n, lb, nc, intl, ersm
+        )
+        lim = _i32(lim - ntm)
+        sigsq = sigsq + tausq
+        utx = _findu(utx, 0.25 * acc1, sigsq, n, lb, nc)
+        acc1 = 0.75 * acc1
 
     if nt > lim:
-        return 0.0, 1
+        return -1.0, 1
     intl, ersm = _integrate(nt, intv, 0.0, True, c, sigsq, n, lb, nc, intl, ersm)
-    cdf = 0.5 - intl
-
-    ifault = 0
+    c = 0.5 - intl
     x = ersm + acc / 10.0
+    ifault = 0
     j = 1
     for _ in range(4):
         if j * x == j * ersm:
             ifault = 2
-        j *= 2
-    return cdf, ifault
+        j = j * 2
+    return c, ifault
 
 
-def _liu2(x: float, lb: np.ndarray, h: np.ndarray) -> float:
-    """mgcv:::liu2 (Liu-Tang-Zhang 2009) survival probability fallback.
-    mgcv anchor: ``liu2`` (mgcv.r:3500) — Liu et al. (2009) moment-matched
-    """
-    lh = lb * h
-    muQ = float(lh.sum())
-    lh = lh * lb
-    c2 = float(lh.sum())
-    lh = lh * lb
-    c3 = float(lh.sum())
-    if x <= 0.0 or c2 <= 0.0:
-        return 1.0
-    s1 = c3 / (c2**1.5)
-    s2 = float((lh * lb).sum()) / (c2**2)
+def _r_as_integer(x: float) -> int:
+    """R's ``as.integer`` of a double: toward zero, NA (``INT_MIN``) outside
+    the ``int`` range or for NaN."""
+    if math.isnan(x) or x >= 2147483648.0 or x <= -2147483649.0:
+        return -2147483648
+    return int(x)
+
+
+def _davies(
+    lb: np.ndarray,
+    nc: np.ndarray | None,
+    n: np.ndarray | None,
+    sigma: float,
+    c: float,
+    lim: int,
+    acc: float,
+) -> tuple[float, int]:
+    """mgcv's ``.C(C_davies, ...)`` for one ``c``: ``Pr(Q < c)`` with
+    ``Q = sum_j lb[j] X_j + sigma X_0``, ``X_j ~ chi^2_{n[j]}(nc[j])``,
+    ``X_0 ~ N(0, 1)``, and the fault code. ``n`` holds R's doubles, to which
+    ``as.integer`` applies; ``nc = None`` is 0 and ``n = None`` is 1 for every
+    term. Returns ``(c, ifault)``."""
+    lb = np.ascontiguousarray(lb, dtype=float)
+    if nc is not None:
+        nc = np.ascontiguousarray(nc, dtype=float)
+    if n is not None:
+        n = np.ascontiguousarray(n, dtype=float)
+    if _davies_rs is not None:
+        return _davies_rs(lb, nc, n, sigma, c, lim, acc)
+    r = lb.size
+    return _davies_py(
+        lb.tolist(),
+        [0.0] * r if nc is None else nc.tolist(),
+        [1.0] * r if n is None else [float(_r_as_integer(v)) for v in n.tolist()],
+        sigma,
+        c,
+        lim,
+        acc,
+    )
+
+
+def _liu2(x: float, lam: np.ndarray, h: np.ndarray, lower_tail: bool = False) -> float:
+    """mgcv's ``liu2`` (mgcv.r:3500) at one ``x``: Pearson's (Liu et al.
+    2009) three-moment chi-squared approximation to
+    ``Pr[sum_i lam_i chi^2_{h_i} > x]`` (``< x`` with ``lower_tail``)."""
+    lam = np.asarray(lam, dtype=float)
+    lh = lam * np.asarray(h, dtype=float)
+    muQ = r_sum(lh)
+    lh = lh * lam
+    c2 = r_sum(lh)
+    lh = lh * lam
+    c3 = r_sum(lh)
+    res = 1.0 + 0.0 * x
+    if not x > 0 or c2 <= 0:
+        return res
+    s1 = c3 / _r_pow_scalar(c2, 1.5)
+    s2 = r_sum(lh * lam) / (c2 * c2)
     sigQ = math.sqrt(2.0 * c2)
     t = (x - muQ) / sigQ
     if s1 * s1 > s2:
         a = 1.0 / (s1 - math.sqrt(s1 * s1 - s2))
-        delta = s1 * a**3 - a * a
+        delta = s1 * _r_pow_scalar(a, 3.0) - a * a
         l_df = a * a - 2.0 * delta
     else:
-        a = 1.0 / s1
+        a = c_div(1.0, s1)
         delta = 0.0
-        if c3 == 0.0:
-            return 1.0
-        l_df = c2**3 / (c3**2)
+        if c3 == 0:
+            return res
+        l_df = _r_pow_scalar(c2, 3.0) / (c3 * c3)
     muX = l_df + delta
     sigX = math.sqrt(2.0) * a
-    arg = t * sigX + muX
-    if delta == 0.0:
-        return float(_dist.pchisq(arg, df=l_df, lower_tail=False))
-    return float(_dist.pchisq(arg, df=l_df, ncp=delta, lower_tail=False))
+    return float(
+        _dist.pchisq(t * sigX + muX, df=l_df, ncp=delta, lower_tail=lower_tail)
+    )
 
 
 def psum_chisq(
@@ -676,49 +740,45 @@ def psum_chisq(
     tol: float = 2e-5,
     nlim: int = 100_000,
 ) -> float:
-    """Survival (or CDF) of Q = sum_j lb[j] * chi^2_{df[j]}(nc[j]) + sigma*N(0,1).
-
-    Mirrors mgcv's ``psum.chisq(q, lb, df, nc, sigz=sigma, lower.tail=...)``.
-    Returns Pr(Q > q) by default (lower_tail=False).
-
-    Falls back on Liu-Tang-Zhang (2009) when Davies' algorithm fails to
-    converge — same fallback strategy as mgcv.
-
-    mgcv anchor: ``psum.chisq`` (mgcv.r:3466) — the Davies (1980) /
-    Liu et al. (2009) mixture-of-χ² tail used for smooth-term p-values.
-    """
+    """mgcv's ``psum.chisq`` (mgcv.r:3466) at one ``q``: ``Pr(Q > q)``, or
+    ``Pr(Q < q)`` with ``lower_tail``, for ``Q = sum_j lb[j] X_j + sigma Z``
+    with ``X_j ~ chi^2_{df[j]}(nc[j])`` and ``Z ~ N(0, 1)``, by Davies'
+    method. Its round-off fault (``ifault`` 2) warns and keeps the value;
+    any other fault warns and falls back on ``liu2`` when every ``nc`` is 0,
+    else NaN. The fallback is in the tail asked for, where mgcv's call takes
+    ``liu2``'s upper tail whatever ``lower.tail`` says."""
     lb = np.ascontiguousarray(lb, dtype=float).ravel()
     r = lb.size
-    if df is None:
-        df = np.ones(r, dtype=int)
-    else:
-        df = np.asarray(df).ravel()
-        if df.size == 1 and r > 1:
+    if df is not None:
+        df = np.asarray(df, dtype=float).ravel()
+        if df.size == 1:
             df = np.repeat(df, r)
-        df = np.rint(df).astype(int)
-    if nc is None:
-        nc = np.zeros(r, dtype=float)
-    else:
+    if nc is not None:
         nc = np.asarray(nc, dtype=float).ravel()
-        if nc.size == 1 and r > 1:
+        if nc.size == 1:
             nc = np.repeat(nc, r)
-    if df.size != r or nc.size != r:
-        raise ValueError("lengths of lb, df, nc must match")
-    if (df < 1).any():
-        raise ValueError("df must be positive integers")
-    if (lb == 0).all():
+    if (df is not None and df.size != r) or (nc is not None and nc.size != r):
+        raise ValueError("lengths of lb, df and nc must match")
+    if df is not None:
+        df = np.rint(df)
+        if (df < 1).any():
+            raise ValueError("df must be positive integers")
+    if np.count_nonzero(lb) == 0:
         raise ValueError("at least one element of lb must be non-zero")
-    sigma = max(0.0, float(sigma))
-
-    cdf, ifault = _davies(lb, nc, df, sigma, float(q), int(nlim), float(tol))
-    if ifault not in (0, 2):
-        if (nc == 0).all():
-            sf = _liu2(float(q), lb, df.astype(float))
-            return sf if not lower_tail else 1.0 - sf
-        return float("nan")
-    sf = 1.0 - cdf
-    sf = min(1.0, max(0.0, sf))
-    return sf if not lower_tail else 1.0 - sf
+    sigma = 0.0 if sigma < 0 else float(sigma)
+    c, ifault = _davies(lb, nc, df, sigma, float(q), int(nlim), float(tol))
+    if ifault != 0:
+        if ifault == 2:
+            warnings.warn("danger of round-off error", stacklevel=2)
+            return c if lower_tail else 1.0 - c
+        warnings.warn(
+            "failure of Davies method, falling back on Liu et al approximtion",
+            stacklevel=2,
+        )
+        if nc is None or not nc.any():
+            return _liu2(float(q), lb, np.ones(r) if df is None else df, lower_tail)
+        return math.nan
+    return c if lower_tail else 1.0 - c
 
 
 def _r_cat_num(x: float) -> str:
@@ -756,122 +816,6 @@ def _format_edf_vector(vals: list[float]) -> list[str]:
     return [s.rjust(width) for s in strs]
 
 
-def _pls_qr(
-    X: np.ndarray,
-    lwork: dict,
-    w: np.ndarray,
-    z: np.ndarray,
-    E_aug: np.ndarray,
-    Xtwz: np.ndarray | None = None,
-):
-    """Penalized least-squares solve via QR of the augmented matrix —
-    mgcv's ``pls_fit1`` (gdi.c): never forms X'WX, so the working
-    condition number is κ([√W·X; E]) rather than its square.
-
-        min ‖√W(z − Xβ)‖² + β'Sλβ,   E'E = Sλ
-
-    Returns ``(beta, R_upper, log_det, ok)`` with ``R_upper`` a p×p
-    triangular factor satisfying ``R'R = X'WX + Sλ`` (a drop-in
-    Cholesky-factor replacement, ``lower=False``) and
-    ``log_det = log|X'WX + Sλ|``.
-
-    ``Xtwz``: pls_fit1's ``use.wy`` mode (gam.fit4.r:378-390) — the
-    rhs formed directly from the finite vector ``wz = W·z`` as
-    ``X'wz``, for extended-family rows where ``w ≈ 0`` makes ``z``
-    itself non-finite. Algebraically ``Q₁'(√w·z) = R⁻ᵀ·X'Wz``, so it
-    substitutes one triangular solve for the orthogonal projection;
-    everything downstream (factor, determinant, SVD correction) is
-    unchanged.
-
-    Negative Newton weights are handled by gdiPK's SVD correction
-    (gdi.c:1816-1901): with ``Q₁`` the data-rows orthogonal factor of
-    ``[√|W|·X; E]`` and ``Ĩ Q₁ = U D V'`` its negative-w rows,
-
-        X'WX + Sλ = R'V(I − 2D²)V'R,
-
-    solved through ``(I − 2D²)⁻¹`` and refactored triangular via a
-    small QR of ``(I − 2D²)^{1/2}V'R``. Any ``1 − 2d² ≤ 0`` means the
-    penalized Hessian is indefinite — return ``ok=False``, mirroring
-    pls_fit1's ``n<0`` signal (gam.fit3.r:341 retries the step with
-    Fisher weights; gam.fit4.r:392 retries with positive weights).
-    """
-    pcol = X.shape[1]
-    if _pls_fit1_rs is not None and X.shape[0] >= _PLS_RS_MIN_N:
-        if Xtwz is not None:
-            ok, beta, R_out, ld = _pls_fit1_rs(X, w, E_aug, _PLS_EMPTY, Xtwz, True)
-        else:
-            ok, beta, R_out, ld = _pls_fit1_rs(X, w, E_aug, z, _PLS_EMPTY, False)
-        if not ok:
-            return None, None, float("nan"), False
-        return beta, R_out, ld, True
-    neg = w < 0.0
-    any_neg = bool(np.any(neg))
-    sqw = np.sqrt(np.abs(w))
-    aug = np.vstack([X * sqw[:, None], E_aug])
-    if lwork.get("g") is None:
-        _, _, wq, _ = dgeqrf(aug, lwork=-1)
-        lwork["g"] = int(wq[0])
-    qr_f, tau, _, info = dgeqrf(aug, lwork=lwork["g"], overwrite_a=True)
-    R = np.triu(qr_f[:pcol])
-    diag_R = np.diag(R)
-    if info != 0 or (not np.all(np.isfinite(R))) or np.any(diag_R == 0.0):
-        return None, None, float("nan"), False
-
-    if not any_neg:
-        if Xtwz is not None:
-            c = solve_triangular(R, Xtwz, lower=False, trans="T")
-        else:
-            b_aug = np.concatenate([sqw * z, np.zeros(E_aug.shape[0])])
-            if lwork.get("o") is None:
-                _, wq, _ = dormqr("L", "T", qr_f, tau, b_aug[:, None], lwork=-1)
-                lwork["o"] = int(wq[0])
-            cqv, _, _ = dormqr("L", "T", qr_f, tau, b_aug[:, None], lwork=lwork["o"])
-            c = cqv[:pcol, 0]
-        beta = solve_triangular(R, c, lower=False)
-        log_det = 2.0 * float(np.sum(np.log(np.abs(diag_R))))
-        if not np.all(np.isfinite(beta)):
-            return None, None, float("nan"), False
-        sgn = np.where(diag_R < 0, -1.0, 1.0)
-        return beta, R * sgn[:, None], log_det, True
-    # --- negative Newton weights: eigen determinant correction ------
-    # X'WX + Sλ = R'(I − 2·IQ'IQ)R = R'V(I − 2D²)V'R, IQ = Q₁[neg]. Since
-    # [√|W|X; E] = QR ⇒ Q₁ = √|W|X·R⁻¹, so IQ'IQ = R⁻ᵀ·(X[neg]'diag|w_neg|·
-    # X[neg])·R⁻¹: form the p×p weighted gram and eigendecompose it
-    # (V diag(d²) V') directly — never the (n+e)×p economic Q (dorgqr) nor
-    # the n_neg×p IQ/SVD. The gauss/log & ig/log pathology takes this path
-    # every PIRLS step with n_neg ≫ p; eigh of the p×p gram is ~2.5× the
-    # SVD's speed, and U / the SVD's full_matrices padding are never used.
-    # The correction V(I−2D²)⁻¹V' is invariant to eigenvector order/sign,
-    # so this matches the formed-Q SVD path to ~1e-15 (the rhs uses mgcv's
-    # own R⁻ᵀX'Wz use_wy-stable form, gdi.c:3132).
-    A = sqw[neg][:, None] * X[neg]  # √|w_neg| · X[neg]
-    Y = solve_triangular(R, A.T @ A, lower=False, trans="T")  # R⁻ᵀ·G
-    Z = solve_triangular(R, Y.T, lower=False, trans="T").T  # R⁻ᵀGR⁻¹
-    evals, V = np.linalg.eigh(0.5 * (Z + Z.T))
-    d2 = 1.0 - 2.0 * evals  # eigenvalues of I − 2D²
-    if np.any(d2 <= 0.0):
-        return None, None, float("nan"), False
-    Vt = V.T
-    XWz = Xtwz if Xtwz is not None else X.T @ (w * z)
-    c = Vt @ solve_triangular(R, XWz, lower=False, trans="T")
-    beta = solve_triangular(
-        R,
-        Vt.T @ (c / d2),
-        lower=False,
-    )
-    if not np.all(np.isfinite(beta)):
-        return None, None, float("nan"), False
-    M = np.sqrt(d2)[:, None] * (Vt @ R)
-    R_corr = np.linalg.qr(M, mode="r")
-    dR = np.diag(R_corr)
-    if (not np.all(np.isfinite(R_corr))) or np.any(dR == 0.0):
-        return None, None, float("nan"), False
-    sgn = np.where(dR < 0, -1.0, 1.0)
-    R_corr = R_corr * sgn[:, None]
-    log_det = 2.0 * float(np.sum(np.log(np.abs(diag_R)))) + float(np.sum(np.log(d2)))
-    return beta, R_corr, log_det, True
-
-
 def _s_lambda(
     slots, p: int, rho: np.ndarray, H_fixed: np.ndarray | None = None
 ) -> np.ndarray:
@@ -883,11 +827,10 @@ def _s_lambda(
     ρ-derivatives (those ride the reparam's fixed_penalty root instead).
     Free-function form; ``gam._build_S_lambda`` is a thin bind over the
     model's slots.
-    ``gam.reparam`` (gam.fit3.r:9) and gam.fit3's setup; hea factors
     """
     S = np.zeros((p, p))
     for rho_i, slot in zip(rho, slots):
-        lam = float(np.exp(rho_i))
+        lam = float(r_exp(rho_i))
         a, b = slot.col_start, slot.col_end
         S[a:b, a:b] += lam * slot.S
     if H_fixed is not None:
@@ -895,70 +838,43 @@ def _s_lambda(
     return S
 
 
-def _reparam_eval(UrS, cache: dict, rho: np.ndarray):
-    """gam.reparam at ρ (log|Sλ|+ det/det1/det2 on the fixed range space),
-    memoized on ``cache`` for the repeated same-ρ hits within one outer
-    evaluation. None ⇔ no reparam basis (UrS is None)."""
-    if UrS is None:
-        return None
-    rho = np.asarray(rho, dtype=float)
-    key = rho.tobytes()
-    if cache.get("key") == key:
-        return cache["val"]
-    # ``fixed_penalty`` (min.sp/H=): the LAST UrS entry is the fixed
-    # penalty's root (mgcv.r:1928), carried with sp≡1 and no ρ-derivative
-    # (get_stableS's M excludes it). Flag stored on the cache at setup.
-    out = _gam_reparam(
-        UrS, rho, deriv=2, fixed_penalty=cache.get("fixed_penalty", False)
-    )
-    cache["key"] = key
-    cache["val"] = out
-    return out
-
-
-def _penalty_root_of(
-    slots,
-    p: int,
-    UrS,
-    reparam_Y,
-    keep_cols,
-    cache: dict,
-    rho: np.ndarray,
-    H_fixed: np.ndarray | None = None,
-) -> np.ndarray:
-    """Square root E (e×p) of Sλ, ``E'E = Sλ`` (mgcv's ``Sr``). Primary
-    source is gam.reparam's leakage-free root mapped back to the original
-    basis (which already carries the fixed penalty via its last UrS root);
-    falls back to an eigen root of the assembled Sλ (+ ``H_fixed``)."""
-    if not slots and H_fixed is None:
-        return np.zeros((0, p))
-    rp = _reparam_eval(UrS, cache, rho)
-    if rp is not None and reparam_Y is not None:
-        E_full = rp.get("E_orig")
-        if E_full is None:
-            E_full = rp["E"] @ rp["Qs"].T @ reparam_Y.T
-            if keep_cols is not None:
-                E_full = E_full[:, keep_cols]
-            rp["E_orig"] = E_full
-        return E_full
-    Sλ = _s_lambda(slots, p, rho, H_fixed=H_fixed)
-    Sλ = 0.5 * (Sλ + Sλ.T)
-    wv, V = np.linalg.eigh(Sλ)
-    w_max = float(wv.max()) if wv.size else 0.0
-    if w_max <= 0:
-        return np.zeros((0, p))
-    keep = wv > w_max * float(np.finfo(float).eps)
-    return (V[:, keep] * np.sqrt(wv[keep])).T
-
-
 def _fit3_no_sps(g3, rho, family) -> dict:
     """gam.outer's fit when nothing is optimized (``gam2objective`` at
     ``L %*% lsp + lsp0``, gam.fit3.r:2166): one deriv-0 gam.fit3 call at the
     fixed log smoothing parameters, from the user's start, with
-    ``control$epsilon`` as given."""
+    ``control$epsilon`` as given; gam.fit4 for an extended family, as
+    gam.fit3 hands it over (gam.fit3.r:106)."""
     from ._fit3 import gam_fit3 as _fit3_port
 
     sname = g3["sname"]
+    if g3.get("fit4"):
+        from ._fit4 import gam_fit4
+
+        fit = gam_fit4(
+            g3["X"],
+            g3["y"],
+            np.asarray(rho, dtype=float),
+            g3["Eb"],
+            g3["UrS"],
+            family=family,
+            weights=g3["weights"],
+            start=g3["start"],
+            etastart=g3["etastart"],
+            mustart=g3["mustart"],
+            offset=g3["offset"],
+            U1=g3["U1"],
+            Mp=g3["Mp"],
+            epsilon=g3["epsilon"],
+            maxit=g3["maxit"],
+            deriv=0,
+            gamma=g3["gamma"],
+            scale=g3["scale"],
+            score_type=g3["score_type"],
+            null_coef=g3["null_coef"],
+            use_wz=g3["use_wz"],
+        )
+        fit["score"] = float(fit[sname])
+        return fit
     fit = _fit3_port(
         g3["X"],
         g3["y"],
@@ -990,1024 +906,6 @@ def _fit3_no_sps(g3, rho, family) -> dict:
     return fit
 
 
-def _np_dev(family, y, mu, wt) -> float:
-    """``sum(dev.resids(y, mu, wt))`` by numpy's sum; a mean outside the
-    family's range gives NaN, which the caller's step halving handles."""
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return float(np.sum(family.dev_resids(y, mu, wt)))
-
-
-def _gam_fit3(
-    x,
-    y,
-    rho,
-    *,
-    slots,
-    UrS,
-    reparam_Y,
-    keep_cols,
-    reparam_cache,
-    weights,
-    start,
-    etastart,
-    mustart,
-    offset,
-    family,
-    control,
-    null_coef,
-    binom_n,
-    warm_eta,
-    scale_fixed_value,
-    scale_known,
-    pls_lwork,
-    H_fixed=None,
-):
-    """mgcv ``gam.fit3`` (gam.fit3.r:67) — penalized IRLS at log-sp ρ for
-    ordinary exponential families. Free monolithic fitter; the extended
-    (gam.fit4) and general (gam.fit5) dispatch lives in the caller until
-    those fold in. ``null_coef`` is mgcv's get.null.coef baseline; the
-    converged predictor is returned in ``eta`` for the caller's warm
-    start (gam.fit3.r:1366). ``H_fixed`` is the min.sp/H= fixed penalty
-    (already reduced to the kept columns)."""
-    link = family.link
-    X = x
-    off = offset
-    n, p = x.shape
-    wt = weights
-    Sλ = _s_lambda(slots, p, rho, H_fixed=H_fixed)
-    Sλ = 0.5 * (Sλ + Sλ.T)
-    E_aug = _penalty_root_of(
-        slots, p, UrS, reparam_Y, keep_cols, reparam_cache, rho, H_fixed=H_fixed
-    )
-
-    mu = (
-        family.gam_initialize(y, wt, n=binom_n)
-        if binom_n is not None
-        else family.gam_initialize(y, wt)
-    )
-    # User starting values (gam(start=/etastart=/mustart=)) —
-    # gam.fit3.r:259-272 precedence: etastart > start > (user
-    # mustart, kept past initialize). The null baseline below stays
-    # user-independent like get.null.coef's mean(y) (mgcv.r:1863).
-    if warm_eta is not None:
-        # Warm start from the previous score-eval's converged predictor
-        # (mgcv gam.fit3.r:1366) — takes precedence over the user seed,
-        # which only seeds the first fit. The null baseline below stays
-        # ρ-independent (from null_coef, mgcv get.null.coef).
-        eta_warm = warm_eta
-        eta = eta_warm - off  # β-only η
-        mu = link.linkinv(eta_warm)
-    elif mustart is not None:
-        mu = np.asarray(mustart, dtype=float)
-        if etastart is not None:
-            eta_user = np.asarray(etastart, dtype=float)
-            eta = eta_user - off  # R's η includes the offset
-            mu = link.linkinv(eta_user)
-        elif start is not None:
-            eta = X @ start  # β-only η
-            mu = link.linkinv(eta + off)
-        else:
-            eta = link.link(mu) - off  # β-only η
-    elif etastart is not None:
-        eta_user = np.asarray(etastart, dtype=float)
-        eta = eta_user - off  # R's η includes the offset
-        mu = link.linkinv(eta_user)
-    elif start is not None:
-        eta = X @ start  # β-only η
-        mu = link.linkinv(eta + off)
-    else:
-        eta = link.link(mu) - off  # β-only η
-    beta = np.zeros(p)
-
-    # Null baseline coefficients (mgcv get.null.coef, passed in as
-    # null_coef); η_null/μ_null follow (gam.fit3.r:283-285).
-    eta_null = X @ null_coef
-    mu_null = link.linkinv(eta_null + off)
-    # gam.fit3.r:286-292: shrink invalid starting values toward the
-    # null η (20 tries, then R's exact refusal). Only reachable with
-    # user-supplied values — family mustarts are valid by design.
-    if mustart is not None or etastart is not None or start is not None:
-        ii = 0
-        while not (
-            family.validmu(mu)
-            and link.valideta(eta + off)
-            and bool(np.all(np.isfinite(eta)))
-        ):
-            ii += 1
-            if ii > 20:
-                raise ValueError(
-                    "Can't find valid starting values: please specify some"
-                )
-            eta = 0.9 * eta + 0.1 * eta_null
-            mu = link.linkinv(eta + off)
-    beta_old = null_coef.copy()
-    eta_old = eta_null.copy()
-    dev = float(np.sum(family.dev_resids(y, mu, wt)))
-    old_pdev = float(np.sum(family.dev_resids(y, mu_null, wt))) + float(
-        null_coef @ Sλ @ null_coef
-    )
-
-    ii = 0
-    while not (link.valideta(eta + off) and family.validmu(mu)):
-        ii += 1
-        if ii > 20:
-            raise FloatingPointError("PIRLS init: cannot find valid starting μ̂")
-        eta = 0.9 * eta + 0.1 * eta_old
-        mu = link.linkinv(eta + off)
-
-    # gam.fit3.r:118: Fisher scoring iff the link is canonical; for
-    # non-canonical links the inner loop takes full-Newton (α-weighted)
-    # steps, falling back to Fisher for any step where the Newton
-    # weights make the penalized Hessian indefinite (gam.fit3.r:341).
-    # Both weightings solve the same penalized score equation, so β̂ is
-    # invariant — but the iteration path (and step-halving behaviour)
-    # follows mgcv's.
-    fisher = family.is_canonical
-    # control$epsilon with newton()'s conv.tol/100 cap
-    # (gam.fit3.r:1308); defaults: min(1e-7, 1e-8) = 1e-8.
-    ctrl = control or _GAM_CONTROL_DEFAULTS
-    eps = min(ctrl["epsilon"], ctrl["newton"]["conv_tol"] / 100.0)
-    max_it = ctrl["maxit"]  # gam.control(maxit = 200)
-    scale_abs = scale_fixed_value if scale_known else 1.0
-    # gam.fit3.r:227: Gaussian-identity needs exactly one penalized LS
-    # solve; mgcv breaks before the pdev bookkeeping ("strictly.additive").
-    strictly_additive = isinstance(family, Gaussian) and link.name == "identity"
-
-    conv = False
-    boundary = False
-    warn_msgs: list[str] = []
-    for it in range(1, max_it + 1):
-        eta_full = eta + off
-        mu_eta_v = link.mu_eta(eta_full)
-        V = family.variance(mu)
-        if np.any(np.isnan(V)):
-            raise FloatingPointError("NAs in V(mu) in PIRLS")
-        if np.any(V == 0):
-            raise FloatingPointError("0s in V(mu) in PIRLS")
-        if np.any(np.isnan(mu_eta_v)):
-            raise FloatingPointError("NAs in d(mu)/d(eta) in PIRLS")
-        # gam.fit3.r:308 drops zero-weight rows and rows with μ'(η)=0
-        # from the working model (`good <- (weights > 0) & (mu.eta.val
-        # != 0)`). Vectorized equivalent: w = 0 *and* z = 0 (so w·z is
-        # 0, not 0·inf) — identical X'WX and X'Wz.
-        good = (wt > 0.0) & (mu_eta_v != 0.0)
-        if not np.any(good):
-            warn_msgs.append(f"PIRLS: no informative observations at iteration {it}")
-            beta = beta_old
-            eta = eta_old
-            mu = link.linkinv(eta + off)
-            break
-        safe_mu_eta = np.where(good, mu_eta_v, 1.0)
-        if fisher:
-            z = np.where(good, eta + (y - mu) / safe_mu_eta, 0.0)
-            w = np.where(good, wt * mu_eta_v**2 / V, 0.0)
-        else:
-            alpha_it = 1.0 + (y - mu) * (
-                family.dvar(mu) / V + link.d2link(mu) * mu_eta_v
-            )
-            alpha_it = np.where(alpha_it == 0.0, np.finfo(float).eps, alpha_it)
-            z = np.where(good, eta + (y - mu) / (safe_mu_eta * alpha_it), 0.0)
-            w = np.where(good, wt * alpha_it * mu_eta_v**2 / V, 0.0)
-
-        start, _R_it, _ld_it, ok = _pls_qr(X, pls_lwork, w, z, E_aug)
-        if (not ok) and not fisher:
-            # Newton weights made X'WX+Sλ indefinite — pls_fit1
-            # signals this (oo$n<0) and gam.fit3 redoes the step with
-            # Fisher weights (gam.fit3.r:341-352).
-            z = np.where(good, eta + (y - mu) / safe_mu_eta, 0.0)
-            w = np.where(good, wt * mu_eta_v**2 / V, 0.0)
-            start, _R_it, _ld_it, ok = _pls_qr(X, pls_lwork, w, z, E_aug)
-        if not ok:
-            A = (X.T * w) @ X + Sλ
-            A = 0.5 * (A + A.T)
-            ridge = 1e-8 * np.trace(A) / p
-            A_chol_r, lower_r = cho_factor(
-                A + ridge * np.eye(p),
-                lower=True,
-                overwrite_a=False,
-            )
-            start = cho_solve((A_chol_r, lower_r), X.T @ (w * z))
-        if np.any(~np.isfinite(start)):
-            # mgcv warns and bails out of the main loop with conv=FALSE
-            # (gam.fit3.r:358-363). Keep the last consistent iterate so
-            # the outer Newton sees a finite (rejectable) score.
-            warn_msgs.append(f"PIRLS: non-finite coefficients at iteration {it}")
-            break
-        eta_new = X @ start  # β-only η
-        mu_new = link.linkinv(eta_new + off)
-        dev_new = _np_dev(family, y, mu_new, wt)
-        pen_new = float(start @ Sλ @ start)
-
-        # "inner loop 1" (gam.fit3.r:372-396): non-finite deviance →
-        # halve toward the previous iterate until finite.
-        if not np.isfinite(dev_new):
-            warn_msgs.append("PIRLS: step size truncated due to divergence")
-            ii = 0
-            while not np.isfinite(dev_new):
-                ii += 1
-                if ii > max_it:
-                    raise FloatingPointError("inner loop 1; can't correct step size")
-                start = 0.5 * (start + beta_old)
-                eta_new = 0.5 * (eta_new + eta_old)
-                mu_new = link.linkinv(eta_new + off)
-                dev_new = _np_dev(family, y, mu_new, wt)
-            boundary = True
-            pen_new = float(start @ Sλ @ start)
-
-        # "inner loop 2" (gam.fit3.r:397-413): η/μ left the valid
-        # region → halve toward the previous iterate.
-        if not (link.valideta(eta_new + off) and family.validmu(mu_new)):
-            warn_msgs.append("PIRLS: step size truncated: out of bounds")
-            ii = 0
-            while not (link.valideta(eta_new + off) and family.validmu(mu_new)):
-                ii += 1
-                if ii > max_it:
-                    raise FloatingPointError("inner loop 2; can't correct step size")
-                start = 0.5 * (start + beta_old)
-                eta_new = 0.5 * (eta_new + eta_old)
-                mu_new = link.linkinv(eta_new + off)
-            boundary = True
-            pen_new = float(start @ Sλ @ start)
-            dev_new = _np_dev(family, y, mu_new, wt)
-
-        pdev_new = dev_new + pen_new
-
-        # "inner loop 3" (gam.fit3.r:421-443): penalized deviance rose
-        # above the divergence threshold → halve until it comes back.
-        div_thresh = 10.0 * (0.1 + abs(old_pdev)) * (np.finfo(float).eps ** 0.5)
-        if pdev_new - old_pdev > div_thresh:
-            if it == 1:
-                # Immediate divergence: shrink toward the null baseline
-                # (gam.fit3.r:427-429). A no-op unless a start= arrives
-                # (Tier 3): beta_old/eta_old are initialized at null.
-                beta_old = null_coef.copy()
-                eta_old = eta_null.copy()
-            ii = 0
-            while pdev_new - old_pdev > div_thresh:
-                ii += 1
-                if ii > 100:
-                    raise FloatingPointError("inner loop 3; can't correct step size")
-                start = 0.5 * (start + beta_old)
-                eta_new = 0.5 * (eta_new + eta_old)
-                mu_new = link.linkinv(eta_new + off)
-                if not (link.valideta(eta_new + off) and family.validmu(mu_new)):
-                    continue
-                dev_new = _np_dev(family, y, mu_new, wt)
-                pen_new = float(start @ Sλ @ start)
-                pdev_cand = dev_new + pen_new
-                pdev_new = pdev_cand if np.isfinite(pdev_cand) else np.inf
-
-        beta = start
-        eta = eta_new
-        mu = mu_new
-        dev = dev_new
-        pen = pen_new
-
-        if strictly_additive:
-            conv = True
-            break
-
-        # Convergence (gam.fit3.r:447-462): small pdev change, then
-        # confirm with the penalized-deviance gradient at the new β —
-        # the implicit differentiation in the score derivatives needs
-        # the inner problem solved to gradient-level accuracy, and pdev
-        # can stall one halving short of that.
-        if abs(pdev_new - old_pdev) < eps * (scale_abs + abs(pdev_new)):
-            grad = 2.0 * (X.T @ (w * (eta_new - z))) + 2.0 * (Sλ @ start)
-            if float(np.max(np.abs(grad))) > eps * (abs(pdev_new) + scale_abs):
-                old_pdev = pdev_new
-                beta_old = start.copy()
-                eta_old = eta_new.copy()
-            else:
-                conv = True
-                break
-        else:
-            old_pdev = pdev_new
-            beta_old = start.copy()
-            eta_old = eta_new.copy()
-
-    if not conv:
-        warn_msgs.append("PIRLS algorithm did not converge")
-    if boundary:
-        warn_msgs.append("PIRLS algorithm stopped at boundary value")
-
-    # Final consistent state (recompute w, z, alpha at converged β̂ for
-    # downstream derivative routines — they expect these exact values).
-    # PIRLS inner loop above used Fisher W (matches mgcv gam.fit3.r:270).
-    # For the analytical score (REML / GCV) and its ρ-derivatives we use
-    # the Newton-form "exact" W = α · μ_η² / V (Wood 2011). At the
-    # PIRLS-converged β̂ both Fisher and Newton solve the same penalized-
-    # score equation (so β̂ is invariant), but the log|X'WX + Sλ| term
-    # and the chain-rule ingredients (dw/dη, d²w/dη²) depend on which
-    # W enters. mgcv's score computation uses Newton W; we evaluate α
-    # at the Fisher-converged β̂ here so downstream code sees Newton W.
-    eta_full = eta + off
-    mu_eta_v = link.mu_eta(eta_full)
-    V = family.variance(mu)
-    d2g = link.d2link(mu)
-    good = (wt > 0.0) & (mu_eta_v != 0.0)
-    safe_mu_eta = np.where(good, mu_eta_v, 1.0)
-    alpha = 1.0 + (y - mu) * (family.dvar(mu) / V + d2g * mu_eta_v)
-    alpha = np.where(alpha == 0.0, np.finfo(float).eps, alpha)
-    # offset-stripped working response; w = wf·α with the Fisher part
-    # wf = wt·μ'²/V carrying the prior weights (gam.fit3.r:512-515).
-    z = np.where(good, eta + (y - mu) / (safe_mu_eta * alpha), 0.0)
-    w = np.where(good, wt * alpha * mu_eta_v**2 / V, 0.0)
-    # mgcv keeps the *signed* Newton weights in the score machinery —
-    # gam.fit3.r:505-515 passes w = wf·α (negatives included) to gdi1,
-    # which handles them via gdiPK's SVD determinant correction
-    # (gdi.c:1816-1901). ``_pls_qr`` is that machinery: the factor is
-    # built from the augmented QR of [√|W|·X; E] (κ, not κ²) with the
-    # (I−2D²) correction for negative rows, and
-    # log|X'WX+S| = 2Σlog|R_ii| + log|I−2D²| exactly. The *indefinite*
-    # corner (some 1−2d² ≤ 0, where gdi clamps to a pseudo-determinant
-    # basis) is still not carried through the derivative chain — that
-    # rare corner falls back to Fisher weights (a deliberate residual).
-    is_fisher_fallback = False
-    _b_fin, R_fin, log_det_A, ok = _pls_qr(X, pls_lwork, w, z, E_aug)
-    if (not ok) and np.any(w < 0):
-        alpha = np.ones(n)
-        z = np.where(good, eta + (y - mu) / safe_mu_eta, 0.0)
-        w = np.where(good, wt * mu_eta_v**2 / V, 0.0)
-        is_fisher_fallback = True
-        _b_fin, R_fin, log_det_A, ok = _pls_qr(X, pls_lwork, w, z, E_aug)
-    if ok:
-        A_chol, lower = R_fin, False
-    else:
-        A = (X.T * w) @ X + Sλ
-        A = 0.5 * (A + A.T)
-        ridge = 1e-8 * np.trace(A) / p
-        A_chol, lower = cho_factor(
-            A + ridge * np.eye(p),
-            lower=True,
-            overwrite_a=False,
-        )
-        log_det_A = 2.0 * float(np.log(np.abs(np.diag(A_chol))).sum())
-
-    eta_full = eta + off
-    return _FitState(
-        beta=beta,
-        dev=dev,
-        pen=pen,
-        A_chol=A_chol,
-        A_chol_lower=lower,
-        S_full=Sλ,
-        log_det_A=log_det_A,
-        eta=eta_full,
-        mu=mu,
-        w=w,
-        z=z,
-        alpha=alpha,
-        is_fisher_fallback=is_fisher_fallback,
-        converged=conv,
-        boundary=boundary,
-        warn=warn_msgs,
-        E_aug=E_aug,
-    )
-
-
-def _S_pinv(S_full, penalty_rank):
-    """Pseudo-inverse of Sλ on its fixed range space.
-
-    mgcv's ``gam.reparam`` (gam.fit3.r:9) returns the penalty
-    log-determinant and its ρ-derivatives as ``det``/``det1``/``det2``;
-    this computes them from the eigen-reduced Sλ.
-    """
-    r = penalty_rank
-    if r <= 0:
-        return np.zeros_like(S_full)
-    Sλ = 0.5 * (S_full + S_full.T)
-    w, V = np.linalg.eigh(Sλ)
-    order = np.argsort(w)[::-1]
-    w_top = np.clip(w[order[:r]], 1e-300, None)
-    V_top = V[:, order[:r]]
-    return (V_top / w_top) @ V_top.T
-
-
-def _make_K(A_chol, A_chol_lower, X):
-    """K (n × p) such that ``K K' = X · A⁻¹ · X'`` — the n × p factor
-    of the unweighted hat matrix. Mirrors mgcv's ``K = Q1`` from
-    ``gdiPK`` (gdi.c:1691): the n-rows of the orthogonal factor of
-    the augmented QR ``[√W X; rt(Sλ)] = Q R``, satisfying
-    ``R'R = X'WX + Sλ`` and ``K K' = √W X (X'WX+Sλ)⁻¹ X' √W``.
-    """
-    if A_chol_lower:
-        K_T = solve_triangular(A_chol, X.T, lower=True)
-    else:
-        K_T = solve_triangular(A_chol, X.T, lower=False, trans="T")
-    return K_T.T
-
-
-def _dbeta_drho(fit, rho, slots, p):
-    """Implicit-function-theorem derivative ∂β̂/∂ρ_k at PIRLS-converged β̂.
-
-    Differentiating the penalized score ``∂ℓ/∂β − Sλ β̂ = 0`` in ρ_k gives
-    ``∂β̂/∂ρ_k = −λ_k H⁻¹ S_k β̂`` with ``H = X'WX + Sλ`` (Newton weights).
-    Returns a (p, n_sp) array. mgcv computes this inside the single
-    ``gdi1`` C call (gdi.c) that ``gam.fit3`` makes at gam.fit3.r:550.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((p, 0))
-    sp = np.exp(rho)
-    out = np.empty((p, n_sp))
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        Sk_beta_full = np.zeros(p)
-        Sk_beta_full[a:b] = slot.S @ fit.beta[a:b]
-        Ainv_Skb = cho_solve((fit.A_chol, fit.A_chol_lower), Sk_beta_full)
-        out[:, k] = -sp[k] * Ainv_Skb
-    return out
-
-
-def _fit_link_derivs(fit, family):
-    """``(μ_eta, V, V', V'', V''', g'', g''', g'''')`` at the converged
-    (μ, η), computed ONCE and cached on the fit. The Newton weight-
-    derivative chain (``_dw_deta``/``_d2w_deta2``) otherwise recomputes
-    these family/link derivatives independently each call though they
-    depend only on the shared converged predictor — mgcv evaluates them
-    once per ``gam.fit3`` (gdi1). Bit-identical to the separate calls
-    (``d234link``'s g'',g''' equal ``d23link``'s for every link)."""
-    c = fit._lderivs
-    if c is None:
-        link = family.link
-        mu = fit.mu
-        mu_eta = link.mu_eta(fit.eta)
-        g2, g3, g4 = link.d234link(mu)
-        c = fit._lderivs = (
-            mu_eta,
-            family.variance(mu),
-            family.dvar(mu),
-            family.d2var(mu),
-            family.d3var(mu),
-            g2,
-            g3,
-            g4,
-        )
-    return c
-
-
-def _ml_logdet_adj(fit, Mp):
-    """Adjustment to convert log|H+S| (REML) → log|H_pp+S_pp| (ML).
-    Direct port of mgcv ``MLpenalty1`` (gdi.c:1532-1680): for ML the
-    Laplace approximation marginalises only over the range of Sλ,
-    dropping the Mp null-space columns of the QR factor R before the
-    log-determinant; REML uses the full Hessian.
-    """
-    Mp = int(Mp)  # null-space dim (a count); callers may pass float
-    if Mp == 0:
-        return 0.0, None, None
-    Sλ_sym = 0.5 * (fit.S_full + fit.S_full.T)
-    _w, V = np.linalg.eigh(Sλ_sym)
-    U_n = V[:, :Mp]
-    B = cho_solve((fit.A_chol, fit.A_chol_lower), U_n)
-    M = U_n.T @ B
-    sign, logdet_M = np.linalg.slogdet(M)
-    if sign <= 0 or not np.isfinite(logdet_M):
-        return 0.0, None, None
-    M_inv = np.linalg.inv(M)
-    return float(logdet_M), M_inv, B
-
-
-def _profile_log_phi_fixed_sp(fit, log_phi0, Mp, gamma, wt, y, family, reml_ind):
-    """Minimize the (RE)ML criterion over log φ at fixed ρ — the 1-D
-    analogue of mgcv's newton() run when every sp is user-fixed and
-    the scale is free (the lsp vector is then just [log φ],
-    gam.fit3.r:121-123).
-    Its gradient and curvature are gam.fit3.r:629-631's
-    dlr.dlphi/d2lr.d2lphi rows after the φ ↔ log φ chain rule. Newton
-    steps are clamped to mgcv's maxNstep = 5 and halved while the
-    criterion rises, with a gradient step where the φ-curvature is not
-    convex (Tweedie series tails).
-    """
-    Dp = float(fit.dev + fit.pen)
-    Mp = float(Mp)
-
-    def score_g_h(lp: float):
-        phi = float(np.exp(lp))
-        ls0, ls1, ls2 = (float(v) for v in family.ls(y, wt, phi)[:3])
-        v2 = (Dp / phi - 2.0 * ls0) / gamma - reml_ind * Mp * float(
-            np.log(2.0 * np.pi * phi)
-        )
-        g = (-Dp / phi - 2.0 * ls1) / gamma - reml_ind * Mp
-        h = (Dp / phi - 2.0 * ls2) / gamma
-        return v2, g, h
-
-    lp = float(log_phi0)
-    v2, g, h = score_g_h(lp)
-    for _ in range(100):
-        if abs(g) <= 1e-9 * (1.0 + abs(v2)):
-            break
-        step = (-g / h) if h > 0.0 else (-np.sign(g))
-        step = float(np.clip(step, -5.0, 5.0))  # newton maxNstep
-        lp_new = lp + step
-        v2_new, g_new, h_new = score_g_h(lp_new)
-        ii = 0
-        while (not np.isfinite(v2_new)) or v2_new > v2:
-            ii += 1
-            if ii > 30:
-                break
-            step *= 0.5
-            lp_new = lp + step
-            v2_new, g_new, h_new = score_g_h(lp_new)
-        if (not np.isfinite(v2_new)) or v2_new > v2:
-            break  # no improving step
-        if abs(v2 - v2_new) <= 1e-12 * (1.0 + abs(v2)):
-            lp, v2, g, h = lp_new, v2_new, g_new, h_new
-            break
-        lp, v2, g, h = lp_new, v2_new, g_new, h_new
-    return lp
-
-
-def _dDp_drho(fit, rho, slots):
-    """∂Dp/∂ρ_k at PIRLS-converged β̂. Length-n_sp.
-
-    mgcv computes this inside the single ``gdi1`` C call (gdi.c) that
-    ``gam.fit3`` makes at gam.fit3.r:550; ``deriv = 2`` adds the
-    second-derivative block.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros(0)
-    sp = np.exp(rho)
-    out = np.empty(n_sp)
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        beta_k = fit.beta[a:b]
-        out[k] = sp[k] * float(beta_k @ slot.S @ beta_k)
-    return out
-
-
-def _db_drho(rho, beta, A_chol, A_chol_lower, slots, p):
-    """Analytical ∂β/∂ρ_k = -exp(ρ_k)·A⁻¹ S_k β, returned as (p, n_sp).
-
-    mgcv computes this inside the single ``gdi1`` C call (gdi.c) that
-    ``gam.fit3`` makes at gam.fit3.r:550; ``deriv = 2`` adds the
-    second-derivative block.
-    """
-    n_sp = len(slots)
-    db = np.zeros((p, n_sp))
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        sp_k = float(np.exp(rho[k]))
-        v = np.zeros(p)
-        v[a:b] = -sp_k * (slot.S @ beta[a:b])
-        db[:, k] = cho_solve((A_chol, A_chol_lower), v)
-    return db
-
-
-def _dlog_det_S_drho(rho, S_pinv=None, S_full=None, *, slots, p, penalty_rank):
-    """∂log|Sλ|+/∂ρ_k = λ_k · tr(S⁺ S_k). Length-n_sp.
-
-    mgcv's ``gam.reparam`` (gam.fit3.r:9) returns the penalty
-    log-determinant and its ρ-derivatives as ``det``/``det1``/``det2``;
-    this computes them from the eigen-reduced Sλ.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros(0)
-    if S_pinv is None:
-        if S_full is None:
-            S_full = _s_lambda(slots, p, rho)
-        S_pinv = _S_pinv(S_full, penalty_rank)
-    sp = np.exp(rho)
-    out = np.empty(n_sp)
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        tr_SpinvSk = float(np.einsum("ij,ji->", S_pinv[a:b, a:b], slot.S))
-        out[k] = sp[k] * tr_SpinvSk
-    return out
-
-
-def _d2log_det_S_drho_drho(rho, S_pinv=None, S_full=None, *, slots, p, penalty_rank):
-    """∂²log|Sλ|+/∂ρ_i∂ρ_j Hessian. Shape ``(n_sp, n_sp)``.
-
-    mgcv's ``gam.reparam`` (gam.fit3.r:9) returns the penalty
-    log-determinant and its ρ-derivatives as ``det``/``det1``/``det2``;
-    this computes them from the eigen-reduced Sλ.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((0, 0))
-    if S_pinv is None:
-        if S_full is None:
-            S_full = _s_lambda(slots, p, rho)
-        S_pinv = _S_pinv(S_full, penalty_rank)
-    sp = np.exp(rho)
-    SpinvS_block: list[np.ndarray] = []
-    tr_SpinvS = np.zeros(n_sp)
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        SpinvS_block.append(S_pinv[:, a:b] @ slot.S)
-        tr_SpinvS[k] = float(np.einsum("ij,ji->", S_pinv[a:b, a:b], slot.S))
-    H = np.zeros((n_sp, n_sp))
-    for i in range(n_sp):
-        a_i, b_i = slots[i].col_start, slots[i].col_end
-        for j in range(i, n_sp):
-            a_j, b_j = slots[j].col_start, slots[j].col_end
-            tr_SpSiSpSj = float(
-                np.einsum(
-                    "ab,ba->",
-                    SpinvS_block[i][a_j:b_j, :],
-                    SpinvS_block[j][a_i:b_i, :],
-                )
-            )
-            H[i, j] = H[j, i] = -sp[i] * sp[j] * tr_SpSiSpSj
-        H[i, i] += sp[i] * tr_SpinvS[i]
-    return H
-
-
-def _pearson_and_deriv(rho, fit, deriv=True, *, family, wt, y, slots, X, p):
-    """Raw Pearson statistic ``P = Σ wᵢ(yᵢ−μᵢ)²/V(μᵢ)`` and (when
-    ``deriv``) its ρ-gradient ``∂P/∂ρ`` (length n_sp), at PIRLS-
-    converged β̂.
-    mgcv's ``oo$P``/``oo$P1`` from ``pearson2`` (gdi.c:1207-1255). For
-    the GCV/GACV path this is the raw statistic; the P-REML/P-ML scale is
-    ``P/(n−Mp)`` (gdi.c:2696-2703, unpenalized ``i=0``), see
-    ``_phi_pearson``.
-    """
-    n_sp = len(slots)
-    if fit.is_working_gaussian:
-        # bam reduced fit: on the gaussian working problem (V ≡ 1, prior
-        # w absorbed into R) the Pearson statistic IS the working RSS —
-        # gam.fit3's gaussian pearson ≡ dev, and bam threads the same
-        # rss.extra into both (bam.r:1270-1271), so P = fit.dev exactly.
-        # Its ρ-derivative is the deviance derivative: at the normal
-        # equations R'(f−Rβ̂) = Sλβ̂, so ∂P/∂ρ_k = −2·(Sλβ̂)'·∂β̂/∂ρ_k —
-        # all p-space (the length-n response quantities do not exist on
-        # the reduced problem).
-        P = float(fit.dev)
-        if not deriv or n_sp == 0:
-            return P, (np.zeros(n_sp) if deriv else None)
-        db_drho = _dbeta_drho(fit, rho, slots, p)  # (p, n_sp)
-        Slb = fit.S_full @ fit.beta  # (p,)
-        return P, -2.0 * (Slb @ db_drho)  # (n_sp,)
-    mu = fit.mu
-    V = family.variance(mu)
-    r = y - mu
-    P = float(np.sum(wt * r * r / V))
-    if not deriv or n_sp == 0:
-        return P, (np.zeros(n_sp) if deriv else None)
-    Vp = family.dvar(mu)
-    me = family.link.mu_eta(fit.eta)
-    dP_deta = -(wt * r / V) * (2.0 + r * Vp / V) * me  # (n,)
-    dP_deta = np.where(np.isfinite(dP_deta), dP_deta, 0.0)
-    db_drho = _dbeta_drho(fit, rho, slots, p)  # (p, n_sp)
-    deta_drho = X @ db_drho  # (n, n_sp)
-    return P, dP_deta @ deta_drho  # (n_sp,)
-
-
-def _fisher_view(fit, *, family, family_mgcv_extended, y, wt, X, pls_lwork, n):
-    """Return a Fisher-W view of a PIRLS-converged fit.
-    ``W_F = μ_η²/V`` (gam.fit3.r:644), while the REML log|H+S| term
-    """
-    eta = fit.eta
-    mu = fit.mu
-    if fit.is_fisher_fallback:
-        return fit
-    if family_mgcv_extended:
-        # gam.fit4.r:564: wf = pmax(0, ½·EDeta2) — the expected
-        # deviance curvature. For exponential-family deviances this
-        # equals wt·μ'²/V; for scat it does not.
-        dd = family.dDeta(y, mu, wt, family.get_theta(), level=0)
-        W_F = np.maximum(0.0, 0.5 * np.asarray(dd["EDeta2"], dtype=float))
-        W_F = np.where(np.isfinite(W_F) & (wt > 0.0), W_F, 0.0)
-    else:
-        mu_eta = family.link.mu_eta(eta)
-        V = family.variance(mu)
-        # wf = wt·μ'²/V (gam.fit3.r:512/644) — prior weights included;
-        # zero-weight rows stay excluded (μ'=0 rows zero out by
-        # algebra).
-        W_F = np.where(wt > 0.0, wt * mu_eta**2 / V, 0.0)
-    if np.allclose(W_F, fit.w):
-        return fit
-    if fit.E_aug is not None:
-        _b, A_F_chol, log_det_A_F, ok = _pls_qr(
-            X,
-            pls_lwork,
-            W_F,
-            fit.z,
-            fit.E_aug,
-        )
-        lower = False
-    else:
-        ok = False
-    if not ok:
-        sqW_F = np.sqrt(W_F)
-        Xw = X * sqW_F[:, None]
-        A_F = Xw.T @ Xw + fit.S_full
-        A_F = 0.5 * (A_F + A_F.T)
-        A_F_chol, lower = cho_factor(A_F, lower=False)
-        log_det_A_F = 2.0 * float(np.sum(np.log(np.abs(np.diag(A_F_chol)))))
-    return _FitState(
-        beta=fit.beta,
-        dev=fit.dev,
-        pen=fit.pen,
-        A_chol=A_F_chol,
-        A_chol_lower=lower,
-        S_full=fit.S_full,
-        log_det_A=log_det_A_F,
-        eta=eta,
-        mu=mu,
-        w=W_F,
-        z=fit.z,
-        alpha=np.ones(n),
-        is_fisher_fallback=True,
-        converged=fit.converged,
-        boundary=fit.boundary,
-        warn=fit.warn,
-        E_aug=fit.E_aug,
-    )
-
-
-def _Dd(fit, level, *, family, y, wt):
-    """Cached raw ``family.Dd`` (μ-space deviance table) at the converged
-    fit. Shared by :meth:`_dDeta` (passed in as ``dd=``) and the raw-``Dd``
-    consumer :meth:`_db_dtheta_fam` so the per-obs ``Dd`` is computed ONCE
-    per (fit, level) — a cached higher level is a superset → serves
-    lower-level reads. Pure function of the converged fit ⇒ 0-ulp. (``Dd``
-    takes ``(y, mu, θ, wt)`` — note the order differs from ``dDeta``.)
-    Keyed on the EXACT level (a higher level is NOT a safe substitute — e.g.
-    ziP's ``Dd`` omits ``EDmu2th`` and has level-dependent keys), which still
-    """
-    cache = fit._ddraw
-    if cache is None:
-        cache = fit._ddraw = {}
-    elif cache.get(level) is not None:
-        return cache[level]
-    res = family.Dd(y, fit.mu, family.get_theta(), wt, level=level)
-    cache[level] = res
-    return res
-
-
-def _dDeta(fit, level, *, family, y, wt):
-    """Cached ``family.dDeta`` at the converged fit. The REML grad/Hessian,
-    ``db.drho``/``d2b.drho`` and ``_dw_deta``/``_d2w_deta2`` each call
-    ``dDeta`` with the SAME ``(y, fit.mu, wt, θ)`` — recomputing the per-obs
-    ``Dd`` table (the extended-family #1 cost). Profiling a tw fit found 62%
-    of the ``Dd`` calls were redundant repeats; memoising on the FitState by
-    level removes them (a cached higher level is a superset → serves
-    lower-level reads). Computes via the shared raw-``Dd`` cache so a single
-    ``Dd`` feeds both the η-transform and raw-``Dd`` consumers. Pure
-    function of the converged fit ⇒ 0-ulp; the gam.fit4 analog of the
-    ``_dwdeta``/``_lderivs`` caches. Keyed on the EXACT level (see
-    """
-    cache = fit._ddeta
-    if cache is None:
-        cache = fit._ddeta = {}
-    elif cache.get(level) is not None:
-        return cache[level]
-    res = family.dDeta(
-        y,
-        fit.mu,
-        wt,
-        family.get_theta(),
-        level,
-        dd=_Dd(fit, level, family=family, y=y, wt=wt),
-    )
-    cache[level] = res
-    return res
-
-
-def _dw_deta(fit, *, y, family_mgcv_extended, family, wt):
-    """∂w_i/∂η_i at PIRLS-converged β̂. Length-n.
-
-    mgcv computes this inside the single ``gdi1`` C call (gdi.c) that
-    ``gam.fit3`` makes at gam.fit3.r:550; ``deriv = 2`` adds the
-    second-derivative block.
-    """
-    if fit._dwdeta is not None:
-        return fit._dwdeta
-    if fit.is_working_gaussian:
-        # bam reduced fit: the working family is gaussian-identity
-        # (bam.r:932), so dW/dη ≡ 0 exactly. Length-p (= len(beta), the
-        # compressed row count) so consumers broadcasting against the
-        # p×p reduced design line up — same rationale as bam's
-        # `_dw_deta` method override.
-        res = np.zeros(len(fit.beta))
-        fit._dwdeta = res
-        return res
-    mu = fit.mu
-    w = fit.w
-    alpha = fit.alpha
-
-    if family_mgcv_extended:
-        dd = _dDeta(fit, 1, family=family, y=y, wt=wt)
-        d3 = 0.5 * np.asarray(dd["Deta3"], dtype=float)
-        res = np.where((w != 0.0) & np.isfinite(d3), d3, 0.0)
-        fit._dwdeta = res
-        return res
-
-    mu_eta, V, Vp, Vpp, _Vppp, g2, g3, _g4 = _fit_link_derivs(fit, family)
-
-    if fit.is_fisher_fallback:
-        alpha_prime_over_alpha = np.zeros_like(mu)
-    else:
-        B = Vp / V + g2 * mu_eta
-        Bp = Vpp / V - (Vp / V) ** 2 + g3 * mu_eta - g2**2 * mu_eta**2
-        alpha_prime = -B + (y - mu) * Bp
-        alpha_prime_over_alpha = alpha_prime / alpha
-
-    dlogw_dmu = alpha_prime_over_alpha - 2.0 * g2 * mu_eta - Vp / V
-    res = w * mu_eta * dlogw_dmu
-    fit._dwdeta = res
-    return res
-
-
-def _d2beta_drho_drho(
-    fit,
-    rho,
-    db_drho=None,
-    dw_deta=None,
-    *,
-    slots,
-    p,
-    X,
-    y,
-    family_mgcv_extended,
-    family,
-    wt,
-):
-    """∂²β̂/∂ρ_l∂ρ_k at PIRLS-converged β̂. Returns a (p, n_sp, n_sp) array.
-
-    mgcv computes this inside the single ``gdi1`` C call (gdi.c) that
-    ``gam.fit3`` makes at gam.fit3.r:550; ``deriv = 2`` adds the
-    second-derivative block.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((p, 0, 0))
-    if db_drho is None:
-        db_drho = _dbeta_drho(fit, rho, slots, p)
-    sp = np.exp(rho)
-    v = X @ db_drho  # (n, n_sp): v_l = X·dβ_l
-
-    if dw_deta is None:
-        dw_deta = _dw_deta(
-            fit, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-        )
-
-    Skdb_full = np.zeros((n_sp, p, n_sp))
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        for ll in range(n_sp):
-            Skdb_full[k, a:b, ll] = slot.S @ db_drho[a:b, ll]
-
-    out = np.empty((p, n_sp, n_sp))
-    for k in range(n_sp):
-        for m in range(k, n_sp):
-            rhs_W = X.T @ (dw_deta * v[:, m] * v[:, k])
-            rhs = rhs_W + sp[m] * Skdb_full[m, :, k] + sp[k] * Skdb_full[k, :, m]
-            d2 = -cho_solve((fit.A_chol, fit.A_chol_lower), rhs)
-            if m == k:
-                d2 = d2 + db_drho[:, k]
-            out[:, m, k] = d2
-            if m != k:
-                out[:, k, m] = d2
-    return out
-
-
-def _d2w_deta2(fit, *, y, family_mgcv_extended, family, wt):
-    """∂²w_i/∂η_i² at PIRLS-converged β̂. Length-n.
-
-    mgcv computes this inside the single ``gdi1`` C call (gdi.c) that
-    ``gam.fit3`` makes at gam.fit3.r:550; ``deriv = 2`` adds the
-    second-derivative block.
-    """
-    if fit._d2wdeta2 is not None:
-        return fit._d2wdeta2
-    if fit.is_working_gaussian:
-        res = np.zeros(len(fit.beta))
-        fit._d2wdeta2 = res
-        return res
-    mu = fit.mu
-    w = fit.w
-    alpha = fit.alpha
-
-    if family_mgcv_extended:
-        dd = _dDeta(fit, 2, family=family, y=y, wt=wt)
-        d4 = 0.5 * np.asarray(dd["Deta4"], dtype=float)
-        res = np.where((w != 0.0) & np.isfinite(d4), d4, 0.0)
-        fit._d2wdeta2 = res
-        return res
-
-    mu_eta, V, Vp, Vpp, Vppp, g2, g3, g4 = _fit_link_derivs(fit, family)
-
-    Vp_V = Vp / V
-    Vpp_V = Vpp / V
-
-    Bp = Vpp_V - Vp_V**2 + g3 * mu_eta - g2**2 * mu_eta**2
-    Bpp = (
-        Vppp / V
-        - 3.0 * Vp * Vpp / (V * V)
-        + 2.0 * Vp**3 / V**3
-        + g4 * mu_eta
-        - 3.0 * g2 * g3 * mu_eta**2
-        + 2.0 * g2**3 * mu_eta**3
-    )
-
-    if fit.is_fisher_fallback:
-        alpha_prime_over_alpha = np.zeros_like(mu)
-        alpha_pp_over_alpha = np.zeros_like(mu)
-    else:
-        B = Vp_V + g2 * mu_eta
-        alpha_prime = -B + (y - mu) * Bp
-        alpha_prime_over_alpha = alpha_prime / alpha
-        alpha_pp = -2.0 * Bp + (y - mu) * Bpp
-        alpha_pp_over_alpha = alpha_pp / alpha
-
-    D = alpha_prime_over_alpha - 2.0 * g2 * mu_eta - Vp_V
-    Dp = (
-        alpha_pp_over_alpha
-        - alpha_prime_over_alpha**2
-        - 2.0 * g3 * mu_eta
-        + 2.0 * g2**2 * mu_eta**2
-        - Vpp_V
-        + Vp_V**2
-    )
-    res = w * mu_eta**2 * (D**2 + Dp - D * g2 * mu_eta)
-    fit._d2wdeta2 = res
-    return res
-
-
-def _log_det_S_pos(rho, *, penalty_rank, slots, p):
-    """log|Sλ|_+ — log-determinant of Sλ on its fixed range space.
-
-    mgcv's ``gam.reparam`` (gam.fit3.r:9) returns the penalty
-    log-determinant and its ρ-derivatives as ``det``/``det1``/``det2``;
-    this computes them from the eigen-reduced Sλ.
-    """
-    r = penalty_rank
-    if r <= 0:
-        return 0.0
-    Sλ = _s_lambda(slots, p, rho)
-    Sλ = 0.5 * (Sλ + Sλ.T)
-    w = np.linalg.eigvalsh(Sλ)
-    w_sorted = np.sort(w)[::-1]
-    top = w_sorted[:r]
-    top = np.clip(top, 1e-300, None)
-    return float(np.sum(np.log(top)))
-
-
-def _dlog_det_H_drho(
-    fit, rho, db_drho=None, *, X, slots, p, y, family_mgcv_extended, family, wt
-):
-    """∂log|H|/∂ρ_k where H = X'WX + Sλ at converged β̂. Length-n_sp.
-
-    mgcv computes this inside the single ``gdi1`` C call (gdi.c) that
-    ``gam.fit3`` makes at gam.fit3.r:550; ``deriv = 2`` adds the
-    second-derivative block.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros(0)
-    sp = np.exp(rho)
-
-    Hinv_Xt = cho_solve((fit.A_chol, fit.A_chol_lower), X.T)
-    d = np.einsum("ij,ji->i", X, Hinv_Xt)  # diag(X H⁻¹ X'), shape (n,)
-
-    dw_deta = _dw_deta(
-        fit, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-    )
-
-    if db_drho is None:
-        db_drho = _dbeta_drho(fit, rho, slots, p)
-
-    deta_drho = X @ db_drho  # (n, n_sp)
-    dw_drho = dw_deta[:, None] * deta_drho  # (n, n_sp)
-
-    A_inv = cho_solve((fit.A_chol, fit.A_chol_lower), np.eye(p))
-    out = np.empty(n_sp)
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        tr_Hinv_Sk = float(np.einsum("ij,ji->", A_inv[a:b, a:b], slot.S))
-        out[k] = float(np.sum(d * dw_drho[:, k])) + sp[k] * tr_Hinv_Sk
-    return out
-
-
-def _fisher_edf(fit, *, X, XtX, p, family, family_mgcv_extended, y, wt, pls_lwork, n):
-    """τ = tr(A_F⁻¹ X'W_F X), the Fisher-weight effective degrees of
-    freedom — mgcv's ``oo$trA`` for the GCV/UBRE/GACV criteria
-    (gam.fit3.r:644). Shared by `_gcv`, `_gcv_grad_pieces`, `_gacv`."""
-    fit_F = _fisher_view(
-        fit,
-        family=family,
-        family_mgcv_extended=family_mgcv_extended,
-        y=y,
-        wt=wt,
-        X=X,
-        pls_lwork=pls_lwork,
-        n=n,
-    )
-    if fit_F.w is None or np.allclose(fit_F.w, 1.0):
-        XtWX = XtX
-    else:
-        Xw = X * np.sqrt(fit_F.w)[:, None]
-        XtWX = Xw.T @ Xw
-    A_inv = cho_solve((fit_F.A_chol, fit_F.A_chol_lower), np.eye(p))
-    return float(np.trace(A_inv @ XtWX))
-
-
 # ---- magic: mgcv's performance-iteration GCV/UBRE optimizer ----------
 # For a Gaussian-identity additive model under GCV.Cp (the default
 # ``gam()`` call) mgcv does NOT run the outer Newton over gam.fit3 — it
@@ -2021,2533 +919,11 @@ def _fisher_edf(fit, *, X, XtX, p, family, family_mgcv_extended, y, wt, pls_lwor
 # score is bit-identical to ``_gcv`` (separately validated).
 
 
-def _phi_pearson(fit, *, Mp, n, family, wt, y, slots, X, p):
-    """The Pearson-Laplace ("REMLish") scale φ = P/(n−Mp) for the
-    P-REML/P-ML criteria (gam.fit3.r:641, with pearson.extra=0 and
-    n.true=nobs for standard families). P is the *unpenalized* Pearson
-    statistic; Mp is the penalty null-space dimension."""
-    P, _ = _pearson_and_deriv(
-        None, fit, deriv=False, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    denom = float(n - Mp)
-    return P / denom if denom > 0 else P
-
-
-def _fit3_scale_est(fit, *, family, y, wt, n, X, control, fisher_view_fn):
-    """gam.fit3's ``scale.est`` for unknown-scale standard families
-    (gam.fit3.r:594-607): the weighted Pearson statistic over (n − τ)
-    with mgcv's default Fletcher (2012) correction, or the raw Pearson /
-    deviance estimators per ``gam.control(scale.est=)``. τ = tr(A⁻¹X'WX)
-    at the Fisher weights (gdi's ``oo$trA``), via the triangular factor.
-    Read by newton's score.scale and by efsudr's scale-slot refresh
-    (mgcv ``lsp[length(lsp)] <- log(fit$scale)``, gam.fit4.r:845)."""
-    if fit.is_working_gaussian:
-        # bam reduced fit: the working-gaussian Pearson ≡ dev (the full
-        # working RSS with rss.extra absorbed — mgcv's
-        # (pearson+pearson.extra) at gam.fit3.r:598), and the Fletcher
-        # s̄-correction is identically zero (gaussian V' ≡ 0), so all
-        # three scale.est kinds coincide at dev/(n − τ).
-        fit_F = fisher_view_fn(fit)
-        w_F = fit_F.w
-        if w_F is None or np.allclose(w_F, 1.0):
-            Xw = X
-        else:
-            Xw = X * np.sqrt(np.maximum(w_F, 0.0))[:, None]
-        if fit_F.A_chol_lower:
-            Kw = solve_triangular(fit_F.A_chol, Xw.T, lower=True)
-        else:
-            Kw = solve_triangular(fit_F.A_chol, Xw.T, lower=False, trans="T")
-        tau = float(np.sum(Kw * Kw))
-        return float(fit.dev) / max(n - tau, 1.0)
-    mu_arr = fit.mu
-    V_arr = family.variance(mu_arr)
-    # Weighted Pearson — gam.fit3.r:597 sum(weights*(y-mu)^2/V).
-    pearson = float(np.sum(wt * (y - mu_arr) ** 2 / V_arr))
-    fit_F = fisher_view_fn(fit)
-    w_F = fit_F.w
-    if w_F is None or np.allclose(w_F, 1.0):
-        Xw = X
-    else:
-        Xw = X * np.sqrt(np.maximum(w_F, 0.0))[:, None]
-    if fit_F.A_chol_lower:
-        Kw = solve_triangular(fit_F.A_chol, Xw.T, lower=True)
-    else:
-        Kw = solve_triangular(fit_F.A_chol, Xw.T, lower=False, trans="T")
-    tau = float(np.sum(Kw * Kw))
-    df_resid = max(n - tau, 1.0)
-    scale_est = pearson / df_resid
-    se_kind = (control or _GAM_CONTROL_DEFAULTS)["scale_est"]
-    if se_kind == "deviance":
-        # gam.fit3.r:606 — deviance estimator replaces the Pearson one
-        # entirely.
-        scale_est = float(fit.dev) / df_resid
-    elif se_kind == "fletcher":
-        s_bar = max(-0.9, float(np.mean(family.dvar(mu_arr) * (y - mu_arr) / V_arr)))
-        if np.isfinite(s_bar):
-            scale_est = scale_est / (1.0 + s_bar)
-    return scale_est
-
-
-def _gcv_grad_pieces(
-    rho, fit, *, X, XtX, slots, family, n, p, y, family_mgcv_extended, wt, pls_lwork
-):
-    """Shared first-derivative ingredients for the GCV/UBRE *and* GACV
-    gradients — ``(dev, trA, ∂D/∂ρ, ∂τ/∂ρ)`` at PIRLS-converged β̂.
-    (gam.fit3.r:769) reuses the exact same deviance/trace derivatives
-    """
-    fit_F = _fisher_view(
-        fit,
-        family=family,
-        family_mgcv_extended=family_mgcv_extended,
-        y=y,
-        wt=wt,
-        X=X,
-        pls_lwork=pls_lwork,
-        n=n,
-    )
-    n_sp = len(slots)
-    if n_sp == 0:
-        return float(fit.dev), 0.0, np.zeros(0), np.zeros(0)
-    sp = np.exp(rho)
-
-    w_F = fit_F.w if fit_F.w is not None else np.ones(n)
-    if np.allclose(w_F, 1.0):
-        XtWX_F = XtX
-    else:
-        Xw = X * np.sqrt(w_F)[:, None]
-        XtWX_F = Xw.T @ Xw
-
-    A_F_inv = cho_solve((fit_F.A_chol, fit_F.A_chol_lower), np.eye(p))
-    F_F = A_F_inv @ XtWX_F
-    edf_total = float(np.trace(F_F))
-
-    db_drho = _dbeta_drho(fit, rho, slots, p)  # (p, n_sp)
-    Sλ_beta = fit.S_full @ fit.beta  # (p,)
-    dD_drho = -2.0 * (Sλ_beta @ db_drho)  # (n_sp,)
-
-    # ∂τ/∂ρ_k pieces. The n × n hat matrix ``P_F = X·A_F⁻¹·X'`` is
-    # NOT formed — at n=54k that's 23 GB. n-side quantities are
-    # built from ``K_F`` (n × p) with ``K_F K_F' = P_F`` (mgcv
-    # gdi.c:952). For Gaussian-identity / Gamma+log (``dW_F/dη ≡ 0``)
-    # the ``w_piece`` consumer of those n-side quantities is
-    # identically zero, so we skip the K_F build there entirely.
-    # Penalty piece: −λ_k · tr(A_F⁻¹·S_k·F_F).  No n-side quantities.
-    pen_piece = np.empty(n_sp)
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        AinvSk = A_F_inv[:, a:b] @ slot.S
-        pen_piece[k] = -sp[k] * float(np.einsum("ij,ji->", AinvSk, F_F[a:b, :]))
-
-    # W_F-deriv piece: (d − s)' hv_F,k. dW_F/dη = 0 for Gaussian-identity
-    # and for Gamma+log (W_F ≡ 1). When zero we skip building K_F entirely.
-    # bam's reduced working fits are gaussian-identity by construction
-    # (bam.r:932) whatever the response family — same skip.
-    if (
-        family.name == "gaussian" and family.link.name == "identity"
-    ) or fit.is_working_gaussian:
-        w_piece = np.zeros(n_sp)
-    else:
-        dw_deta = _dw_deta(
-            fit_F, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-        )  # (n,) — Fisher form
-        v = X @ db_drho  # (n, n_sp)
-        hv = dw_deta[:, None] * v  # (n, n_sp)
-        K_F = _make_K(fit_F.A_chol, fit_F.A_chol_lower, X)  # (n, p)
-        d_diag = np.einsum("ij,ij->i", K_F, K_F)  # (n,) diag(P_F)
-        M_w = (K_F * w_F[:, None]).T @ K_F  # (p, p) K' diag(w) K
-        KM_w = K_F @ M_w  # (n, p)
-        s = np.einsum("ij,ij->i", KM_w, K_F)  # (n,) diag(K·M_w·K')
-        w_piece = (d_diag - s) @ hv  # (n_sp,)
-
-    return float(fit.dev), edf_total, dD_drho, w_piece + pen_piece
-
-
-def _reml(
-    rho,
-    log_phi=0.0,
-    fit=None,
-    *,
-    Mp,
-    wt,
-    y,
-    binom_n,
-    gamma,
-    family,
-    family_mgcv_extended,
-    use_ml_proj,
-    pearson_scale_criterion,
-    reml_ind,
-    penalty_rank,
-    slots,
-    p,
-    UrS,
-    reparam_cache,
-):
-    """Laplace-approximate (RE)ML in 2·V units, family/link-agnostic.
-    Direct port of mgcv's gam.fit3.r:616 with `remlInd ∈ {1, 0}`:
-    ``MLpenalty1`` in gdi.c:1532-1680. We compute the range-space
-    Wood 2017 §6.6.
-    """
-    Dp = fit.dev + fit.pen
-    if not np.isfinite(Dp):
-        return 1e15
-    if Dp <= 0 and not family.scale_known:
-        return 1e15
-    Mp = float(Mp)
-    phi = float(np.exp(log_phi))
-    if not (np.isfinite(phi) and phi > 0):
-        return 1e15
-    # ``family.ls`` returns (ls0, d_ls/d_log_φ, d²_ls/d_log_φ²) at the
-    # prior weights — only ls0 enters the criterion; the derivatives
-    # feed the (ρ, log φ) gradient/Hessian rows. Extended families
-    # carry θ in their saturated log-lik (gam.fit4.r:730 calls the
-    # 4-arg ls(y, w, θ, scale)) — dispatch through ls_extended.
-    if family_mgcv_extended:
-        ls0 = float(
-            family.ls_extended(
-                y,
-                wt,
-                theta=family.get_theta(),
-                scale=phi,
-            )["ls"]
-        )
-    elif binom_n is not None:
-        # cbind responses: fix.family.ls's binomial ls is
-        # -aic(y, n, y, w, 0)/2 with n = trials (gam.fit3.r:614 passes
-        # n separately from the prior weights).
-        ls0 = float(family.ls(y, wt, phi, n=binom_n)[0])
-    else:
-        ls0 = float(family.ls(y, wt, phi)[0])
-    rp = _reparam_eval(UrS, reparam_cache, rho)
-    log_det_S = (
-        rp["det"]
-        if rp is not None
-        else _log_det_S_pos(rho, penalty_rank=penalty_rank, slots=slots, p=p)
-    )
-    log_det_H = fit.log_det_A
-    if use_ml_proj:
-        adj, _, _ = _ml_logdet_adj(fit, Mp)
-        log_det_H = log_det_H + adj
-    # mgcv (gam.fit3.r:622): ``gamma`` divides the data-fit piece
-    # (Dp/φ − 2·ls0) and adds a +Mp·log(γ) constant to compensate the
-    # −Mp·log(2πφ) prior-rank term so the criterion stays consistent
-    # with the partially-profiled likelihood interpretation. For
-    # method="ML", remlInd=0 drops both Mp pieces — β is treated as
-    # deterministic, so there is no fixed-effect prior to integrate out.
-    # The Pearson-Laplace criteria (P-REML/P-ML) have no γ at all
-    # (gam.fit3.r:652) — γ≡1 there; ``_reml`` is then called with
-    # φ = Pearson/(n−Mp) plugged in, reproducing mgcv's P-REML value.
-    gamma = 1.0 if pearson_scale_criterion else gamma
-    return (
-        (Dp / phi - 2.0 * ls0) / gamma
-        + log_det_H
-        - log_det_S
-        - reml_ind * (Mp * float(np.log(2.0 * np.pi * phi)) - Mp * float(np.log(gamma)))
-    )
-
-
-def _gcv(
-    rho,
-    fit=None,
-    *,
-    gamma,
-    n,
-    scale_fixed_value,
-    scale_known,
-    X,
-    XtX,
-    p,
-    family,
-    family_mgcv_extended,
-    y,
-    wt,
-    pls_lwork,
-):
-    """GCV (scale-unknown) or UBRE/Mallows-Cp (scale-known). Wood 2017 §4.4.
-    in ``gam.fit3``'s score tail (gam.fit3.r:590-640) from the gdi1 trA
-    """
-    edf_total = _fisher_edf(
-        fit,
-        X=X,
-        XtX=XtX,
-        p=p,
-        family=family,
-        family_mgcv_extended=family_mgcv_extended,
-        y=y,
-        wt=wt,
-        pls_lwork=pls_lwork,
-        n=n,
-    )
-    if scale_known:
-        # mgcv (gam.fit3.r:753): UBRE = dev/n − s + 2γ·τ·s/n at the
-        # known scale s (1 on the poisson/binomial defaults — the
-        # ``·s`` keeps those bit-identical; gam(scale=) sets s).
-        s_phi = scale_fixed_value
-        return fit.dev / n + 2.0 * gamma * edf_total * s_phi / n - s_phi
-    denom = n - gamma * edf_total
-    if denom <= 0:
-        return 1e15
-    return n * fit.dev / (denom * denom)
-
-
-def _gacv(
-    rho,
-    fit=None,
-    *,
-    gamma,
-    n,
-    X,
-    XtX,
-    p,
-    family,
-    family_mgcv_extended,
-    y,
-    wt,
-    pls_lwork,
-    slots,
-):
-    """GACV (generalized approximate cross-validation, scale-unknown).
-    mgcv gam.fit3.r:751:
-    `_gcv` instead (mgcv.r:1956).
-    """
-    trA = _fisher_edf(
-        fit,
-        X=X,
-        XtX=XtX,
-        p=p,
-        family=family,
-        family_mgcv_extended=family_mgcv_extended,
-        y=y,
-        wt=wt,
-        pls_lwork=pls_lwork,
-        n=n,
-    )
-    P, _ = _pearson_and_deriv(
-        None, fit, deriv=False, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    delta = n - gamma * trA
-    if delta <= 0:
-        return 1e15
-    return fit.dev / n + P * 2.0 * gamma * trA / (delta * n)
-
-
-def _pearson_hess(
-    fit,
-    rho,
-    *,
-    db_drho=None,
-    d2b=None,
-    X,
-    slots,
-    wt,
-    y,
-    family,
-    p,
-    family_mgcv_extended,
-):
-    """Pearson statistic ρ-Hessian ``P2 = ∂²P/∂ρ_m∂ρ_k`` (n_sp × n_sp) at
-    PIRLS-converged β̂ — mechanical port of mgcv ``pearson2`` (gdi.c:1207-
-    1273), the ``deriv2`` branch. With ``Pe1 = ∂P_i/∂η`` (the
-    `_pearson_and_deriv` per-obs term) and ``Pe2 = ∂²P_i/∂η²``:
-    ``g2/g1 = g''/g'²`` (= ``link.g2g``) before pearson2 (gam.fit3.r:534-
-    535); pearson2's Pe2 (gdi.c:1232-1233) becomes, in those units with
-    ``me = μ_η = 1/g'``::
-
-        Pe2 = −Pe1·g2g + me²·(2w/V + 2·xx·V1) − me·Pe1·V1 − me²·xx·r·(V2 − V1²)
-
-    with ``xx = r·w/V``, ``r = y − μ̂``. β̂'s ρ-derivatives use the Newton
-    IFT (`_dbeta_drho` / `_d2beta_drho_drho`), as `_pearson_and_deriv` does.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((0, 0))
-    if fit.is_working_gaussian:
-        if db_drho is None:
-            db_drho = _dbeta_drho(fit, rho, slots, p)
-        if d2b is None:
-            d2b = _d2beta_drho_drho(
-                fit,
-                rho,
-                db_drho=db_drho,
-                slots=slots,
-                p=p,
-                X=X,
-                y=y,
-                family_mgcv_extended=family_mgcv_extended,
-                family=family,
-                wt=wt,
-            )
-        v = X @ db_drho  # (p, n_sp)
-        Slb = fit.S_full @ fit.beta  # (p,)
-        P2 = np.empty((n_sp, n_sp))
-        for m in range(n_sp):
-            for k in range(m, n_sp):
-                val = float(-2.0 * (Slb @ d2b[:, m, k]) + 2.0 * (v[:, m] @ v[:, k]))
-                P2[m, k] = P2[k, m] = val
-        return P2
-    mu = fit.mu
-    V = family.variance(mu)
-    Vp = family.dvar(mu)
-    Vpp = family.d2var(mu)
-    me = family.link.mu_eta(fit.eta)
-    g2g = family.link.g2g(mu)
-    r = y - mu
-    V1n = Vp / V
-    V2n = Vpp / V
-    xx = r * wt / V
-    Pe1 = -xx * (2.0 + r * V1n) * me
-    Pe2 = (
-        -Pe1 * g2g
-        + me * me * (2.0 * wt / V + 2.0 * xx * V1n)
-        - me * Pe1 * V1n
-        - me * me * xx * r * (V2n - V1n * V1n)
-    )
-    Pe1 = np.where(np.isfinite(Pe1), Pe1, 0.0)
-    Pe2 = np.where(np.isfinite(Pe2), Pe2, 0.0)
-    if db_drho is None:
-        db_drho = _dbeta_drho(fit, rho, slots, p)
-    if d2b is None:
-        d2b = _d2beta_drho_drho(
-            fit,
-            rho,
-            db_drho=db_drho,
-            slots=slots,
-            p=p,
-            X=X,
-            y=y,
-            family_mgcv_extended=family_mgcv_extended,
-            family=family,
-            wt=wt,
-        )
-    v = X @ db_drho  # (n, n_sp)
-    P2 = np.empty((n_sp, n_sp))
-    for m in range(n_sp):
-        for k in range(m, n_sp):
-            Xd2b = X @ d2b[:, m, k]
-            val = float(np.sum(Pe1 * Xd2b + Pe2 * v[:, m] * v[:, k]))
-            P2[m, k] = P2[k, m] = val
-    return P2
-
-
-def _gacv_grad(
-    rho,
-    fit=None,
-    *,
-    gamma,
-    slots,
-    n,
-    X,
-    XtX,
-    family,
-    p,
-    y,
-    family_mgcv_extended,
-    wt,
-    pls_lwork,
-):
-    """Analytical gradient of `_gacv` (mgcv gam.fit3.r:769)::
-
-        GACV1_k = D1_k/n + 2P/δ²·trA1_k + 2γ·trA·P1_k/(δ·n)
-
-    reusing `_gcv_grad_pieces` for D1 = ∂dev/∂ρ and trA1 = ∂τ/∂ρ, plus the
-    Pearson statistic P and its derivative P1.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros(0)
-    _dev, trA, dD_drho, dtau_drho = _gcv_grad_pieces(
-        rho,
-        fit,
-        X=X,
-        XtX=XtX,
-        slots=slots,
-        family=family,
-        n=n,
-        p=p,
-        y=y,
-        family_mgcv_extended=family_mgcv_extended,
-        wt=wt,
-        pls_lwork=pls_lwork,
-    )
-    P, P1 = _pearson_and_deriv(
-        rho, fit, deriv=True, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    delta = n - gamma * trA
-    if delta <= 0:
-        return np.zeros(n_sp)
-    return (
-        dD_drho / n
-        + 2.0 * P / (delta * delta) * dtau_drho
-        + 2.0 * gamma * trA * P1 / (delta * n)
-    )
-
-
-def _gcv_grad(
-    rho,
-    fit=None,
-    *,
-    gamma,
-    slots,
-    n,
-    scale_fixed_value,
-    scale_known,
-    X,
-    XtX,
-    family,
-    p,
-    y,
-    family_mgcv_extended,
-    wt,
-    pls_lwork,
-):
-    """Analytical gradient of `_gcv`. Length n_sp. Wood 2008 §4.
-    (Fisher; mgcv gam.fit3.r:644).
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros(0)
-    dev, edf_total, dD_drho, dtau_drho = _gcv_grad_pieces(
-        rho,
-        fit,
-        X=X,
-        XtX=XtX,
-        slots=slots,
-        family=family,
-        n=n,
-        p=p,
-        y=y,
-        family_mgcv_extended=family_mgcv_extended,
-        wt=wt,
-        pls_lwork=pls_lwork,
-    )
-
-    if scale_known:
-        s_phi = scale_fixed_value
-        return dD_drho / n + 2.0 * gamma * dtau_drho * s_phi / n
-    denom = n - gamma * edf_total
-    if denom <= 0:
-        return np.zeros(n_sp)
-    return n * dD_drho / (denom * denom) + 2.0 * n * gamma * dev * dtau_drho / (
-        denom**3
-    )
-
-
-def _gcv_hessian(
-    rho,
-    fit=None,
-    *,
-    return_pieces=False,
-    X,
-    XtX,
-    gamma,
-    slots,
-    n,
-    p,
-    scale_fixed_value,
-    scale_known,
-    y,
-    family_mgcv_extended,
-    family,
-    wt,
-    pls_lwork,
-):
-    """Analytical Hessian of `_gcv`. Shape (n_sp, n_sp). Wood 2008 §4.
-    ``oo$trA2``, gam.fit3.r:773-775). The default path is unchanged.
-      W-derivatives dW_F/dη, d²W_F/dη² (mgcv gam.fit3.r:644). The term
-    d²w_lk = d²W_F/dη² · v_l v_k + dW_F/dη · X·∂²β̂/(∂ρ_l ∂ρ_k) combines
-    the Fisher weight derivatives with the Newton ∂²β̂/∂ρ², each in its own
-    role. For Gaussian-identity hv ≡ 0 and d²w ≡ 0, so Q_k ≡ 0 and the
-    W-derivative terms reduce to
-    ``2 λ_l λ_k tr[A⁻¹ S_l A⁻¹ S_k F] − δ_lk·λ_k·tr[A⁻¹ S_k F]``.
-    """
-    fit_F = _fisher_view(
-        fit,
-        family=family,
-        family_mgcv_extended=family_mgcv_extended,
-        y=y,
-        wt=wt,
-        X=X,
-        pls_lwork=pls_lwork,
-        n=n,
-    )
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((0, 0))
-
-    sp = np.exp(rho)
-
-    w_F = fit_F.w if fit_F.w is not None else np.ones(n)
-    if np.allclose(w_F, 1.0):
-        XtWX_F = XtX
-    else:
-        Xw = X * np.sqrt(w_F)[:, None]
-        XtWX_F = Xw.T @ Xw
-
-    # Fisher precomputations for τ. The n × n hat matrix
-    # ``P_F = X·A_F⁻¹·X'`` is NOT formed (~23 GB at n=54k). n-side
-    # quantities are built from ``K_F`` (n × p) with
-    # ``K_F K_F' = P_F`` (mgcv gdi.c:952). The (p × n) ``M_F`` and
-    # its derived ``MhX_k`` builds in the d2tau loop are also
-    # gated behind ``needs_w`` — for Gaussian-identity / Gamma+log
-    # they multiply by zero ``hv`` and the W-deriv contributions
-    # collapse to a closed-form sparse-block expression that
-    # touches only ``AinvS_block`` and ``F_F`` (both p-sized).
-    A_F_inv = cho_solve((fit_F.A_chol, fit_F.A_chol_lower), np.eye(p))
-    F_F = A_F_inv @ XtWX_F  # (p, p)
-    edf_total = float(np.trace(F_F))
-
-    db_drho = _dbeta_drho(fit, rho, slots, p)  # (p, n_sp)
-    Sλβ = fit.S_full @ fit.beta  # (p,)
-    dD_drho = -2.0 * (Sλβ @ db_drho)  # (n_sp,)
-
-    dw_deta_F = _dw_deta(
-        fit_F, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-    )  # (n,) Fisher
-    d2w_deta2_F = _d2w_deta2(
-        fit_F, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-    )  # (n,) Fisher
-    dw_deta_N = _dw_deta(
-        fit, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-    )  # (n,) Newton
-    v = X @ db_drho  # (n, n_sp)
-    hv = dw_deta_F[:, None] * v  # (n, n_sp)
-
-    # ``d_diag = diag(P_F)`` and ``s = (P_F⊙P_F)·w_F`` are needed by
-    # ``w_piece`` (gradient) and ``T6_minus_T3B`` (Hessian). For
-    # families with dW_F/dη ≡ 0 and d²W_F/dη² ≡ 0 (Gaussian-identity,
-    # Gamma+log) both consumers multiply by ``hv`` or ``d2w_lk`` and
-    # vanish identically, so the K_F build is skipped — keeping the
-    # n × n hat matrix off the heap. Mirrors mgcv gdi.c:952.
-    needs_w = bool(np.any(hv)) or bool(np.any(d2w_deta2_F))
-    if needs_w:
-        M_F = cho_solve((fit_F.A_chol, fit_F.A_chol_lower), X.T)
-        K_F = _make_K(fit_F.A_chol, fit_F.A_chol_lower, X)  # (n, p)
-        d_diag = np.einsum("ij,ij->i", K_F, K_F)  # (n,) diag(K_F K_F') = diag(P_F)
-        M_w = (K_F * w_F[:, None]).T @ K_F  # (p, p) K_F' diag(w_F) K_F
-        KM_w = K_F @ M_w  # (n, p)
-        s = np.einsum("ij,ij->i", KM_w, K_F)  # (n,) diag(K_F·M_w·K_F') = (P_F⊙P_F)·w_F
-        d_minus_s = d_diag - s
-    else:
-        M_F = None
-        d_minus_s = None
-
-    AinvS_block: list[np.ndarray] = []
-    Sbeta_full = np.zeros((n_sp, p))
-    AinvSbeta = np.empty((n_sp, p))
-    tr_AinvSk_F = np.zeros(n_sp)
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        AinvS_block.append(A_F_inv[:, a:b] @ slot.S)
-        beta_k = fit.beta[a:b]
-        Sb = slot.S @ beta_k
-        Sbeta_full[k, a:b] = Sb
-        AinvSbeta[k] = cho_solve((fit.A_chol, fit.A_chol_lower), Sbeta_full[k])
-        tr_AinvSk_F[k] = float(np.einsum("ij,ji->", AinvS_block[k], F_F[a:b, :]))
-
-    pen_piece = -sp * tr_AinvSk_F  # (n_sp,)
-    if d_minus_s is not None:
-        w_piece = d_minus_s @ hv  # (n_sp,)
-    else:
-        w_piece = np.zeros(n_sp)
-    dtau_drho = w_piece + pen_piece
-
-    bSAS_b = Sbeta_full @ AinvSbeta.T  # (n_sp, n_sp)
-    Sλ_db = fit.S_full @ db_drho  # (p, n_sp)
-    db_Sλ_db = db_drho.T @ Sλ_db  # (n_sp, n_sp)
-    d2b = _d2beta_drho_drho(
-        fit,
-        rho,
-        db_drho=db_drho,
-        dw_deta=dw_deta_N,
-        slots=slots,
-        p=p,
-        X=X,
-        y=y,
-        family_mgcv_extended=family_mgcv_extended,
-        family=family,
-        wt=wt,
-    )  # (p, n_sp, n_sp)
-    Sλβ_d2b = np.einsum("p,pij->ij", Sλβ, d2b)  # (n_sp, n_sp)
-
-    sp_outer = np.outer(sp, sp)
-    d2D = 2.0 * sp_outer * bSAS_b - 2.0 * db_Sλ_db - 2.0 * Sλβ_d2b
-    d2D = 0.5 * (d2D + d2D.T)
-
-    # ---- ∂²τ/∂ρ_l∂ρ_k — Fisher A_F, F_F, dW_F. ----------------------
-    # Two paths:
-    #
-    # * needs_w=True (general families): build the dense Y_k = A_F⁻¹·P_F,k
-    #   and U_k = M_F·diag(hv_k)·X (each p × p, n_sp of them) and pair
-    #   them through F_F. This is the literal Wood 2008 §4 form.
-    #
-    # * needs_w=False (Gaussian-identity / Gamma+log): hv = 0 and
-    #   d²W_F/dη² = 0, so U_k ≡ 0 and Y_k = sp[k]·AinvS_block[k]
-    #   embedded sparsely in cols (a_k:b_k). The d²τ formula collapses
-    #   (per the docstring) to
-    #     d²τ_lk = 2·sp[l]·sp[k]·tr(A_F⁻¹·S_l·A_F⁻¹·S_k·F_F)
-    #            − δ_lk·sp[k]·tr(A_F⁻¹·S_k·F_F)
-    #   We compute the doubly-traced piece block-locally on
-    #   AinvS_block (p × k_size) without ever materializing Y_k as a
-    #   dense p × p matrix or running an O(p³) p × p matmul. Mirrors
-    #   mgcv ``get_trA2`` (gdi.c:1132-1158), which uses the
-    #   pre-reduced PtSP / PtSPKtK p × p arrays through ``diagABt``.
-    d2tau = np.zeros((n_sp, n_sp))
-    if needs_w:
-        Y_full = np.empty((n_sp, p, p))
-        U_full = np.empty((n_sp, p, p))
-        for k in range(n_sp):
-            a, b = slots[k].col_start, slots[k].col_end
-            MhX_k = M_F @ (hv[:, k : k + 1] * X)
-            U_full[k] = MhX_k
-            Y_k = MhX_k.copy()
-            Y_k[:, a:b] += sp[k] * AinvS_block[k]
-            Y_full[k] = Y_k
-
-        for ll in range(n_sp):
-            for k in range(ll, n_sp):
-                YlYk = Y_full[ll] @ Y_full[k]
-                T_a = float(np.einsum("ij,ji->", YlYk, F_F))
-                if ll == k:
-                    T_b = T_a
-                else:
-                    YkYl = Y_full[k] @ Y_full[ll]
-                    T_b = float(np.einsum("ij,ji->", YkYl, F_F))
-                T1_T2 = T_a + T_b
-
-                T4 = float(np.einsum("ij,ji->", Y_full[k], U_full[ll]))
-                T5 = float(np.einsum("ij,ji->", Y_full[ll], U_full[k]))
-
-                Xd2b_lk = X @ d2b[:, ll, k]
-                d2w_lk = d2w_deta2_F * v[:, ll] * v[:, k] + dw_deta_F * Xd2b_lk
-                T6_minus_T3B = float(d_minus_s @ d2w_lk)
-                delta_S = -sp[k] * tr_AinvSk_F[k] if ll == k else 0.0
-
-                val = T1_T2 - T4 - T5 + T6_minus_T3B + delta_S
-                d2tau[ll, k] = val
-                if ll != k:
-                    d2tau[k, ll] = val
-    else:
-        for ll in range(n_sp):
-            a_ll, b_ll = slots[ll].col_start, slots[ll].col_end
-            for k in range(ll, n_sp):
-                a_k, b_k = slots[k].col_start, slots[k].col_end
-                M_lk = AinvS_block[ll] @ AinvS_block[k][a_ll:b_ll, :]  # (p, k_k)
-                T_a = (
-                    sp[ll] * sp[k] * float(np.einsum("rc,cr->", M_lk, F_F[a_k:b_k, :]))
-                )
-                if ll == k:
-                    T_b = T_a
-                else:
-                    M_kl = AinvS_block[k] @ AinvS_block[ll][a_k:b_k, :]  # (p, k_ll)
-                    T_b = (
-                        sp[k]
-                        * sp[ll]
-                        * float(np.einsum("rc,cr->", M_kl, F_F[a_ll:b_ll, :]))
-                    )
-                delta_S = -sp[k] * tr_AinvSk_F[k] if ll == k else 0.0
-                val = T_a + T_b + delta_S
-                d2tau[ll, k] = val
-                if ll != k:
-                    d2tau[k, ll] = val
-
-    d2tau = 0.5 * (d2tau + d2tau.T)
-
-    if return_pieces:
-        return {
-            "D1": dD_drho,
-            "trA1": dtau_drho,
-            "trA": edf_total,
-            "D2": d2D,
-            "trA2": d2tau,
-            "db_drho": db_drho,
-            "d2b": d2b,
-        }
-
-    if scale_known:
-        s_phi = scale_fixed_value
-        return d2D / n + 2.0 * gamma * d2tau * s_phi / n
-
-    denom = n - gamma * edf_total
-    if denom <= 0:
-        return np.full((n_sp, n_sp), 1e15)
-
-    Dn = float(fit.dev)
-    dD_dτ = np.outer(dD_drho, dtau_drho)
-    dτ_dτ = np.outer(dtau_drho, dtau_drho)
-    H = (
-        n * d2D / (denom * denom)
-        + 2.0 * n * gamma * (dD_dτ + dD_dτ.T) / (denom**3)
-        + 2.0 * n * gamma * Dn * d2tau / (denom**3)
-        + 6.0 * n * (gamma**2) * Dn * dτ_dτ / (denom**4)
-    )
-    return H
-
-
-def _gacv_hessian(
-    rho,
-    fit=None,
-    *,
-    gamma,
-    slots,
-    n,
-    X,
-    XtX,
-    p,
-    scale_fixed_value,
-    scale_known,
-    y,
-    family_mgcv_extended,
-    family,
-    wt,
-    pls_lwork,
-):
-    """Analytic GACV Hessian ``GACV2`` (n_sp × n_sp), a mechanical port of
-    mgcv gam.fit3.r:786-790::
-
-        GACV2 = D2/n + outer(trA1,trA1)·4P/δ³ + 2P·trA2/δ²
-              + 2·outer(trA1,P1)/δ² + 2·outer(P1,trA1)·(1/(δn)+trA/(nδ²))
-              + 2·trA·P2/(δn);   GACV2 = (GACV2+GACV2ᵀ)/2
-
-    with δ = n − γ·trA. D2 (deviance Hessian) and trA2 (edf Hessian) come
-    from the shared `_gcv_hessian` pieces; P/P1/P2 are the raw Pearson
-    statistic and its ρ-derivatives.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((0, 0))
-    pc = _gcv_hessian(
-        rho,
-        fit,
-        return_pieces=True,
-        X=X,
-        XtX=XtX,
-        gamma=gamma,
-        slots=slots,
-        n=n,
-        p=p,
-        scale_fixed_value=scale_fixed_value,
-        scale_known=scale_known,
-        y=y,
-        family_mgcv_extended=family_mgcv_extended,
-        family=family,
-        wt=wt,
-        pls_lwork=pls_lwork,
-    )
-    trA1, trA, trA2 = pc["trA1"], pc["trA"], pc["trA2"]
-    D2 = pc["D2"]
-    P, P1 = _pearson_and_deriv(
-        rho, fit, deriv=True, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    P2 = _pearson_hess(
-        fit,
-        rho,
-        db_drho=pc["db_drho"],
-        d2b=pc["d2b"],
-        X=X,
-        slots=slots,
-        wt=wt,
-        y=y,
-        family=family,
-        p=p,
-        family_mgcv_extended=family_mgcv_extended,
-    )
-    delta = n - gamma * trA
-    if delta <= 0:
-        return np.full((n_sp, n_sp), 1e15)
-    d2 = delta * delta
-    d3 = delta * d2
-    G = (
-        D2 / n
-        + np.outer(trA1, trA1) * 4.0 * P / d3
-        + 2.0 * P * trA2 / d2
-        + 2.0 * np.outer(trA1, P1) / d2
-        + 2.0 * np.outer(P1, trA1) * (1.0 / (delta * n) + trA / (n * d2))
-        + 2.0 * trA * P2 / (delta * n)
-    )
-    return 0.5 * (G + G.T)
-
-
-def _as_n_nt(arr, nt):
-    """Normalise a per-θ family derivative (``Detath``/``Deta2th``/…) to
-    shape (n, nt). hea families return (n,) for n_theta==1 and either
-    (n, nt) or (nt, n) otherwise."""
-    a = np.asarray(arr, dtype=float)
-    if a.ndim == 1:
-        return a[:, None]
-    if a.shape[1] == nt:
-        return a
-    return a.T
-
-
-def _theta2_arr(arr, nt, n):
-    """Normalise a θ-θ second-derivative family array (``Dth2``,
-    ``Detath2``, ``Deta2th2``) to shape (n, nt, nt). For n_theta==1 it is
-    the single (n,) array; otherwise mgcv packs the upper-triangular
-    (i≤k) θ-pairs in column order — unpack to the symmetric (n,nt,nt)."""
-    a = np.asarray(arr, dtype=float)
-    if nt == 1:
-        return a.reshape(n, 1, 1)
-    out = np.zeros((n, nt, nt))
-    if a.ndim == 3:  # already (n, nt, nt)
-        return a
-    if a.shape[0] != n:
-        a = a.T
-    col = 0
-    for i in range(nt):
-        for k in range(i, nt):
-            out[:, i, k] = out[:, k, i] = a[:, col]
-            col += 1
-    return out
-
-
-def _dbeta_dp_tw(fit, *, X, wt, y, family):
-    """``dβ̂/dp`` for Tweedie at PIRLS-converged β̂ (Fisher score IFT)."""
-    mu = fit.mu
-    eta = fit.eta
-    mu_eta = family.link.mu_eta(eta)
-    V = family.variance(mu)
-    log_mu = np.log(mu)
-    duf_dp = -wt * mu_eta * (y - mu) * log_mu / V
-    rhs = X.T @ duf_dp
-    return cho_solve((fit.A_chol, fit.A_chol_lower), rhs)
-
-
-def _db_dtheta_fam(fit, *, X, family, y, wt):
-    """∂β̂/∂θ_fam, the family-θ columns of mgcv's ``db.drho`` (gdi computes
-    them through the same Dd chain). Implicit differentiation of the
-    penalized score at fixed ρ::
-
-        0 = X'(Dmu·μ'(η))/2 + Sλβ̂   ⇒
-        ∂β̂/∂θ_j = −A⁻¹ · X'(Dmuth_j·μ'(η))/2
-
-    with ``A = X'WX + Sλ`` the converged penalized Newton Hessian from
-    PIRLS (``fit.A_chol``) and ``Dmuth = ∂²D/∂μ∂θ`` from
-    ``family.Dd(level=1)`` (shared via the per-fit ``_Dd`` cache).
-    """
-    dd = _Dd(fit, 1, family=family, y=y, wt=wt)
-    mu_eta = family.link.mu_eta(fit.eta)
-    dmuth = np.asarray(dd["Dmuth"], dtype=float)
-    if dmuth.ndim == 1:
-        dmuth = dmuth[None, :]  # (1, n) for n_theta=1
-    elif dmuth.shape[0] != family.n_theta:
-        dmuth = dmuth.T  # (n, nt) → (nt, n)
-    rhs = X.T @ (dmuth * mu_eta).T / 2.0  # (p, n_theta)
-    return -cho_solve((fit.A_chol, fit.A_chol_lower), rhs)
-
-
-def _compute_Vc2(rho, fit, Vr, sigma_squared, *, L_pen, slots, p):
-    """Cholesky-derivative correction Vc2 = σ² Σ_{i,j} Vr[i,j] M_i M_j^T,
-    where M_k = ∂L^{-T}/∂ρ_k and A = L L^T is hea's lower-Cholesky of
-    ``X'X + Sλ``.
-    Fisher-type working weights there (gam.fit4.r:798 "note that
-    these are Fisher type weights"; wf = pmax(0, ½·EDeta2) for extended
-    families). Callers therefore pass the ``_fisher_view`` fit (or fit5's
-    own lbb-root), not the PIRLS Newton factor.
-    """
-    n_sp = len(slots)
-    if n_sp == 0 or sigma_squared <= 0 or not np.isfinite(sigma_squared):
-        return np.zeros((p, p))
-    if fit.A_chol_lower:
-        L = np.tril(fit.A_chol)
-    else:
-        L = np.triu(fit.A_chol).T
-
-    M = np.empty((n_sp, p, p))
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        sp_k = float(np.exp(rho[k]))
-        dA = np.zeros((p, p))
-        dA[a:b, a:b] = sp_k * slot.S
-        Y = solve_triangular(L, dA, lower=True)
-        X = solve_triangular(L, Y.T, lower=True).T
-        Phi = np.tril(X, -1)
-        np.fill_diagonal(Phi, 0.5 * np.diag(X))
-        dL = L @ Phi
-        G = solve_triangular(L, dL, lower=True).T
-        M[k] = solve_triangular(L.T, -G, lower=False)
-
-    # Working-space contraction: M_k is linear in dA_k, and the dA per
-    # working θ_j is the L-weighted sum of per-penalty dA's — mgcv
-    # Vb.corr's ``dH[[j]] <- Σ_i L[i,j]·dH1[[i]]`` reweighting
-    # (gam.fit3.r:915-925). Vr is the working-space covariance.
-    if L_pen is not None:
-        M = np.einsum("kj,kab->jab", L_pen, M)
-
-    Vc2 = np.einsum("ij,iac,jbc->ab", Vr, M, M)
-    return sigma_squared * Vc2
-
-
-def _dW_dtheta_total(fit, dd1=None, *, X, family, y, wt, family_mgcv_extended):
-    """Total ∂W/∂θ for an extended family at the converged fit, shape
-    (n, n_theta): the direct fixed-β̂ piece ½·Deta2th plus the β̂(θ)-coupled
-    piece (∂w/∂η)·(X·∂β̂/∂θ). For Tweedie the Dd tables give the same values
-    as the exponential-family formula.
-
-    mgcv computes the family-parameter (θ for nb/scat, p for tw)
-    derivatives of W and log|H+S| in ``gam.fit4``'s gdi block (gam.fit4.r)
-    from the family's ``Dd`` θ-derivatives (Dth/Deta2th).
-    """
-    if dd1 is None:
-        dd1 = _dDeta(fit, 1, family=family, y=y, wt=wt)
-    Deta2th = np.asarray(dd1["Deta2th"], dtype=float)
-    if Deta2th.ndim == 1:
-        Deta2th = Deta2th[:, None]
-    dW_direct = 0.5 * Deta2th  # (n, nt)
-    db_dth = _db_dtheta_fam(fit, X=X, family=family, y=y, wt=wt)  # (p, nt)
-    deta_dth = X @ db_dth  # (n, nt)
-    dw_deta = _dw_deta(
-        fit, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-    )  # (n,)
-    total = dW_direct + dw_deta[:, None] * deta_dth
-    keep = (fit.w != 0.0)[:, None] & np.isfinite(total)
-    return np.where(keep, total, 0.0)
-
-
-def _d2beta_theta(fit, rho, *, db_drho, db_dtheta, dd2, X, slots, family, p):
-    """∂²β̂/∂θ_a∂ρ_b and ∂²β̂/∂θ_a∂θ_c at PIRLS-converged β̂ — the
-    family-θ rows of mgcv's ``b2`` (gdi.c ``ift2``:1412-1457).
-    """
-    nt = family.n_theta
-    n_sp = len(slots)
-    n = X.shape[0]
-    sp = np.exp(rho)
-    chol = (fit.A_chol, fit.A_chol_lower)
-    v = X @ db_drho  # (n, n_sp) η₁_ρ
-    eta1_th = X @ db_dtheta  # (n, nt)   η₁_θ
-    Deta3 = np.asarray(dd2["Deta3"], dtype=float)
-    Deta2th = _as_n_nt(dd2["Deta2th"], nt)  # (n, nt)
-    Detath2 = _theta2_arr(dd2["Detath2"], nt, n)  # (n, nt, nt)
-
-    def Sk_dot(vec_full: np.ndarray, k: int) -> np.ndarray:
-        """sp_k·S_k·vec embedded back into the full p-vector."""
-        a, b = slots[k].col_start, slots[k].col_end
-        out = np.zeros(p)
-        out[a:b] = sp[k] * (slots[k].S @ vec_full[a:b])
-        return out
-
-    d2b_thr = np.empty((p, nt, n_sp))
-    for a in range(nt):
-        for b in range(n_sp):
-            Db = X.T @ (-eta1_th[:, a] * v[:, b] * Deta3)  # first term
-            Db -= 2.0 * Sk_dot(db_dtheta[:, a], b)  # t2 (k sp)
-            Db -= X.T @ (Deta2th[:, a] * v[:, b])  # t3 (i θ)
-            d2b_thr[:, a, b] = cho_solve(chol, 0.5 * Db)
-
-    d2b_thth = np.empty((p, nt, nt))
-    for a in range(nt):
-        for c in range(a, nt):
-            Db = X.T @ (-eta1_th[:, a] * eta1_th[:, c] * Deta3)
-            Db -= X.T @ (Deta2th[:, c] * eta1_th[:, a])  # t2 (k θ)
-            Db -= X.T @ (Deta2th[:, a] * eta1_th[:, c])  # t3 (i θ)
-            Db -= X.T @ Detath2[:, a, c]  # t4 (both θ)
-            sol = cho_solve(chol, 0.5 * Db)
-            d2b_thth[:, a, c] = sol
-            if c != a:
-                d2b_thth[:, c, a] = sol
-    return d2b_thr, d2b_thth
-
-
-def _dW_dp_tw_total(fit, db_dp=None, *, X, wt, y, family, family_mgcv_extended):
-    """Total ∂W/∂p for Tweedie at the converged fit: the direct
-    fixed-β̂ piece plus the β̂(p)-coupled piece (see
-    ``_dlog_det_H_dp_tw``). Shared by the unprojected log|H+S| θ
-    """
-    mu = fit.mu
-    eta = fit.eta
-    mu_eta = family.link.mu_eta(eta)
-    V = family.variance(mu)
-    log_mu = np.log(mu)
-    muV = wt * mu_eta**2 / V
-
-    if fit.is_fisher_fallback:
-        dW_dp_direct = -log_mu * muV
-    else:
-        alpha = fit.alpha
-        dW_dp_direct = muV * ((y - mu) / mu - alpha * log_mu)
-
-    if db_dp is None:
-        db_dp = _dbeta_dp_tw(fit, X=X, wt=wt, y=y, family=family)
-    deta_dp = X @ db_dp
-    dw_deta = _dw_deta(
-        fit, y=y, family_mgcv_extended=family_mgcv_extended, family=family, wt=wt
-    )
-    return dW_dp_direct + dw_deta * deta_dp
-
-
-def _dlog_det_H_dtheta(fit, dd1=None, *, X, family, y, wt, family_mgcv_extended):
-    """∂log|H+S|/∂θ for an extended family, shape (n_theta,):
-    tr(A⁻¹·X'·diag(∂W/∂θ_j)·X) = Σᵢ dᵢ·(∂W/∂θ_j)ᵢ with
-    dᵢ = (X·A⁻¹·X')ᵢᵢ — the family-generic version of the old
-    """
-    dW_dth = _dW_dtheta_total(
-        fit,
-        dd1=dd1,
-        X=X,
-        family=family,
-        y=y,
-        wt=wt,
-        family_mgcv_extended=family_mgcv_extended,
-    )  # (n, nt)
-    Hinv_Xt = cho_solve((fit.A_chol, fit.A_chol_lower), X.T)
-    d = np.einsum("ij,ji->i", X, Hinv_Xt)
-    return dW_dth.T @ d
-
-
-def _dlog_det_H_dp_tw(fit, db_dp=None, *, X, wt, y, family, family_mgcv_extended):
-    """``∂log|H+S|/∂p`` for Tweedie, from two pieces::
-
-        direct, at fixed β̂:
-            ∂W_i/∂p|_{β̂} = (μ_η_i²/V_i) · [(y_i - μ_i)/μ_i - α_i·log(μ_i)]
-        indirect, via β̂(p):
-            ∂W_i/∂p|_{β̂(p)} = (∂W/∂η)_i · (X · dβ̂/dp)_i
-
-    Then tr(H⁻¹ · X'·diag(total)·X) = Σ d_i · total_i with
-    ``d_i = (X · A⁻¹ · X')_{ii}`` (the diagonal used for the ρ derivative).
-    For Fisher-fallback fits (α ≡ 1, no Newton corrections) the direct piece
-    is ``-log(μ)·μ_η²/V``, since ∂α/∂p = (y-μ)/μ is zeroed with the rest of
-    the Newton α terms.
-
-    mgcv computes the family-parameter (θ for nb/scat, p for tw)
-    derivatives of W and log|H+S| in ``gam.fit4``'s gdi block (gam.fit4.r)
-    from the family's ``Dd`` θ-derivatives (Dth/Deta2th).
-    """
-    dW_dp_total = _dW_dp_tw_total(
-        fit,
-        db_dp=db_dp,
-        X=X,
-        wt=wt,
-        y=y,
-        family=family,
-        family_mgcv_extended=family_mgcv_extended,
-    )
-
-    Hinv_Xt = cho_solve((fit.A_chol, fit.A_chol_lower), X.T)
-    d = np.einsum("ij,ji->i", X, Hinv_Xt)
-    return float(np.sum(d * dW_dp_total))
-
-
-def _reml_grad(
-    rho,
-    log_phi=0.0,
-    fit=None,
-    include_log_phi=False,
-    include_family_theta=False,
-    *,
-    Mp,
-    X,
-    gamma,
-    slots,
-    wt,
-    y,
-    family,
-    pearson_scale_criterion,
-    reml_ind,
-    use_ml_proj,
-    p,
-    family_mgcv_extended,
-    penalty_rank,
-    UrS,
-    reparam_cache,
-    dw_deta,
-):
-    """Analytical gradient of `_reml` (2·V_R units).
-    Wood 2011 §4 + mgcv gam.fit3.r:622, 630:
-    (hea convention, see family.py:338 docstring).
-    """
-    n_sp = len(slots)
-    phi = float(np.exp(log_phi))
-    if not (np.isfinite(phi) and phi > 0):
-        size = n_sp + (1 if include_log_phi else 0)
-        return np.full(size, 1e15)
-
-    gamma = 1.0 if pearson_scale_criterion else gamma
-    if n_sp == 0:
-        grad_rho = np.zeros(0)
-    else:
-        dDp = _dDp_drho(fit, rho, slots)
-        dlog_H = _dlog_det_H_drho(
-            fit,
-            rho,
-            X=X,
-            slots=slots,
-            p=p,
-            y=y,
-            family_mgcv_extended=family_mgcv_extended,
-            family=family,
-            wt=wt,
-        )
-        rp = _reparam_eval(UrS, reparam_cache, rho)
-        dlog_S = (
-            rp["det1"].copy()
-            if rp is not None
-            else _dlog_det_S_drho(
-                rho, S_full=fit.S_full, slots=slots, p=p, penalty_rank=penalty_rank
-            )
-        )
-        if use_ml_proj:
-            _, M_inv, B = _ml_logdet_adj(fit, Mp)
-            if M_inv is not None:
-                sp = np.exp(rho)
-                Y = X @ B  # (n, Mp)
-                Y_Minv = Y @ M_inv  # (n, Mp)
-                q = np.einsum("ij,ij->i", Y, Y_Minv)  # (n,) y_i' M⁻¹ y_i
-                db_drho = _dbeta_drho(fit, rho, slots, p)
-                deta_drho = X @ db_drho  # (n, n_sp)
-                dw_drho = dw_deta[:, None] * deta_drho  # (n, n_sp)
-                for k, slot in enumerate(slots):
-                    a, b = slot.col_start, slot.col_end
-                    Bk = B[a:b, :]
-                    Pk = Bk.T @ slot.S @ Bk
-                    dlog_H[k] += -float(np.sum(dw_drho[:, k] * q)) - sp[k] * float(
-                        np.einsum("ij,ji->", M_inv, Pk)
-                    )
-        grad_rho = dDp / (phi * gamma) + dlog_H - dlog_S
-
-    if not include_log_phi and not include_family_theta:
-        return grad_rho
-
-    out = grad_rho
-    Dp = fit.dev + fit.pen
-    if include_log_phi:
-        Mp = float(Mp)
-        ls = np.asarray(family.ls(y, wt, phi), dtype=float)
-        ls1 = float(ls[1])  # d ls / d(log φ), already chain-ruled
-        # Data-fit pieces (-Dp/φ - 2·ls1) divide by γ; the -Mp piece
-        # comes from -Mp·log(2πφ) (γ-independent) and is REML-only —
-        # under method="ML" remlInd=0 drops it (gam.fit3.r:628).
-        d_logphi = (-Dp / phi - 2.0 * ls1) / gamma - reml_ind * Mp
-        out = np.concatenate([out, [d_logphi]])
-
-    if include_family_theta and family.n_theta > 0:
-        # Family-generic θ block (gam.fit4.r:744 in 2·V_R units):
-        #   ∂(2V_R)/∂θ_j = (Σᵢ Dthᵢⱼ)/(φγ) − 2·lsth1_j/γ
-        #                  + ∂log|H+S|/∂θ_j
-        # The Dp piece is the envelope theorem at PIRLS-converged β̂
-        # (∂(D+β'Sβ)/∂β = 0 kills the β-coupled chain); lsth1 comes
-        # from the family's extended ls; the log|H+S| piece is the
-        # Dd-based dW/dθ trace (direct ½·Deta2th + indirect via
-        # ∂β̂/∂θ); tw's Dd already carries dp/dθ.
-        nt = family.n_theta
-        theta = family.get_theta()
-        dd1 = _dDeta(fit, 1, family=family, y=y, wt=wt)
-        Dth = np.asarray(dd1["Dth"], dtype=float)
-        if Dth.ndim == 1:
-            Dth = Dth[:, None]
-        dDp_dth = Dth.sum(axis=0)  # (nt,)
-        ls_ext = family.ls_extended(y, wt, theta=theta, scale=phi)
-        lsth1 = np.asarray(ls_ext["lsth1"], dtype=float).reshape(-1)[:nt]
-        dlogH_dth = _dlog_det_H_dtheta(
-            fit,
-            dd1=dd1,
-            X=X,
-            family=family,
-            y=y,
-            wt=wt,
-            family_mgcv_extended=family_mgcv_extended,
-        )
-        if use_ml_proj:
-            _, M_inv, B = _ml_logdet_adj(fit, Mp)
-            if M_inv is not None:
-                Y = X @ B
-                q = np.einsum("ij,ij->i", Y, Y @ M_inv)
-                dW_dth = _dW_dtheta_total(
-                    fit,
-                    dd1=dd1,
-                    X=X,
-                    family=family,
-                    y=y,
-                    wt=wt,
-                    family_mgcv_extended=family_mgcv_extended,
-                )  # (n, nt)
-                dlogH_dth = dlogH_dth - dW_dth.T @ q
-        d_theta = dDp_dth / (phi * gamma) - 2.0 * lsth1 / gamma + dlogH_dth
-        out = np.concatenate([out, d_theta])
-
-    return out
-
-
-def _reml_hessian(
-    rho,
-    log_phi=0.0,
-    fit=None,
-    include_log_phi=False,
-    include_family_theta=False,
-    *,
-    X,
-    gamma,
-    slots,
-    wt,
-    y,
-    family,
-    p,
-    pearson_scale_criterion,
-    use_ml_proj,
-    penalty_rank,
-    family_mgcv_extended,
-    Mp,
-    UrS,
-    reparam_cache,
-    dw_deta,
-    d2w_deta2,
-):
-    """Analytical Hessian of `_reml` (2·V_R units).
-
-    Returns ((n_sp+1) × (n_sp+1)) when ``include_log_phi=True``, else
-    (n_sp × n_sp). With ``include_family_theta``, the Hessian is further
-    augmented by ``family.n_theta`` rows/columns computed analytically: the
-    family-θ rows of mgcv's REML2 (``gam.fit4.r:748``:
-    ``REML2 = ((D2+bSb2)/(2φ) − ls2)/γ + ldet2/2``) over the joint (θ,ρ)
-    space, with the log φ row from ``gam.fit4.r:756-762``. ``D2`` (the
-    deviance Hessian, ``gdi.c`` ``gdi2``:2145-2166), ``bSb2``/``P2`` (the
-    penalty Hessian, ``get_bSb`` gdi.c:159-188) and ``ldet2`` (the
-    ``log|H|`` Hessian, ``get_ddetXWXpS`` gdi.c:911-940) are assembled from
-    the per-obs ``family.dDeta(level=2)`` tables and the IFT β-derivatives
-    (:meth:`_d2beta_theta`). In 2·V_R units
-    ``H = (D2+bSb2)/(φγ) − 2·ls2/γ + ldet2``.
-
-    Wood 2011 §4 for non-Gaussian, with Newton-form W::
-
-      ∂²(2·V_R)/∂ρ_l∂ρ_k = (1/φ)·∂²Dp/∂ρ_l∂ρ_k
-                          + ∂²log|H|/∂ρ_l∂ρ_k
-                          − ∂²log|S|+/∂ρ_l∂ρ_k
-
-      ∂²Dp/∂ρ_l∂ρ_k      = δ_lk·g_k − 2·λ_l·λ_k·β̂' S_l A⁻¹ S_k β̂
-      ∂²log|S|+/∂ρ_l∂ρ_k = δ_lk·λ_k·tr(S⁺ S_k) − λ_l·λ_k·tr(S⁺ S_l S⁺ S_k)
-      ∂²log|H|/∂ρ_l∂ρ_k  = −tr(H⁻¹·∂H/∂ρ_l·H⁻¹·∂H/∂ρ_k) + tr(H⁻¹·∂²H/∂ρ_l∂ρ_k)
-
-    with ``∂H/∂ρ_l = X' diag(h'·v_l) X + λ_l S_l`` (``v_l := X·dβ_l``) and
-    ``∂²H/∂ρ_l∂ρ_k = X' diag(h''·v_l·v_k + h'·X·d²β_lk) X + δ_lk·λ_l·S_l``.
-    Cross-derivatives with log φ: ``∂²(2·V_R)/∂ρ_k∂log φ = −g_k/φ`` and
-    ``∂²(2·V_R)/∂log φ² = Dp/φ − 2·ls'_2``, ``ls'_2 = family.ls(y, wt, φ)[2]``
-    chain-ruled to log φ.
-
-    Under ``method="ML"`` the log-determinant is the projected
-    ``log|U_rᵀ(H+S)U_r|``; the extra ∂²log|M_proj| term (``M_proj =
-    U_nᵀA⁻¹U_n``) is added in the loop, matching the gradient correction
-    in ``_reml_grad`` and mgcv's ``MLpenalty1`` → ``get_ddetXWXpS`` (gdi.c),
-    which fills ``det2`` on the post-drop K, P. For Gaussian-identity
-    (h' ≡ h'' ≡ 0) only the SS Wood block and the Gaussian Dp/log|S|+
-    pieces survive.
-    """
-    n_sp = len(slots)
-    phi = float(np.exp(log_phi))
-    size = n_sp + (1 if include_log_phi else 0)
-    if not (np.isfinite(phi) and phi > 0):
-        return np.full((size, size), 1e15)
-    gamma = 1.0 if pearson_scale_criterion else gamma
-    if n_sp == 0:
-        H = np.zeros((size, size))
-        if include_log_phi:
-            Dp0 = fit.dev + fit.pen
-            ls = np.asarray(family.ls(y, wt, phi))
-            H[0, 0] = (Dp0 / phi - 2.0 * float(ls[2])) / gamma
-        return H
-
-    sp = np.exp(rho)
-    rp = _reparam_eval(UrS, reparam_cache, rho)
-    S_pinv = None if rp is not None else _S_pinv(fit.S_full, penalty_rank)
-
-    # Common precomputations. The n × n hat matrix ``P = X H⁻¹ X'``
-    # and its elementwise square ``Rsq = P*P`` are NOT formed — at
-    # large n that's tens of GB. We mirror mgcv (gdi.c:952
-    # ``get_trA2``) and operate on ``K`` (n × p) with ``K K' = P``;
-    # the bilinear form ``hv_i' Rsq hv_j`` (the only Rsq consumer)
-    # equals ``Σ_{p,q} G_i[p,q]·G_j[p,q]`` with ``G_k = K' diag(hv_k) K``.
-    # ``M = H⁻¹ X'`` is also gated — it's only needed to feed
-    # ``diag_MtSM`` (the WS / SW trace pieces), and those vanish for
-    # families with ``dw/dη ≡ 0``. See the ``needs_w`` branch below.
-
-    db_drho = _dbeta_drho(fit, rho, slots, p)  # (p, n_sp)
-    d2b = _d2beta_drho_drho(
-        fit,
-        rho,
-        db_drho=db_drho,
-        dw_deta=dw_deta,
-        slots=slots,
-        p=p,
-        X=X,
-        y=y,
-        family_mgcv_extended=family_mgcv_extended,
-        family=family,
-        wt=wt,
-    )  # (p, n_sp, n_sp)
-    v = X @ db_drho  # (n, n_sp)
-    hv = dw_deta[:, None] * v  # h'·v_l, shape (n, n_sp)
-
-    needs_w = bool(np.any(hv)) or bool(np.any(d2w_deta2))
-    if needs_w:
-        M = cho_solve((fit.A_chol, fit.A_chol_lower), X.T)  # (p, n) = H⁻¹ X'
-        K = _make_K(fit.A_chol, fit.A_chol_lower, X)  # (n, p)
-        d_diag = np.einsum("ij,ij->i", K, K)  # (n,) diag(KK') = diag(P)
-        G_arr = np.empty((n_sp, p, p))
-        for k in range(n_sp):
-            Khv = K * hv[:, k : k + 1]  # (n, p)
-            Gk = K.T @ Khv  # (p, p)
-            G_arr[k] = 0.5 * (Gk + Gk.T)  # enforce symmetry
-    else:
-        K = None  # θ-rows below rebuild K/d_diag when a family with
-        M = None  # dw/dη ≡ 0 still carries free θ (uncensored bcg).
-        d_diag = None
-        G_arr = None
-
-    AinvS_block: list[np.ndarray] = []
-    SpinvS_block: list[np.ndarray] = []
-    Sbeta_full = np.zeros((n_sp, p))
-    AinvSbeta = np.empty((n_sp, p))
-    diag_MtSM: list[np.ndarray] | None = (
-        [] if needs_w else None
-    )  # diag(M' S_k_full M) = (n,) per k; only needed for tr_WS / tr_SW.
-    g = np.zeros(n_sp)
-    tr_AinvS = np.zeros(n_sp)
-    tr_SpinvS = np.zeros(n_sp)
-    A_inv = cho_solve((fit.A_chol, fit.A_chol_lower), np.eye(p))
-    for k, slot in enumerate(slots):
-        a, b = slot.col_start, slot.col_end
-        beta_k = fit.beta[a:b]
-        Sb = slot.S @ beta_k
-        Sbeta_full[k, a:b] = Sb
-        AinvSbeta[k] = cho_solve((fit.A_chol, fit.A_chol_lower), Sbeta_full[k])
-        g[k] = sp[k] * float(beta_k @ Sb)
-        AinvS_block.append(A_inv[:, a:b] @ slot.S)
-        tr_AinvS[k] = float(np.einsum("ij,ji->", A_inv[a:b, a:b], slot.S))
-        if S_pinv is not None:
-            SpinvS_block.append(S_pinv[:, a:b] @ slot.S)
-            tr_SpinvS[k] = float(np.einsum("ij,ji->", S_pinv[a:b, a:b], slot.S))
-        if diag_MtSM is not None:
-            SkM = slot.S @ M[a:b, :]  # (m_k, n)
-            diag_MtSM.append(np.einsum("ji,ji->i", M[a:b, :], SkM))
-
-    ml_active = False
-    if use_ml_proj:
-        _, M_proj_inv, B_proj = _ml_logdet_adj(fit, Mp)
-        if M_proj_inv is not None:
-            ml_active = True
-            Mp_dim = M_proj_inv.shape[0]
-            Y_proj = X @ B_proj  # (n, Mp)
-            Y_proj_Minv = Y_proj @ M_proj_inv  # (n, Mp)
-            q_vec = np.einsum("ij,ij->i", Y_proj, Y_proj_Minv)  # (n,)
-            Yk_arr = np.zeros((n_sp, p, Mp_dim))
-            Zk_arr = np.zeros((n_sp, p, Mp_dim))
-            Pk_M_arr = np.zeros(n_sp)
-            Minv_dMk_arr = np.zeros((n_sp, Mp_dim, Mp_dim))
-            for kk, slot_kk in enumerate(slots):
-                a_k, b_k = slot_kk.col_start, slot_kk.col_end
-                Yk_ = X.T @ (hv[:, kk : kk + 1] * Y_proj)
-                Yk_[a_k:b_k, :] += sp[kk] * (slot_kk.S @ B_proj[a_k:b_k, :])
-                Yk_arr[kk] = Yk_
-                Zk_arr[kk] = cho_solve((fit.A_chol, fit.A_chol_lower), Yk_)
-                Minv_dMk_arr[kk] = M_proj_inv @ (-B_proj.T @ Yk_)
-                Bk_proj = B_proj[a_k:b_k, :]
-                Pk_M_arr[kk] = float(
-                    np.einsum("ij,ji->", M_proj_inv, Bk_proj.T @ slot_kk.S @ Bk_proj)
-                )
-
-    H2 = np.zeros((n_sp, n_sp))
-    for i in range(n_sp):
-        a_i, b_i = slots[i].col_start, slots[i].col_end
-        for j in range(i, n_sp):
-            a_j, b_j = slots[j].col_start, slots[j].col_end
-
-            bSiAinvSj_b = float(Sbeta_full[i] @ AinvSbeta[j])
-            d2Dp = -2.0 * sp[i] * sp[j] * bSiAinvSj_b
-
-            # tr(H⁻¹·∂H/∂ρ_i·H⁻¹·∂H/∂ρ_j) — four pieces.
-            # WW: (h'·v_i)' · Rsq · (h'·v_j) where Rsq = P⊙P, P = KK'.
-            # Identity: hv_i' (KK' ⊙ KK') hv_j = Σ_{p,q} G_i[p,q]·G_j[p,q]
-            # with G_k = K' diag(hv_k) K (Wood 2008 §4 + mgcv gdi.c:952).
-            # WS / SW: tr(H⁻¹·A_i·H⁻¹·S_j) = (h'·v_i)' · diag_MtSM[j].
-            # All three are zero when ``hv ≡ 0`` (Gaussian-identity etc.).
-            if G_arr is not None:
-                tr_WW = float(np.sum(G_arr[i] * G_arr[j]))
-                tr_WS = float(hv[:, i] @ diag_MtSM[j])
-                tr_SW = float(hv[:, j] @ diag_MtSM[i])
-            else:
-                tr_WW = 0.0
-                tr_WS = 0.0
-                tr_SW = 0.0
-            tr_SS = float(
-                np.einsum(
-                    "ab,ba->",
-                    AinvS_block[i][a_j:b_j, :],
-                    AinvS_block[j][a_i:b_i, :],
-                )
-            )
-            tr_HinvHpHinvHp = (
-                tr_WW + sp[j] * tr_WS + sp[i] * tr_SW + sp[i] * sp[j] * tr_SS
-            )
-
-            Xd2b = X @ d2b[:, i, j]  # (n,)
-            if d_diag is not None:
-                tr_d2H = float(np.sum(d_diag * d2w_deta2 * v[:, i] * v[:, j])) + float(
-                    np.sum(d_diag * dw_deta * Xd2b)
-                )
-            else:
-                tr_d2H = 0.0
-            d2logH_ij = -tr_HinvHpHinvHp + tr_d2H
-
-            if ml_active:
-                T1_ml = -float(np.einsum("ab,ba->", Minv_dMk_arr[i], Minv_dMk_arr[j]))
-                T2_mixed = 2.0 * float(
-                    np.einsum("ab,ba->", M_proj_inv, Yk_arr[i].T @ Zk_arr[j])
-                )
-                D_ij_diag = d2w_deta2 * v[:, i] * v[:, j] + dw_deta * Xd2b
-                T2_d2A = float(np.sum(D_ij_diag * q_vec))
-                if i == j:
-                    T2_d2A += sp[i] * Pk_M_arr[i]
-                d2logH_ij += T1_ml + T2_mixed - T2_d2A
-
-            if rp is not None:
-                cross_2VR = d2Dp / (phi * gamma) + d2logH_ij - rp["det2"][i, j]
-                if i == j:
-                    H2[i, i] = cross_2VR + g[i] / (phi * gamma) + sp[i] * tr_AinvS[i]
-                else:
-                    H2[i, j] = H2[j, i] = cross_2VR
-            else:
-                tr_SpSiSpSj = float(
-                    np.einsum(
-                        "ab,ba->",
-                        SpinvS_block[i][a_j:b_j, :],
-                        SpinvS_block[j][a_i:b_i, :],
-                    )
-                )
-                d2logS_ij = -sp[i] * sp[j] * tr_SpSiSpSj
-
-                cross_2VR = d2Dp / (phi * gamma) + d2logH_ij - d2logS_ij
-                if i == j:
-                    H2[i, i] = (
-                        cross_2VR
-                        + g[i] / (phi * gamma)
-                        + sp[i] * tr_AinvS[i]
-                        - sp[i] * tr_SpinvS[i]
-                    )
-                else:
-                    H2[i, j] = H2[j, i] = cross_2VR
-
-    if not include_log_phi and not include_family_theta:
-        return H2
-
-    if include_log_phi:
-        H_aug = np.zeros((n_sp + 1, n_sp + 1))
-        H_aug[:n_sp, :n_sp] = H2
-        for k in range(n_sp):
-            cross = -g[k] / (phi * gamma)
-            H_aug[k, n_sp] = cross
-            H_aug[n_sp, k] = cross
-        Dp = fit.dev + fit.pen
-        ls = np.asarray(family.ls(y, wt, phi))
-        H_aug[n_sp, n_sp] = (Dp / phi - 2.0 * float(ls[2])) / gamma
-    else:
-        H_aug = H2
-
-    if not include_family_theta or family.n_theta == 0:
-        return H_aug
-
-    # Family-θ rows/cols — analytic port of mgcv's gam.fit4.r:748 REML2
-    # θ-rows: REML2 = ((D2+bSb2)/(2φ) − ls2)/γ + ldet2/2 over the joint
-    # (θ,ρ) space, with the log φ row/col bolted on (gam.fit4.r:756-762).
-    # D2 (gdi.c:2145-2166), bSb2/P2 (get_bSb gdi.c:159-188) and ldet2
-    # (get_ddetXWXpS gdi.c:911-940) are computed from the per-obs Dd
-    # tables + the IFT β-derivatives. hea works in 2·V_R units, so
-    # hea_H = (D2+bSb2)/(φγ) − 2·ls2/γ + ldet2. Replaces the former
-    # central-difference of _reml_grad (a non-mechanical FD shortcut).
-    n_extra = family.n_theta
-    base_size = n_sp + (1 if include_log_phi else 0)
-    new_size = base_size + n_extra
-    H_full = np.zeros((new_size, new_size))
-    H_full[:base_size, :base_size] = H_aug
-    nt = n_extra
-
-    dd2 = _dDeta(fit, 2, family=family, y=y, wt=wt)
-    Deta = np.asarray(dd2["Deta"], dtype=float)
-    Deta2 = np.asarray(dd2["Deta2"], dtype=float)
-    Deta3 = np.asarray(dd2["Deta3"], dtype=float)
-    Deta4 = np.asarray(dd2["Deta4"], dtype=float)
-    Detath = _as_n_nt(dd2["Detath"], nt)  # (n, nt)
-    Deta3th = _as_n_nt(dd2["Deta3th"], nt)  # (n, nt)
-    Dth = _as_n_nt(dd2["Dth"], nt)  # (n, nt)
-    Dth2 = _theta2_arr(dd2["Dth2"], nt, X.shape[0])  # (n,nt,nt)
-    Deta2th2 = _theta2_arr(dd2["Deta2th2"], nt, X.shape[0])
-
-    db_dtheta = _db_dtheta_fam(fit, X=X, family=family, y=y, wt=wt)  # (p, nt)
-    eta1_th = X @ db_dtheta  # (n, nt) η₁_θ
-    dW_dth = _dW_dtheta_total(
-        fit, X=X, family=family, y=y, wt=wt, family_mgcv_extended=family_mgcv_extended
-    )  # (n, nt) ∂w/∂θ
-    d2b_thr, d2b_thth = _d2beta_theta(
-        fit,
-        rho,
-        db_drho=db_drho,
-        db_dtheta=db_dtheta,
-        dd2=dd2,
-        X=X,
-        slots=slots,
-        family=family,
-        p=p,
-    )
-    eta2_thr = np.einsum("ij,jab->iab", X, d2b_thr)  # (n, nt, n_sp)
-    eta2_thth = np.einsum("ij,jac->iac", X, d2b_thth)  # (n, nt, nt)
-
-    S_beta = (sp[:, None] * Sbeta_full).sum(axis=0)  # Σ sp_k S_k β
-
-    def _S_total_dot(vec_full: np.ndarray) -> np.ndarray:
-        out = np.zeros(p)
-        for kk, slot_kk in enumerate(slots):
-            aa, bb = slot_kk.col_start, slot_kk.col_end
-            out[aa:bb] += sp[kk] * (slot_kk.S @ vec_full[aa:bb])
-        return out
-
-    if K is None:
-        K = _make_K(fit.A_chol, fit.A_chol_lower, X)
-        d_diag = np.einsum("ij,ij->i", K, K)
-    if M is None:
-        M = cho_solve((fit.A_chol, fit.A_chol_lower), X.T)
-    if G_arr is None:
-        G_arr = np.zeros((n_sp, p, p))
-    if diag_MtSM is None:
-        diag_MtSM = []
-        for kk, slot_kk in enumerate(slots):
-            aa, bb = slot_kk.col_start, slot_kk.col_end
-            SkM = slot_kk.S @ M[aa:bb, :]
-            diag_MtSM.append(np.einsum("ji,ji->i", M[aa:bb, :], SkM))
-    Gth = np.empty((nt, p, p))
-    for a in range(nt):
-        G_a = K.T @ (K * dW_dth[:, a : a + 1])
-        Gth[a] = 0.5 * (G_a + G_a.T)
-
-    if ml_active:
-        Mp_dim = M_proj_inv.shape[0]
-        Yth_arr = np.zeros((nt, p, Mp_dim))
-        Zth_arr = np.zeros((nt, p, Mp_dim))
-        Minv_dMth_arr = np.zeros((nt, Mp_dim, Mp_dim))
-        for a in range(nt):
-            Yth = X.T @ (dW_dth[:, a : a + 1] * Y_proj)
-            Yth_arr[a] = Yth
-            Zth_arr[a] = cho_solve((fit.A_chol, fit.A_chol_lower), Yth)
-            Minv_dMth_arr[a] = M_proj_inv @ (-B_proj.T @ Yth)
-
-    ls_ext = family.ls_extended(y, wt, theta=family.get_theta(), scale=phi)
-    lsth2 = np.asarray(ls_ext["lsth2"], dtype=float)  # (nt+1, nt+1)
-
-    for a in range(nt):
-        col_idx = base_size + a
-        for i in range(n_sp):
-            d2_dev = float(
-                np.sum(
-                    Deta2 * eta1_th[:, a] * v[:, i]
-                    + Deta * eta2_thr[:, a, i]
-                    + Detath[:, a] * v[:, i]
-                )
-            )
-            d2_pen = (
-                2.0 * float(d2b_thr[:, a, i] @ S_beta)
-                + 2.0 * float(db_drho[:, i] @ _S_total_dot(db_dtheta[:, a]))
-                + 2.0 * float(db_dtheta[:, a] @ (sp[i] * Sbeta_full[i]))
-            )
-            d2w = 0.5 * (
-                Deta4 * eta1_th[:, a] * v[:, i]
-                + Deta3 * eta2_thr[:, a, i]
-                + Deta3th[:, a] * v[:, i]
-            )
-            d2logH = -(
-                float(np.sum(Gth[a] * G_arr[i]))
-                + sp[i] * float(dW_dth[:, a] @ diag_MtSM[i])
-            ) + float(np.sum(d_diag * d2w))
-            if ml_active:
-                T1 = -float(np.einsum("ab,ba->", Minv_dMth_arr[a], Minv_dMk_arr[i]))
-                T2 = 2.0 * float(
-                    np.einsum("ab,ba->", M_proj_inv, Yth_arr[a].T @ Zk_arr[i])
-                )
-                d2logH += T1 + T2 - float(np.sum(d2w * q_vec))
-            val = (d2_dev + d2_pen) / (phi * gamma) + d2logH
-            H_full[i, col_idx] = H_full[col_idx, i] = val
-        # θ_a × log φ row (gam.fit4.r:756-757, 2·V_R units).
-        if include_log_phi:
-            val = -float(np.sum(Dth[:, a])) / (phi * gamma) - 2.0 * lsth2[a, nt] / gamma
-            H_full[n_sp, col_idx] = H_full[col_idx, n_sp] = val
-        for c in range(a, nt):
-            d2_dev = float(
-                np.sum(
-                    Deta2 * eta1_th[:, a] * eta1_th[:, c]
-                    + Deta * eta2_thth[:, a, c]
-                    + Dth2[:, a, c]
-                    + Detath[:, a] * eta1_th[:, c]
-                    + Detath[:, c] * eta1_th[:, a]
-                )
-            )
-            # ∂²(β'Sβ)/∂θ_a∂θ_c = 2·(∂²β)'Sβ + 2·(∂β/∂θ_c)'S(∂β/∂θ_a)
-            # (get_bSb gdi.c:167-172). NO diagonal `+bSb1` term for θ:
-            # bSb1[θ]=0 during get_bSb's Hessian loop (gdi.c:156; the
-            # `2·b1'Sb` augmentation at gdi.c:194 runs *after*), and S
-            # carries no θ-dependence so there is no penalty-curvature term.
-            d2_pen = 2.0 * float(d2b_thth[:, a, c] @ S_beta) + 2.0 * float(
-                db_dtheta[:, c] @ _S_total_dot(db_dtheta[:, a])
-            )
-            d2w = 0.5 * (
-                Deta4 * eta1_th[:, a] * eta1_th[:, c]
-                + Deta3 * eta2_thth[:, a, c]
-                + Deta3th[:, a] * eta1_th[:, c]
-                + Deta3th[:, c] * eta1_th[:, a]
-                + Deta2th2[:, a, c]
-            )
-            d2logH = -float(np.sum(Gth[a] * Gth[c])) + float(np.sum(d_diag * d2w))
-            if ml_active:
-                T1 = -float(np.einsum("ab,ba->", Minv_dMth_arr[a], Minv_dMth_arr[c]))
-                T2 = 2.0 * float(
-                    np.einsum("ab,ba->", M_proj_inv, Yth_arr[a].T @ Zth_arr[c])
-                )
-                d2logH += T1 + T2 - float(np.sum(d2w * q_vec))
-            val = (d2_dev + d2_pen) / (phi * gamma) - 2.0 * lsth2[a, c] / gamma + d2logH
-            ci = base_size + c
-            H_full[col_idx, ci] = H_full[ci, col_idx] = val
-    return H_full
-
-
-def _preml_grad(
-    rho,
-    fit,
-    *,
-    slots,
-    Mp,
-    n,
-    y,
-    wt,
-    family,
-    reml_ind,
-    X,
-    p,
-    gamma,
-    pearson_scale_criterion,
-    use_ml_proj,
-    family_mgcv_extended,
-    penalty_rank,
-    UrS,
-    reparam_cache,
-    dw_deta,
-):
-    """Gradient of the P-REML/P-ML criterion in hea's 2·V units
-    (length n_sp), mgcv gam.fit3.r:656 (×2).
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros(0)
-    phi = _phi_pearson(
-        fit, Mp=Mp, n=n, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    log_phi = float(np.log(max(phi, 1e-300)))
-    base = _reml_grad(
-        rho,
-        log_phi,
-        fit=fit,
-        include_log_phi=False,
-        Mp=Mp,
-        X=X,
-        gamma=gamma,
-        slots=slots,
-        wt=wt,
-        y=y,
-        family=family,
-        pearson_scale_criterion=pearson_scale_criterion,
-        reml_ind=reml_ind,
-        use_ml_proj=use_ml_proj,
-        p=p,
-        family_mgcv_extended=family_mgcv_extended,
-        penalty_rank=penalty_rank,
-        UrS=UrS,
-        reparam_cache=reparam_cache,
-        dw_deta=dw_deta,
-    )
-    Dp = float(fit.dev + fit.pen)
-    Mp = float(Mp)
-    denom = float(n - Mp)
-    _, P1 = _pearson_and_deriv(
-        rho, fit, deriv=True, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    phi1 = (P1 / denom) if denom > 0 else P1
-    ls1 = float(family.ls(y, wt, phi)[1])
-    ls_dphi = ls1 / phi  # mgcv's ls[2] = dls/dφ
-    corr = phi1 * (Dp / (phi * phi) + Mp / phi * reml_ind + 2.0 * ls_dphi)
-    return base - corr
-
-
-def _preml_hessian(
-    rho,
-    fit=None,
-    *,
-    slots,
-    Mp,
-    n,
-    family,
-    wt,
-    y,
-    X,
-    p,
-    gamma,
-    pearson_scale_criterion,
-    use_ml_proj,
-    penalty_rank,
-    family_mgcv_extended,
-    UrS,
-    reparam_cache,
-    reml_ind,
-    dw_deta,
-    d2w_deta2,
-):
-    """Analytic P-REML / P-ML Hessian ``REML2`` (n_sp × n_sp, mgcv's
-    V-scale), equal to mgcv gam.fit3.r:658-664.
-    """
-    n_sp = len(slots)
-    if n_sp == 0:
-        return np.zeros((0, 0))
-    phi = _phi_pearson(
-        fit, Mp=Mp, n=n, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    log_phi = float(np.log(max(phi, 1e-300)))
-    H_full = _reml_hessian(
-        rho,
-        log_phi,
-        fit=fit,
-        include_log_phi=True,
-        X=X,
-        gamma=gamma,
-        slots=slots,
-        wt=wt,
-        y=y,
-        family=family,
-        p=p,
-        pearson_scale_criterion=pearson_scale_criterion,
-        use_ml_proj=use_ml_proj,
-        penalty_rank=penalty_rank,
-        family_mgcv_extended=family_mgcv_extended,
-        Mp=Mp,
-        UrS=UrS,
-        reparam_cache=reparam_cache,
-        dw_deta=dw_deta,
-        d2w_deta2=d2w_deta2,
-    )
-    g_full = _reml_grad(
-        rho,
-        log_phi,
-        fit=fit,
-        include_log_phi=True,
-        Mp=Mp,
-        X=X,
-        gamma=gamma,
-        slots=slots,
-        wt=wt,
-        y=y,
-        family=family,
-        pearson_scale_criterion=pearson_scale_criterion,
-        reml_ind=reml_ind,
-        use_ml_proj=use_ml_proj,
-        p=p,
-        family_mgcv_extended=family_mgcv_extended,
-        penalty_rank=penalty_rank,
-        UrS=UrS,
-        reparam_cache=reparam_cache,
-        dw_deta=dw_deta,
-    )
-    Hrr = H_full[:n_sp, :n_sp]
-    Hrf = H_full[:n_sp, n_sp]
-    Hff = float(H_full[n_sp, n_sp])
-    gf = float(g_full[n_sp])
-    P, P1 = _pearson_and_deriv(
-        rho, fit, deriv=True, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-    )
-    P2 = _pearson_hess(
-        fit,
-        rho,
-        X=X,
-        slots=slots,
-        wt=wt,
-        y=y,
-        family=family,
-        p=p,
-        family_mgcv_extended=family_mgcv_extended,
-    )
-    u1 = P1 / P  # ∂log φ_P/∂ρ
-    u2 = P2 / P - np.outer(P1, P1) / (P * P)  # ∂²log φ_P/∂ρ²
-    REML2_2V = (
-        Hrr + np.outer(Hrf, u1) + np.outer(u1, Hrf) + Hff * np.outer(u1, u1) + gf * u2
-    )
-    return 0.5 * (REML2_2V + REML2_2V.T) / 2.0
-
-
-def _gam_fit3_score(
-    rho,
-    log_phi,
-    fit,
-    deriv,
-    scoreType,
-    *,
-    T_work,
-    include_log_phi,
-    include_family_theta,
-    dw_deta,
-    d2w_deta2,
-    Mp,
-    wt,
-    y,
-    binom_n,
-    gamma,
-    family,
-    family_mgcv_extended,
-    use_ml_proj,
-    pearson_scale_criterion,
-    reml_ind,
-    penalty_rank,
-    slots,
-    p,
-    UrS,
-    reparam_cache,
-    X,
-    XtX,
-    n,
-    scale_fixed_value,
-    scale_known,
-    pls_lwork,
-):
-    """mgcv ``gam.fit3`` score tail (gam.fit3.r:538-864) — assemble the
-    smoothness-selection criterion and its ρ-derivatives from a converged
-    PIRLS fit, dispatched on ``scoreType`` exactly as mgcv's ``scoreType``
-    branch. Returns ``{"score", "grad", "hess"}`` with grad/hess already in
-    WORKING coords (``T'g`` / ``T'HT``, ``T`` = blockdiag(L, I_extra)).
-    """
-
-    def _tw(g):
-        return g if T_work is None else T_work.T @ g
-
-    def _twh(H):
-        return H if T_work is None else T_work.T @ H @ T_work
-
-    grad = hess = None
-    if scoreType == "REML":
-        score = 0.5 * _reml(
-            rho,
-            log_phi,
-            fit,
-            Mp=Mp,
-            wt=wt,
-            y=y,
-            binom_n=binom_n,
-            gamma=gamma,
-            family=family,
-            family_mgcv_extended=family_mgcv_extended,
-            use_ml_proj=use_ml_proj,
-            pearson_scale_criterion=pearson_scale_criterion,
-            reml_ind=reml_ind,
-            penalty_rank=penalty_rank,
-            slots=slots,
-            p=p,
-            UrS=UrS,
-            reparam_cache=reparam_cache,
-        )
-        if deriv >= 1:
-            grad = _tw(
-                0.5
-                * _reml_grad(
-                    rho,
-                    log_phi,
-                    fit,
-                    include_log_phi,
-                    include_family_theta,
-                    Mp=Mp,
-                    X=X,
-                    gamma=gamma,
-                    slots=slots,
-                    wt=wt,
-                    y=y,
-                    family=family,
-                    pearson_scale_criterion=pearson_scale_criterion,
-                    reml_ind=reml_ind,
-                    use_ml_proj=use_ml_proj,
-                    p=p,
-                    family_mgcv_extended=family_mgcv_extended,
-                    penalty_rank=penalty_rank,
-                    UrS=UrS,
-                    reparam_cache=reparam_cache,
-                    dw_deta=dw_deta,
-                )
-            )
-        if deriv >= 2:
-            hess = _twh(
-                0.5
-                * _reml_hessian(
-                    rho,
-                    log_phi,
-                    fit,
-                    include_log_phi,
-                    include_family_theta,
-                    X=X,
-                    gamma=gamma,
-                    slots=slots,
-                    wt=wt,
-                    y=y,
-                    family=family,
-                    p=p,
-                    pearson_scale_criterion=pearson_scale_criterion,
-                    use_ml_proj=use_ml_proj,
-                    penalty_rank=penalty_rank,
-                    family_mgcv_extended=family_mgcv_extended,
-                    Mp=Mp,
-                    UrS=UrS,
-                    reparam_cache=reparam_cache,
-                    dw_deta=dw_deta,
-                    d2w_deta2=d2w_deta2,
-                )
-            )
-    elif scoreType == "GCV":
-        score = _gcv(
-            rho,
-            fit,
-            gamma=gamma,
-            n=n,
-            scale_fixed_value=scale_fixed_value,
-            scale_known=scale_known,
-            X=X,
-            XtX=XtX,
-            p=p,
-            family=family,
-            family_mgcv_extended=family_mgcv_extended,
-            y=y,
-            wt=wt,
-            pls_lwork=pls_lwork,
-        )
-        if deriv >= 1:
-            grad = _tw(
-                _gcv_grad(
-                    rho,
-                    fit,
-                    gamma=gamma,
-                    slots=slots,
-                    n=n,
-                    scale_fixed_value=scale_fixed_value,
-                    scale_known=scale_known,
-                    X=X,
-                    XtX=XtX,
-                    family=family,
-                    p=p,
-                    y=y,
-                    family_mgcv_extended=family_mgcv_extended,
-                    wt=wt,
-                    pls_lwork=pls_lwork,
-                )
-            )
-        if deriv >= 2:
-            hess = _twh(
-                _gcv_hessian(
-                    rho,
-                    fit,
-                    X=X,
-                    XtX=XtX,
-                    gamma=gamma,
-                    slots=slots,
-                    n=n,
-                    p=p,
-                    scale_fixed_value=scale_fixed_value,
-                    scale_known=scale_known,
-                    y=y,
-                    family_mgcv_extended=family_mgcv_extended,
-                    family=family,
-                    wt=wt,
-                    pls_lwork=pls_lwork,
-                )
-            )
-    elif scoreType == "GACV":
-        score = _gacv(
-            rho,
-            fit,
-            gamma=gamma,
-            n=n,
-            X=X,
-            XtX=XtX,
-            p=p,
-            family=family,
-            family_mgcv_extended=family_mgcv_extended,
-            y=y,
-            wt=wt,
-            pls_lwork=pls_lwork,
-            slots=slots,
-        )
-        if deriv >= 1:
-            grad = _tw(
-                _gacv_grad(
-                    rho,
-                    fit,
-                    gamma=gamma,
-                    slots=slots,
-                    n=n,
-                    X=X,
-                    XtX=XtX,
-                    family=family,
-                    p=p,
-                    y=y,
-                    family_mgcv_extended=family_mgcv_extended,
-                    wt=wt,
-                    pls_lwork=pls_lwork,
-                )
-            )
-        if deriv >= 2:
-            hess = _twh(
-                _gacv_hessian(
-                    rho,
-                    fit,
-                    gamma=gamma,
-                    slots=slots,
-                    n=n,
-                    X=X,
-                    XtX=XtX,
-                    p=p,
-                    scale_fixed_value=scale_fixed_value,
-                    scale_known=scale_known,
-                    y=y,
-                    family_mgcv_extended=family_mgcv_extended,
-                    family=family,
-                    wt=wt,
-                    pls_lwork=pls_lwork,
-                )
-            )
-    elif scoreType == "PREML":
-        phi = _phi_pearson(
-            fit, Mp=Mp, n=n, family=family, wt=wt, y=y, slots=slots, X=X, p=p
-        )
-        score = 0.5 * _reml(
-            rho,
-            float(np.log(max(phi, 1e-300))),
-            fit,
-            Mp=Mp,
-            wt=wt,
-            y=y,
-            binom_n=binom_n,
-            gamma=gamma,
-            family=family,
-            family_mgcv_extended=family_mgcv_extended,
-            use_ml_proj=use_ml_proj,
-            pearson_scale_criterion=pearson_scale_criterion,
-            reml_ind=reml_ind,
-            penalty_rank=penalty_rank,
-            slots=slots,
-            p=p,
-            UrS=UrS,
-            reparam_cache=reparam_cache,
-        )
-        if deriv >= 1:
-            grad = _tw(
-                0.5
-                * _preml_grad(
-                    rho,
-                    fit,
-                    slots=slots,
-                    Mp=Mp,
-                    n=n,
-                    y=y,
-                    wt=wt,
-                    family=family,
-                    reml_ind=reml_ind,
-                    X=X,
-                    p=p,
-                    gamma=gamma,
-                    pearson_scale_criterion=pearson_scale_criterion,
-                    use_ml_proj=use_ml_proj,
-                    family_mgcv_extended=family_mgcv_extended,
-                    penalty_rank=penalty_rank,
-                    UrS=UrS,
-                    reparam_cache=reparam_cache,
-                    dw_deta=dw_deta,
-                )
-            )
-        if deriv >= 2:
-            hess = _twh(
-                _preml_hessian(
-                    rho,
-                    fit,
-                    slots=slots,
-                    Mp=Mp,
-                    n=n,
-                    family=family,
-                    wt=wt,
-                    y=y,
-                    X=X,
-                    p=p,
-                    gamma=gamma,
-                    pearson_scale_criterion=pearson_scale_criterion,
-                    use_ml_proj=use_ml_proj,
-                    penalty_rank=penalty_rank,
-                    family_mgcv_extended=family_mgcv_extended,
-                    UrS=UrS,
-                    reparam_cache=reparam_cache,
-                    reml_ind=reml_ind,
-                    dw_deta=dw_deta,
-                    d2w_deta2=d2w_deta2,
-                )
-            )
-    else:
-        raise ValueError(f"_gam_fit3_score: unknown scoreType {scoreType!r}")
-    return {"score": float(score), "grad": grad, "hess": hess}
-
-
-def _gam_fit4(
-    x,
-    y,
-    rho,
-    *,
-    slots,
-    UrS,
-    reparam_Y,
-    keep_cols,
-    reparam_cache,
-    weights,
-    start,
-    etastart,
-    mustart,
-    offset,
-    family,
-    control,
-    null_coef,
-    warm_eta,
-    pls_lwork,
-    efs_scale=None,
-    H_fixed=None,
-):
-    """Penalized IRLS for mgcv-extended families — gam.fit4's inner
-    loop (gam.fit4.r:340-548), line-by-line.
-    zeroed — gam.fit4.r:392-416's "positive weights" retry, NOT
-    gradient ``X'Deta + 2Sλβ`` (gam.fit4.r:523-537).
-    ``estimate.theta`` at the current μ (gam.fit4.r:507-515), recomputes
-    (gam.fit4.r:543-546), and enters the ε-gradient test as mgcv's
-    ``scale`` (gam.fit4.r:527). The final local scale is returned as
-    ``scale_est`` (mgcv ``scale.est=scale``, gam.fit4.r:807).
-    """
-    link = family.link
-    X = x
-    off = offset
-    n, p = x.shape
-    wt = weights
-    theta = family.get_theta()
-    scale_cur = efs_scale
-    efs_family_scale = (
-        -1.0 if (efs_scale is not None and not family.scale_known) else None
-    )
-    Sλ = _s_lambda(slots, p, rho, H_fixed=H_fixed)
-    Sλ = 0.5 * (Sλ + Sλ.T)
-    E_aug = _penalty_root_of(
-        slots, p, UrS, reparam_Y, keep_cols, reparam_cache, rho, H_fixed=H_fixed
-    )
-
-    mu = family.gam_initialize(y, wt)
-    if warm_eta is not None:
-        # Warm start from the previous score-eval's converged predictor.
-        # mgcv carries etastart<-b$linear.predictors across the outer
-        # Newton (gam.fit3.r:1366-1367) and passes it straight into
-        # gam.fit4 (gam.fit3.r:111-113), so each penalized IRLS starts near
-        # its solution. Takes precedence over the user seed (which only
-        # seeds the first fit); the null baseline below stays ρ-independent
-        # (from null_coef). Mirrors _fit_given_rho's gam.fit3 warm start.
-        eta_warm = warm_eta
-        eta = eta_warm - off
-        mu = link.linkinv(eta_warm)
-    else:
-        if mustart is not None:
-            mu = np.asarray(mustart, dtype=float)
-        if etastart is not None:
-            eta_user = np.asarray(etastart, dtype=float)
-            eta = eta_user - off
-            mu = link.linkinv(eta_user)
-        elif start is not None:
-            eta = X @ start
-            mu = link.linkinv(eta + off)
-        else:
-            eta = link.link(mu) - off  # β-only η
-
-    # Null baseline coefficients (mgcv get.null.coef, passed in as
-    # null_coef); η_null/μ_null follow (gam.fit4.r:283-285). Same
-    # constant-η projection as gam.fit3 — a model is fit3 XOR fit4.
-    eta_null = X @ null_coef
-    mu_null = link.linkinv(eta_null + off)
-    if mustart is not None or etastart is not None or start is not None:
-        ii = 0
-        while not (
-            family.validmu(mu)
-            and link.valideta(eta + off)
-            and bool(np.all(np.isfinite(eta)))
-        ):
-            ii += 1
-            if ii > 20:
-                raise ValueError(
-                    "Can't find valid starting values: please specify some"
-                )
-            eta = 0.9 * eta + 0.1 * eta_null
-            mu = link.linkinv(eta + off)
-    beta = null_coef.copy()
-    beta_old = null_coef.copy()
-    eta_old = eta_null.copy()
-    old_pdev = float(np.sum(family.dev_resids(y, mu_null, wt))) + float(
-        null_coef @ Sλ @ null_coef
-    )
-
-    ctrl = control or _GAM_CONTROL_DEFAULTS
-    # control$epsilon under newton()'s conv.tol/100 cap (gam.fit3.r:1308)
-    eps = min(ctrl["epsilon"], ctrl["newton"]["conv_tol"] / 100.0)
-    max_it = ctrl["maxit"]
-    # mgcv's grad test uses control$epsilon*(abs(pdev)+scale)
-    # (gam.fit4.r:527) — EFS threads the live trial scale; the newton
-    # path keeps hea's established 1.0 convention.
-    scale_abs = 1.0 if scale_cur is None else float(scale_cur)
-
-    def _work(mu_c, eta_c):
-        # weights/pseudodata at the current iterate (gam.fit4.r:367-371).
-        dd_c = family.dDeta(y, mu_c, wt, theta, level=0)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            w_c = 0.5 * np.asarray(dd_c["Deta2"], dtype=float)
-            wz_c = w_c * eta_c - 0.5 * np.asarray(dd_c["Deta"], dtype=float)
-            z_c = eta_c - np.asarray(dd_c["Deta.Deta2"], dtype=float)
-        good_c = np.isfinite(z_c) & np.isfinite(w_c)
-        return dd_c, w_c, wz_c, z_c, good_c
-
-    dd, w, wz, z, good = _work(mu, eta)
-    conv = False
-    boundary = False
-    posdef = True
-    warn_msgs: list[str] = []
-    dev = float(np.sum(family.dev_resids(y, mu, wt)))
-
-    def _solve(w_c, wz_c, z_c, good_c):
-        # Masked pls_fit1 call: zero-weight rows drop out of X'WX and
-        # X'Wz identically to mgcv's x[good,] subsetting. use.wy
-        # whenever any z is non-finite (gam.fit4.r:377-381).
-        w_m = np.where(good_c, w_c, 0.0)
-        if np.all(good_c):
-            return _pls_qr(X, pls_lwork, w_m, z_c, E_aug)
-        good_w = np.isfinite(w_c) & np.isfinite(wz_c)
-        w_m = np.where(good_w, w_c, 0.0)
-        wz_m = np.where(good_w, wz_c, 0.0)
-        return _pls_qr(X, pls_lwork, w_m, np.zeros(n), E_aug, Xtwz=X.T @ wz_m)
-
-    for it in range(1, max_it + 1):
-        if not np.any(good):
-            warn_msgs.append(f"PIRLS(extended): no good data at iteration {it}")
-            break
-        start, _R_it, _ld_it, ok = _solve(w, wz, z, good)
-        posdef = ok
-        if not ok:
-            # Indefinite penalized Hessian → positive-weights retry
-            # (gam.fit4.r:392-416).
-            pos = np.isfinite(np.asarray(dd["Deta2"], dtype=float))
-            pos &= np.where(pos, np.asarray(dd["Deta2"]) > 0.0, False)
-            w = np.where(pos, w, 0.0)
-            wz = w * eta - 0.5 * np.asarray(dd["Deta"], dtype=float)
-            with np.errstate(divide="ignore", invalid="ignore"):
-                z = eta - np.asarray(dd["Deta.Deta2"], dtype=float)
-            good = np.isfinite(z) & np.isfinite(w)
-            start, _R_it, _ld_it, ok = _solve(w, wz, z, good)
-        if not ok:
-            w_m = np.where(good & (w > 0), w, 0.0)
-            A = (X.T * w_m) @ X + Sλ
-            A = 0.5 * (A + A.T)
-            ridge = 1e-8 * np.trace(A) / p
-            A_chol_r, lower_r = cho_factor(
-                A + ridge * np.eye(p),
-                lower=True,
-                overwrite_a=False,
-            )
-            wz_m = np.where(good, wz, 0.0)
-            start = cho_solve((A_chol_r, lower_r), X.T @ wz_m)
-        if np.any(~np.isfinite(start)):
-            warn_msgs.append(
-                f"PIRLS(extended): non-finite coefficients at iteration {it}"
-            )
-            break
-        eta_new = X @ start
-        mu_new = link.linkinv(eta_new + off)
-        dev_new = _np_dev(family, y, mu_new, wt)
-        pen_new = float(start @ Sλ @ start)
-
-        # inner loop 1 (gam.fit4.r:433-458): non-finite deviance.
-        if not np.isfinite(dev_new):
-            boundary = True
-            ii = 0
-            while not np.isfinite(dev_new):
-                ii += 1
-                if ii > max_it:
-                    raise FloatingPointError("inner loop 1; can't correct step size")
-                start = 0.5 * (start + beta_old)
-                eta_new = 0.5 * (eta_new + eta_old)
-                mu_new = link.linkinv(eta_new + off)
-                dev_new = _np_dev(family, y, mu_new, wt)
-            pen_new = float(start @ Sλ @ start)
-
-        # inner loop 2 (gam.fit4.r:461-477): invalid η/μ.
-        if not (link.valideta(eta_new + off) and family.validmu(mu_new)):
-            boundary = True
-            ii = 0
-            while not (link.valideta(eta_new + off) and family.validmu(mu_new)):
-                ii += 1
-                if ii > max_it:
-                    raise FloatingPointError("inner loop 2; can't correct step size")
-                start = 0.5 * (start + beta_old)
-                eta_new = 0.5 * (eta_new + eta_old)
-                mu_new = link.linkinv(eta_new + off)
-            dev_new = _np_dev(family, y, mu_new, wt)
-            pen_new = float(start @ Sλ @ start)
-
-        pdev_new = dev_new + pen_new
-
-        # inner loop 3 (gam.fit4.r:486-505): pdev divergence.
-        div_thresh = 10.0 * (0.1 + abs(old_pdev)) * (np.finfo(float).eps ** 0.5)
-        if pdev_new - old_pdev > div_thresh:
-            if it == 1:
-                beta_old = null_coef.copy()
-                eta_old = eta_null.copy()
-            ii = 0
-            while pdev_new - old_pdev > div_thresh:
-                ii += 1
-                if ii > 100:
-                    raise FloatingPointError("inner loop 3; can't correct step size")
-                start = 0.5 * (start + beta_old)
-                eta_new = 0.5 * (eta_new + eta_old)
-                mu_new = link.linkinv(eta_new + off)
-                if not (link.valideta(eta_new + off) and family.validmu(mu_new)):
-                    continue
-                dev_new = _np_dev(family, y, mu_new, wt)
-                pen_new = float(start @ Sλ @ start)
-                pdev_cand = dev_new + pen_new
-                pdev_new = pdev_cand if np.isfinite(pdev_cand) else np.inf
-
-        beta = start
-        eta = eta_new
-        mu = mu_new
-        dev = dev_new
-
-        if efs_scale is not None and family.n_theta > 0:
-            # EFS θ-estimation at the accepted μ (gam.fit4.r:507-515):
-            # estimate.theta at scale1 = family$scale (tw: -1 → joint
-            # (θ, log φ) Newton) or the current trial scale; for
-            # family$scale < 0 the trailing slot updates the local scale.
-            from .bam import _estimate_theta
-
-            scale1 = (
-                efs_family_scale if efs_family_scale is not None else float(scale_cur)
-            )
-            theta = _estimate_theta(family, y, mu, scale=scale1, wt=wt, tol=1e-7)
-            if efs_family_scale is not None and efs_family_scale < 0:
-                scale_cur = float(np.exp(theta[family.n_theta]))
-                scale_abs = scale_cur
-                theta = theta[: family.n_theta]
-            family.set_theta(theta)
-
-        # Fresh weights/pseudodata at the accepted iterate — needed
-        # both for the gradient confirmation and the next step
-        # (gam.fit4.r:517-521).
-        dd, w, wz, z, good = _work(mu, eta)
-
-        # Convergence (gam.fit4.r:523-537): pdev change relative to
-        # (0.1 + |pdev|), then gradient confirmation. Note w·η − wz
-        # = ½·Deta on good rows, so the grad is X'Deta + 2Sλβ.
-        if posdef and (abs(pdev_new - old_pdev) / (0.1 + abs(pdev_new)) < eps):
-            w_m = np.where(good, w, 0.0)
-            wz_m = np.where(good, wz, 0.0)
-            grad = 2.0 * (X.T @ (w_m * eta - wz_m)) + 2.0 * (Sλ @ beta)
-            if float(np.max(np.abs(grad))) > eps * (abs(pdev_new) + scale_abs):
-                old_pdev = pdev_new
-                beta_old = beta.copy()
-                eta_old = eta.copy()
-            else:
-                conv = True
-                break
-        else:
-            old_pdev = pdev_new
-            beta_old = beta.copy()
-            eta_old = eta.copy()
-        if efs_scale is not None and family.n_theta > 0:
-            # gam.fit4.r:543-546: recompute pdev under the new θ so the
-            # next iteration's step control has a consistent baseline.
-            dev = float(np.sum(family.dev_resids(y, mu, wt)))
-            old_pdev = dev + pen_new
-
-    if not conv:
-        warn_msgs.append("PIRLS algorithm did not converge")
-    if boundary:
-        warn_msgs.append("PIRLS algorithm stopped at boundary value")
-
-    # Final consistent state at converged β̂ (gam.fit4.r:561-572):
-    # signed w = ½Deta2, z with non-finite→0, wz finite everywhere.
-    is_fisher_fallback = False
-    good_f = np.isfinite(wz) & np.isfinite(w)
-    w_f = np.where(good_f, w, 0.0)
-    wz_f = np.where(good_f, wz, 0.0)
-    z_f = np.where(np.isfinite(z), z, 0.0)
-    use_wy = not np.all(np.isfinite(z) | ~good_f)
-    if use_wy:
-        _b_fin, R_fin, log_det_A, ok = _pls_qr(
-            X,
-            pls_lwork,
-            w_f,
-            np.zeros(n),
-            E_aug,
-            Xtwz=X.T @ wz_f,
-        )
-    else:
-        _b_fin, R_fin, log_det_A, ok = _pls_qr(
-            X,
-            pls_lwork,
-            w_f,
-            np.where(good_f, z_f, 0.0),
-            E_aug,
-        )
-    if not ok:
-        pos = w_f > 0.0
-        w_f = np.where(pos, w_f, 0.0)
-        wz_f = np.where(pos, wz_f, 0.0)
-        is_fisher_fallback = True
-        _b_fin, R_fin, log_det_A, ok = _pls_qr(
-            X,
-            pls_lwork,
-            w_f,
-            np.zeros(n),
-            E_aug,
-            Xtwz=X.T @ wz_f,
-        )
-    if ok:
-        A_chol, lower = R_fin, False
-    else:
-        A = (X.T * w_f) @ X + Sλ
-        A = 0.5 * (A + A.T)
-        ridge = 1e-8 * np.trace(A) / p
-        A_chol, lower = cho_factor(
-            A + ridge * np.eye(p),
-            lower=True,
-            overwrite_a=False,
-        )
-        log_det_A = 2.0 * float(np.log(np.abs(np.diag(A_chol))).sum())
-
-    eta_full = eta + off
-    return _FitState(
-        beta=beta,
-        dev=dev,
-        pen=float(beta @ Sλ @ beta),
-        A_chol=A_chol,
-        A_chol_lower=lower,
-        S_full=Sλ,
-        log_det_A=log_det_A,
-        eta=eta_full,
-        mu=mu,
-        w=w_f,
-        z=z_f,
-        alpha=None,
-        is_fisher_fallback=is_fisher_fallback,
-        converged=conv,
-        boundary=boundary,
-        warn=warn_msgs,
-        E_aug=E_aug,
-        scale_est=(float(scale_cur) if scale_cur is not None else None),
-    )
-
-
 def newton(
     theta0,
     *,
     include_log_phi,
-    criterion="REML",
-    include_family_theta=False,
+    criterion="REML3",
     max_iter=200,
     conv_tol=1e-6,
     max_step=5.0,
@@ -4556,26 +932,16 @@ def newton(
     qerror_thresh=0.8,
     family,
     work_dim,
-    X,
-    y,
-    wt,
-    n,
     scale_fixed_value,
-    control,
     g5,
     edge_correct,
-    fit_fn,
-    score_fn,
-    fisher_view_fn,
     rho_full_fn,
     T_working_fn,
     g3=None,
 ):
-    """Unified analytical Newton on V_R(ρ, log φ[, θ_fam]) or V_g/V_u(ρ)
-    — mgcv's gam.outer, extended with a family-θ slot for ``tw()``.
-
-    Direct port of mgcv's ``newton`` (gam.fit3.r:1290-1719). Each
-    outer iteration:
+    """mgcv's ``newton`` (gam.fit3.r:1290-1719), the outer Newton iteration
+    gam.outer runs on the smoothness selection criterion. Each outer
+    iteration:
 
     1. Eigendecompose H, flag ``pdef`` (no negative or floor-clamped
        eigenvalues) and ``indef`` (any meaningfully negative one,
@@ -4594,9 +960,7 @@ def newton(
        search (start at ``2·max_sd_step``, halve up to 40 times,
        keep best descent that satisfies qerror) and replace the
        accepted step with SD-best if it scored lower
-       (gam.fit3.r:1580-1641). This is what stops Newton from
-       sliding into UBRE/GCV saturation tails on flat smooths when
-       the seed Hessian is fully indefinite.
+       (gam.fit3.r:1580-1641).
 
     Convergence (gam.fit3.r:1646-1658) requires ``!indef``,
     ``max(|grad|) ≤ score_scale·conv_tol·5``, AND
@@ -4604,42 +968,21 @@ def newton(
     ``score_scale = |scale.est| + |score|`` (GCV/UBRE) or
     ``|log(scale.est)| + |score|`` (REML).
 
-    ``theta`` layout: ρ first, then a single log φ column when
-    ``include_log_phi`` is set (unknown-scale REML), then
-    ``family.n_theta`` extra columns when ``include_family_theta`` is
-    set. For known-scale REML (Poisson, Binomial) log φ is fixed at 0;
-    for GCV.Cp log φ and family θ are always off the outer vector.
-
-    Each ``_eval`` calls ``family.set_theta(t[base:])`` so the family's
-    internal state (e.g. ``family.p`` for tw) tracks the current outer
-    iterate before PIRLS is run.
-
-    ``criterion`` selects the objective:
-    - ``"REML"``: minimizes V_R via ``_reml`` (returns 2·V_R, hence
-      the 0.5 scaling), ``_reml_grad``, ``_reml_hessian``.
-    - ``"GCV"``: minimizes V_g (scale-unknown) or V_u (scale-known)
-      via ``_gcv``, ``_gcv_grad``, ``_gcv_hessian``. ``include_log_phi``
-      and ``include_family_theta`` must both be False (GCV does not
-      put log φ or family θ in the outer vector — φ̂ is the Pearson
-      estimate post-fit, not optimized; family θ has no GCV path).
+    ``criterion`` names the fitter that scores each trial: ``"REML3"`` the
+    gam.fit3 port (gam.fit4 for an extended family, whose estimated
+    parameters lead ``theta``), ``"REML5"`` gam.fit5 for a general family.
+    ``theta`` holds the working log smoothing parameters, then log φ when
+    ``include_log_phi`` is set (an estimated (RE)ML scale).
     """
     edge_theta1 = None
-    if criterion not in ("REML", "GCV", "REML5", "GACV", "PREML", "REML3"):
-        raise ValueError(
-            "criterion must be 'REML', 'GCV', 'REML5', 'GACV', 'PREML' or "
-            f"'REML3', got {criterion!r}"
-        )
-    if criterion in ("GCV", "GACV", "PREML") and include_log_phi:
-        raise ValueError(f"{criterion} path does not include log φ in outer θ.")
-    if criterion in ("GCV", "GACV", "PREML") and include_family_theta:
-        raise ValueError(f"{criterion} path does not include family θ in outer θ.")
-    if criterion == "REML5" and (include_log_phi or include_family_theta):
+    if criterion not in ("REML5", "REML3"):
+        raise ValueError(f"criterion must be 'REML5' or 'REML3', got {criterion!r}")
+    if criterion == "REML5" and include_log_phi:
         raise ValueError("REML5 (gam.fit5) outer θ is ρ-only.")
 
     n_work = work_dim
-    n_theta_fam = family.n_theta if include_family_theta else 0
     theta = np.asarray(theta0, dtype=float).copy()
-    T_work = T_working_fn((1 if include_log_phi else 0) + n_theta_fam)
+    T_work = T_working_fn(1 if include_log_phi else 0)
 
     def _to_working(g):
         return g if T_work is None else T_work.T @ g
@@ -4652,56 +995,7 @@ def newton(
         lp_t = float(t[n_work]) if include_log_phi else float(np.log(scale_fixed_value))
         return rho_t, lp_t
 
-    def _apply_family_theta(t):
-        if n_theta_fam > 0:
-            base = n_work + (1 if include_log_phi else 0)
-            family.set_theta(t[base : base + n_theta_fam])
-
-    def _mk_score_closures(sType):
-        def _eval(t, deriv=2):  # deriv: REML5-only hint, ignored here
-            rho_t, lp_t = _split(t)
-            _apply_family_theta(t)
-            fit_t = fit_fn(rho_t)
-            return score_fn(
-                rho_t,
-                lp_t,
-                fit_t,
-                0,
-                sType,
-                include_log_phi=include_log_phi,
-                include_family_theta=include_family_theta,
-                T_work=T_work,
-            )["score"], fit_t
-
-        def _grad(rho, log_phi, fit):
-            return score_fn(
-                rho,
-                log_phi,
-                fit,
-                1,
-                sType,
-                include_log_phi=include_log_phi,
-                include_family_theta=include_family_theta,
-                T_work=T_work,
-            )["grad"]
-
-        def _hess(rho, log_phi, fit):
-            return score_fn(
-                rho,
-                log_phi,
-                fit,
-                2,
-                sType,
-                include_log_phi=include_log_phi,
-                include_family_theta=include_family_theta,
-                T_work=T_work,
-            )["hess"]
-
-        return _eval, _grad, _hess
-
-    if criterion == "REML":
-        _eval, _grad, _hess = _mk_score_closures("REML")
-    elif criterion == "REML5":
+    if criterion == "REML5":
         # general families: the criterion and its ρ-derivatives come
         # straight from gam.fit5 (REML/REML1/REML2). mgcv's newton
         # carries coefficient start values forward across EVERY
@@ -4736,6 +1030,7 @@ def newton(
                 gamma=g5["gamma"],
                 epsilon=eps5,
                 maxit=g5["maxit"],
+                x_attr=g5.get("x_attr"),
             )
             return fit_t
 
@@ -4757,14 +1052,12 @@ def newton(
 
         def _hess(rho, log_phi, fit):
             return _to_working_hess(np.asarray(fit["REML2"], dtype=float))
-    elif criterion == "REML3":
+    else:
         # ordinary families through the gam.fit3 port: the score and its
         # derivatives come with each fit, named as newton names them (REML
         # for (P-)REML/(P-)ML, else the score type, gam.fit3.r:1312-1313);
         # an accepted fit's coefficients and fitted values start the next
         # (gam.fit3.r:1366-1368, 1503-1505, 1551-1553).
-        from ._fit3 import gam_fit3 as _fit3_port
-
         sname3 = g3["sname"]
         eps3 = min(float(g3["epsilon"]), conv_tol / 100.0)
         # bam's compressed refits are Gaussian whatever the response family
@@ -4796,73 +1089,8 @@ def newton(
             return r_matprod(r_matprod(np.ascontiguousarray(T3.T), H), T3)
 
         def _fit3_at(t, d):
-            if fit4:
-                from ._fit4 import gam_fit4 as _fit4_port
-
-                sp_t = np.concatenate(
-                    [
-                        np.asarray(t[:nth3], dtype=float),
-                        np.asarray(rho_full_fn(t[nth3 : nth3 + n_work]), dtype=float),
-                    ]
-                )
-                if include_log_phi:
-                    sp_t = np.append(sp_t, t[-1])
-                return _fit4_port(
-                    g3["X"],
-                    g3["y"],
-                    sp_t,
-                    g3["Eb"],
-                    g3["UrS"],
-                    family=family,
-                    weights=g3["weights"],
-                    start=g3["start"],
-                    etastart=g3["etastart"],
-                    mustart=g3["mustart"],
-                    offset=g3["offset"],
-                    U1=g3["U1"],
-                    Mp=g3["Mp"],
-                    epsilon=eps3,
-                    maxit=g3["maxit"],
-                    deriv=d,
-                    gamma=g3["gamma"],
-                    scale=g3["scale"],
-                    score_type=g3["score_type"],
-                    null_coef=g3["null_coef"],
-                    use_wz=g3["use_wz"],
-                )
-            rho_t, lp_t = _split(t)
-            sp_t = np.asarray(rho_t, dtype=float)
-            if include_log_phi:
-                sp_t = np.append(sp_t, lp_t)
-            return _fit3_port(
-                g3["X"],
-                g3["y"],
-                sp_t,
-                g3["Eb"],
-                g3["UrS"],
-                family=fam3,
-                weights=g3["weights"],
-                start=g3["start"],
-                etastart=g3["etastart"],
-                mustart=g3["mustart"],
-                offset=g3["offset"],
-                U1=g3["U1"],
-                Mp=g3["Mp"],
-                epsilon=eps3,
-                maxit=g3["maxit"],
-                scale_est=g3["scale_est"],
-                deriv=d,
-                gamma=g3["gamma"],
-                scale=g3["scale"],
-                score_type=g3["score_type"],
-                null_coef=g3["null_coef"],
-                pearson_extra=g3.get("pearson_extra", 0.0),
-                dev_extra=g3.get("dev_extra", 0.0),
-                n_true=g3["n_true"],
-                binom_n=g3["binom_n"],
-                x_finite=g3["x_finite"],
-                cache=g3["cache"],
-            )
+            sp_t = _g3_sp(t, g3, rho_full_fn, n_work, include_log_phi)
+            return _g3_fit(g3, family, fam3, sp_t, d, g3["start"], g3["mustart"], eps3)
 
         def _eval(t, deriv=2):
             fit_t = _fit3_at(t, deriv)
@@ -4879,44 +1107,14 @@ def newton(
 
         def _hess(rho, log_phi, fit):
             return _to_w3_hess(np.asarray(fit[sname3 + "2"], dtype=float))
-    elif criterion == "GACV":
-        # GACV (gam.fit3.r:751): a GCV sibling for scale-unknown standard
-        # families. ρ-only; analytic gradient + Hessian.
-        _eval, _grad, _hess = _mk_score_closures("GACV")
-    elif criterion == "PREML":
-        # P-REML / P-ML (gam.fit3.r:640-665): the Laplace (RE)ML criterion
-        # with the Pearson-Laplace scale φ = P/(n−Mp) plugged in (γ≡1),
-        # ρ-only. `_gam_fit3_score` profiles φ_P internally for the value
-        # (via `_phi_pearson`) and uses `_preml_grad`/`_preml_hessian`.
-        _eval, _grad, _hess = _mk_score_closures("PREML")
-    else:  # GCV
-        _eval, _grad, _hess = _mk_score_closures("GCV")
 
-    is_reml = criterion in ("REML", "REML5", "PREML") or (
-        criterion == "REML3" and g3["sname"] == "REML"
-    )
+    is_reml = criterion == "REML5" or g3["sname"] == "REML"
 
     def _score_scale(fit_, val):
         # mgcv's score.scale: |scale.est| + |score| (GCV/UBRE) or
-        # |log(scale.est)| + |score| (REML). scale.est is gam.fit3's
-        # estimator — Pearson with the Fletcher (2012) correction
-        # (gam.fit3.r:596-603, mgcv's default scale.est); for
-        # known-scale families it is 1.
-        if criterion == "REML3":
-            scale_est = float(fit_["scale.est"])
-        elif family.scale_known:
-            scale_est = 1.0
-        else:
-            scale_est = _fit3_scale_est(
-                fit_,
-                family=family,
-                y=y,
-                wt=wt,
-                n=n,
-                X=X,
-                control=control,
-                fisher_view_fn=fisher_view_fn,
-            )
+        # |log(scale.est)| + |score| (REML), with gam.fit3's scale.est, and
+        # gam.fit5's, which is 1 (gam.fit4.r:1453)
+        scale_est = float(fit_["scale.est"]) if criterion == "REML3" else 1.0
         if is_reml:
             scale_est_safe = max(scale_est, 1e-300)
             return abs(np.log(scale_est_safe)) + abs(val)
@@ -4934,8 +1132,9 @@ def newton(
     # all active so the iter has something to move.
     rho0, log_phi0 = _split(theta)
     grad = _grad(rho0, log_phi0, fit)
+    # t(L) %*% hess %*% L as formed, its triangles possibly an ulp apart:
+    # eigen() reads the lower one (gam.fit3.r:1372, 1438)
     H = _hess(rho0, log_phi0, fit)
-    H = 0.5 * (H + H.T)
     score_scale = _score_scale(fit, f_prev)
     uconv_ind = np.abs(grad) > score_scale * conv_tol
     if not np.any(uconv_ind):
@@ -5123,15 +1322,9 @@ def newton(
         # Recompute grad/hess at the new θ (gam.fit3.r:1505-1508).
         # The convergence test and active-set update use these
         # post-step values, mirroring mgcv's gam.fit3 deriv=2 refit.
-        # The family θ state must be re-pinned to the ACCEPTED point:
-        # _eval mutates it at every trial candidate, and the accepted
-        # candidate is not necessarily the last one evaluated
-        # (step-halving / SD line searches probe past it).
-        _apply_family_theta(theta)
         rho_n, log_phi_n = _split(theta)
         grad = _grad(rho_n, log_phi_n, fit)
         H = _hess(rho_n, log_phi_n, fit)
-        H = 0.5 * (H + H.T)
         last_grad, last_hess = grad, H
 
         # mgcv's outer convergence test (gam.fit3.r:1646-1658):
@@ -5230,7 +1423,6 @@ def newton(
                         theta1[i] = theta1[i] - step_dir[i]
                         break
                     f1 = f1_new
-            _apply_family_theta(theta)
         if g5 is not None:
             g5["start"] = start_ec
         edge_theta1 = theta1
@@ -5255,249 +1447,385 @@ def newton(
     }
 
 
-def bfgs(
-    theta0, *, conv_tol=1e-6, max_Nstep=3.0, max_step=200, g5, family, L, rho_full_fn
-):
-    """mgcv ``bfgs`` (gam.fit3.r:1722-2141) for general families.
+# the outer optimizers gam.outer runs on gam.fit3 (mgcv.r:1665-1717)
+_OUTER_FIT3 = (
+    ("outer", "newton"),
+    ("outer", "bfgs"),
+    ("outer", "nlm"),
+    ("outer", "optim"),
+)
 
-    BFGS over the REML5 score using only ``gam.fit5`` at deriv ≤ 1
-    (score ``REML`` + gradient ``REML1`` + the ``dVkk`` curvature
-    matrix). This is the outer optimizer mgcv coerces to for
-    ``available.derivs == 1`` families (mgcv.r:1907) — ``mvn`` and any
-    custom family that supplies ll only to the dH/trace order
-    (gamlss_gH deriv ≤ 2), where Newton's REML2 (needing the ll's
-    ``trHid2H``, gamlss_gH deriv 3) is unavailable.
 
-    Step lengths meet the Wolfe conditions via Nocedal & Wright
-    (2006) Algorithms 3.5 (main loop) and 3.6 (``zoom`` bisection).
-    The initial inverse Hessian is seeded by finite-differencing the
-    gradient, then adjusted on the first accepted step (mgcv's p143
-    variant). ``score.scale = 1 + |score|`` (REML path; general
-    families have ``scale.est ≡ 1``). The working-infinite-sp
-    roll-back (gam.fit3.r:2065-2100) is ported for parity.
+def _g3_sp(t, g3, rho_full_fn, n_work, include_log_phi):
+    """``L %*% lsp + lsp0`` for gam.fit3/gam.fit4 from the outer vector
+    ``t``: an extended family's estimated parameters first, then the
+    smoothing parameters, then the log scale when (RE)ML estimates it
+    (estimate.gam, mgcv.r:2025-2057)."""
+    t = np.asarray(t, dtype=float)
+    nth = int(g3.get("nth", 0)) if g3.get("fit4") else 0
+    sp_t = np.concatenate(
+        [t[:nth], np.asarray(rho_full_fn(t[nth : nth + n_work]), dtype=float)]
+    )
+    if include_log_phi:
+        sp_t = np.append(sp_t, t[-1])
+    return sp_t
 
-    ``theta0`` is the *working* log-sp seed; the returned vector is
-    the converged working log-sp. ``outer_info`` is populated
-    with ``conv``/``iter``/``grad``/``hess``/``score.hist`` like
-    mgcv's ``object$outer.info``; the accepted deriv-1 fit is cached
-    on ``g5["fit"]`` so the caller never refits.
-    """
 
-    fam = family
-    n_sp = int(np.asarray(theta0).size)
-    eps_mach = float(np.finfo(float).eps)
+def _g3_fit(g3, family, fam3, sp, deriv, start, mustart, epsilon):
+    """One gam.fit3 call as the outer optimizers make it, gam.fit4 for an
+    extended family (gam.fit3.r:106); ``fam3`` is the family gam.fit3
+    fits (bam's compressed refits are Gaussian, bam.r:932)."""
+    if g3.get("fit4"):
+        from ._fit4 import gam_fit4 as _fit4_port
 
-    # mgcv caps the inner tolerance control$epsilon at conv.tol/100
-    # (gam.fit3.r:1797).
-    inner_eps = min(float(g5["epsilon"]), conv_tol / 100.0)
-
-    def _to_working(g):
-        return g if L is None else L.T @ g
-
-    def _fit5(lsp_work, d):
-        rho = rho_full_fn(np.asarray(lsp_work, dtype=float))
-        fit = _gam_fit5(
-            g5["X"],
-            g5["y"],
-            rho,
-            g5["sl"],
-            family=fam,
-            lpi=g5["lpi"],
-            weights=g5["weights"],
-            offset=g5["offsets"],
-            Mp=g5["Mp"],
-            deriv=d,
-            start=g5["start"],
-            gamma=g5["gamma"],
-            epsilon=inner_eps,
-            maxit=g5["maxit"],
+        return _fit4_port(
+            g3["X"],
+            g3["y"],
+            sp,
+            g3["Eb"],
+            g3["UrS"],
+            family=family,
+            weights=g3["weights"],
+            start=start,
+            etastart=g3["etastart"],
+            mustart=mustart,
+            offset=g3["offset"],
+            U1=g3["U1"],
+            Mp=g3["Mp"],
+            epsilon=epsilon,
+            maxit=g3["maxit"],
+            deriv=deriv,
+            gamma=g3["gamma"],
+            scale=g3["scale"],
+            score_type=g3["score_type"],
+            null_coef=g3["null_coef"],
+            use_wz=g3["use_wz"],
         )
-        g5["start"] = fit["coefficients"]
-        return fit
+    from ._fit3 import gam_fit3 as _fit3_port
 
-    def _dvkk_diag(fit):
-        dV = np.asarray(fit["dVkk"], dtype=float)
+    return _fit3_port(
+        g3["X"],
+        g3["y"],
+        np.asarray(sp, dtype=float),
+        g3["Eb"],
+        g3["UrS"],
+        family=fam3,
+        weights=g3["weights"],
+        start=start,
+        etastart=g3["etastart"],
+        mustart=mustart,
+        offset=g3["offset"],
+        U1=g3["U1"],
+        Mp=g3["Mp"],
+        epsilon=epsilon,
+        maxit=g3["maxit"],
+        scale_est=g3["scale_est"],
+        deriv=deriv,
+        gamma=g3["gamma"],
+        scale=g3["scale"],
+        score_type=g3["score_type"],
+        null_coef=g3["null_coef"],
+        pearson_extra=g3.get("pearson_extra", 0.0),
+        dev_extra=g3.get("dev_extra", 0.0),
+        n_true=g3["n_true"],
+        binom_n=g3["binom_n"],
+        x_finite=g3["x_finite"],
+        cache=g3["cache"],
+    )
+
+
+def bfgs3(
+    lsp,
+    *,
+    conv_tol=1e-6,
+    maxNstep=3.0,
+    g3,
+    family,
+    rho_full_fn,
+    n_work,
+    T_work,
+    include_log_phi,
+):
+    """mgcv ``bfgs`` (gam.fit3.r:1722-2141) over gam.fit3, or gam.fit4 for
+    an extended family, on the outer vector ``lsp`` (estimated family
+    parameters, working log smoothing parameters, log scale). ``T_work``
+    is mgcv's ``L`` without the family parameters' block (``None`` for the
+    identity). See :func:`_bfgs_core`."""
+    fam3 = g3.get("family")
+    if fam3 is None:
+        fam3 = family
+    # if (control$epsilon>conv.tol/100) control$epsilon <- conv.tol/100
+    epsilon = min(float(g3["epsilon"]), conv_tol / 100.0)
+    nth = int(g3.get("nth", 0)) if g3.get("fit4") else 0
+    L = T_work
+    if L is not None and nth:
+        La = np.zeros((L.shape[0] + nth, L.shape[1] + nth))
+        La[:nth, :nth] = np.eye(nth)
+        La[nth:, nth:] = L
+        L = La
+
+    def _fit(t, d, start, mustart):
+        sp_t = _g3_sp(t, g3, rho_full_fn, n_work, include_log_phi)
+        return _g3_fit(g3, family, fam3, sp_t, d, start, mustart, epsilon)
+
+    return _bfgs_core(
+        lsp,
+        fit=_fit,
+        L=L,
+        nth=nth,
+        sname=g3["sname"],
+        reml=g3["score_type"] in ("REML", "P-REML", "ML", "P-ML"),
+        conv_tol=conv_tol,
+        maxNstep=maxNstep,
+        start=g3["start"],
+        mustart=g3["mustart"],
+    )
+
+
+def _bfgs_core(
+    lsp,
+    *,
+    fit,
+    L,
+    nth,
+    sname,
+    reml,
+    conv_tol,
+    maxNstep,
+    start,
+    mustart,
+    max_step=200,
+):
+    """The body of mgcv's ``bfgs`` (gam.fit3.r:1722-2141). BFGS on the
+    outer vector ``lsp`` with step lengths meeting the Wolfe conditions by
+    Nocedal and Wright's algorithms 3.5 and 3.6 (``zoom``), the initial
+    inverse Hessian from a finite difference of the gradient made positive
+    definite, and the roll back of working-infinite smoothing parameters.
+    ``fit(lsp, deriv, start, mustart)`` is gam.fit3 at ``L %*% lsp +
+    lsp0``, returning the score ``sname``, its gradient ``sname1``,
+    ``dVkk``, ``coefficients``, ``fitted.values`` and ``scale.est``; ``L``
+    is ``None`` for the identity and ``nth`` counts the family parameters
+    leading ``lsp``. The score scale is ``1 + |score|`` under (RE)ML
+    (``reml``), else ``|scale.est| + |score|``. Returns the converged
+    ``lsp`` as ``theta``, the final deriv-1 fit as ``object`` and
+    ``outer_info`` (``conv``, ``iter``, ``grad``, ``hess``, the inverse of
+    the BFGS Hessian, ``score.hist``, ``score``)."""
+    sname1 = sname + "1"
+    lsp = np.asarray(lsp, dtype=float).copy()
+    k = lsp.size
+    Lm = np.eye(k) if L is None else L
+    _fit = fit
+
+    def _tL(g):
+        # t(L) %*% b[[sname1]]
+        g = np.asarray(g, dtype=float)
         if L is None:
-            return np.diag(dV).copy()
-        return np.diag(L.T @ dV @ L)
+            return g.copy()
+        return r_matprod(np.ascontiguousarray(L.T), g.reshape(-1, 1))[:, 0]
 
-    def _grad(fit):
-        return _to_working(np.asarray(fit["REML1"], dtype=float))
-
-    spind = np.ones(n_sp, dtype=bool)
-
-    ilsp = np.asarray(theta0, dtype=float).copy()
-    initial_lsp = ilsp.copy()
-
-    b = _fit5(ilsp, 1)
-    score = float(b["REML"])
-    grad = _grad(b)
-    i_dvkk = _dvkk_diag(b)
-    start0 = g5["start"].copy()
-    i_score = score
-    i_grad = grad.copy()
-    score_scale = 1.0 + abs(i_score)
-
-    # ---- FD inverse-Hessian seed (gam.fit3.r:1852-1873) -----------
-    Bmat = np.eye(n_sp)
-    feps = 1e-4
-    for k in range(n_sp):
-        jlsp = ilsp.copy()
-        jlsp[k] += feps
-        g5["start"] = start0.copy()
-        bk = _fit5(jlsp, 1)
-        grad1 = _grad(bk)
-        Bmat[k, :] = (grad1 - grad) / feps
-    Bmat = (Bmat + Bmat.T) / 2.0
-    evals, evecs = _r_eigen_sym(Bmat)
-    evals = np.abs(evals)
-    thresh = float(np.max(evals)) * 1e-4 if evals.size else 0.0
-    evals[evals < thresh] = thresh
-    Bmat = r_matprod(evecs, np.ascontiguousarray(evecs.T) / evals[:, None])
-    g5["start"] = start0.copy()
-
-    c1, c2 = 1e-4, 0.9  # Wolfe constants
-    score_hist = [i_score]
-    uconv = np.ones(n_sp, dtype=bool)
-    rolled_back = False
-    cur = {
+    initial_lsp = lsp.copy()
+    ilsp = lsp.copy()
+    b = _fit(ilsp, 1, start, mustart)
+    initial = {
         "alpha": 0.0,
-        "score": i_score,
-        "grad": i_grad,
-        "dVkk": i_dvkk,
-        "start": start0.copy(),
+        "mustart": b["fitted.values"],
+        "start": b["coefficients"],
     }
-    step = np.zeros(n_sp)
-    trial = None
-    ct = "iteration limit reached"
-    iters = 0
+    score = float(b[sname])
+    grad = _tL(b[sname1])
+
+    # dVkk refers to the smoothing parameters only: L reduced to them
+    nr_dv = np.asarray(b["dVkk"]).shape[0]
+    if nth > 0:
+        nind = Lm.shape[1] - nth - (1 if nth + nr_dv < Lm.shape[0] else 0)
+        spind = nth + np.arange(nind) if nind > 0 else np.zeros(0, dtype=int)
+        rspind = nth + np.arange(nr_dv)
+    else:
+        nind = Lm.shape[1] - (1 if nr_dv < Lm.shape[0] else 0)
+        spind = np.arange(nind) if nind > 0 else np.zeros(0, dtype=int)
+        rspind = np.arange(nr_dv)
+    L0 = np.ascontiguousarray(Lm[np.ix_(rspind, spind)])
+
+    def _dvkk(fit):
+        # diag(t(L0) %*% b$dVkk %*% L0)
+        if spind.size == 0:
+            return np.zeros(0)
+        dV = np.asarray(fit["dVkk"], dtype=float)
+        return np.diag(r_matprod(r_matprod(np.ascontiguousarray(L0.T), dV), L0))
+
+    initial["dVkk"] = _dvkk(b)
+    initial["score"] = score
+    initial["grad"] = grad
+    initial["scale.est"] = float(b["scale.est"])
+    if reml:
+        score_scale = 1.0 + abs(initial["score"])
+    else:
+        score_scale = abs(initial["scale.est"]) + abs(initial["score"])
+    start0 = b["coefficients"]
+    mustart0 = b["fitted.values"]
+
+    B = np.eye(k)
+    feps = 1e-4
+    for i in range(k):
+        jlsp = lsp.copy()
+        jlsp[i] = jlsp[i] + feps
+        bi = _fit(jlsp, 1, start0, mustart0)
+        grad1 = _tL(bi[sname1])
+        B[i, :] = (grad1 - grad) / feps
+    # force the initial Hessian positive definite, and invert
+    B = (B + B.T) / 2.0
+    ev, V = _r_eigen_sym(B)
+    ev = np.abs(ev)
+    thresh = float(np.max(ev)) * 1e-4
+    ev[ev < thresh] = thresh
+    B = r_matprod(V, np.ascontiguousarray(V.T) / ev[:, None])
+    ilsp = lsp.copy()
+    c1, c2 = 1e-4, 0.9
+    score_hist = [initial["score"]]
+    uconv = np.ones(k, dtype=bool)
+    rolled_back = False
+    step = np.zeros(k)
 
     def zoom(lo, hi):
         for _ in range(40):
-            al = (lo["alpha"] + hi["alpha"]) / 2.0
-            tr = {"alpha": al}
-            lspz = ilsp + step * al
-            g5["start"] = cur["start"].copy()
-            bz = _fit5(lspz, 0)
-            tr["score"] = float(bz["REML"])
-            tr["start"] = g5["start"].copy()
+            tr = {"alpha": (lo["alpha"] + hi["alpha"]) / 2.0}
+            lsp_z = ilsp + step * tr["alpha"]
+            bz = _fit(lsp_z, 0, initial["start"], initial["mustart"])
+            tr["mustart"] = bz["fitted.values"]
+            tr["scale.est"] = float(bz["scale.est"])
+            tr["start"] = bz["coefficients"]
+            tr["score"] = float(bz[sname])
             if (
-                tr["score"] > cur["score"] + al * c1 * cur["dscore"]
+                tr["score"] > initial["score"] + tr["alpha"] * c1 * initial["dscore"]
                 or tr["score"] >= lo["score"]
             ):
                 hi = tr
             else:
-                g5["start"] = cur["start"].copy()
-                bz = _fit5(lspz, 1)
-                tr["grad"] = _grad(bz)
-                tr["dVkk"] = _dvkk_diag(bz)
-                tr["start"] = g5["start"].copy()
-                tr["dscore"] = float(np.sum(step * tr["grad"]))
-                if abs(tr["dscore"]) <= -c2 * cur["dscore"]:
+                bz = _fit(lsp_z, 1, initial["start"], initial["mustart"])
+                tr["grad"] = _tL(bz[sname1])
+                tr["dVkk"] = _dvkk(bz)
+                tr["scale.est"] = float(bz["scale.est"])
+                tr["dscore"] = r_sum(step * tr["grad"])
+                if abs(tr["dscore"]) <= -c2 * initial["dscore"]:
                     return tr
                 if tr["dscore"] * (hi["alpha"] - lo["alpha"]) >= 0:
                     hi = lo
                 lo = tr
         return None
 
+    it = 0
+    trial = None
+    converged = False
     for it in range(1, max_step + 1):
-        iters = it
-        step = np.zeros(n_sp)
-        step[uconv] = -(Bmat[np.ix_(uconv, uconv)] @ i_grad[uconv])
-        if float(np.sum(step * i_grad)) >= 0:  # not descending
-            step = -np.diag(Bmat) * i_grad
+        step = np.zeros(k)
+        if np.any(uconv):
+            step[uconv] = r_matprod(
+                np.ascontiguousarray(-B[np.ix_(uconv, uconv)]),
+                initial["grad"][uconv].reshape(-1, 1),
+            )[:, 0]
+        if r_sum(step * initial["grad"]) >= 0:
+            # not descending: scaled steepest descent
+            step = -np.diag(B) * initial["grad"]
             step[~uconv] = 0.0
-        ms = float(np.max(np.abs(step))) if step.size else 0.0
-        if ms > max_Nstep:
-            alpha = max_Nstep / ms
-            alpha_max = alpha * 1.05
+        ms = float(np.max(np.abs(step)))
+        trial = {}
+        if ms > maxNstep:
+            trial["alpha"] = maxNstep / ms
+            alpha_max = trial["alpha"] * 1.05
         else:
-            alpha = 1.0
-            alpha_max = min(2.0, max_Nstep / ms) if ms > 0 else 2.0
-        cur["dscore"] = float(np.sum(step * i_grad))
-        prev = dict(cur)
-        trial = {"alpha": alpha}
+            trial["alpha"] = 1.0
+            alpha_max = min(2.0, maxNstep / ms if ms > 0 else math.inf)
+        initial["dscore"] = r_sum(step * initial["grad"])
+        prev = initial
         deriv = 1
-        while True:  # N&W Alg 3.5
+        while True:  # step length control, N&W Alg 3.5
             lsp = ilsp + trial["alpha"] * step
-            g5["start"] = prev["start"].copy()
-            b = _fit5(lsp, deriv)
-            trial["score"] = float(b["REML"])
+            b = _fit(lsp, deriv, prev["start"], prev["mustart"])
+            trial["score"] = float(b[sname])
             if deriv > 0:
-                trial["grad"] = _grad(b)
-                trial["dVkk"] = _dvkk_diag(b)
-                trial["dscore"] = float(np.sum(trial["grad"] * step))
+                trial["grad"] = _tL(b[sname1])
+                trial["dVkk"] = _dvkk(b)
+                trial["dscore"] = r_sum(trial["grad"] * step)
                 deriv = 0
             else:
-                trial["grad"] = None
-                trial["dscore"] = None
-            trial["start"] = g5["start"].copy()
-            if trial["score"] > cur["score"] + c1 * trial["alpha"] * cur["dscore"] or (
-                deriv == 0 and trial["score"] >= prev["score"]
-            ):
+                trial.pop("grad", None)
+                trial.pop("dscore", None)
+            trial["mustart"] = b["fitted.values"]
+            trial["start"] = b["coefficients"]
+            trial["scale.est"] = float(b["scale.est"])
+            # first Wolfe condition, sufficient decrease
+            if trial["score"] > initial["score"] + c1 * trial["alpha"] * initial[
+                "dscore"
+            ] or (deriv == 0 and trial["score"] >= prev["score"]):
                 trial = zoom(prev, trial)
                 break
-            if trial["dscore"] is None:  # need gradient at trial
-                g5["start"] = trial["start"].copy()
-                b = _fit5(lsp, 1)
-                trial["grad"] = _grad(b)
-                trial["dscore"] = float(np.sum(trial["grad"] * step))
-                trial["dVkk"] = _dvkk_diag(b)
-                trial["start"] = g5["start"].copy()
-            if abs(trial["dscore"]) <= -c2 * cur["dscore"]:
-                break  # Wolfe 2 met
-            if trial["dscore"] >= 0:  # increase at trial end
+            if "dscore" not in trial:
+                b = _fit(lsp, 1, trial["start"], trial["mustart"])
+                trial["grad"] = _tL(b[sname1])
+                trial["dscore"] = r_sum(trial["grad"] * step)
+                trial["scale.est"] = float(b["scale.est"])
+                trial["dVkk"] = _dvkk(b)
+            if abs(trial["dscore"]) <= -c2 * initial["dscore"]:
+                break  # second Wolfe condition met
+            if trial["dscore"] >= 0:
                 trial = zoom(trial, prev)
                 break
-            prev = dict(trial)
+            prev = trial
             if trial["alpha"] == alpha_max:
                 break
-            trial["alpha"] = min(prev["alpha"] * 1.3, alpha_max)
+            trial = {"alpha": min(prev["alpha"] * 1.3, alpha_max)}
 
         if trial is None:  # step failed
             lsp = ilsp.copy()
             if rolled_back:
                 break
-            uconv = np.abs(i_grad) > score_scale * conv_tol * 0.1
+            # working infinite smoothing parameters?
+            uconv = np.abs(initial["grad"]) > score_scale * conv_tol * 0.1
             uconv[spind] = uconv[spind] | (
-                np.abs(i_dvkk)[spind] > score_scale * conv_tol * 0.1
+                np.abs(initial["dVkk"]) > score_scale * conv_tol * 0.1
             )
             if np.sum(~uconv) == 0:
                 break
-            trial = dict(cur)
+            trial = dict(initial)
             converged = True
-        else:  # BFGS inverse-Hessian update
-            yg = trial["grad"] - i_grad
-            step_full = step * trial["alpha"]
-            rho_bfgs = float(np.sum(yg * step_full))
-            if rho_bfgs > 0:
+        else:  # update the inverse Hessian
+            yg = trial["grad"] - initial["grad"]
+            step = step * trial["alpha"]
+            rho = r_sum(yg * step)
+            if rho > 0:
                 if it == 1:
-                    Bmat = Bmat * trial["alpha"]
-                rinv = 1.0 / rho_bfgs
-                Bmat = Bmat - rinv * np.outer(step_full, yg @ Bmat)
-                Bmat = (
-                    Bmat
-                    - rinv * np.outer(Bmat @ yg, step_full)
-                    + rinv * np.outer(step_full, step_full)
+                    # initial step: scale as the step taken (N&W p143)
+                    B = B * trial["alpha"]
+                rho = 1.0 / rho
+                sc = step.reshape(-1, 1)
+                B = B - rho * r_matprod(sc, r_matprod(yg.reshape(1, -1), B))
+                B = (
+                    B
+                    - rho * r_matprod(r_matprod(B, yg.reshape(-1, 1)), sc.T)
+                    + rho * r_matprod(sc, sc.T)
                 )
             score_hist.append(trial["score"])
-            ilsp = ilsp + step_full
+            ilsp = ilsp + step
             lsp = ilsp.copy()
             converged = True
-            score_scale = 1.0 + abs(trial["score"])
+            if reml:
+                score_scale = 1.0 + abs(trial["score"])
+            else:
+                score_scale = abs(trial["scale.est"]) + abs(trial["score"])
             uconv = np.abs(trial["grad"]) > score_scale * conv_tol
             if np.sum(uconv):
                 converged = False
+            # tighter than convergence
             uconv = np.abs(trial["grad"]) > score_scale * conv_tol * 0.1
             uconv[spind] = uconv[spind] | (
-                np.abs(trial["dVkk"])[spind] > score_scale * conv_tol * 0.1
+                np.abs(trial["dVkk"]) > score_scale * conv_tol * 0.1
             )
-            if abs(i_score - trial["score"]) > score_scale * conv_tol:
+            if abs(initial["score"] - trial["score"]) > score_scale * conv_tol:
                 if not np.sum(uconv):
-                    uconv = np.ones(n_sp, dtype=bool)
+                    uconv = np.ones(k, dtype=bool)
                 converged = False
-
-        # roll back any "working infinite" sps (gam.fit3.r:2065-2100)
+        # roll back working infinite smoothing parameters to where the
+        # score carries information about them
         if converged:
             if np.sum(~uconv) == 0 or rolled_back:
                 break
@@ -5506,53 +1834,109 @@ def bfgs(
             uconv0 = uconv.copy()
             while np.sum(~uconv0) > 0 and counter < 5:
                 lsp[~uconv0] = lsp[~uconv0] * 0.8 + initial_lsp[~uconv0] * 0.2
-                g5["start"] = trial["start"].copy()
-                b = _fit5(lsp, 1)
-                trial["score"] = float(b["REML"])
-                trial["grad"] = _grad(b)
-                trial["dscore"] = float(np.sum(trial["grad"] * step))
-                trial["dVkk"] = _dvkk_diag(b)
-                trial["start"] = g5["start"].copy()
+                b = _fit(lsp, 1, trial["start"], trial["mustart"])
+                trial["score"] = float(b[sname])
+                trial["grad"] = _tL(b[sname1])
+                trial["dscore"] = r_sum(trial["grad"] * step)
+                trial["scale.est"] = float(b["scale.est"])
+                trial["dVkk"] = _dvkk(b)
                 counter += 1
                 uconv0 = np.abs(trial["grad"]) > score_scale * conv_tol * 20
                 uconv0[spind] = uconv0[spind] | (
-                    np.abs(trial["dVkk"])[spind] > score_scale * conv_tol * 20
+                    np.abs(trial["dVkk"]) > score_scale * conv_tol * 20
                 )
                 uconv0 = uconv0 | uconv
-            uconv = np.ones(n_sp, dtype=bool)
+            uconv = np.ones(k, dtype=bool)
             ilsp = lsp.copy()
-
-        cur = dict(trial)
-        cur["alpha"] = 0.0
-        i_score = trial["score"]
-        i_grad = np.asarray(trial["grad"], dtype=float).copy()
-        i_dvkk = np.asarray(trial["dVkk"], dtype=float).copy()
+        initial = dict(trial)
+        initial["alpha"] = 0.0
 
     if trial is None:
         ct = "step failed"
         lsp = ilsp.copy()
-    elif iters == max_step:
+        trial = initial
+    elif it == max_step:
         ct = "iteration limit reached"
     else:
         ct = "full convergence"
-
-    # ---- final fit (gam.fit3.r:2116) ------------------------------
-    g5["start"] = (cur.get("start", start0)).copy()
-    bfin = _fit5(lsp, 1)
-    g5["fit"] = bfin
-    gfin = _grad(bfin)
-    evals, evecs = _r_eigen_sym(Bmat)
-    keep = evals > float(np.max(evals)) * eps_mach**0.9
-    inv = np.where(keep, 1.0 / np.where(keep, evals, 1.0), 0.0)
-    hess = r_matprod(evecs, inv[:, None] * np.ascontiguousarray(evecs.T))
-    outer_info = {
-        "conv": ct,
-        "iter": iters,
-        "grad": gfin,
-        "hess": hess,
-        "score.hist": np.asarray(score_hist, dtype=float),
+    b = _fit(lsp, 1, trial["start"], trial["mustart"])
+    score = float(b[sname])
+    grad = _tL(b[sname1])
+    # the approximate Hessian, the pseudo-inverse of B
+    ev, V = _r_eigen_sym(B)
+    ind = ev > float(np.max(ev)) * float(np.finfo(float).eps) ** 0.9
+    ev = np.where(ind, 1.0 / np.where(ind, ev, 1.0), 0.0)
+    hess = r_matprod(V, ev[:, None] * np.ascontiguousarray(V.T))
+    for w in b.get("warn") or ():
+        warnings.warn(str(w), stacklevel=2)
+    return {
+        "theta": lsp,
+        "object": b,
+        "outer_info": {
+            "conv": ct,
+            "iter": it,
+            "grad": grad,
+            "hess": hess,
+            "score.hist": np.asarray(score_hist, dtype=float),
+            "score": score,
+        },
     }
-    return {"theta": ilsp, "outer_info": outer_info}
+
+
+def bfgs(
+    theta0, *, conv_tol=1e-6, max_Nstep=3.0, max_step=200, g5, family, L, rho_full_fn
+):
+    """mgcv ``bfgs`` (gam.fit3.r:1722-2141) for general families, whose
+    gam.fit3 calls go to gam.fit5 (gam.fit3.r:100-104): the REML score,
+    its gradient and ``dVkk`` from fits at ``deriv`` 0 or 1. It is the
+    outer optimizer mgcv takes for a family whose likelihood has only
+    first derivatives of its Hessian (``available.derivs == 1``,
+    mgcv.r:1907), where newton's second derivatives are unavailable, and
+    any general family asking for it. See :func:`_bfgs_core`.
+
+    ``theta0`` is the working log smoothing parameters; the returned
+    ``theta`` the converged ones. The final deriv-1 fit is left on
+    ``g5["fit"]`` and its coefficients on ``g5["start"]``."""
+    inner_eps = min(float(g5["epsilon"]), conv_tol / 100.0)
+
+    def _fit(lsp_work, d, start, mustart):
+        fit = _gam_fit5(
+            g5["X"],
+            g5["y"],
+            rho_full_fn(np.asarray(lsp_work, dtype=float)),
+            g5["sl"],
+            family=family,
+            lpi=g5["lpi"],
+            weights=g5["weights"],
+            offset=g5["offsets"],
+            Mp=g5["Mp"],
+            deriv=d,
+            start=start,
+            gamma=g5["gamma"],
+            epsilon=inner_eps,
+            maxit=g5["maxit"],
+            x_attr=g5.get("x_attr"),
+        )
+        fit["fitted.values"] = fit["fitted_values"]
+        fit["scale.est"] = fit["scale_est"]
+        return fit
+
+    res = _bfgs_core(
+        theta0,
+        fit=_fit,
+        L=L,
+        nth=0,
+        sname="REML",
+        reml=True,
+        conv_tol=conv_tol,
+        maxNstep=max_Nstep,
+        start=g5["start"],
+        mustart=None,
+        max_step=max_step,
+    )
+    g5["fit"] = res["object"]
+    g5["start"] = res["object"]["coefficients"]
+    return {"theta": res["theta"], "outer_info": res["outer_info"]}
 
 
 def gam_outer(
@@ -5562,7 +1946,6 @@ def gam_outer(
     criterion,
     control,
     include_log_phi=False,
-    include_family_theta=False,
     newton_fn=None,
     bfgs_fn=None,
 ):
@@ -5586,7 +1969,6 @@ def gam_outer(
         theta0,
         criterion=criterion,
         include_log_phi=include_log_phi,
-        include_family_theta=include_family_theta,
         conv_tol=_nt["conv_tol"],
         max_step=_nt["maxNstep"],
         max_sd_step=_nt["maxSstep"],
@@ -5598,36 +1980,28 @@ def gam_outer_nlm_optim(
     theta0,
     *,
     optimizer2,
-    criterion,
     fscale,
     control,
     include_log_phi,
-    include_family_theta,
     n_work,
     family,
-    scale_fixed_value,
-    fit_fn,
-    score_fn,
     rho_full_fn,
     T_working_fn,
-    g3=None,
+    g3,
 ):
     """mgcv ``gam.outer``'s nlm/optim branch (mgcv.r:1692-1717) with the
     three gam.fit3 objective wrappers it drives — ``gam2objective``
     (deriv-0 score), ``gam2derivative`` (deriv-1 gradient) and
     ``gam4objective`` (score + gradient attribute for nlm), all from
-    gam.fit3.r:2145-2211.
+    gam.fit3.r:2145-2211, on the gam.fit3 port (gam.fit4 for an extended
+    family).
 
-    The optimizer sees mgcv's lsp layout ``[θ_fam | ρ_work | log φ?]``
-    (estimate.gam prepends family θ, mgcv.r:2040-2057, and appends the
-    log-scale slot) so that every dot product and line-search decision
-    inside :func:`hea.R.optimize.nlm` / :func:`hea.R.optimize.optim`
-    accumulates in exactly R's coordinate order; hea's working layout
-    ``[ρ_work | log φ? | θ_fam]`` is recovered by an exact permutation
-    at the score boundary. ``L``/``lsp0`` (id-linked / partially fixed
-    sp) are supported exactly as in mgcv: the objectives map working →
-    full lsp via ``rho_full_fn`` and chain gradients back through
-    ``T_work`` (mgcv's ``t(L)%*%ret``).
+    ``theta0`` is mgcv's lsp: an extended family's estimated parameters,
+    the working log smoothing parameters, then the log scale when (RE)ML
+    estimates it (estimate.gam, mgcv.r:2025-2057). ``L``/``lsp0``
+    (id-linked / partially fixed sp) are supported exactly as in mgcv: the
+    objectives map working → full lsp via ``rho_full_fn`` and chain
+    gradients back through ``T_work`` (mgcv's ``t(L)%*%ret``).
 
     nlm is called as mgcv does (mgcv.r:1697-1703): ``typsize = lsp``
     (the *initial* iterate — negative entries are made positive by
@@ -5642,28 +2016,15 @@ def gam_outer_nlm_optim(
     deriv-0 fit (mgcv.r:1711-1716) — so no ``db.drho``-derived pieces
     (Vc/edf2/sp-uncertainty CIs) exist on this path, exactly as for a
     deriv-0 mgcv fit. Returns ``{"theta", "fit", "outer_info",
-    "score"}`` with ``theta`` in hea's working layout.
+    "score"}``.
     """
     from ..R.optimize import nlm as _r_nlm
     from ..R.optimize import optim as _r_optim
 
     theta0 = np.asarray(theta0, dtype=float)
-    n_theta_fam = family.n_theta if include_family_theta else 0
-    n_extra = (1 if include_log_phi else 0) + n_theta_fam
-    T_work = T_working_fn(n_extra)
+    T_work = T_working_fn(1 if include_log_phi else 0)
 
-    fit4 = g3 is not None and bool(g3.get("fit4"))
-
-    def _to_lsp(t):
-        if fit4:  # already mgcv's [theta | log sp | log scale]
-            return np.asarray(t, dtype=float)
-        base = n_work + (1 if include_log_phi else 0)
-        return np.concatenate([t[base : base + n_theta_fam], t[:base]])
-
-    def _to_working(lsp):
-        if fit4:
-            return np.asarray(lsp, dtype=float)
-        return np.concatenate([lsp[n_theta_fam:], lsp[:n_theta_fam]])
+    fit4 = bool(g3.get("fit4"))
 
     def _eval3(lsp, deriv, start):
         # the objectives on the gam.fit3 port: gam.fit3 at
@@ -5718,7 +2079,7 @@ def gam_outer_nlm_optim(
                 out["grad"] = g
             return fit_t, out
 
-        t = _to_working(np.asarray(lsp, dtype=float))
+        t = np.asarray(lsp, dtype=float)
         sp_t = np.asarray(rho_full_fn(t[:n_work]), dtype=float)
         if include_log_phi:
             sp_t = np.append(sp_t, t[n_work])
@@ -5757,46 +2118,24 @@ def gam_outer_nlm_optim(
             out["grad"] = g
         return fit_t, out
 
-    def _eval(lsp, deriv, start=True):
-        if g3 is not None:
-            return _eval3(lsp, deriv, start)
-        t = _to_working(np.asarray(lsp, dtype=float))
-        rho_t = rho_full_fn(t[:n_work])
-        lp_t = float(t[n_work]) if include_log_phi else float(np.log(scale_fixed_value))
-        if n_theta_fam > 0:
-            base = n_work + (1 if include_log_phi else 0)
-            family.set_theta(t[base : base + n_theta_fam])
-        fit_t = fit_fn(rho_t)
-        out = score_fn(
-            rho_t,
-            lp_t,
-            fit_t,
-            deriv,
-            criterion,
-            include_log_phi=include_log_phi,
-            include_family_theta=include_family_theta,
-            T_work=T_work,
-        )
-        return fit_t, out
-
     fit_cell = [None]
 
     def gam2objective(lsp):
-        fit_t, out = _eval(lsp, 0)
+        fit_t, out = _eval3(lsp, 0, True)
         fit_cell[0] = fit_t
         return float(out["score"])
 
     def gam2derivative(lsp):
-        _, out = _eval(lsp, 1, start=False)
-        return _to_lsp(np.asarray(out["grad"], dtype=float))
+        _, out = _eval3(lsp, 1, False)
+        return np.asarray(out["grad"], dtype=float)
 
     def gam4objective(lsp):
-        fit_t, out = _eval(lsp, 1)
+        fit_t, out = _eval3(lsp, 1, True)
         fit_cell[0] = fit_t
-        return (float(out["score"]), _to_lsp(np.asarray(out["grad"], dtype=float)))
+        return (float(out["score"]), np.asarray(out["grad"], dtype=float))
 
     ctrl = control or _GAM_CONTROL_DEFAULTS
-    lsp = _to_lsp(theta0)
+    lsp = theta0.copy()
     if lsp.size == 0:
         b = None  # mgcv's "no.sps"
     elif optimizer2 == "nlm":
@@ -5829,228 +2168,12 @@ def gam_outer_nlm_optim(
         lsp = np.asarray(b["par"], dtype=float)
     # final model fit, with warnings (mgcv.r:1711)
     score = gam2objective(lsp)
-    if g3 is not None:
-        fit_cell[0]["score"] = score
+    fit_cell[0]["score"] = score
     return {
-        "theta": _to_working(lsp),
+        "theta": lsp,
         "fit": fit_cell[0],
         "outer_info": b,
         "score": score,
-    }
-
-
-def efsudr(
-    rho0,
-    *,
-    log_phi0,
-    family,
-    family_mgcv_extended,
-    fit_fn,
-    reml_fn,
-    scale_est_fn,
-    fisher_view_fn,
-    UrS,
-    reparam_Y,
-    reparam_cache,
-    p,
-    n,
-    control,
-    scale_fixed_value,
-):
-    """mgcv ``efsudr`` (gam.fit4.r:822-938): the extended Fellner-Schall
-    outer loop for regular AND extended families, PIRLS by
-    gam.fit3/gam.fit4 at ``scoreType="EFS"`` (→ REML value at deriv 0,
-    plus ``ldetS1 = ∂log|Sλ|₊/∂ρ`` from gam.reparam).
-
-    mgcv threads one ``lsp = [θ_fam | ρ_sp | log φ?]`` vector through the
-    fits; hea's fitters read θ from the family state and φ never enters
-    PIRLS (regular) / enters as ``efs_scale`` (extended EFS), so this
-    port carries the (θ, log φ) slots as explicit state snapshots and
-    re-seeds ``family.set_theta`` before every fit — reproducing lsp
-    threading exactly, including the re-seed from the pre-trial state on
-    step contraction and on a rejected step extension, and mgcv's
-    scale-slot quirk on extension (``lsp2[len] <- log(fit$scale)`` reads
-    the lsp1-fit, not fit2, gam.fit4.r:900).
-
-    Per-fit REML (mgcv units = hea ``_reml``/2, evaluated by
-    ``reml_fn``): regular families at the lsp trial scale
-    (gam.fit3.r:121-124); extended families at the fit's own final scale
-    (``fit.scale_est`` — gam.fit4's local ``scale``, estimate.theta-
-    updated for scale-unknown tw, gam.fit4.r:735). ``gamma`` is 1
-    throughout — gam.outer's efs call drops it (mgcv.r:1665) and efsudr
-    hard-codes ``gamma=1`` (so a user gamma≠1 is ignored on this path,
-    exactly as in mgcv; hea's post-fit ``REML_criterion`` re-evaluates
-    with the user gamma and diverges from mgcv's ``gcv.ubre`` only in
-    that corner).
-
-    The EFS update per penalty (gam.fit4.r:870-878):
-
-        trVS_j = tr(UrSⱼ'Y'(V/φ)Y·UrSⱼ),  bSbⱼ = ‖β'Y·UrSⱼ‖²,
-        a = max(0, ldetS1·e^{−ρ} − trVS),  r = a/max(0,bSb)·φ,
-        ρ' = min(ρ + log(r)·mult, efs.lspmax)
-
-    with Y the total-penalty range basis (mgcv ``U1[,1:(p−Mp)]`` =
-    ``reparam_Y``), V/φ = (X'W_F·X+Sλ)⁻¹ — mgcv's ``rV`` is built from
-    the EXPECTED (Fisher) weights ``wf``, re-factoring when PIRLS ran
-    full Newton (gdi.c:2262 "get rV and K using E(W)"; hea's
-    ``fisher_view_fn``) — and φ the edf-corrected ``fit$scale·n/(n−edf)``
-    for scale-unknown extended families. Step control: ×2 extension when max|Δρ|<.05 improved,
-    halving while worse and mult>1; stop when the EFS step is small and
-    REML flat over 3 steps (``efs.tol``), or the deviance stalls
-    (``100·eps·|dev|`` — mgcv's ``control$eps`` partial-matches
-    ``epsilon``), or after ``efs_maxit`` (mgcv hard-codes 200).
-
-    mgcv's efsudr takes NO ``L``/``lsp0`` (gam.outer:1665 never passes
-    them) — id-linked or partially-fixed smoothing parameters are
-    unsupported upstream; ``estimate_gam`` raises before calling this.
-    """
-    ctrl = control or _GAM_CONTROL_DEFAULTS
-    epsilon = ctrl["epsilon"]
-    efs_lspmax = ctrl["efs_lspmax"]
-    efs_tol = ctrl["efs_tol"]
-    efs_maxit = ctrl["efs_maxit"]
-    if UrS is None or reparam_Y is None:
-        raise RuntimeError(
-            "optimizer='efs' needs the gam.reparam range-space basis "
-            "(UrS); this model fell back to the assembled-eigen path."
-        )
-    estimate_scale = log_phi0 is not None
-    nsp = len(UrS)
-    rho = np.asarray(rho0, dtype=float) + 2.5  # lsp[spind] + 2.5
-    log_phi = log_phi0
-    mult = 1.0
-    n_theta = int(family.n_theta)
-
-    def _fit_and_score(rho_c, log_phi_c, theta_c):
-        if theta_c is not None:
-            family.set_theta(theta_c)
-        if family_mgcv_extended:
-            trial = (
-                float(np.exp(log_phi_c)) if estimate_scale else float(scale_fixed_value)
-            )
-            fit_c = fit_fn(rho_c, efs_scale=trial)
-            se_c = float(fit_c.scale_est)
-            lp_reml = float(np.log(se_c))
-        else:
-            fit_c = fit_fn(rho_c)
-            se_c = float(scale_est_fn(fit_c)) if estimate_scale else None
-            lp_reml = (
-                float(log_phi_c) if estimate_scale else float(np.log(scale_fixed_value))
-            )
-        reml_c = 0.5 * float(reml_fn(rho_c, lp_reml, fit_c))
-        return fit_c, reml_c, lp_reml, se_c
-
-    def _get_theta():
-        return family.get_theta().copy() if n_theta > 0 else None
-
-    def _refresh_log_phi(se_c):
-        # lsp[length(lsp)] <- log(fit$scale) (gam.fit4.r:845/887).
-        return float(np.log(se_c)) if estimate_scale else None
-
-    theta_state = _get_theta()
-    fit, fit_reml, fit_lp_reml, fit_se = _fit_and_score(rho, log_phi, theta_state)
-    theta_state = _get_theta()  # lsp[thind] <- getTheta()
-    log_phi = _refresh_log_phi(fit_se)
-
-    score_hist = np.zeros(efs_maxit)
-    bSb = np.zeros(nsp)
-    trVS = np.zeros(nsp)
-    Y = reparam_Y
-    old_dev = None
-    it = 0
-    for it in range(1, efs_maxit + 1):
-        beta = np.asarray(fit.beta, dtype=float)
-        Yb = Y.T @ beta  # coefs in penalty range space
-        fit_F = fisher_view_fn(fit)  # rV is Fisher-weight (gdi2)
-        for i in range(nsp):
-            M_i = Y @ UrS[i]  # p × k_i, S_i = M_i·M_i'
-            Z_i = cho_solve((fit_F.A_chol, fit_F.A_chol_lower), M_i)
-            trVS[i] = float(np.sum(M_i * Z_i))  # tr(M_i'(V/φ)M_i)
-            xx = Yb @ UrS[i]
-            bSb[i] = float(np.sum(xx * xx))  # β'S_iβ
-        # φ for the update: mgcv's ``phi <- fit$scale`` — the ACCEPTED
-        # fit's scale.est, edf-corrected for scale-unknown extended
-        # families (gam.fit4.r:866-871) — or the fixed scale.
-        if estimate_scale:
-            phi = float(fit_se)
-            if family_mgcv_extended:
-                edf = float(p) - float(np.sum(trVS * np.exp(rho)))
-                phi = phi * n / (n - edf)
-        else:
-            phi = float(scale_fixed_value)
-        det1 = np.asarray(_reparam_eval(UrS, reparam_cache, rho)["det1"], dtype=float)
-        a = np.maximum(0.0, det1 * np.exp(-rho) - trVS)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            r = a / np.maximum(0.0, bSb) * phi
-        r[(a == 0.0) & (bSb == 0.0)] = 1.0
-        r[~np.isfinite(r)] = 1e6
-        with np.errstate(divide="ignore"):
-            log_r = np.log(r)
-        rho1 = np.minimum(rho + log_r * mult, efs_lspmax)
-        max_step = float(np.max(np.abs(rho1 - rho)))
-        old_reml = fit_reml
-        fit, fit_reml, fit_lp_reml, fit_se = _fit_and_score(rho1, log_phi, theta_state)
-        theta1 = _get_theta()
-        log_phi1 = _refresh_log_phi(fit_se)
-
-        if fit_reml <= old_reml:  # improvement
-            if max_step < 0.05:  # near optimum: try ×2 step
-                rho2 = np.minimum(rho + log_r * mult * 2.0, efs_lspmax)
-                fit2, fit2_reml, fit2_lp_reml, fit2_se = _fit_and_score(
-                    rho2, log_phi, theta_state
-                )
-                theta2 = _get_theta()
-                log_phi2 = log_phi1  # mgcv quirk: log(fit$scale), not fit2's
-                if fit2_reml < fit_reml:  # accept extension
-                    fit, fit_reml, fit_lp_reml, fit_se = (
-                        fit2,
-                        fit2_reml,
-                        fit2_lp_reml,
-                        fit2_se,
-                    )
-                    rho, theta_state, log_phi = rho2, theta2, log_phi2
-                    mult = mult * 2.0
-                else:  # keep the ×1 step; the next
-                    rho, theta_state, log_phi = rho1, theta1, log_phi1
-            else:
-                rho, theta_state, log_phi = rho1, theta1, log_phi1
-        else:  # no improvement: contract,
-            while fit_reml > old_reml and mult > 1.0:
-                mult = mult / 2.0
-                rho1 = np.minimum(rho + log_r * mult, efs_lspmax)
-                fit, fit_reml, fit_lp_reml, fit_se = _fit_and_score(
-                    rho1, log_phi, theta_state
-                )
-                theta1 = _get_theta()
-                log_phi1 = _refresh_log_phi(fit_se)
-            rho, theta_state, log_phi = rho1, theta1, log_phi1
-            mult = max(mult, 1.0)
-        score_hist[it - 1] = fit_reml
-        if (
-            it > 3
-            and max_step < 0.05
-            and float(np.max(np.abs(np.diff(score_hist[it - 4 : it])))) < efs_tol
-        ):
-            break
-        if it == 1:
-            old_dev = float(fit.dev)
-        else:
-            if abs(old_dev - float(fit.dev)) < 100.0 * epsilon * abs(float(fit.dev)):
-                break
-            old_dev = float(fit.dev)
-
-    if n_theta > 0:
-        family.set_theta(theta_state)
-    outer_info = {
-        "conv": ("iteration limit reached" if it == efs_maxit else "full convergence"),
-        "iter": it,
-        "score_hist": score_hist[:it].copy(),
-    }
-    return {
-        "fit": fit,
-        "rho": rho,
-        "log_phi_reml": (fit_lp_reml if estimate_scale else None),
-        "outer_info": outer_info,
     }
 
 
@@ -6130,7 +2253,8 @@ def _am_fit(
     dev1 = scale * r_sum(weights) if scale > 0 else dev
     aic_model = family.aic(y, mu, dev1, weights, n) + 2 * edf_sum
     if scale < 0:
-        gcv_ubre_dev = n_score * dev / (n_score - gamma * edf_sum) ** 2
+        den = n_score - gamma * edf_sum
+        gcv_ubre_dev = n_score * dev / (den * den)
     else:
         gcv_ubre_dev = dev / n_score + 2 * gamma * edf_sum / n_score - mr["scale"]
     return {
@@ -6171,22 +2295,25 @@ def _total_penalty_space(slots, p: int, H=None):
         hscale = math.sqrt(r_sum(H * H))
         if hscale != 0:
             St = np.asarray(H, dtype=float) / hscale
-    for s in slots:
-        a, b = s.col_start, s.col_end
-        nrm = math.sqrt(r_sum(s.S * s.S))
-        if nrm > 0:
-            St[a:b, a:b] = St[a:b, a:b] + s.S / nrm
-    ev, V = _r_eigen_sym(St)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        # an all-zero penalty divides by its zero norm, as mgcv's does, and
+        # eigen() stops on the result
+        for s in slots:
+            a, b = s.col_start, s.col_end
+            St[a:b, a:b] = St[a:b, a:b] + s.S / math.sqrt(r_sum(s.S * s.S))
+    from .._rlinalg import r_eigen
+
+    ev, V = r_eigen(St)
     ind = ev > float(ev.max()) * float(np.finfo(float).eps) ** 0.66
     Y = V[:, ind]
     return Y, V[:, ~ind], np.sqrt(ev[ind])[:, None] * np.ascontiguousarray(Y.T)
 
 
 def _penalty_rank(S: np.ndarray) -> int:
-    """The rank initial.spg reads from ``G$rank`` for penalty ``S``: the
+    """The rank of penalty ``S`` where the model does not supply one: the
     number of eigenvalues above ``eps^0.8`` times the largest. mgcv takes it
     from the smooth constructor; counting it from the penalty gives the
-    same number for every smooth class."""
+    same number for every smooth class's own penalties."""
     S = np.asarray(S, dtype=float)
     if S.size == 0:
         return 0
@@ -6194,12 +2321,21 @@ def _penalty_rank(S: np.ndarray) -> int:
     return int(np.sum(w > float(np.finfo(float).eps) ** 0.8 * float(w.max())))
 
 
+def _slot_rank(slot) -> int:
+    """``G$rank``'s entry for a penalty slot (mgcv.r:1482, 1498): the rank
+    the model supplies, else the counted one."""
+    return slot.rank if slot.rank is not None else _penalty_rank(slot.S)
+
+
 def _null_space_dim(b) -> int:
     """A smooth block's unpenalized dimension, the count summary.gam
     compares with 0 to choose reTest over testStat (mgcv's
-    ``null.space.dim``): the columns less the rank of the summed
-    penalties. mgcv's own value is the constructor's; the two are both
-    zero or both positive for every smooth class."""
+    ``null.space.dim``): the constructor's where it declares one (a re
+    smooth's 0, whatever penalty it is given), else the columns less the
+    rank of the summed penalties, which gives the constructor's value for
+    every other smooth class."""
+    if getattr(b, "null_space_dim", None) is not None:
+        return b.null_space_dim
     p_b = b.X.shape[1]
     if not b.S:
         return p_b
@@ -6234,7 +2370,7 @@ def _lm_on_L(lsp: np.ndarray, L: np.ndarray, lsp0=None) -> np.ndarray:
 def _lsp_on_L(lsp: np.ndarray, L: np.ndarray, lsp0=None) -> np.ndarray:
     """``initial.spg``'s tail (mgcv.r:4615-4620) with estimate.gam's ``log``
     of its result: :func:`_lm_on_L`, then ``exp`` and ``log`` again."""
-    return np.log(np.exp(_lm_on_L(lsp, L, lsp0)))
+    return np.log(r_exp(_lm_on_L(lsp, L, lsp0)))
 
 
 def _initial_sp(Xw: np.ndarray, slots, *, XX: bool = False) -> np.ndarray:
@@ -6275,9 +2411,13 @@ def _initial_sp(Xw: np.ndarray, slots, *, XX: bool = False) -> np.ndarray:
         def_sp[k] = sizeXX / sizeS
         ldss[sl] = ldss[sl] + def_sp[k] * np.diag(S_k)
     if n_sp:
-        ind = (ldss > 0) & pen & (ldxx > 0)
-        lx = ldxx[ind]
-        ls = ldss[ind]
+        # ``ind <- ldss > 0 & pen & ldxx > 0``: NA where no operand is
+        # FALSE and one is NA, and ``ldxx[ind]`` keeps an NA there
+        is_false = (
+            (~np.isnan(ldss) & ~(ldss > 0)) | ~pen | (~np.isnan(ldxx) & ~(ldxx > 0))
+        )
+        lx = ldxx[~is_false]
+        ls = ldss[~is_false]
 
         def frac() -> float:
             v = r_mean(lx / (lx + ls))
@@ -6294,71 +2434,18 @@ def _initial_sp(Xw: np.ndarray, slots, *, XX: bool = False) -> np.ndarray:
     return def_sp
 
 
-def _magic_fit_state(
-    am,
-    rho,
-    *,
-    family,
-    X,
-    offset,
-    y,
-    wt,
-    slots,
-    p,
-    UrS,
-    reparam_Y,
-    keep_cols,
-    reparam_cache,
-    H_fixed=None,
-):
-    """The Gaussian identity ``_FitState`` of an ``am.fit`` result ``am`` at
-    the per-penalty log smoothing parameters ``rho``: am.fit's coefficients,
-    fitted values and deviance, the working quantities of `_fit_given_rho`'s
-    Gaussian branch, and a factor of ``X'WX + Sλ`` from the QR of magic's
-    ``R`` (``R'R = X'WX``) stacked on the penalty root."""
-    link = family.link
-    beta = np.asarray(am["coefficients"], dtype=float)
-    Sλ = _s_lambda(slots, p, rho, H_fixed=H_fixed)
-    Sλ = 0.5 * (Sλ + Sλ.T)
-    E_aug = _penalty_root_of(
-        slots, p, UrS, reparam_Y, keep_cols, reparam_cache, rho, H_fixed=H_fixed
-    )
-    R_fin = np.linalg.qr(np.vstack([np.asarray(am["R"], dtype=float), E_aug]), mode="r")
-    diag_R = np.diag(R_fin)
-    log_det_A = 2.0 * float(np.sum(np.log(np.abs(diag_R))))
-    sgn = np.where(diag_R < 0, -1.0, 1.0)
-    A_chol = R_fin * sgn[:, None]
-    eta_full = np.asarray(am["fitted"], dtype=float)
-    eta = eta_full - offset
-    mu = link.linkinv(eta_full)
-    pen = float(beta @ Sλ @ beta)
-    mu_eta_v = link.mu_eta(eta_full)
-    V = family.variance(mu)
-    d2g = link.d2link(mu)
-    good = (wt > 0.0) & (mu_eta_v != 0.0)
-    safe_mu_eta = np.where(good, mu_eta_v, 1.0)
-    alpha = 1.0 + (y - mu) * (family.dvar(mu) / V + d2g * mu_eta_v)
-    alpha = np.where(alpha == 0.0, np.finfo(float).eps, alpha)
-    z = np.where(good, eta + (y - mu) / (safe_mu_eta * alpha), 0.0)
-    w = np.where(good, wt * alpha * mu_eta_v**2 / V, 0.0)
+def _magic_fit_state(am, *, family, wt):
+    """The ``_FitState`` of an ``am.fit`` result ``am``: its coefficients,
+    deviance and fitted values, and the working weights of its Gaussian
+    identity model, the prior weights of the rows with positive weight."""
+    eta = np.asarray(am["fitted"], dtype=float)
     return _FitState(
-        beta=beta,
+        beta=np.asarray(am["coefficients"], dtype=float),
         dev=float(am["deviance"]),
-        pen=pen,
-        A_chol=A_chol,
-        A_chol_lower=False,
-        S_full=Sλ,
-        log_det_A=log_det_A,
-        eta=eta_full,
-        mu=mu,
-        w=w,
-        z=z,
-        alpha=alpha,
-        is_fisher_fallback=False,
-        converged=True,
-        boundary=False,
+        eta=eta,
+        mu=family.link.linkinv(eta),
+        w=np.where(wt > 0.0, wt, 0.0),
         warn=[],
-        E_aug=E_aug,
     )
 
 
@@ -6375,14 +2462,12 @@ class _G:
         n,
         n_sp,
         n_work,
-        Mp,
         L,
         lsp0,
         wt,
         y_arr,
         family,
         scale_known_fit,
-        pearson_scale_criterion,
         control,
         fixed_lsp0=None,
         null_mean=None,
@@ -6392,13 +2477,11 @@ class _G:
         # gam.fit3's fixed arguments when newton evaluates the score by the
         # gam.fit3 port (criterion REML3)
         self.g3 = g3
-        self.use_fit3 = g3 is not None
         # mean(y) as get.null.coef takes it (integer responses keep R's
         # integer mean)
         self.null_mean = r_mean(y_arr) if null_mean is None else null_mean
         self.n_sp = n_sp
         self.n_work = n_work
-        self.Mp = Mp
         self.L = L
         self.lsp0 = lsp0
         self.fixed_lsp0 = fixed_lsp0
@@ -6406,7 +2489,6 @@ class _G:
         self.y_arr = y_arr
         self.family = family
         self.scale_known_fit = scale_known_fit
-        self.pearson_scale_criterion = pearson_scale_criterion
         self.control = control
 
 
@@ -6438,8 +2520,10 @@ class _GGeneral:
         g5,
         optimizer,
         seed_start=None,
+        lsp0=None,
     ):
         self.n_work = n_work
+        self.lsp0 = lsp0
         self.Mp = Mp
         self.wt = wt
         self.family = family
@@ -6468,16 +2552,14 @@ def estimate_gam(
     *,
     rho_full,
     outer_newton,
-    fit_given_rho=None,
     initial_sp_rho=None,
     use_am=None,
     am_fit=None,
-    phi_pearson=None,
-    profile_log_phi_fixed_sp=None,
     magic_fit_state=None,
     get_outer_fit=None,
     general=None,
     outer_bfgs=None,
+    outer_bfgs3=None,
     get_outer_info=None,
     optimizer=("outer", "newton"),
     outer_efsudr=None,
@@ -6493,12 +2575,9 @@ def estimate_gam(
     caller (``gam.__init__`` / ``gam._init_general``) assigns these onto ``self``.
 
     mgcv threads the setup bundle ``G`` (data) and calls ``gam.fit3`` by name
-    (it dispatches to fit4/fit5 internally). hea threads ``G`` plus the fitter
-    callables — ``fit_given_rho`` (= gam.fit3/gam.fit4 dispatch), ``outer_newton``
-    (= newton), ``am_fit`` (= am.fit), etc. This is the same C1
-    seam newton/bfgs use one level down; ``fit_given_rho``/``initial_sp_rho`` are
-    bam-polymorphic, but ``estimate_gam`` is only ever called on a plain ``gam``
-    (bam has its own ``__init__``), so the callables always resolve to gam's.
+    (it dispatches to fit4/fit5 internally). hea threads ``G``, whose ``g3``
+    holds gam.fit3's fixed arguments, plus the fitter callables:
+    ``outer_newton`` (= newton), ``am_fit`` (= am.fit), and the rest.
     ``get_outer_fit`` reads the fit ``outer_newton`` cached as a side effect
     (mgcv reuses newton's last accepted gam.fit3, mgcv.r:1684 / gam.fit3.r:1718).
     """
@@ -6524,26 +2603,18 @@ def estimate_gam(
         use_efs = avail_derivs == 0 or efs_forced
         use_bfgs = (avail_derivs == 1 or bfgs_forced) and not efs_forced
         outer_info = None
-        if sp is not None:
-            sp_arr = np.asarray(sp, dtype=float).flatten()
-            if sp_arr.shape != (n_work,):
-                raise ValueError(
-                    f"sp must have length {n_work} (working smoothing "
-                    f"parameters), got {sp_arr.shape}"
-                )
-            if np.any(sp_arr <= 0) or not np.all(np.isfinite(sp_arr)):
-                raise ValueError("sp entries must be positive and finite")
-            theta_hat = np.log(sp_arr)
-            outer_info = {"conv": "fixed sp", "iter": 0}
-        elif n_work == 0:
+        if n_work == 0:
+            # every smoothing parameter fixed (gam.setup folded them into
+            # lsp0), or none: gam.outer's "no.sps" route
             theta_hat = np.zeros(0)
             outer_info = {"conv": "no smoothing parameters", "iter": 0}
         elif use_efs:
             # available_derivs == 0 → extended Fellner-Schall (mgcv.r:1907-1908).
             if gg.md_L is not None:
+                # gam.outer passes efsud neither G$L nor G$lsp0 (mgcv.r:1660)
                 raise NotImplementedError(
-                    "efs (available_derivs=0) with id-linked smoothing "
-                    "parameters is not supported."
+                    "efs with id-linked or partly fixed smoothing parameters "
+                    "is not supported."
                 )
             sl_setup = _sl_setup(gg.slots, gg.p)
             theta0 = (
@@ -6559,6 +2630,7 @@ def estimate_gam(
                     offsets=gg.offsets,
                     L=None,
                     start=gg.seed_start,
+                    x_attr=gg.g5.get("x_attr"),
                 )
             )
             fit_efs, theta_hat, it_efs = _efsud(
@@ -6574,6 +2646,7 @@ def estimate_gam(
                 Mp=gg.Mp,
                 start=gg.g5["start"],
                 control=gg.control,
+                x_attr=gg.g5.get("x_attr"),
             )
             gg.g5["fit"] = fit_efs
             gg.g5["start"] = fit_efs["coefficients"]
@@ -6601,7 +2674,9 @@ def estimate_gam(
                     weights=gg.wt,
                     offsets=gg.offsets,
                     L=gg.md_L,
+                    lsp0=gg.lsp0,
                     start=gg.seed_start,
+                    x_attr=gg.g5.get("x_attr"),
                 )
             )
             theta_hat = gam_outer(
@@ -6625,7 +2700,9 @@ def estimate_gam(
                     weights=gg.wt,
                     offsets=gg.offsets,
                     L=gg.md_L,
+                    lsp0=gg.lsp0,
                     start=gg.seed_start,
+                    x_attr=gg.g5.get("x_attr"),
                 )
             )
             theta_hat = gam_outer(
@@ -6638,7 +2715,7 @@ def estimate_gam(
             outer_info = get_outer_info()
 
         rho_hat = rho_full(theta_hat)
-        sp_out = np.zeros(0) if sp is not None else np.exp(theta_hat)
+        sp_out = r_exp(theta_hat)
         # The fitted model is the outer optimizer's last accepted iterate
         # (cached in g5 — mgcv's b; estimate.gam never refits). With fixed or
         # no smoothing parameters gam.outer takes its "no.sps" route:
@@ -6661,6 +2738,7 @@ def estimate_gam(
                 gamma=gg.gamma,
                 epsilon=gg.g5["epsilon"],
                 maxit=gg.g5["maxit"],
+                x_attr=gg.g5.get("x_attr"),
             )
         if fit["warn"]:
             import warnings as _warnings
@@ -6724,25 +2802,59 @@ def estimate_gam(
 
     def _fit3_nothing_free(rho_hat):
         # no free smoothing parameter: lsp is empty (mgcv.r:1998). An
-        # estimated (RE)ML scale is still optimized by newton, alone
-        # (mgcv.r:2025-2038); otherwise gam.outer's "no.sps" fit is one
-        # deriv-0 gam.fit3 call (gam2objective, gam.fit3.r:2166).
+        # extended family's estimated parameters (mgcv.r:2040-2057) and an
+        # estimated (RE)ML scale (mgcv.r:2025-2038) are still optimized by
+        # newton, [theta, log scale]; with neither, gam.outer's "no.sps" fit
+        # is one deriv-0 gam.fit3 call (gam2objective, gam.fit3.r:2166),
+        # gam.fit4 for an extended family.
+        nth = int(G.g3["nth"]) if G.g3.get("fit4") else 0
+        est_scale = (not G.scale_known_fit) and method in ("REML", "ML")
         log_phi = None
-        if (not G.scale_known_fit) and method in ("REML", "ML"):
+        tw_info = None
+        used_nlm_optim = False
+        if nth or est_scale:
+            t0 = [np.asarray(family.get_theta(), dtype=float)[:nth]]
             mu_null0 = np.full(n, G.null_mean)
             null_scale = r_sum(family.dev_resids(G.y_arr, mu_null0, G.wt)) / n
-            theta_hat = gam_outer(
-                np.array([np.log(null_scale / 10)]),
-                optimizer="newton",
-                criterion="REML3",
-                control=G.control,
-                include_log_phi=True,
-                newton_fn=outer_newton,
-            )
-            log_phi = float(theta_hat[0])
+            if est_scale:
+                t0.append(np.array([np.log(null_scale / 10)]))
+            # gam.outer's optimizer over them (mgcv.r:1665-1717); efs falls
+            # to newton, where mgcv's efsudr stops on the missing sp
+            if optimizer[0] == "outer" and optimizer[1] in ("nlm", "optim"):
+                used_nlm_optim = True
+                theta_hat = outer_nlm_optim(
+                    np.concatenate(t0),
+                    optimizer2=optimizer[1],
+                    include_log_phi=est_scale,
+                    fscale=null_scale,
+                )
+            elif optimizer[0] == "outer" and optimizer[1] == "bfgs":
+                theta_hat = outer_bfgs3(
+                    np.concatenate(t0),
+                    include_log_phi=est_scale,
+                    conv_tol=G.control["newton"]["conv_tol"],
+                    max_Nstep=G.control["newton"]["maxNstep"],
+                )
+            else:
+                theta_hat = gam_outer(
+                    np.concatenate(t0),
+                    optimizer="newton",
+                    criterion="REML3",
+                    control=G.control,
+                    include_log_phi=est_scale,
+                    newton_fn=outer_newton,
+                )
+            if est_scale:
+                log_phi = float(theta_hat[-1])
             fit = get_outer_fit()
             if fit is None:
                 raise RuntimeError("gam.fit3 failed")
+            if nth and isinstance(family, _tw_family):
+                tw_info = {
+                    "theta_hat": float(family.get_theta()[0]),
+                    "p_hat": float(family.p),
+                    "log_phi_hat": log_phi,
+                }
         else:
             fit = _fit3_no_sps(G.g3, rho_hat, family)
         return {
@@ -6751,56 +2863,18 @@ def estimate_gam(
             "sp": np.zeros(0),
             "log_phi_hat": log_phi,
             "used_magic": False,
-            "used_nlm_optim": False,
-            "tw_info": None,
+            "used_nlm_optim": used_nlm_optim,
+            "tw_info": tw_info,
         }
 
     if n_sp == 0:
-        sp_out = np.zeros(0)
-        rho_hat = np.zeros(0)
-        if G.use_fit3:
-            return _fit3_nothing_free(rho_hat)
-        fit = fit_given_rho(rho_hat)
+        return _fit3_nothing_free(np.zeros(0))
     elif sp is not None:
-        sp_arr = np.asarray(sp, dtype=float)
-        if sp_arr.shape != (n_work,):
-            raise ValueError(
-                f"sp must have length {n_work} (one per estimated "
-                f"smoothing parameter; id-linked penalties share one), "
-                f"got {sp_arr.shape}"
-            )
-        if np.any(sp_arr < 0):
-            raise ValueError("sp entries must be non-negative")
-        rho_hat = np.asarray(G.fixed_lsp0, dtype=float)
         # every parameter fixed: none is estimated, so mgcv's ``sp`` is
         # empty and the values live in ``full.sp`` (gam.outer, mgcv.r:1714)
-        sp_out = np.zeros(0)
-        if G.use_fit3:
-            return _fit3_nothing_free(rho_hat)
-        fit = fit_given_rho(rho_hat)
-        # Unknown-scale (RE)ML at fixed sp: set log φ̂ to the criterion
-        # minimizer over log φ at this ρ (gam.fit3.r:121-123 appends log scale;
-        # φ-row grad/Hess gam.fit3.r:629-631). β̂/PIRLS are φ-independent.
-        if (not G.scale_known_fit) and G.pearson_scale_criterion:
-            # P-REML/P-ML: φ̂ = Pearson-Laplace plug-in P/(n−Mp) (gam.fit3.r:641).
-            log_phi_hat = float(np.log(max(phi_pearson(fit), 1e-300)))
-        elif (not G.scale_known_fit) and method in ("REML", "ML"):
-            Dp = float(fit.dev + fit.pen)
-            denom = (
-                max(float(n - G.Mp), 1.0) if method == "REML" else max(float(n), 1.0)
-            )
-            log_phi = float(np.log(max(Dp / denom, 1e-300)))
-            if not isinstance(family, (Gaussian, Quasi)):
-                log_phi = profile_log_phi_fixed_sp(fit, log_phi)
-            log_phi_hat = log_phi
+        return _fit3_nothing_free(np.asarray(G.fixed_lsp0, dtype=float))
     else:
         include_log_phi = (not G.scale_known_fit) and method in ("REML", "ML")
-        include_family_theta = family.n_theta > 0 and method in ("REML", "ML")
-        if family.n_theta > 0 and method == "GCV.Cp":
-            raise ValueError(
-                f"family={family!r} (n_theta={family.n_theta}) requires "
-                "method='REML' or 'ML'; got method='GCV.Cp'"
-            )
         # Seed at mgcv's ``initial.spg`` balance (estimate.gam mgcv.r:1998:
         # ``lsp <- lsp2`` for REML/ML/GCV alike); id linkage / fixed entries
         # map the full-space seed to working space by least squares
@@ -6851,9 +2925,9 @@ def estimate_gam(
             # extended fit's own scale (mgcv object$scale <- scale.est,
             # mgcv.r:1722) / the regular trial slot; None ⇔ scale known.
             log_phi_hat = res_efs["log_phi_reml"]
-            sp_out = np.exp(theta_sp)
+            sp_out = r_exp(theta_sp)
             rho_hat = rho_full(theta_sp)
-            if include_family_theta and isinstance(family, _tw_family):
+            if family.n_theta > 0 and isinstance(family, _tw_family):
                 tw_info = {
                     "theta_hat": float(family.get_theta()[0]),
                     "p_hat": float(family.p),
@@ -6869,35 +2943,15 @@ def estimate_gam(
                 "tw_info": tw_info,
             }
 
-        theta0_parts = [cur_rho]
+        # mgcv's lsp: an extended family's estimated parameters first
+        # (estimate.gam, mgcv.r:2040-2057), the working log smoothing
+        # parameters, then the log scale when (RE)ML estimates it
+        nth4 = int(G.g3["nth"]) if G.g3.get("fit4") else 0
+        theta0_parts = [np.asarray(family.get_theta(), dtype=float)[:nth4], cur_rho]
         if include_log_phi:
             theta0_parts.append(np.array([cur_logphi]))
-        if include_family_theta:
-            theta0_parts.append(np.asarray(family.get_theta(), dtype=float))
         theta0 = np.concatenate(theta0_parts)
-        nth4 = 0
-        if G.use_fit3 and G.g3.get("fit4"):
-            # mgcv's order: the family's estimated parameters first
-            # (estimate.gam, mgcv.r:2040-2057)
-            nth4 = int(G.g3["nth"])
-            theta0_parts = [np.asarray(family.get_theta(), dtype=float)[:nth4], cur_rho]
-            if include_log_phi:
-                theta0_parts.append(np.array([cur_logphi]))
-            theta0 = np.concatenate(theta0_parts)
-            include_family_theta = False
 
-        # Map the resolved method onto the outer-Newton criterion (mgcv's
-        # scoreType, mgcv.r:1945-1959).
-        if G.use_fit3:
-            _criterion = "REML3"
-        elif method in ("REML", "ML"):
-            _criterion = "REML"
-        elif method in ("P-REML", "P-ML"):
-            _criterion = "PREML"
-        elif method == "GACV.Cp" and not G.scale_known_fit:
-            _criterion = "GACV"
-        else:
-            _criterion = "GCV"
         if optimizer[1] in ("nlm", "optim"):
             # gam.outer's "methods calling gam.fit3" branch
             # (mgcv.r:1692-1717): nlm on gam4objective / optim L-BFGS-B
@@ -6907,64 +2961,46 @@ def estimate_gam(
             theta_hat = outer_nlm_optim(
                 theta0,
                 optimizer2=optimizer[1],
-                criterion=_criterion,
                 include_log_phi=include_log_phi,
-                include_family_theta=include_family_theta,
                 fscale=null_scale,
+            )
+        elif optimizer[1] == "bfgs":
+            # gam.outer's bfgs (mgcv.r:1675-1680), on the gam.fit3 port
+            theta_hat = outer_bfgs3(
+                theta0,
+                include_log_phi=include_log_phi,
+                conv_tol=G.control["newton"]["conv_tol"],
+                max_Nstep=G.control["newton"]["maxNstep"],
             )
         else:
             theta_hat = gam_outer(
                 theta0,
                 optimizer="newton",
-                criterion=_criterion,
+                criterion="REML3",
                 control=G.control,
                 include_log_phi=include_log_phi,
-                include_family_theta=include_family_theta,
                 newton_fn=outer_newton,
             )
 
-        if G.use_fit3 and G.g3.get("fit4"):
-            # mgcv's order [theta, log sp, log scale]; gam.fit4 left the
-            # family at its last call's parameters
-            theta_sp = theta_hat[nth4 : nth4 + n_work]
-            log_phi_hat = float(theta_hat[-1]) if include_log_phi else None
-            if isinstance(family, _tw_family):
-                tw_info = {
-                    "theta_hat": float(family.get_theta()[0]),
-                    "p_hat": float(family.p),
-                    "log_phi_hat": log_phi_hat,
-                }
-        else:
-            theta_sp = theta_hat[:n_work]
-            base = n_work
-            if include_log_phi:
-                log_phi_hat = float(theta_hat[base])
-                base += 1
-            else:
-                log_phi_hat = None
-            if include_family_theta:
-                family.set_theta(theta_hat[base : base + family.n_theta])
-                if isinstance(family, _tw_family):
-                    tw_info = {
-                        "theta_hat": float(theta_hat[base]),
-                        "p_hat": float(family.p),
-                        "log_phi_hat": log_phi_hat,
-                    }
-        sp_out = np.exp(theta_sp)
+        # mgcv's order [theta, log sp, log scale]; gam.fit4 left the family
+        # at its last call's parameters
+        theta_sp = theta_hat[nth4 : nth4 + n_work]
+        log_phi_hat = float(theta_hat[-1]) if include_log_phi else None
+        if isinstance(family, _tw_family):
+            tw_info = {
+                "theta_hat": float(family.get_theta()[0]),
+                "p_hat": float(family.p),
+                "log_phi_hat": log_phi_hat,
+            }
+        sp_out = r_exp(theta_sp)
         rho_hat = rho_full(theta_sp)
         # Build the final fit WITHOUT re-solving PIRLS at ρ̂: mgcv's gam.outer
         # reuses newton's accepted-step fit (object <- b$object, mgcv.r:1684).
         # magic builds from its cached QR; else use newton's cached fit; fall
         # back to a solve only when no outer optimizer cached one.
-        outer_fit = get_outer_fit()
-        if outer_fit is not None:
-            fit = outer_fit
-        elif G.use_fit3:
+        fit = get_outer_fit()
+        if fit is None:
             raise RuntimeError("gam.fit3 failed")
-        else:
-            fit = fit_given_rho(rho_hat)
-        if G.pearson_scale_criterion and not G.use_fit3:
-            log_phi_hat = float(np.log(max(phi_pearson(fit), 1e-300)))
     return {
         "fit": fit,
         "rho_hat": rho_hat,
@@ -6985,8 +3021,25 @@ def _cbind_response_intake(formula, data, family):
     rewrites up front instead, stashing both columns as frame columns so
     ``prepare_design``'s NA-omit keeps them row-aligned; the second
     column is re-read post-design by :func:`_cbind_family_stash`.
-      gfam.r:5-8) → ``kind="gfam"``; ``fi_expr`` carries the index
-      newdata, mgcv.r:2819).
+
+    The parsed left-hand side decides the route, so the ``[a, b]``
+    bracket alias, which lowers to a ``cbind`` call, routes the same way:
+
+    * cnorm/cpois/clog/bcg: censored ``cbind(y, yat)``, the observed
+      value then the censoring bound → ``kind="censor"``.
+    * gfam: ``cbind(y, index)``, the 1-based family index second
+      (gfam.r:5-8) → ``kind="gfam"``; ``fi_expr`` is the index
+      expression, which predict evaluates on newdata (mgcv reads the
+      response from newdata, mgcv.r:2819).
+    * (Quasi)Binomial: R's two-column counts → ``kind="binom"``, the
+      proportion as the response and the trials as weights.
+    * any other family: ValueError. mgcv stops too, gaussian's ``am.fit``
+      with "y must be univariate unless binomial" (mgcv.r:2607), the
+      others with "logical subscript too long".
+
+    Returns ``(formula, data, kind, fi_expr)``; ``kind`` is None, and
+    ``formula`` and ``data`` come back unchanged, when the response is not
+    a ``cbind`` call.
     """
     _cbind = isinstance(formula, str)
     if _cbind:
@@ -7007,7 +3060,7 @@ def _cbind_response_intake(formula, data, family):
             pl.Series("_hea_cnorm_y", yobs),
             pl.Series("_hea_cnorm_yat", yat),
         )
-        formula = "_hea_cnorm_y ~" + formula.split("~", 1)[1]
+        formula = "`_hea_cnorm_y` ~" + formula.split("~", 1)[1]
         return formula, data, "censor", None
     if isinstance(family, _gfam_family):
         data = normalize_data(data)
@@ -7018,7 +3071,7 @@ def _cbind_response_intake(formula, data, family):
             pl.Series("_hea_gfam_y", yobs),
             pl.Series("_hea_gfam_fi", yfi),
         )
-        formula = "_hea_gfam_y ~" + formula.split("~", 1)[1]
+        formula = "`_hea_gfam_y` ~" + formula.split("~", 1)[1]
         return formula, data, "gfam", lhs.args[1]
     if not isinstance(family, (Binomial, QuasiBinomial)):
         raise ValueError(  # noqa: TRY004 - ValueError is the documented API contract
@@ -7030,8 +3083,7 @@ def _cbind_response_intake(formula, data, family):
     succ, fail = (
         _eval_lhs_series(a, data, "_v").to_numpy().astype(float) for a in lhs.args
     )
-    if np.any(succ < 0) or np.any(fail < 0):
-        raise ValueError("negative counts in cbind() response")
+    # binomInitialize's two-column branch: y1/n, 0 where n is 0
     if np.any(np.abs(succ - np.rint(succ)) > 0.001) or np.any(
         np.abs(fail - np.rint(fail)) > 0.001
     ):
@@ -7039,14 +3091,14 @@ def _cbind_response_intake(formula, data, family):
 
         warnings.warn("non-integer counts in a binomial glm!", stacklevel=3)
     tot = succ + fail
-    pos = tot > 0
-    prop = np.where(pos, succ / np.where(pos, tot, 1.0), 0.0)
-    prop = np.where(np.isnan(tot), np.nan, prop)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        prop = succ / tot
+    prop[tot == 0] = 0.0
     data = data.with_columns(
         pl.Series("_hea_cbind_p", prop),
         pl.Series("_hea_cbind_n", tot),
     )
-    formula = "_hea_cbind_p ~" + formula.split("~", 1)[1]
+    formula = "`_hea_cbind_p` ~" + formula.split("~", 1)[1]
     return formula, data, "binom", None
 
 
@@ -7068,6 +3120,200 @@ def _cbind_family_stash(kind, d, family):
     return None
 
 
+class SummaryGam:
+    """R's ``summary.gam`` value (mgcv.r:3858-4068). ``p_table`` is the
+    parametric coefficients' table (``Estimate``, ``Std. Error``, then
+    ``z value`` and ``Pr(>|z|)``, or ``t value`` and ``Pr(>|t|)`` when the
+    scale was estimated) with row names ``p_rows``; ``pTerms_table`` the
+    whole-term tests (``df``, ``Chi.sq`` or ``F``, ``p-value``) with row
+    names ``pTerms_rows``; ``s_table`` the smooths' (``edf``, ``Ref.df``,
+    ``Chi.sq`` or ``F``, ``p-value``) with row names ``s_rows``. ``se`` is
+    every coefficient's standard error, ``diag(covmat)^0.5`` with
+    ``covmat`` the ``Vp`` (``Ve`` under ``freq``), given a ``dispersion``
+    ``dispersion * covmat / sig2``; ``cov_unscaled`` and ``cov_scaled``
+    are ``covmat`` before and after the dispersion. ``r_sq`` is None for a
+    general family or one without an r-squared, ``method`` the criterion's
+    name as print.summary.gam writes it (``-REML``, ``-ML``, ``GCV``, ...)
+    and ``sp_criterion`` its value. The repr is ``print.summary.gam``."""
+
+    def __init__(self, m, *, dispersion=None, freq=False, re_test=True, digits=4):
+        self._digits = digits
+        sig2 = float(m.sigma_squared)
+        covmat = np.asarray(m.Ve if freq else m.Vp, dtype=float)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.cov_unscaled = covmat / sig2
+        given = dispersion
+        est_disp = not bool(m._scale_known_fit)
+        if dispersion is not None:
+            covmat = float(dispersion) * self.cov_unscaled
+            est_disp = False
+        else:
+            dispersion = sig2
+        self.cov_scaled = covmat
+        self.dispersion = self.scale = float(dispersion)
+        self.se = _rpow(np.diag(covmat), 0.5)
+        y = np.asarray(m._y_arr, dtype=float)
+        self.residual_df = float(y.size) - r_sum(m.edf)
+        par_idx = getattr(m, "_param_idx", None)
+        if par_idx is None:
+            par_idx = np.arange(len(m.parametric_columns))
+        par_idx = np.asarray(par_idx, dtype=int)
+        # R's vector index: NA past the end (an index olid's drop moved there)
+        beta_rep = np.append(np.asarray(m._beta_report, dtype=float), np.nan)
+        se_rep = np.append(np.asarray(self.se, dtype=float), np.nan)
+        past = np.where(par_idx < beta_rep.size - 1, par_idx, beta_rep.size - 1)
+        self.p_coeff = beta_rep[past]
+        self.p_rows = list(m.parametric_columns)
+        p_se = se_rep[past]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.p_t = self.p_coeff / p_se
+        if not est_disp:
+            self.p_pv = 2 * _nmath.pnorm5_vec(np.abs(self.p_t), lower_tail=False)
+            cols = ["Estimate", "Std. Error", "z value", "Pr(>|z|)"]
+        else:
+            self.p_pv = 2 * np.asarray(
+                _dist.pt(np.abs(self.p_t), self.residual_df, lower_tail=False),
+                dtype=float,
+            )
+            cols = ["Estimate", "Std. Error", "t value", "Pr(>|t|)"]
+        self.p_table = (
+            pl.DataFrame(
+                dict(zip(cols, (self.p_coeff, p_se, self.p_t, self.p_pv))),
+                schema=dict.fromkeys(cols, pl.Float64),
+            )
+            if par_idx.size
+            else None
+        )
+        prows = m._pterms_rows(freq=freq, dispersion=given, raw=True)
+        self.pTerms_rows = [r[0] for r in prows]
+        self.pTerms_df = np.array([r[1] for r in prows], dtype=float)
+        self.pTerms_chi_sq = np.array([r[4] for r in prows], dtype=float)
+        self.pTerms_pv = np.array([r[3] for r in prows], dtype=float)
+        stat = "F" if est_disp else "Chi.sq"
+        self.pTerms_table = (
+            pl.DataFrame(
+                {
+                    "df": self.pTerms_df,
+                    stat: np.array([r[2] for r in prows], dtype=float),
+                    "p-value": self.pTerms_pv,
+                }
+            )
+            if prows
+            else None
+        )
+        self.m = len(m._blocks)
+        srows = (
+            m._smooth_significance_rows(dispersion=given, re_test=re_test, raw=True)
+            if self.m
+            else []
+        )
+        self.s_rows = [r[0] for r in srows]
+        self.edf = np.array([r[1] for r in srows], dtype=float)
+        self.chi_sq = np.array([r[5] for r in srows], dtype=float)
+        self.s_pv = np.array([r[4] for r in srows], dtype=float)
+        self.s_table = (
+            pl.DataFrame(
+                {
+                    "edf": self.edf,
+                    "Ref.df": np.array([r[2] for r in srows], dtype=float),
+                    stat: np.array([r[3] for r in srows], dtype=float),
+                    "p-value": self.s_pv,
+                }
+            )
+            if self.m
+            else None
+        )
+        self.n = int(m.n)
+        fam = m.family
+        if getattr(fam, "is_general", False) or getattr(fam, "no_r_sq", False):
+            self.r_sq = None
+        else:
+            w = np.asarray(m.prior_weights, dtype=float)
+            mean_y = r_sum(w * y) / r_sum(w)
+            w = np.sqrt(w)
+            mu = np.asarray(m.fitted_values, dtype=float).reshape(-1)
+            self.r_sq = 1 - r_var(w * (y - mu)) * (self.n - 1) / (
+                r_var(w * (y - mean_y)) * self.residual_df
+            )
+        with np.errstate(divide="ignore", invalid="ignore"):
+            self.dev_expl = (m.null_deviance - m.deviance) / m.null_deviance
+        method, self.sp_criterion = m._print_score()
+        self.method = f"-{method}" if method in ("REML", "ML") else method
+        self.rank = m.rank
+        self.np = len(m._beta_report)
+        self.family = m._family_display_name()
+        if getattr(fam, "is_general", False):
+            self.link = " ".join(fam.r_link)
+        else:
+            self.link = fam.link.name
+        forms = m.formula if isinstance(m.formula, (list, tuple)) else [m.formula]
+        self.formula_lines = [ln for f in forms for ln in deparse_lines(parse(f))]
+
+    def _print_text(self, digits=None, signif_stars: bool = True) -> str:
+        """``print.summary.gam`` (mgcv.r:4070-4098)."""
+        from .._rformat import r_formatC, r_print_coefmat
+
+        digits = self._digits if digits is None else digits
+        link = f"{self.link} " if self.link else ""
+        out = f"\nFamily: {self.family} \nLink function: {link}\n\n"
+        out += "Formula:\n" + "".join(f"{ln}\n" for ln in self.formula_lines)
+        if self.p_table is not None:
+            out += "\nParametric coefficients:\n" + r_print_coefmat(
+                self.p_table.to_numpy(),
+                self.p_rows,
+                self.p_table.columns,
+                digits=digits,
+                signif_stars=signif_stars,
+                na_print="NA",
+            )
+        out += "\n"
+        if self.m > 0:
+            # with no row left (re_test=False), R's s.table has no row
+            # names, which widens the header by printMatrix's index column
+            out += "Approximate significance of smooth terms:\n" + r_print_coefmat(
+                self.s_table.to_numpy().reshape(len(self.s_rows), 4),
+                self.s_rows or None,
+                self.s_table.columns,
+                digits=digits,
+                signif_stars=signif_stars,
+                has_pvalue=True,
+                na_print="NA",
+                cs_ind=[0],
+            )
+        out += "\n"
+        if self.rank is not None and self.rank < self.np:
+            out += f"Rank: {self.rank}/{self.np}\n"
+        if self.r_sq is not None:
+            out += f"R-sq.(adj) =  {r_formatC([self.r_sq], digits=3, width=5)[0]}   "
+        out += (
+            "Deviance explained = "
+            + r_formatC([self.dev_expl * 100], digits=3, width=4)[0]
+            + "%\n"
+        )
+        if self.sp_criterion is not None and not np.isnan(self.sp_criterion):
+            out += f"{self.method} = {r_formatC([self.sp_criterion], digits=5)[0]}"
+        out += (
+            "  Scale est. = "
+            + r_formatC([self.scale], digits=5, width=8, flag="-")[0]
+            + f"  n = {self.n}\n"
+        )
+        return out
+
+    def __repr__(self) -> str:
+        return self._print_text().removesuffix("\n")
+
+
+def _r_stream(seed):
+    """The R random stream a ``seed`` names: an ``RMersenneTwister`` as
+    given (draws continue it), else ``set.seed(seed)``'s, from a fresh seed
+    when ``seed`` is None."""
+    if isinstance(seed, RMersenneTwister):
+        return seed
+    if seed is None:
+        seed = int(np.random.default_rng().integers(2**31 - 1))
+    return RMersenneTwister(int(seed))
+
+
 class gam:
     """Generalized additive model — mgcv's ``gam()``.
 
@@ -7077,8 +3323,9 @@ class gam:
         mgcv-style formula, e.g. ``"y ~ x1 + s(x2) + s(x3, bs='cr') +
         te(u, v) + offset(log(e))"``.
     data : polars.DataFrame
-        Data table; rows with NA in any referenced column are dropped
-        before fitting.
+        Data table. The model frame is cut from it: ``subset`` keeps rows,
+        then ``na_action`` handles rows with an NA in a referenced column,
+        weight or offset. ``var_summary`` reads the data as given.
     method : str, default "GCV.Cp"
         Smoothing-parameter selection criterion — one of ``"REML"``,
         ``"ML"``, ``"GCV.Cp"``, ``"GACV.Cp"``, ``"P-REML"``, ``"P-ML"``
@@ -7110,8 +3357,9 @@ class gam:
         mgcv.r:1706) — both run R's own optimizer algorithms
         (:mod:`hea.R.uncmin` / :mod:`hea.R.lbfgsb`) and, like mgcv,
         finish on a derivative-free fit, so they also report no
-        ``Vc``/``edf2``/vcomp CIs. ``"bfgs"`` is available for
-        general families only (standard-family bfgs).
+        ``Vc``/``edf2``/vcomp CIs. ``"bfgs"`` is mgcv's BFGS
+        (gam.fit3.r:1722), whose Hessian, the inverse of its BFGS
+        approximation, gives ``Vc``.
     sp : None or array-like, optional
         Supplied smoothing parameters. Non-negative entries are fixed
         at that value; **negative entries are estimated** (mgcv's
@@ -7137,6 +3385,14 @@ class gam:
         like R, it multiplies any ``weights=`` by the per-row trials.
         Zero-weight rows are excluded from fitting (mgcv's ``good`` mask)
         but still get fitted values. Default: ones.
+    subset : str, polars expression, bool mask or row indices, optional
+        mgcv's ``subset=``: an R expression in the data's columns, a
+        boolean mask, or 0-based row indices.
+    na_action : {"omit", "exclude", "fail", "pass"}, default "omit"
+        mgcv's ``na.action`` (``"na.omit"`` and the like also accepted):
+        ``exclude`` drops the rows as ``omit`` does, and residuals, fitted
+        values and predictions without new data come back at the frame's
+        length with NA at them; ``fail`` stops on one; ``pass`` keeps them.
     gamma : float, default 1.0
         mgcv's smoothing-strength multiplier (Wood §4.6 suggests 1.4 for
         extra over-fitting protection).
@@ -7148,6 +3404,14 @@ class gam:
         estimation. Each smooth gains one additional smoothing parameter.
     knots : dict, optional
         Per-covariate knot overrides (mgcv's ``knots=list(...)``).
+    xt : dict, optional
+        The values of mgcv's ``xt=`` that a formula string cannot carry,
+        keyed by the smooth's variable (by its label for a smooth of
+        several): ``{"region": {"nb": ...}}`` (or ``"penalty"``,
+        ``"polys"``) for ``bs="mrf"``; ``{"g": {"S": [P, ...], "rank":
+        [r, ...]}}`` for ``bs="re"``, penalties and their ranks in place
+        of the identity. The entry also reaches a tensor product's margin
+        of that variable.
     control : dict, optional
         mgcv's ``gam.control()`` — build with :func:`gam_control` or
         pass a plain dict with the same keys (``epsilon``, ``maxit``,
@@ -7171,11 +3435,12 @@ class gam:
         coefficients / length-n linear predictor / length-n means),
         precedence etastart > start > mustart (gam.fit3.r:259-272).
         Invalid values shrink toward the null model (20 tries, then
-        R's "Can't find valid starting values" error). hea seeds every
-        inner PIRLS restart with them; mgcv seeds the first inner fit
-        and then carries coefficients forward between criterion
-        evaluations — the converged fit is identical. For formula-list
-        (general-family) fits only ``start`` applies.
+        R's "Can't find valid starting values" error). They seed the
+        first inner fit, and each later one starts from the previous
+        fit's coefficients, as in mgcv. ``mustart`` and ``etastart`` also
+        set the weights of the initial smoothing parameters
+        (``initial.spg``). For formula-list (general-family) fits only
+        ``start`` applies.
 
     Attributes (always set)
     -----------------------
@@ -7196,7 +3461,7 @@ class gam:
     fitted_values : np.ndarray
         Length-n fitted mean ``μ̂ = g⁻¹(η)``. For Gaussian-identity, μ = η.
     fitted : np.ndarray
-        Alias for ``fitted_values`` (was ``η``; equivalent for Gaussian).
+        Alias for ``fitted_values``.
     residuals : np.ndarray
         Length-n response residuals ``y − μ̂``. Use ``residuals_of(type=…)``
         to request deviance/Pearson/working/response variants.
@@ -7289,15 +3554,10 @@ class gam:
     # ρ-trajectory points are close, so this cuts ~12 PIRLS iters/eval to ~2-3;
     # result-preserving (the PIRLS solution at each ρ is unique).
     _pirls_warm_eta: np.ndarray | None = None
-    # The outer optimizer's last accepted-step fit at the converged ρ̂ —
-    # mgcv's gam.outer reuses newton's `object=b` as the final fit rather than
-    # re-solving (mgcv.r:1684, gam.fit3.r:1718). Cached by `_outer_newton` so
-    # the constructor never refits at the optimum. None ⇔ optimizer never ran
-    # (magic path).
-    _outer_fit: _FitState | None = None
-    # The n×q QR factor R of √w₀·X from the design-time structural rank drop,
-    # reused by the magic path's getRpqr so √w·X is factored ONCE (magic.c:393).
-    _struct_R: np.ndarray | None = None
+    # The outer optimizer's last accepted gam.fit3 fit at the converged ρ̂,
+    # which gam.outer reports rather than refitting (mgcv.r:1684,
+    # gam.fit3.r:1718). None when no optimizer ran (am.fit).
+    _outer_fit: dict | None = None
 
     @property
     def _scale_known_fit(self) -> bool:
@@ -7319,27 +3579,13 @@ class gam:
     def _is_laplace(self) -> bool:
         """Outer Laplace-criterion path (REML/ML/P-REML/P-ML), as opposed to
         the GCV/UBRE/GACV performance-style path."""
-        return self.method in ("REML", "ML", "P-REML", "P-ML")
+        return self._method in ("REML", "ML", "P-REML", "P-ML")
 
     @property
     def _reml_ind(self) -> float:
         """mgcv's ``remlInd`` (gam.fit3.r:545): 1 for REML/P-REML (profile out
         the Mp fixed-effect prior), 0 for ML/P-ML."""
-        return 1.0 if self.method in ("REML", "P-REML") else 0.0
-
-    @property
-    def _use_ml_proj(self) -> bool:
-        """ML-style range-only log|H| projection (ML and P-ML)."""
-        return self.method in ("ML", "P-ML")
-
-    @property
-    def _pearson_scale_criterion(self) -> bool:
-        """Pearson-Laplace scale criteria (P-REML/P-ML): φ = Pearson/(n−Mp)
-        is the analytic plug-in (ρ-only outer problem, γ≡1), not the
-        profiled/outer-variable scale of plain REML/ML. (Distinct from the
-        instance attribute ``_pearson_scale``, which is the Pearson scale
-        *value* reported by every fit.)"""
-        return self.method in ("P-REML", "P-ML")
+        return 1.0 if self._method in ("REML", "P-REML") else 0.0
 
     _edge_correct: bool | float = False
     # gam.fit3's fixed arguments while newton runs on the gam.fit3 port
@@ -7352,23 +3598,20 @@ class gam:
     _hess1_ec: np.ndarray | None = None
     _lsp1_ec: np.ndarray | None = None
     _n_theta_aug: int = 0
+    # estimate.gam's Ssp and G$UrS, set by `_penalty_space`
+    _Ssp: tuple | None = None
     _UrS: list[np.ndarray] | None = None
-    _reparam_cache: ClassVar[dict] = {}
     # min.sp/H= fixed additive penalty (mgcv.r:1465-1508). None ⇔ absent;
     # class default lets shared machinery (bam's rails, _setup_reparam)
     # read it without every __init__ setting it.
     _H_fixed: np.ndarray | None = None
     _min_sp: np.ndarray | None = None
-    _H_fixed_fit_cache = False
     _pp: dict | None = None
     # gam(fit=FALSE)/gam(G=) — the setup/fit split (mgcv.r:2384-2387). A
     # prefit stops __init__ after setup with _is_prefit True; the folded
     # working sp is stashed for a later gam(G=<prefit>) fit.
     _is_prefit: bool = False
     _prefit_sp: np.ndarray | None = None
-    _keep_cols: np.ndarray | None = None
-    _block_keep: list[np.ndarray] | None = None
-    _reparam_Y: np.ndarray | None = None
 
     @property
     def _work_dim(self) -> int:
@@ -7399,6 +3642,8 @@ class gam:
         family: Family | None = None,
         offset: np.ndarray | list | None = None,
         weights: np.ndarray | list | None = None,
+        subset=None,
+        na_action: str = "omit",
         gamma: float = 1.0,
         select: bool = False,
         knots: dict | None = None,
@@ -7416,6 +3661,9 @@ class gam:
         fit: bool = True,
         G: gam | None = None,
     ):
+        self._call = {k: v for k, v in locals().items() if k not in ("self", "formula")}
+        self._call_args = call_arg_names(data=data, weights=weights, offset=offset)
+        formula = interpret_gam_literals(formula)
         # ``data`` may be a polars DataFrame OR a mapping of name → 1-D /
         # 2-D ndarray. 2-D entries become matrix columns
         # (``Array(Float64, m)``) for mgcv's summation-convention smooths
@@ -7441,24 +3689,35 @@ class gam:
             if not getattr(G, "_is_prefit", False):
                 raise ValueError("G= must be a prefit from gam(..., fit=False)")
             self.__dict__.update(G.__dict__)
+            # the fit sets theta and the family's per-fit data on its own copy,
+            # so two fits from one prefit do not share them
+            self.family = copy.deepcopy(G.family)
             self._is_prefit = False
             if not fit:
                 self._is_prefit = True
                 return
-            self._estimate_and_assemble(self._prefit_sp, self.method)
+            self._estimate_and_assemble(self._prefit_sp, self._method)
             return
-        if isinstance(family, type) and issubclass(family, Family):
-            # R: gam(family=quasipoisson) passes the constructor itself;
-            # mgcv calls it (`if (is.function(family)) family <- family()`,
-            # mgcv.r:2324).
+        # mgcv.r:2323-2325: a string is evaluated as R code, a function
+        # (gam(family=quasipoisson) passes the constructor) is called, and
+        # anything without a $family stops.
+        if isinstance(family, str):
+            family = _r_eval_family(family)
+        if callable(family) and not isinstance(family, Family):
             family = family()
+        if family is not None and not isinstance(family, Family):
+            raise ValueError("family not recognized")
+        # the fitted model owns its family, as R's copy of the argument does:
+        # the fit sets theta, the censoring bound and cox.ph's hazard on it,
+        # and a family object passed to several fits must not carry them over
+        if family is not None:
+            family = copy.deepcopy(family)
         # mgcv gam(optimizer=) intake: a 1- or 2-vector; first element
         # "outer"|"efs" (estimate.gam, mgcv.r:1913), second the outer
         # method defaulting to "newton" (gam.outer, mgcv.r:1643-1644).
         # hea validates both elements up front — mgcv's second-element
         # check sits in gam.outer and is skipped only by paths hea does
-        # not have (the magic additive-GCV route). newton, efs, nlm and
-        # optim are ported; standard-family bfgs raises honestly.
+        # not have (the magic additive-GCV route).
         opt = (
             (optimizer,)
             if isinstance(optimizer, str)
@@ -7472,18 +3731,11 @@ class gam:
         self._in_out = in_out
         if opt[1] not in ("newton", "bfgs", "nlm", "optim"):
             raise ValueError("unknown outer optimization method.")
-        if opt[0] == "outer" and opt[1] == "bfgs":
-            # bfgs is ported for GENERAL families only (the gam.fit5 outer
-            # loop); the standard gam.fit3 bfgs (gam.fit3.r:1722) is not.
-            _gen = getattr(family, "is_general", False)
-            if not _gen:
-                raise NotImplementedError(
-                    "optimizer=('outer', 'bfgs') is ported for general "
-                    "families only; the standard-family gam.fit3 bfgs "
-                    "(gam.fit3.r:1722) is not ported. Use "
-                    "'newton', 'nlm', 'optim' or 'efs'."
-                )
         self.optimizer = opt
+        data, _mf, data_given = self._model_frame(
+            formula, data, subset, na_action, weights=weights, offset=offset
+        )
+        weights, offset = _mf["weights"], _mf["offset"]
         if isinstance(formula, (list, tuple)):
             # Multiple linear predictors → general-family fitting via
             # gam.fit5 (estimate.gam's general branch, mgcv.r:1894-1903).
@@ -7514,10 +3766,12 @@ class gam:
                 gamma=gamma,
                 select=select,
                 knots=knots,
+                xt=xt,
                 control=control,
                 start=start,
                 optimizer=opt,
                 in_out=in_out,
+                summary_data=data_given,
             )
             return
         if getattr(family, "is_general", False):
@@ -7541,10 +3795,12 @@ class gam:
                     gamma=gamma,
                     select=select,
                     knots=knots,
+                    xt=xt,
                     control=control,
                     start=start,
                     optimizer=opt,
                     in_out=in_out,
+                    summary_data=data_given,
                 )
                 return
             raise ValueError(
@@ -7582,7 +3838,7 @@ class gam:
         self._edge_theta1: np.ndarray | None = None
 
         self.formula = formula
-        self.method = method
+        self._method = method
         self.knots = knots
         self.xt = xt
         self._select = bool(select)
@@ -7606,7 +3862,7 @@ class gam:
         # GACV.Cp, P-REML and P-ML all collapse to REML for tw/scat/nb/...
         if self._family_mgcv_extended and method not in ("REML", "ML"):
             method = "REML"
-            self.method = method
+            self._method = method
 
         # gam(scale=) resolution (estimate.gam, mgcv.r:1936-1971):
         #   scale = 0  → family default (binomial/poisson known at 1,
@@ -7624,7 +3880,7 @@ class gam:
         if self._family_mgcv_extended:
             # mgcv.r:1948-1949: extended families resolve scale from the
             # family when scale≤0 (φ=1 for the tw/nb/scat deviance); a user
-            # scale>0 fixes φ at that value (verified: nb scale=2 → φ=2).
+            # scale>0 fixes φ at that value.
             if scale > 0.0:
                 self._scale_resolved = scale
             else:
@@ -7642,7 +3898,7 @@ class gam:
                     method = "REML"
                 elif method == "P-ML":
                     method = "ML"
-                self.method = method
+                self._method = method
         else:  # GCV.Cp / GACV.Cp
             if scale == 0.0:
                 self._scale_resolved = 1.0 if self.family.scale_known else -1.0
@@ -7678,6 +3934,8 @@ class gam:
         self._expanded = d.expanded
         from ..formula import _apply_smooth_arg_exprs, _smooth_arg_expr_map
 
+        _vs_names, _vs_para = _summary_vars([self._expanded])
+        self.var_summary = _variable_summary(data_given, _vs_names, _vs_para)
         _expr_map = _smooth_arg_expr_map(self._expanded)
         self.data = _apply_smooth_arg_exprs(d.data, _expr_map) if _expr_map else d.data
         X_param_df = d.X
@@ -7743,9 +4001,19 @@ class gam:
                 self.family.set_theta(np.asarray(pre["Theta"], dtype=float))
             if pre.get("y") is not None:
                 y = np.asarray(pre["y"], dtype=float).reshape(-1)
+        # The response as the family's initialize leaves it, which every
+        # fitting routine evaluates before using y and gam.fit3 returns as
+        # object$y.
+        y = self.family.initialize_y(y, self._wt, _binom_trials)
 
         sb_lists = (
-            materialize_smooths(d.expanded, d.data, knots=knots, xt=self.xt)
+            materialize_smooths(
+                d.expanded,
+                d.data,
+                knots=knots,
+                xt=self.xt,
+                id_links_bases=self._control["idLinksBases"],
+            )
             if d.expanded.smooths
             else []
         )
@@ -7786,6 +4054,7 @@ class gam:
                         col_end=bcol,
                         S=np.asarray(S_j, dtype=float),
                         S_scale=_block_s_scale(b, j),
+                        rank=_block_rank(b, j),
                     )
                 )
             col_cursor = bcol
@@ -7807,7 +4076,9 @@ class gam:
             pp = _parametric_penalty(self._expanded.terms, d.param_assign, paraPen, sp)
             if pp is not None:
                 self._pp = pp
-                for Si, offi, nm in zip(pp["S"], pp["off"], pp["full_sp_names"]):
+                for Si, offi, nm, rk in zip(
+                    pp["S"], pp["off"], pp["full_sp_names"], pp["rank"]
+                ):
                     ncol = Si.shape[0]
                     pp_slots.append(
                         _PenaltySlot(
@@ -7816,6 +4087,7 @@ class gam:
                             col_end=offi + ncol,
                             S=Si,
                             S_scale=1.0,
+                            rank=rk,
                         )
                     )
 
@@ -7894,22 +4166,22 @@ class gam:
         # and the remaining negative entries stay estimated. All-fixed
         # input keeps the historical fixed-sp path; all-negative input is
         # mgcv's "estimate everything" (≡ sp=None).
-        if n_work > 0:
-            sp_work = np.full(n_work, -1.0)
-            if pp is not None:
-                # paraPen working sps sit first; _parametric_penalty already
-                # merged any explicit P$sp with the gam(sp=) auto-fill (its
-                # sp0 arg), mgcv.r:827-830 + the strip at mgcv.r:1181-1183.
-                sp_work[:n_work_pp] = pp["sp"]
-            if sp is not None:
-                sp_arr = np.asarray(sp, dtype=float).flatten()
-                if sp_arr.shape != (n_work,):
-                    raise ValueError(
-                        f"sp must have length {n_work} (one per estimated "
-                        f"smoothing parameter; id-linked penalties share "
-                        f"one), got {sp_arr.shape}"
-                    )
-                sp_work[n_work_pp:] = sp_arr[n_work_pp:]
+        if n_work > 0 or sp is not None:
+            # paraPen working sps sit first; _parametric_penalty already
+            # merged any explicit P$sp with the gam(sp=) auto-fill (its sp0
+            # arg), mgcv.r:827-830, and the smooths read what is left after
+            # the strip at mgcv.r:1181-1183
+            sp_work = np.concatenate(
+                [
+                    np.asarray(pp["sp"], dtype=float) if pp is not None else [],
+                    _gam_setup_sp(
+                        None
+                        if sp is None
+                        else np.asarray(sp, dtype=float).ravel()[n_work_pp:],
+                        n_work - n_work_pp,
+                    ),
+                ]
+            )
             for (wstart, nS, defining), bsp in zip(block_work_info, block_sps):
                 if bsp is None or not defining or nS == 0:
                     continue
@@ -7921,6 +4193,10 @@ class gam:
                     )
                 sp_work[wstart : wstart + nS] = bsp
             fixed_mask = sp_work >= 0.0
+            if fixed_mask.size > n_work and np.any(fixed_mask):
+                # L[, fix.ind, drop = FALSE] with more entries than columns
+                raise IndexError("(subscript) logical subscript too long")
+            sp_work, fixed_mask = sp_work[:n_work], fixed_mask[:n_work]
             if np.any(fixed_mask):
                 L_cur = self._L if self._L is not None else np.eye(len(slots))
                 fixed_vals = sp_work[fixed_mask]
@@ -7963,43 +4239,6 @@ class gam:
                 column_names.append(f"{b.label}.{i}")
         assert len(column_names) == p
 
-        # ------------- identifiability: rank detection + column drop -------
-        # mgcv's pls_fit1 detects rank deficiency by pivoted QR of the
-        # augmented penalized problem and *drops* the unidentifiable
-        # columns, zero-filling their coefficients on output
-        # (gdi.c:1740-1775; gam reports rank < p, coef 0, SE 0, t NaN).
-        # hea detects once, structurally, at the family's initial Fisher
-        # weights — exact collinearity is weight-independent, and mgcv's
-        # own comments note per-iteration drop sets aren't guaranteed
-        # stable anyway (gam.fit3.r:449-450). The fit then runs on the
-        # reduced design; reporting re-inflates (see attribute assembly).
-        self._p_orig = p
-        self._column_names_orig = list(column_names)
-        Mp = p_param
-        for b, (a, bcol) in zip(blocks, block_col_ranges):
-            k = bcol - a
-            if not b.S:
-                Mp += k
-                continue
-            S_sum = np.sum([np.asarray(s, dtype=float) for s in b.S], axis=0)
-            rank_b = _sym_rank(S_sum)
-            Mp += k - rank_b
-        # paraPen penalizes formerly-unpenalized parametric columns (disjoint
-        # from the smooth columns): each penalized group shrinks the total
-        # null space by the rank of its summed penalty (mgcv's Mp =
-        # ncol(totalPenaltySpace$Z), mgcv.r:1921-1924). Rank the summed
-        # penalty per column-range, exactly like the smooth blocks above.
-        if pp is not None:
-            pp_groups: dict[tuple[int, int], np.ndarray] = {}
-            for s in pp_slots:
-                key = (s.col_start, s.col_end)
-                pp_groups[key] = (
-                    pp_groups[key] + s.S if key in pp_groups else s.S.copy()
-                )
-            for S_sum in pp_groups.values():
-                Mp -= _sym_rank(S_sum)
-        self._Mp = Mp
-        self._penalty_rank = p - Mp
         # gam(min.sp=)/gam(H=) — the fixed additive penalty (mgcv.r:1465-
         # 1508). min.sp[k] lower-bounds smooth k's EFFECTIVE penalty by
         # folding a FIXED block min.sp[k]·S_k into H; the estimated sp
@@ -8008,11 +4247,8 @@ class gam:
         # H (if supplied) is a p×p fixed penalty added on top. Both enter
         # the fit's total penalty and — as an extra un-parameterised square
         # root — the (RE)ML log|Sλ|₊ (the reparam fixed_penalty root,
-        # mgcv.r:1927-1929). Built here on the pre-drop slots at p_orig;
-        # the fit reduces it to the kept columns exactly like S. Since
-        # min.sp's H = Σ min.sp[k]·S_k has range ⊆ span{S_k}, it adds NO
-        # new penalty-range directions ⇒ Mp/penalty_rank are unchanged
-        # (asserted in _setup_reparam's rank check).
+        # mgcv.r:1927-1929). Since min.sp's H = Σ min.sp[k]·S_k has range
+        # ⊆ span{S_k}, it adds no new penalty-range directions.
         self._H_fixed = None
         self._min_sp = None
         if min_sp is not None or H is not None:
@@ -8040,15 +4276,9 @@ class gam:
                         Hf[a:b, a:b] += msp_k * slot.S
                 self._min_sp = msp
             self._H_fixed = Hf
-        slots_full = list(slots)
-        # gam(start=/etastart=/mustart=) — glm-style PIRLS starting
-        # values (gam.fit3.r:259-292). hea seeds every inner PIRLS with
-        # them (mgcv seeds the first inner fit, then carries previous
-        # coefficients forward between criterion evaluations,
-        # gam.fit3.r:1366-1368 — hea restarts each evaluation instead;
-        # the converged fit is identical, each inner problem is convex).
-        # Stored before the rank-drop so the initial.spg weights see
-        # them; ``start`` is masked to the kept columns just after.
+        # gam(start=/etastart=/mustart=): the first inner fit's starting
+        # values (gam.fit3.r:259-292); mustart/etastart also reach
+        # initial.spg (mgcv.r:4588-4593)
         if start is not None:
             st = np.asarray(start, dtype=float).flatten()
             if st.shape != (p,):
@@ -8069,6 +4299,7 @@ class gam:
             self._pirls_mustart = ms
         # gam.setup's G$P, on the model matrices before any column drop.
         self._G_P = None
+        Xp_full = None
         if any(b.spec is not None and b.spec.Xp is not None for b in blocks):
             Xp_full = X.copy()
             for b, (a, bcol) in zip(blocks, block_col_ranges):
@@ -8080,64 +4311,9 @@ class gam:
                         )
                     Xp_full[:, a:bcol] = b.spec.Xp
             self._G_P = _gam_setup_P(X, Xp_full)
-        w0 = self._init_fisher_w(y, X=X)
-        Xw0 = X * np.sqrt(np.maximum(w0, 0.0))[:, None]
-        rank0, drop0, R0_struct = _pls_rank_drop(Xw0, slots, p)
-        if self._fit3_eligible(sp, method):
-            drop0 = drop0[:0]
-        # Cache the n×q QR factor of √w₀·X for the magic path to reuse as its
-        # getRpqr R (no second n×q QR). Valid only with NO column drop — after a
-        # drop the magic design is the reduced X, factored fresh. Under
-        # gaussian-identity (the magic prerequisite) w₀ ≡ wt exactly, so this R
-        # equals magic_setup's qr(√wt·X).R bit-for-bit. (mgcv's magic does ONE
-        # n×q QR, magic.c:393; hea was doing two — structural drop + getRpqr.)
-        self._struct_R = R0_struct
-        if drop0.size:
-            import warnings as _w
-
-            dropped_names = [column_names[j] for j in drop0]
-            _w.warn(
-                f"model is rank deficient: rank {rank0} < {p} coefficients; "
-                f"dropping {dropped_names} (mgcv pls_fit1 semantics — "
-                "dropped coefficients are reported as 0 with SE 0)",
-                stacklevel=2,
-            )
-            keep_mask = np.ones(p, dtype=bool)
-            keep_mask[drop0] = False
-            self._keep_cols = keep_mask
-            X = X[:, keep_mask]
-            self._block_keep = []
-            new_ranges: list[tuple[int, int]] = []
-            for b, (a, bcol) in zip(blocks, block_col_ranges):
-                bmask = keep_mask[a:bcol]
-                self._block_keep.append(bmask)
-                if not bmask.all():
-                    b.X = np.asarray(b.X, dtype=float)[:, bmask]
-                    b.S = [
-                        np.asarray(S_j, dtype=float)[np.ix_(bmask, bmask)]
-                        for S_j in b.S
-                    ]
-                na = int(np.sum(keep_mask[:a]))
-                new_ranges.append((na, na + int(bmask.sum())))
-            block_col_ranges = new_ranges
-            slots = []
-            for b, (a, bcol) in zip(blocks, block_col_ranges):
-                for j, S_j in enumerate(b.S):
-                    slots.append(
-                        _PenaltySlot(
-                            block=b,
-                            col_start=a,
-                            col_end=bcol,
-                            S=np.asarray(S_j, dtype=float),
-                            S_scale=_block_s_scale(b, j),
-                        )
-                    )
-            p_param = int(np.sum(keep_mask[:p_param]))
-            column_names = [nm for nm, k in zip(column_names, keep_mask) if k]
-            p = X.shape[1]
-            if self._pirls_start is not None:
-                self._pirls_start = self._pirls_start[keep_mask]
-
+        # gam.setup's G$cmX: the column means of the model matrix, of the
+        # prediction-basis one when a smooth has that (mgcv.r:1351-1354)
+        self._cmX = r_colsums(X if Xp_full is None else Xp_full, mean=True)
         XtX = X.T @ X
         Xty = X.T @ y
         yty = float(y @ y)
@@ -8164,16 +4340,6 @@ class gam:
         self.parametric_columns = list(X_param_df.columns)
         self._param_assign = list(d.param_assign or [])
 
-        # Mp / _penalty_rank were computed before the identifiability drop
-        # (mgcv's G$Mp is a setup-time quantity — see the drop block).
-        # gam.reparam basis (totalPenaltySpace + mini.roots): log|Sλ|+ and
-        # its ρ-derivatives are evaluated through get_stableS in this fixed
-        # range basis — immune to λ-ratio "machine zero leakage" between
-        # penalty components (Wood 2011; gam.fit3.r:9-62, gdi.c:550). Like
-        # mgcv, the basis is built from the *pre-drop* penalties (UrS is
-        # constructed before pls_fit1 drops anything).
-        self._setup_reparam(slots_full, self._p_orig)
-
         self._prefit_sp = sp
         if not fit:
             self._is_prefit = True
@@ -8187,7 +4353,6 @@ class gam:
         and gam(G=<prefit>) can run it on a prebuilt setup. Reads all setup
         state from self; the block below refers to the setup locals by their
         bare names, so rebind them here from the stored attributes."""
-        X = self._X_full
         y = self._y_arr
         n = self.n
         p = self.p
@@ -8199,7 +4364,6 @@ class gam:
         yty = self._yty
         has_intercept = self._has_intercept
         n_work = self._n_work
-        w0 = self._init_fisher_w(y, X=X)
 
         n_sp = len(slots)
         self._log_phi_hat: float | None = None
@@ -8210,21 +4374,21 @@ class gam:
         # only, edf2 NULL → edf, no Vc — mgcv computes no sp-uncertainty
         # correction for the GCV/magic path.
         self._used_magic = False
-        # mgcv get.null.coef (mgcv.r:1854) is ρ-independent and computed ONCE,
-        # passed into every gam.fit3/gam.fit4 call; hea recomputed the lstsq
-        # per `_fit_given_rho` score-eval. Cache the (null_coef, eta_null,
-        # mu_null) baseline here, computed lazily on the first fit.
+        # mgcv get.null.coef (mgcv.r:1854) is ρ-independent and computed
+        # once, passed into every gam.fit3/gam.fit4 call: the (null_coef,
+        # eta_null, mu_null) baseline, computed lazily on the first fit.
         self._null_baseline_cache: tuple | None = None
-        self._pls_lwork: dict = {"g": None, "o": None}
         self._tw_info: dict | None = None
-        if self.family.n_theta > 0 and sp is not None:
-            raise ValueError(
-                f"{type(self.family).__name__} estimates its family "
-                "parameters jointly with the smoothing parameters; passing "
-                "a fixed `sp` is incompatible. Fix the family parameters "
-                "in the constructor instead (e.g. Tweedie(p=...), "
-                "scat(theta=(nu, sigma)))."
-            )
+        # estimate.gam's order: totalPenaltySpace (mgcv.r:1921), whose
+        # eigen() stops on a zero penalty, then initial.spg's seed for the
+        # free smoothing parameters (mgcv.r:1998) and get.null.coef's null
+        # coefficients (mgcv.r:2022), either of which may stop on the link
+        self._penalty_space()
+        lsp2 = (
+            self._initial_sp_rho()
+            if n_work > 0 and sp is None and not self._use_am()
+            else None
+        )
         self._g3 = self._fit3_args(sp, method)
         # mgcv's estimate.gam (mgcv.r:1872): smoothness selection + final
         # fit. Bundle the setup outputs into G and thread the fitter callables
@@ -8234,14 +4398,12 @@ class gam:
             n=n,
             n_sp=n_sp,
             n_work=n_work,
-            Mp=self._Mp,
             L=self._L,
             lsp0=self._lsp0,
             wt=self._wt,
             y_arr=self._y_arr,
             family=self.family,
             scale_known_fit=self._scale_known_fit,
-            pearson_scale_criterion=self._pearson_scale_criterion,
             control=self._control,
             fixed_lsp0=self._fixed_lsp0,
             null_mean=self._null_mean(),
@@ -8251,19 +4413,19 @@ class gam:
             G,
             sp,
             method,
-            fit_given_rho=self._fit_given_rho,
             rho_full=self._rho_full,
-            initial_sp_rho=self._initial_sp_rho,
+            initial_sp_rho=(
+                self._initial_sp_rho if lsp2 is None else lambda: lsp2.copy()
+            ),
             use_am=self._use_am,
             am_fit=self._am_fit_run,
-            phi_pearson=self._phi_pearson,
-            profile_log_phi_fixed_sp=self._profile_log_phi_fixed_sp,
             magic_fit_state=self._magic_fit_state,
             outer_newton=self._outer_newton,
             get_outer_fit=lambda: self._outer_fit,
             optimizer=self.optimizer,
             outer_efsudr=self._outer_efsudr,
             outer_nlm_optim=self._outer_nlm_optim,
+            outer_bfgs3=self._outer_bfgs3,
             in_out=self._in_out,
         )
         fit = _res["fit"]
@@ -8288,23 +4450,16 @@ class gam:
         # fit to gam.fit3.post.proc (mgcv.r:1684-1736); the rest of the
         # assembly reads that fit through a _FitState.
         fit3 = fit if isinstance(fit, dict) else None
+        self._reml_scale = self._mgcv_reml_scale(fit3, method)
         post3 = None
         if fit3 is not None:
             post3 = self._fit3_post_proc(fit3, method)
             fit = _FitState(
                 beta=np.asarray(fit3["coefficients"], dtype=float),
                 dev=float(fit3["deviance"]),
-                pen=float("nan"),
-                A_chol=None,
-                A_chol_lower=False,
-                S_full=None,
-                log_det_A=float("nan"),
                 eta=np.asarray(fit3["linear.predictors"], dtype=float),
                 mu=np.asarray(fit3["fitted.values"], dtype=float),
                 w=np.asarray(fit3["weights"], dtype=float),
-                z=np.asarray(fit3["z"], dtype=float),
-                converged=bool(fit3["converged"]),
-                boundary=bool(fit3["boundary"]),
                 warn=list(fit3["warn"]),
             )
 
@@ -8317,91 +4472,37 @@ class gam:
             for _msg in fit.warn:
                 _w.warn(_msg, stacklevel=2)
 
-        # Unpack fit results. ``fit.A_chol`` is the Newton-W factorization
-        # used by REML's log|H+S| term and the IFT for ∂β̂/∂ρ. mgcv's
-        # post-fit reporting (m$edf, m$Vp, m$Ve) instead plugs in the
-        # Fisher weight W_F = μ_η²/V (gam.fit3.r:644). Build a Fisher view
-        # for those; for canonical links Newton ≡ Fisher and the view
-        # reuses fit's chol — cheap.
         beta = fit.beta
 
         self._rho_hat = rho_hat
         # mgcv's ``m$full.sp`` (mgcv.r:2399-2401): the per-penalty sp
         # expansion exp(L·log(sp) + lsp0). Equals ``sp`` itself when no
         # id linkage and nothing fixed.
-        self.full_sp = np.exp(np.asarray(rho_hat, dtype=float))
+        self.full_sp = r_exp(np.asarray(rho_hat, dtype=float))
 
-        fit_F = fit if post3 is not None else self._fisher_view(fit)
-        A_chol = fit_F.A_chol
-        A_chol_lower = fit_F.A_chol_lower
         # Fisher working weights — needed by reTest (Wood 2013) so summary()
         # can rebuild X'WX without re-running PIRLS. None ↔ unit weights.
-        self._fisher_w = (
-            np.asarray(fit_F.w, dtype=float).copy() if fit_F.w is not None else None
-        )
+        self._fisher_w = np.asarray(fit.w, dtype=float).copy()
+        # mgcv's ``object$weights``, which ``weights.glm`` returns for
+        # ``type = "working"``: gam.fit3's and gam.fit4's Fisher ``wt``
+        # (gam.fit3.r:860, gam.fit4.r:800) and am.fit's prior weights
+        # (mgcv.r:2660).
+        if fit3 is not None:
+            self._working_weights = np.asarray(fit3["weights"], dtype=float).copy()
+        else:
+            self._working_weights = np.asarray(self._wt, dtype=float).copy()
         am = self._am if self._used_magic else None
         if post3 is not None:
             A_inv = None
-            A_inv_XtWX = post3["F"]
             edf = post3["edf"]
             edf_total = r_sum(edf)
-        elif am is not None:
+        else:
             # am.fit's magic.post.proc (mgcv.r:2646-2650): V = rV rV'.
             A_inv = r_tcrossprod(np.asarray(am["rV"], dtype=float))
-            A_inv_XtWX = None
             edf = np.asarray(am["edf"], dtype=float)
             edf_total = r_sum(edf)
-        else:
-            A_inv = cho_solve((A_chol, A_chol_lower), np.eye(p))
-            if fit_F.w is None or np.allclose(fit_F.w, 1.0):
-                Xw_F = X
-            else:
-                Xw_F = X * np.sqrt(np.maximum(fit_F.w, 0.0))[:, None]
-            C_F = np.triu(A_chol) if not A_chol_lower else np.triu(A_chol.T)
-            Kw_F = solve_triangular(C_F, Xw_F.T, lower=False, trans="T").T
-            KtK_F = Kw_F.T @ Kw_F
-            A_inv_XtWX = solve_triangular(C_F, KtK_F @ C_F, lower=False)
-            edf = np.diag(A_inv_XtWX).copy()
-            edf_total = float(edf.sum())
         wt = self._wt
-        # df.residual used in mgcv = n - edf_total. For unknown-scale
-        # families, mgcv reports `m$sig2 = m$scale = scale.est`, regardless
-        # of method — and its default estimator is **Fletcher (2012)**
-        # (`gam.control(scale.est="fletcher")`, mgcv.r:2476): the Pearson
-        # estimate divided by (1 + s̄) with
-        #
-        #     s̄ = max(-0.9, mean(V'(μ̂)·(y − μ̂)/V(μ̂)))      (gam.fit3.r:596-603)
-        #
-        # (unweighted mean; the -0.9 floor caps the correction at 10×
-        # Pearson). s̄ = 0 — Fletcher ≡ Pearson — whenever V'·(y−μ)/V is a
-        # score component of the fit (Gaussian: V'≡0; Gamma+log with
-        # intercept: Σ(y−μ)/μ = 0 at convergence), so the correction only
-        # moves Tweedie / IG / quasi-style fits.
-        # This differs from `m$reml.scale = exp(log φ̂)` — the optimizer's
-        # converged scale that enters the score formula. For REML on
-        # Gaussian-identity the two coincide at the optimum (FOC enforces
-        # Dp/(n−Mp) = dev/(n−edf)); for ML they differ since φ̂_ML = Dp/n.
-        # ``_log_phi_hat`` is preserved separately for score evaluation.
         df_resid = float(n - edf_total)
-        scale_est_kind = (self._control or _GAM_CONTROL_DEFAULTS)["scale_est"]
-        if df_resid > 0 and not self._scale_known_fit:
-            V = self.family.variance(fit.mu)
-            pearson_scale = float(np.sum(wt * (y - fit.mu) ** 2 / V)) / df_resid
-            s_bar = max(
-                -0.9, float(np.mean(self.family.dvar(fit.mu) * (y - fit.mu) / V))
-            )
-            fletcher_scale = (
-                pearson_scale / (1.0 + s_bar) if np.isfinite(s_bar) else pearson_scale
-            )
-            deviance_scale = float(fit.dev) / df_resid
-        else:
-            pearson_scale = (
-                self._scale_fixed_value if self._scale_known_fit else float("nan")
-            )
-            fletcher_scale = pearson_scale
-            deviance_scale = pearson_scale
-        self._pearson_scale = pearson_scale
-        self._fletcher_scale = fletcher_scale
         if post3 is not None:
             # gam.outer: the known scale, else gam.fit3's scale.est
             # (mgcv.r:1722-1724)
@@ -8410,24 +4511,9 @@ class gam:
                 if self._scale_known_fit
                 else float(fit3["scale.est"])
             )
-        elif am is not None:
+        else:
             # am.fit's sig2: magic's scale estimate, or the known scale.
             scale = float(am["sig2"])
-        elif self._scale_known_fit:
-            # mgcv: G$sig2 <- scale (mgcv.r:1942) — the known value is
-            # reported, 1.0 on the family-default paths.
-            scale = self._scale_fixed_value
-        elif self._family_mgcv_extended and self._log_phi_hat is not None:
-            scale = float(np.exp(self._log_phi_hat))
-        elif scale_est_kind == "pearson":
-            # gam.control(scale.est="pearson"): no Fletcher correction
-            # (gam.fit3.r:596-598).
-            scale = pearson_scale
-        elif scale_est_kind == "deviance":
-            # gam.fit3.r:606: (dev + dev.extra)/(n.true − trA).
-            scale = deviance_scale
-        else:
-            scale = fletcher_scale
         sigma_squared = scale  # alias kept for back-compat
         sigma = (
             float(np.sqrt(sigma_squared))
@@ -8438,19 +4524,16 @@ class gam:
         if post3 is not None:
             Vp = post3["Vp"]
             Ve = post3["Ve"]
-        elif am is not None:
+        else:
             Vp = np.asarray(am["Vp"], dtype=float)
             Ve = np.asarray(am["Ve"], dtype=float)
-        else:
-            Vp = sigma_squared * A_inv
-            Ve = sigma_squared * A_inv_XtWX @ A_inv
 
         # estimate.gam (mgcv.r:2102-2105): coefficients and covariances to the
-        # prediction parameterization by G$P.
+        # prediction parameterization by G$P. Vc is formed from the fit
+        # parameterization's Vp and follows below.
         G_P = getattr(self, "_G_P", None)
+        Vp_fit = Vp
         if G_P is not None:
-            if self._keep_cols is not None:
-                G_P = G_P[np.ix_(self._keep_cols, self._keep_cols)]
             G_Pt = np.ascontiguousarray(G_P.T)
             beta = r_matprod(G_P, np.asarray(beta, dtype=float).reshape(-1, 1))[:, 0]
             Vp = r_matprod(r_matprod(G_P, Vp), G_Pt)
@@ -8460,19 +4543,10 @@ class gam:
 
         se = np.sqrt(np.diag(Vp))
         self._beta = beta
-        self._se = se
-        if self._keep_cols is not None:
-            beta_rep = np.zeros(self._keep_cols.size)
-            beta_rep[self._keep_cols] = np.asarray(beta).reshape(-1)
-            se_rep = np.zeros(self._keep_cols.size)
-            se_rep[self._keep_cols] = se
-            names_rep = self._column_names_orig
-        else:
-            beta_rep = np.asarray(beta).reshape(-1)
-            se_rep = se
-            names_rep = column_names
+        beta_rep = np.asarray(beta).reshape(-1)
+        se_rep = se
+        names_rep = column_names
         self._beta_report = beta_rep
-        self._se_report = se_rep
         self.bhat = _row_frame(beta_rep, names_rep)
         self.coef = NamedVector(list(names_rep), beta_rep)
         self.coefficients = self.coef
@@ -8493,21 +4567,22 @@ class gam:
         self.fitted_values = mu
         self.fitted = mu  # alias; for Gaussian μ = η
         self.residuals = self._deviance_residuals(y, mu, self._wt)
+        self._working_resid = (
+            np.asarray(fit3["residuals"], dtype=float)
+            if fit3 is not None
+            else self._mgcv_residuals(y, eta, mu, am)
+        )
         self.sigma = sigma
         self.sigma_squared = sigma_squared
         self.scale = sigma_squared  # mgcv's `$scale`
 
         if post3 is not None:
             self.leverage = post3["hat"]
-        elif am is not None:
+        else:
             # am.fit's hat: magic.post.proc's leverages of the rows with
             # positive weight; the others have none.
             self.leverage = np.zeros(n)
             self.leverage[am["good"]] = am["hat"]
-        else:
-            w_F = fit_F.w if fit_F.w is not None else np.ones(n)
-            HX = X @ A_inv
-            self.leverage = (HX * X).sum(axis=1) * w_F
         sigma_for_std = sigma if np.isfinite(sigma) and sigma > 0 else 1.0
         denom = sigma_for_std * np.sqrt(np.clip(1.0 - self.leverage, 1e-12, None))
         try:
@@ -8535,16 +4610,11 @@ class gam:
         if post3 is not None:
             self.null_deviance = float(fit3["null.deviance"])
             self.df_null = float(n - int(np.sum(wt == 0.0)) - 1)
-        elif am is not None:
+        else:
             # am.fit's own (mgcv.r:2632-2635): the intercept-free model's
             # null deviance is that of the offset.
             self.null_deviance = float(am["null_deviance"])
             self.df_null = float(am["df_null"])
-        else:
-            mu_null_const = float(np.sum(wt * y) / np.sum(wt))
-            mu_null = np.full(n, mu_null_const)
-            self.null_deviance = float(np.sum(self.family.dev_resids(y, mu_null, wt)))
-            self.df_null = float(n - int(np.sum(wt == 0.0)) - 1)
         if (
             has_intercept
             and np.any(self._offset != 0.0)
@@ -8620,10 +4690,10 @@ class gam:
         else:
             self.deviance_explained = float("nan")
 
+        self._n_theta_aug = 0
         if post3 is not None:
             # mgcv's outer.info$hess, newton's Hessian in the working
             # parameters (with log scale when it is one)
-            self._n_theta_aug = 0
             hess3 = (self._outer_info or {}).get("hess")
             # gam.vcomp drops an extended family's parameters (mgcv.r:4296)
             nth3 = int((self._g3 or {}).get("nth", 0))
@@ -8632,81 +4702,11 @@ class gam:
                 if method in ("REML", "ML", "P-REML", "P-ML") and hess3 is not None
                 else None
             )
-        elif (
-            method in ("REML", "ML", "P-REML", "P-ML")
-            and n_sp > 0
-            and not self._outer_deriv0
-            and np.isfinite(sigma_squared)
-            and sigma_squared > 0
-        ):
-            log_phi_hat_for_aug = (
-                self._log_phi_hat
-                if self._log_phi_hat is not None
-                else float(np.log(sigma_squared))
-            )
-            # For mgcv-extended families with free θ (tw), the augmented
-            # Hessian spans (ρ, log φ, θ_fam) — mgcv's outer.info$hess
-            # includes the family parameters, and post.proc's db.drho gets
-            # matching θ columns (gam.fit3.r:1018-1031).
-            n_th_aug = (
-                self.family.n_theta
-                if (
-                    self._family_mgcv_extended
-                    and sp is None
-                    and self.family.n_theta > 0
-                )
-                else 0
-            )
-            self._n_theta_aug = n_th_aug
-            if self._pearson_scale_criterion:
-                # P-REML / P-ML: the Vc sp-uncertainty correction uses the
-                # criterion's OWN Hessian (mgcv `object$outer.info$hess` =
-                # the P-REML/P-ML REML2 at the Pearson plug-in scale,
-                # gam.fit3.r:979) — ρ-only, since the scale is the Pearson
-                # plug-in φ_P(ρ), not a free outer parameter. NOT the
-                # free-log φ plain-REML Hessian.
-                n_th_aug = 0
-                self._n_theta_aug = 0
-                include_phi_aug = False
-                H_aug = self._preml_hessian(rho_hat, fit=fit)
-            else:
-                include_phi_aug = not self._scale_known_fit
-                H_aug = 0.5 * self._reml_hessian(
-                    rho_hat,
-                    log_phi_hat_for_aug,
-                    fit=fit,
-                    include_log_phi=include_phi_aug,
-                    include_family_theta=n_th_aug > 0,
-                )
-            T_aug = self._T_working((1 if include_phi_aug else 0) + n_th_aug)
-            if T_aug is not None:
-                H_aug = T_aug.T @ H_aug @ T_aug
-            H_aug = 0.5 * (H_aug + H_aug.T)
         else:
-            self._n_theta_aug = 0
             H_aug = None
         self._H_aug = H_aug
-        # mgcv's df rule (`logLik.gam`): use sum(edf2) when available, where
-        # edf2 is the sp-uncertainty-corrected df from Wood 2017 §6.11.3.
-        # edf alone systematically under-counts because it conditions on the
-        # estimated λ; edf2 = diag((σ²A⁻¹ + Vc1 + Vc2) X'X)/σ² absorbs the
-        # extra variance from λ̂. Vc1 = (∂β/∂ρ) Vr (∂β/∂ρ)ᵀ is the obvious
-        # bit; Vc2 = σ² Σ_{i,j} Vr[i,j] M_i M_j^T accounts for the
-        # ρ-dependence of L^{-T} in the Bayesian draw β̃ = β̂ + σ L^{-T} z.
-        # edf1 = tr(2F-F²) is the upper bound; cap edf2 at edf1 in total
-        # only. sc.p = 1 if scale is estimated, 0 if known (mgcv convention).
-        # mgcv computes the sp-uncertainty correction (edf2 / Vc) ONLY on the
-        # (RE)ML path — gam.fit3.post.proc / magic.post.proc return edf2 NULL
-        # and Vc NULL for GCV/UBRE/GACV (verified: gamma/log GCV.Cp gives
-        # sum(edf2)=0 and Vc=NULL), so logLik.gam/AIC fall back to edf there.
-        # The magic branch already skipped it for gaussian GCV; extend the
-        # skip to EVERY GCV-type fit so the non-magic GCV path (gamma/log,
-        # binom, …) neither reports an edf2 mgcv doesn't nor pays for the ~2
-        # redundant `_compute_Vr` re-fits (it passes no `fit`, so the
-        # `_reml_hessian` fallback at the GCV branch re-solves the PIRLS).
-        compute_edf2 = (
-            method in ("REML", "ML", "P-REML", "P-ML") and not self._outer_deriv0
-        )
+        # edf1, edf2 and Vc: gam.fit3.post.proc's (gam.fit3.r:930-1040), or
+        # am.fit's magic.post.proc's, which has edf1 alone
         if post3 is not None:
             # gam.fit3.post.proc: edf2 and Vc NULL off (RE)ML; edf2 := edf
             # so logLik.gam/AIC use edf, Vc := Vp
@@ -8714,117 +4714,29 @@ class gam:
             self.edf2 = post3["edf2"] if post3["edf2"] is not None else edf.copy()
             self.edf1_total = r_sum(self.edf1)
             self.edf2_total = r_sum(self.edf2)
-        elif am is not None:
+        else:
             # am.fit returns magic.post.proc's edf1 and no edf2 or Vc
-            # (mgcv.r:2664-2669); edf2 := edf so logLik.gam/AIC use edf.
+            # (mgcv.r:2664-2669); edf2 := edf so logLik.gam/AIC use edf,
+            # Vc := Vp
             self.edf1 = np.asarray(am["edf1"], dtype=float)
             self.edf2 = edf.copy()
             self.edf1_total = r_sum(self.edf1)
             self.edf2_total = edf_total
-            Vc_corr = np.zeros_like(Vp)
-        elif n_sp > 0 and not compute_edf2:
-            # gam.fit3.post.proc leaves edf2 and Vc NULL off (RE)ML:
-            # edf1 = 2·edf − diag(FF) only; edf2 := edf so logLik.gam/AIC
-            # use edf.
-            F = A_inv_XtWX
-            edf1_per_coef = 2.0 * np.diag(F) - np.einsum("ij,ji->i", F, F)
-            self.edf1 = edf1_per_coef
-            self.edf2 = edf.copy()
-            self.edf1_total = float(edf1_per_coef.sum())
-            self.edf2_total = edf_total
-            Vc_corr = np.zeros_like(Vp)
-        elif n_sp > 0:
-            edf2_per_coef, edf1_per_coef, Vc_corr = self._compute_edf12(
-                rho_hat,
-                fit,
-                sigma_squared,
-                A_inv,
-                A_inv_XtWX,
-                edf,
-                H_aug,
-            )
-            self.edf1 = edf1_per_coef
-            self.edf2 = edf2_per_coef
-            self.edf1_total = float(edf1_per_coef.sum())
-            self.edf2_total = float(edf2_per_coef.sum())
-        else:
-            self.edf1 = edf.copy()
-            self.edf2 = edf.copy()
-            self.edf1_total = edf_total
-            self.edf2_total = edf_total
-            Vc_corr = np.zeros_like(Vp)
         if post3 is not None:
-            self.Vc = post3["Vc"] if post3["Vc"] is not None else Vp
+            self.Vc = post3["Vc"] if post3["Vc"] is not None else Vp_fit
             edge3 = (self._outer_info or {}).get("edge")
             if edge3 is not None:
                 # mgcv's attr(hess, "hess1") / "lsp1" (gam.fit3.r:1708-1710)
                 self._hess1_ec = np.asarray(edge3["hess1"], dtype=float)
                 self._lsp1_ec = np.asarray(edge3["lsp1"], dtype=float).copy()
         else:
-            self.Vc = Vp + Vc_corr
+            self.Vc = Vp_fit
 
-        # edge.correct: recompute the Vc correction at the edge-corrected
-        # smoothing parameters (gam.fit3.post.proc's k=2 pass,
-        # gam.fit3.r:978-1030). Vb and edf2 keep the fitted-model values
-        # (mgcv computes edf2 only at k=1); only Vc is replaced. The k=2
-        # prior on Vr is 1e-7, not the k=1 1/10 (gam.fit3.r:1011).
-        if (
-            post3 is None
-            and self._edge_theta1 is not None
-            and method in ("REML", "ML")
-            and n_sp > 0
-            and np.isfinite(sigma_squared)
-            and sigma_squared > 0
-        ):
-            n_work = self._work_dim
-            th1 = self._edge_theta1
-            rho1 = self._rho_full(th1[:n_work])
-            has_phi1 = not self._scale_known_fit
-            log_phi1 = (
-                float(th1[n_work])
-                if (has_phi1 and th1.size > n_work)
-                else (self._log_phi_hat or 0.0)
-            )
-            th_base1 = n_work + (1 if has_phi1 else 0)
-            n_th_aug = self._n_theta_aug
-            theta_fam_saved = self.family.get_theta().copy() if n_th_aug else None
-            try:
-                if n_th_aug:
-                    self.family.set_theta(th1[th_base1 : th_base1 + n_th_aug])
-                fit1 = self._fit_given_rho(rho1)
-                include_phi_aug1 = not self._scale_known_fit
-                H_aug1 = 0.5 * self._reml_hessian(
-                    rho1,
-                    log_phi1,
-                    fit=fit1,
-                    include_log_phi=include_phi_aug1,
-                    include_family_theta=n_th_aug > 0,
-                )
-                T_aug1 = self._T_working((1 if include_phi_aug1 else 0) + n_th_aug)
-                if T_aug1 is not None:
-                    H_aug1 = T_aug1.T @ H_aug1 @ T_aug1
-                H_aug1 = 0.5 * (H_aug1 + H_aug1.T)
-                # mgcv's attr(hess,"hess1")/"lsp1" (gam.fit3.r:1708-1710)
-                # — sp_vcov's edge branch solves against these.
-                self._hess1_ec = H_aug1
-                self._lsp1_ec = th1.copy()
-                db1 = self._db_drho(rho1, fit1.beta, fit1.A_chol, fit1.A_chol_lower)
-                if self._L is not None:
-                    db1 = db1 @ self._L
-                if n_th_aug > 0:
-                    db1 = np.hstack([db1, self._db_dtheta_fam(fit1)])
-                    Vr1 = self._compute_Vr(rho1, H_aug1, with_theta=True)
-                else:
-                    Vr1 = self._compute_Vr(rho1, H_aug1)
-                Vc1_1 = db1 @ Vr1 @ db1.T
-                Vr_reg1 = self._compute_Vr(rho1, H_aug1, prior_var=1e-7)
-                Vc2_1 = self._compute_Vc2(
-                    rho1, self._fisher_view(fit1), Vr_reg1, sigma_squared
-                )
-                self.Vc = Vp + Vc1_1 + Vc2_1
-            finally:
-                if theta_fam_saved is not None:
-                    self.family.set_theta(theta_fam_saved)
+        # Vc to the prediction parameterization with Vp: its users (predict,
+        # vcov and summary with unconditional = TRUE) pair it with the
+        # prediction basis, though estimate.gam leaves it out of G$P
+        if G_P is not None:
+            self.Vc = r_matprod(r_matprod(G_P, self.Vc), G_Pt)
 
         # AIC / logLik via mgcv's logLik.gam machinery (mgcv.r:4420):
         #   m$aic = family.aic(y, μ, dev1, wt, n) + 2·sum(edf)         (mgcv.r:1843)
@@ -8834,34 +4746,11 @@ class gam:
         # `dev1` is family-specific (Gaussian uses dev directly, the Pearson
         # σ̂² is moment-based for the rest); see Family._aic_dev1.
         sc_p = 0.0 if self._scale_known_fit else 1.0
-        # mgcv's dev1 scale (gam.fit3.r:848): REML/ML fits use reml.scale
-        # = exp(φ̂) — the optimizer's converged scale — NOT the Fletcher
-        # scale.est, which only feeds dev1 when reml.scale is NA (GCV.Cp).
-        # Gaussian overrides _aic_dev1 to use dev directly either way.
-        aic_scale = (
-            float(np.exp(self._log_phi_hat)) if self._log_phi_hat is not None else scale
-        )
-        if self._scale_known_fit:
-            # gam.fit3.r:848's FIRST branch: dev1 = scale·Σwt whenever
-            # the scale is known — including a gam(scale=)-fixed
-            # gaussian (its dev-based MLE override applies only to the
-            # estimated case). Poisson/binomial defaults are the same
-            # product as before (scale 1).
-            dev1 = float(aic_scale) * float(np.sum(wt))
-        else:
-            dev1 = self.family._aic_dev1(self.deviance, aic_scale, wt)
-        # cbind responses: family$aic gets the trials vector as ``n``
-        # (gam.fit3.r:850) — distinct from wt = pw·n when extra prior
-        # weights are present.
-        n_aic = self._binom_n if self._binom_n is not None else n
         if post3 is not None:
             # gam(): gam.fit3's aic plus 2 sum(edf) (mgcv.r:1843)
             mgcv_aic = float(fit3["aic"]) + 2.0 * edf_total
-        elif am is not None:
-            mgcv_aic = float(am["aic"])
         else:
-            family_aic = float(self.family.aic(y, fit.mu, dev1, wt, n_aic))
-            mgcv_aic = family_aic + 2.0 * edf_total  # mgcv's m$aic
+            mgcv_aic = float(am["aic"])
         logLik = sc_p + edf_total - 0.5 * mgcv_aic  # mgcv's logLik value
         # mgcv leaves edf2 NULL on the GCV/UBRE/GACV path (gam.fit3.post.proc
         # gates on reml.scale), so logLik.gam's df falls back to edf there;
@@ -8895,68 +4784,18 @@ class gam:
                 self.REML_criterion = 2.0 * score3
             else:
                 self.ML_criterion = 2.0 * score3
-        elif self._is_laplace:
-            # `_reml` returns -2·V_R (REML/P-REML) or -2·V_ML (ML/P-ML);
-            # `summary()`'s `/2` recovers mgcv's `-REML`/`-ML` display value.
-            # P-REML/P-ML always use the Pearson-Laplace scale φ = P/(n−Mp)
-            # at the converged fit (the criterion's own scale, gam.fit3.r:641),
-            # regardless of how ρ̂ was found. Plain REML/ML: known-scale fits
-            # substitute log φ = log(scale); estimated-scale fits read the
-            # outer-optimizer's (or sp= profile-out) log φ̂.
-            if self._pearson_scale_criterion:
-                log_phi_hat = float(np.log(max(self._phi_pearson(fit), 1e-300)))
-            elif n_sp > 0:
-                log_phi_hat = (
-                    self._log_phi_hat
-                    if self._log_phi_hat is not None
-                    else float(np.log(self._scale_fixed_value))
-                )
-            elif self._scale_known_fit:
-                log_phi_hat = float(np.log(self._scale_fixed_value))
-            else:
-                Dp = fit.dev + fit.pen
-                denom = (
-                    (float(n) - float(self._Mp)) if self._reml_ind == 1.0 else float(n)
-                )
-                log_phi_hat = float(np.log(Dp / denom))
-            score = float(self._reml(rho_hat, log_phi_hat, fit=fit))
-            if self._reml_ind == 1.0:
-                self.REML_criterion = score
-            else:
-                self.ML_criterion = score
-        elif self.method == "GACV.Cp" and not self._scale_known_fit:
-            # GACV.Cp (scale estimated): the optimized GACV score
-            # (gam.fit3.r:751). Stored in the GCV_score slot (mgcv's shared
-            # `gcv.ubre`). Scale-known GACV.Cp falls through to UBRE below.
-            self.GCV_score = float(self._gacv(rho_hat, fit=fit))
-        elif am is not None:
-            self.GCV_score = float(am["gcv_ubre"])
         else:
-            self.GCV_score = float(self._gcv(rho_hat, fit=fit))
+            # am.fit's gcv.ubre, magic's score (mgcv.r:2664)
+            self.GCV_score = float(am["gcv_ubre"])
 
         self.vcomp = self._compute_vcomp()
 
-        _fw_now = self._fisher_w if self._fisher_w is not None else np.ones(n)
         if post3 is not None:
             # gdi1's rank estimate (gam.fit3.r:866)
             self.rank = int(fit3["rank"])
-        elif am is not None:
+        else:
             # am.fit's rank: magic's at convergence (mgcv.r:2652).
             self.rank = int(am["rank"])
-        elif _fw_now.shape == w0.shape and np.array_equal(_fw_now, w0):
-            self.rank = self.p
-        else:
-            self.rank = self._estimate_rank()
-        if self.rank < p:
-            import warnings as _w
-
-            _w.warn(
-                f"model is rank deficient at the converged weights: "
-                f"estimated rank {self.rank} < {p} retained coefficients "
-                "— estimates and SEs in the deficient directions are not "
-                "individually interpretable.",
-                stacklevel=2,
-            )
 
     def _block_predict_mat(
         self, block, grid_df, *, apply_by: bool = True
@@ -8966,15 +4805,13 @@ class gam:
         coefficients live on the reduced ones).
         plot-time convention (plots.r:933); see
         """
-        B = np.asarray(block.spec.predict_mat(grid_df, apply_by=apply_by), dtype=float)
-        if self._block_keep is not None:
-            i = next(j for j, b in enumerate(self._blocks) if b is block)
-            B = B[:, self._block_keep[i]]
-        return B
+        return np.asarray(
+            block.spec.predict_mat(grid_df, apply_by=apply_by), dtype=float
+        )
 
     def _build_S_lambda(self, rho: np.ndarray) -> np.ndarray:
         """Assemble the full p×p penalty matrix Sλ at log-smoothing-params ρ."""
-        return _s_lambda(self._slots, self.p, rho, H_fixed=self._h_fixed_fit())
+        return _s_lambda(self._slots, self.p, rho, H_fixed=self._H_fixed)
 
     def _rho_full(self, theta_sp: np.ndarray) -> np.ndarray:
         """Working log-sp θ → per-penalty log-sp ρ = L·θ + lsp0 (mgcv's
@@ -9005,15 +4842,14 @@ class gam:
         return T
 
     def _initial_sp_rho(self) -> np.ndarray:
-        """mgcv's ``initial.spg`` seed for log-smoothing-params
-        (mgcv.r:4528-4624) — *every* outer method starts here
-        (estimate.gam mgcv.r:1998: ``lsp <- lsp2``, REML/ML included).
-        ``mean(ldxx/(ldxx+ldss))`` to ~0.4 (mgcv.r:4666-4670). Returns
-        """
-        w = self._init_fisher_w(self._y_arr, X=self._X_full)
-        Xw = self._X_full * np.sqrt(np.maximum(w, 0.0))[:, None]
+        """``log(initial.spg(...))`` (estimate.gam, mgcv.r:1998), the seed
+        of every outer method: ``initial.sp(w*x, S, off)`` (mgcv.r:4606)
+        with ``w`` the square root of :meth:`_init_fisher_w`'s weights."""
+        with np.errstate(invalid="ignore"):
+            Xw = self._X_full * np.sqrt(self._init_fisher_w(self._y_arr))[:, None]
         def_sp = _initial_sp(Xw, self._slots)
-        return np.log(np.maximum(def_sp, 1e-300))
+        with np.errstate(divide="ignore"):
+            return np.log(def_sp)
 
     def _offset_only_null_deviance(self, y: np.ndarray, wt: np.ndarray) -> float:
         """Deviance of ``glm(y ~ offset(off), family, weights)`` — the
@@ -9042,13 +4878,12 @@ class gam:
             # gam.fit4, which gam.fit3 hands an extended family to
             # (gam.fit3.r:106), under newton, nlm, optim or efs
             return not (
-                sp is not None
+                (sp is not None and self._fixed_lsp0 is None)
                 or getattr(self.family, "is_general", False)
                 or method not in ("REML", "ML")
                 or not (
                     tuple(self.optimizer)[:1] == ("efs",)
-                    or tuple(self.optimizer)[:2]
-                    in (("outer", "newton"), ("outer", "nlm"), ("outer", "optim"))
+                    or tuple(self.optimizer)[:2] in _OUTER_FIT3
                 )
             )
         return not (
@@ -9056,8 +4891,7 @@ class gam:
             or self.family.n_theta > 0
             or not (
                 tuple(self.optimizer)[:1] == ("efs",)
-                or tuple(self.optimizer)[:2]
-                in (("outer", "newton"), ("outer", "nlm"), ("outer", "optim"))
+                or tuple(self.optimizer)[:2] in _OUTER_FIT3
             )
             or method not in ("REML", "ML", "P-REML", "P-ML", "GCV.Cp", "GACV.Cp")
             or (method == "GCV.Cp" and self._use_am())
@@ -9068,11 +4902,7 @@ class gam:
         (mgcv.r:1678-1682) when the fit goes through the gam.fit3 port
         (:meth:`_fit3_eligible`, with mgcv's penalty roots ``UrS`` built);
         ``None`` leaves it to the other fitters."""
-        if (
-            not self._fit3_eligible(sp, method)
-            or (self._UrS is None and self._slots)
-            or self._keep_cols is not None
-        ):
+        if not self._fit3_eligible(sp, method):
             return None
         # estimate.gam's scale (mgcv.r:1946-1971): the known value, else the
         # user's for (RE)ML and -1 for GCV/GACV; gam.fit3's PIRLS
@@ -9092,7 +4922,7 @@ class gam:
                 score_type = "GCV" if method == "GCV.Cp" else "GACV"
         else:
             score_type = method
-        Y, Z, Eb = _total_penalty_space(self._slots, self.p, self._H_fixed)
+        Y, Z, Eb = self._penalty_space()
         ctrl = self._control or _GAM_CONTROL_DEFAULTS
         X = np.asfortranarray(self._X_full)
         return {
@@ -9101,7 +4931,7 @@ class gam:
             "cache": {},
             "y": self._y_arr,
             "Eb": Eb,
-            "UrS": self._UrS if self._slots else [],
+            "UrS": self._UrS,
             "U1": np.hstack([Y, Z]),
             "Mp": Z.shape[1],
             "weights": self._wt,
@@ -9180,7 +5010,7 @@ class gam:
             scale=self._scale_fixed_value,
             scale_estimated=not self._scale_known_fit,
             method=method,
-            sp=np.exp(np.asarray(self._outer_theta, dtype=float)),
+            sp=r_exp(np.asarray(self._outer_theta, dtype=float)),
             hess=info.get("hess"),
             edge=info.get("edge"),
             nth=nth,
@@ -9225,100 +5055,12 @@ class gam:
             self._null_baseline_cache = (nc,)
         return self._null_baseline_cache[0]
 
-    def _h_fixed_fit(self) -> np.ndarray | None:
-        """The min.sp/H= fixed penalty reduced to the fit's kept columns
-        (self._H_fixed is built pre-drop at p_orig; the identifiability
-        drop removes the same rows/cols as it does from S). Cached."""
-        if self._H_fixed is None:
-            return None
-        cached = getattr(self, "_H_fixed_fit_cache", False)
-        if cached is not False:
-            return cached
-        if self._keep_cols is None:
-            Hf = self._H_fixed
-        else:
-            kc = np.flatnonzero(self._keep_cols)
-            Hf = self._H_fixed[np.ix_(kc, kc)]
-        self._H_fixed_fit_cache = Hf
-        return Hf
-
-    def _fit_given_rho(
-        self, rho: np.ndarray, efs_scale: float | None = None
-    ) -> _FitState:
-        """Penalized IRLS at log-smoothing-params ρ.
-        gam.fit3.r:118 the loop weights are Fisher (``α=1``) for canonical
-        penalized-deviance gradient check (gam.fit3.r:447-462).
-        """
-        # Dispatch (gam.fit3.r:106-116): extended families (nb/tw/scat)
-        # run gam.fit4's inner loop; ordinary exponential families use the
-        # free `_gam_fit3`. General (gamlss) families never reach here.
-        # ``efs_scale`` (efsudr only) puts gam.fit4 in EFS mode; gam.fit3's
-        # EFS differs from REML only in the score tail, which efsudr
-        # evaluates itself, so the flag is extended-family-only.
-        if self._family_mgcv_extended:
-            fit = _gam_fit4(
-                self._X_full,
-                self._y_arr,
-                rho,
-                slots=self._slots,
-                UrS=self._UrS,
-                reparam_Y=self._reparam_Y,
-                keep_cols=self._keep_cols,
-                reparam_cache=self._reparam_cache,
-                weights=self._wt,
-                start=self._pirls_start,
-                etastart=self._pirls_etastart,
-                mustart=self._pirls_mustart,
-                offset=self._offset,
-                family=self.family,
-                control=self._control,
-                null_coef=self._resolve_null_coef(),
-                warm_eta=self._pirls_warm_eta,
-                pls_lwork=self._pls_lwork,
-                efs_scale=efs_scale,
-                H_fixed=self._h_fixed_fit(),
-            )
-            if fit.converged and np.all(np.isfinite(fit.eta)):
-                self._pirls_warm_eta = fit.eta
-            return fit
-        fit = _gam_fit3(
-            self._X_full,
-            self._y_arr,
-            rho,
-            slots=self._slots,
-            UrS=self._UrS,
-            reparam_Y=self._reparam_Y,
-            keep_cols=self._keep_cols,
-            reparam_cache=self._reparam_cache,
-            weights=self._wt,
-            start=self._pirls_start,
-            etastart=self._pirls_etastart,
-            mustart=self._pirls_mustart,
-            offset=self._offset,
-            family=self.family,
-            control=self._control,
-            null_coef=self._resolve_null_coef(),
-            binom_n=self._binom_n,
-            warm_eta=self._pirls_warm_eta,
-            scale_fixed_value=self._scale_fixed_value,
-            scale_known=self._scale_known_fit,
-            pls_lwork=self._pls_lwork,
-            H_fixed=self._h_fixed_fit(),
-        )
-        # Carry the converged predictor as the next score-eval's warm start
-        # (mgcv gam.fit3.r:1366) — only on a finite converged fit.
-        if fit.converged and np.all(np.isfinite(fit.eta)):
-            self._pirls_warm_eta = fit.eta
-        return fit
-
-    def _init_fisher_w(self, y: np.ndarray, X: np.ndarray | None = None) -> np.ndarray:
-        """Working weights at the family's starting μ̂ — initial.spg's
-        ``w = wt·μ'(η₀)²/V(μ₀)`` (mgcv.r:4595-4602), with the
-        extended-family deviance-curvature branch ``w = ½·Dmu2·μ'²``
-        (``EDmu2`` if any are negative). Shared by the initial.spg seed
-        and the pls_fit1-style identifiability check.
-        (mgcv.r:4591-4595): mustart wins outright; else start → η =
-        """
+    def _init_fisher_w(self, y: np.ndarray) -> np.ndarray:
+        """initial.spg's weights (mgcv.r:4588-4602) at ``mustart``: the
+        user's, else ``linkinv(etastart)``, else ``family$initialize``'s.
+        ``start`` never reaches initial.spg, as gam's ``...`` hands it to
+        estimate.gam's own ``start``. ``wt·μ'(η₀)²/V(μ₀)``, or for an
+        extended family ``½·Dmu2·μ'²`` (``EDmu2`` if any is negative)."""
         family = self.family
         link = family.link
         wt = self._wt
@@ -9327,260 +5069,45 @@ class gam:
             if self._binom_n is not None
             else family.gam_initialize(y, wt)
         )
-        mustart_default = mustart
         if self._pirls_mustart is not None:
             mustart = np.asarray(self._pirls_mustart, dtype=float)
-        elif self._pirls_start is not None and X is not None:
-            mustart = link.linkinv(X @ self._pirls_start)
         elif self._pirls_etastart is not None:
             mustart = link.linkinv(np.asarray(self._pirls_etastart, dtype=float))
-
-        def _w_at(mu0):
-            eta0 = link.link(mu0)
-            if self._family_mgcv_extended:
-                dd = family.Dd(y, mu0, family.get_theta(), wt, level=0)
-                mu_eta2 = link.mu_eta(eta0) ** 2
-                w_ = 0.5 * np.asarray(dd["Dmu2"], dtype=float) * mu_eta2
-                if np.any(w_ < 0):
-                    w_ = 0.5 * np.asarray(dd["EDmu2"], dtype=float) * mu_eta2
-            else:
-                w_ = wt * link.mu_eta(eta0) ** 2 / family.variance(mu0)
-            return w_
-
         with np.errstate(all="ignore"):
-            w = _w_at(mustart)
-        if mustart is not mustart_default and not np.all(np.isfinite(w)):
-            # Invalid USER starting values: the PIRLS shrink loop
-            # (gam.fit3.r:286-292) handles recovery for the fit itself;
-            # the heuristic initial.spg weights just fall back to the
-            # family default instead of NaN-poisoning the seed and the
-            # rank check.
-            w = _w_at(mustart_default)
+            eta0 = link.link(mustart)
+            if self._family_mgcv_extended:
+                dd = family.Dd(y, mustart, family.get_theta(), wt, level=0)
+                mu_eta2 = link.mu_eta(eta0) ** 2
+                w = 0.5 * np.asarray(dd["Dmu2"], dtype=float) * mu_eta2
+                if np.any(w < 0):
+                    w = 0.5 * np.asarray(dd["EDmu2"], dtype=float) * mu_eta2
+            else:
+                w = wt * link.mu_eta(eta0) ** 2 / family.variance(mustart)
         return w
 
-    def _setup_reparam(
-        self, slots: list[_PenaltySlot] | None = None, p: int | None = None
-    ) -> None:
-        """Build mgcv's UrS: an orthonormal basis Y for the range of the
-        *balanced* total penalty (totalPenaltySpace, gam.fit3.r:2661 —
-        eigenvectors of Σ S_k/‖S_k‖_F above max·eps^0.66) and the
-        per-penalty square roots projected into it (mini.roots,
-        gam.fit3.r:2689). gam.reparam evaluates log|Sλ|+, det1, det2 in
-        that fixed q_r-dim space. ``slots``/``p`` default to the model's
-        (callers pass the *pre-drop* versions, mgcv semantics). Leaves
-        ``self._UrS = None`` (legacy assembled-eigen path) when there are
-        no penalties or when the eigen rank disagrees with the structural
-        ``p − Mp`` (shouldn't happen for block-diagonal penalties;
-        surfacing it beats silently mixing two rank conventions)."""
-        if slots is None:
-            slots = self._slots
-        if p is None:
-            p = self.p
-        H_fixed = self._H_fixed
-        has_H = H_fixed is not None
-        self._UrS = None
-        self._reparam_cache = {"fixed_penalty": has_H}
-        if not slots and not has_H:
-            return
-        # totalPenaltySpace's balanced St INCLUDES the fixed penalty
-        # H/‖H‖ (mgcv.r:2666-2677), so the range basis Y matches mgcv even
-        # though min.sp's H adds no new range directions.
-        Y, _Z, _E = _total_penalty_space(slots, p, H_fixed if has_H else None)
-        if Y.shape[1] == 0:
-            return
-        q_r = Y.shape[1]
-        if q_r != self._penalty_rank:
-            import warnings as _w
-
-            _w.warn(
-                f"totalPenaltySpace rank {q_r} != structural penalty rank "
-                f"{self._penalty_rank}; falling back to the assembled-eigen "
-                f"log|S|+ path",
-                stacklevel=2,
-            )
-            self._reparam_cache = {}
-            return
-        YT = np.ascontiguousarray(Y.T)
-        UrS = []
-        for slot in slots:
-            a, b = slot.col_start, slot.col_end
-            b_root = _mroot(slot.S, rank=_penalty_rank(slot.S))  # mini.roots
-            full = np.zeros((p, b_root.shape[1]))
-            full[a:b, :] = b_root
-            UrS.append(r_matprod(YT, full))
-        if has_H:
-            # the fixed penalty's root goes LAST (mgcv.r:1928); get_stableS
-            # treats the last root as sp≡1 with no derivative.
-            UrS.append(r_matprod(YT, _mroot(H_fixed)))
-        self._UrS = UrS
-        self._reparam_Y = Y
-
-    def _reparam_at(self, rho: np.ndarray) -> dict | None:
-        """gam.reparam at ρ (det/det1/det2 of log|Sλ|+ on the fixed total-
-        penalty range space), cached for the repeated calls within one
-        outer-Newton evaluation (criterion, gradient, Hessian all hit the
-        same ρ). None ⇔ reparam basis unavailable (see _setup_reparam)."""
-        return _reparam_eval(self._UrS, self._reparam_cache, rho)
-
-    def _penalty_root(self, rho: np.ndarray) -> np.ndarray:
-        """Square root E (e × p) of the assembled penalty, ``E'E = Sλ``,
-        for the augmented least-squares fit (mgcv's ``Sr``).
-        with ``Sr = [rp$E | 0]`` (gam.fit3.r:162-181); since
-        """
-        return _penalty_root_of(
-            self._slots,
-            self.p,
-            self._UrS,
-            self._reparam_Y,
-            self._keep_cols,
-            self._reparam_cache,
-            rho,
-        )
-
-    def _log_det_S_pos(self, rho):
-        """Shim → free `_log_det_S_pos`."""
-        return _log_det_S_pos(
-            rho, penalty_rank=self._penalty_rank, slots=self._slots, p=self.p
-        )
-
-    def _ml_logdet_adj(self, fit):
-        """Shim → free `_ml_logdet_adj` (mgcv gdi1/gdi2 derivative block)."""
-        return _ml_logdet_adj(fit, self._Mp)
-
-    def _reml(self, rho, log_phi=0.0, fit=None):
-        """Shim → free `_reml`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _reml(
-            rho,
-            log_phi,
-            fit,
-            Mp=self._Mp,
-            wt=self._wt,
-            y=self._y_arr,
-            binom_n=self._binom_n,
-            gamma=self._gamma,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            use_ml_proj=self._use_ml_proj,
-            pearson_scale_criterion=self._pearson_scale_criterion,
-            reml_ind=self._reml_ind,
-            penalty_rank=self._penalty_rank,
-            slots=self._slots,
-            p=self.p,
-            UrS=self._UrS,
-            reparam_cache=self._reparam_cache,
-        )
-
-    def _profile_log_phi_fixed_sp(self, fit, log_phi0):
-        """Shim → free `_profile_log_phi_fixed_sp` (mgcv gdi1/gdi2 derivative block)."""
-        return _profile_log_phi_fixed_sp(
-            fit,
-            log_phi0,
-            self._Mp,
-            self._gamma,
-            self._wt,
-            self._y_arr,
-            self.family,
-            self._reml_ind,
-        )
-
-    def _reml_grad(
-        self,
-        rho,
-        log_phi=0.0,
-        fit=None,
-        include_log_phi=False,
-        include_family_theta=False,
-    ):
-        """Shim → free `_reml_grad`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        dw_deta = self._dw_deta(fit)
-        return _reml_grad(
-            rho,
-            log_phi,
-            fit,
-            include_log_phi,
-            include_family_theta,
-            Mp=self._Mp,
-            X=self._X_full,
-            gamma=self._gamma,
-            slots=self._slots,
-            wt=self._wt,
-            y=self._y_arr,
-            family=self.family,
-            pearson_scale_criterion=self._pearson_scale_criterion,
-            reml_ind=self._reml_ind,
-            use_ml_proj=self._use_ml_proj,
-            p=self.p,
-            family_mgcv_extended=self._family_mgcv_extended,
-            penalty_rank=self._penalty_rank,
-            UrS=self._UrS,
-            reparam_cache=self._reparam_cache,
-            dw_deta=dw_deta,
-        )
-
-    def _dW_dtheta_total(self, fit, dd1=None):
-        """Shim → free `_dW_dtheta_total`."""
-        return _dW_dtheta_total(
-            fit,
-            dd1,
-            X=self._X_full,
-            family=self.family,
-            y=self._y_arr,
-            wt=self._wt,
-            family_mgcv_extended=self._family_mgcv_extended,
-        )
-
-    def _dlog_det_H_dtheta(self, fit, dd1=None):
-        """Shim → free `_dlog_det_H_dtheta`."""
-        return _dlog_det_H_dtheta(
-            fit,
-            dd1,
-            X=self._X_full,
-            family=self.family,
-            y=self._y_arr,
-            wt=self._wt,
-            family_mgcv_extended=self._family_mgcv_extended,
-        )
-
-    def _reml_hessian(
-        self,
-        rho,
-        log_phi=0.0,
-        fit=None,
-        include_log_phi=False,
-        include_family_theta=False,
-    ):
-        """Shim → free `_reml_hessian`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        dw_deta = self._dw_deta(fit)
-        d2w_deta2 = self._d2w_deta2(fit)
-        return _reml_hessian(
-            rho,
-            log_phi,
-            fit,
-            include_log_phi,
-            include_family_theta,
-            X=self._X_full,
-            gamma=self._gamma,
-            slots=self._slots,
-            wt=self._wt,
-            y=self._y_arr,
-            family=self.family,
-            p=self.p,
-            pearson_scale_criterion=self._pearson_scale_criterion,
-            use_ml_proj=self._use_ml_proj,
-            penalty_rank=self._penalty_rank,
-            family_mgcv_extended=self._family_mgcv_extended,
-            Mp=self._Mp,
-            UrS=self._UrS,
-            reparam_cache=self._reparam_cache,
-            dw_deta=dw_deta,
-            d2w_deta2=d2w_deta2,
-        )
+    def _penalty_space(self) -> tuple:
+        """estimate.gam's ``Ssp`` (mgcv.r:1921): ``totalPenaltySpace`` of
+        the model's penalties and the fixed penalty, ``(Y, Z, E)``. Sets
+        ``G$UrS`` beside it (mgcv.r:1925-1929): the penalty square roots
+        (mini.roots, gam.fit3.r:2689) projected onto the range basis ``Y``,
+        the fixed penalty's root last. Computed on first use and kept, as
+        the penalties do not change between fits."""
+        if self._Ssp is None:
+            H = self._H_fixed
+            Y, Z, E = _total_penalty_space(self._slots, self.p, H)
+            YT = np.ascontiguousarray(Y.T)
+            UrS = []
+            for slot in self._slots:
+                a, b = slot.col_start, slot.col_end
+                b_root = _mroot(slot.S, rank=_slot_rank(slot))
+                full = np.zeros((self.p, b_root.shape[1]))
+                full[a:b, :] = b_root
+                UrS.append(r_matprod(YT, full))
+            if H is not None:
+                UrS.append(r_matprod(YT, _mroot(H)))
+            self._Ssp = (Y, Z, E)
+            self._UrS = UrS
+        return self._Ssp
 
     def _init_general(
         self,
@@ -9595,10 +5122,12 @@ class gam:
         gamma,
         select,
         knots,
+        xt=None,
         control=None,
         start=None,
         optimizer=("outer", "newton"),
         in_out=None,
+        summary_data=None,
     ):
         """estimate.gam's general-family glue (mgcv.r:1893-1924,
         1984-2005, 2060-2092): multi-formula design → Sl.setup +
@@ -9629,16 +5158,12 @@ class gam:
                 "knots must be a dict mapping covariate name -> knot "
                 "sequence (mgcv's knots=list(...)), or None"
             )
-        if len(formulas) != family.n_lp:
-            raise ValueError(
-                f"family {family!r} expects {family.n_lp} linear "
-                f"predictors; got {len(formulas)} formulas."
-            )
         # general families coerce the method to REML (mgcv.r:1894-1898)
-        self.method = "REML"
+        self._method = "REML"
         self.family = family
         self.formula = list(formulas)
         self.knots = knots
+        self.xt = xt
         self._select = bool(select)
         self._gamma = float(gamma)
         # threads into the outer newton like mgcv's gam.outer
@@ -9651,9 +5176,15 @@ class gam:
             data,
             knots,
             select,
+            xt=xt,
+            id_links_bases=self._control["idLinksBases"],
             allow_single=(family.n_lp == 1),
             matrix_response=getattr(family, "matrix_response", False),
+            cbind_response=getattr(family, "cbind_response", False),
         )
+        if md.n_lp != family.n_lp:
+            # gam's check on interpret.gam's count (mgcv.r:2356-2357)
+            raise ValueError("incorrect number of linear predictors for family")
         # families with parameters beyond the linear-predictor coefs (mvn's
         # Choleski-factor params) append unpenalized "dummy" columns to the
         # design — mgcv's preinitialize (mvam.r:92-131). They sit in NO
@@ -9672,6 +5203,7 @@ class gam:
             start=start,
             optimizer=optimizer,
             in_out=in_out,
+            summary_data=summary_data,
         )
 
     def _init_general_from_md(
@@ -9686,6 +5218,7 @@ class gam:
         start,
         optimizer=("outer", "newton"),
         in_out=None,
+        summary_data=None,
     ):
         """The design-agnostic remainder of :meth:`_init_general`: from a
         built multi-LP design bundle ``md`` (dense ``_MultiDesign``, or
@@ -9697,7 +5230,9 @@ class gam:
         the one dense-only step (the initial repara of X's columns) is
         deferred to gam.fit5's boundary transforms on the discrete rail.
         Callers must have set ``self.family``/``formula``/``knots``/
-        ``_select``/``_gamma``/``_control``/``_n_extra_coef`` first."""
+        ``_select``/``_gamma``/``_control``/``_n_extra_coef`` first.
+        ``summary_data`` is the data as given, for ``var_summary``, when
+        ``data`` is already the model frame."""
         self._drop_intercept_col = None
         if getattr(family, "drop_intercept", False):
             # cox.ph drops the intercept (drop.intercept=TRUE, coxph.r:355):
@@ -9726,6 +5261,15 @@ class gam:
         _expr_map: dict = {}
         for _lp in md.lps:
             _expr_map.update(_saem(_lp.expanded))
+        forms = self.formula if isinstance(self.formula, list) else [self.formula]
+        _vs_names, _vs_para = _summary_vars(
+            [_lp.expanded for _lp in md.lps], [parse(f).lhs for f in forms[1:]]
+        )
+        self.var_summary = _variable_summary(
+            normalize_data(data if summary_data is None else summary_data),
+            _vs_names,
+            _vs_para,
+        )
         self.data = _asae(data, _expr_map) if _expr_map else data
         if weights is None:
             self._wt = np.ones(n)
@@ -9743,6 +5287,7 @@ class gam:
 
         self._md = md
         self._slots = md.slots
+        md.L, self._lsp0, md.n_work = _fold_sp_list(md.lps, sp)
         self._L = md.L
         sl = _sl_setup(md.slots, md.p)
         self._sl = sl
@@ -9760,22 +5305,37 @@ class gam:
         # G$S penalties — mgcv's own mixed gauge, mirrored exactly; the
         # resulting ibeta is in the irp gauge gam.fit5 consumes.
         pre_g = getattr(family, "preinitialize_general", None)
+        x_attr = None
         if pre_g is not None:
-            pre_g(y=y, X=X_irp, lpi=md.lpi, slots=md.slots)
+            x_attr = pre_g(y=y, X=X_irp, lpi=md.lpi, slots=md.slots)
+        # a general family's preinitialize may reorder the rows: cox.ph's
+        # sorts y, X, w and the offset into decreasing time (coxph.r:31-45),
+        # so initial.spg and every gam.fit5 run on that order; the fit's
+        # per-row results go back to data order below, as its postproc puts
+        # them (coxph.r:63-71)
+        row_order = getattr(family, "fit_row_order", None)
+        fit_order = (
+            None if row_order is None or isinstance(X_irp, _DiscreteX) else row_order(y)
+        )
+        if fit_order is None:
+            y_fit, X_fit, wt_fit, off_fit = y, X_irp, self._wt, md.offsets
+        else:
+            y_fit = y[fit_order]
+            X_fit = np.asarray(X_irp)[fit_order]
+            wt_fit = np.asarray(self._wt, dtype=float)[fit_order]
+            off_fit = [
+                None
+                if o is None
+                else np.broadcast_to(np.asarray(o, dtype=float), (y.shape[0],))[
+                    fit_order
+                ]
+                for o in md.offsets
+            ]
 
-        # G$Mp: total-penalty null-space dimension (mgcv.r:1924) —
-        # computed structurally (≡ ncol(totalPenaltySpace$Z), verified).
-        Mp = sum(md.nsdf)
-        for b, (a, bc) in zip(md.blocks, md.block_col_ranges):
-            k = bc - a
-            if not b.S:
-                Mp += k
-                continue
-            Mp += k - _sym_rank(
-                np.sum([np.asarray(s_, dtype=float) for s_ in b.S], axis=0)
-            )
-        self._Mp = Mp
-        self._penalty_rank = md.p - Mp
+        # G$Mp (estimate.gam, mgcv.r:1921-1924): the null space dimension of
+        # the balanced total penalty, over the columns that precede the
+        # dummies preinitialize appends later (mgcv.r:1990, mvam.r:103)
+        Mp = _total_penalty_space(md.slots, md.p - self._n_extra_coef)[1].shape[1]
 
         # user start= (mgcv.r:1903): the coefficient vector enters the
         # fitting basis through the forward initial repara
@@ -9795,17 +5355,18 @@ class gam:
         # refit) use min(epsilon, conv.tol/100), gam.fit3.r:1308/1797,
         # while efsud and the fixed-sp fit use epsilon as given.
         self._g5 = {
-            "X": X_irp,
-            "y": y,
+            "X": X_fit,
+            "y": y_fit,
             "sl": sl,
             "lpi": md.lpi,
-            "offsets": md.offsets,
+            "offsets": off_fit,
             "Mp": Mp,
-            "weights": self._wt,
+            "weights": wt_fit,
             "start": start_irp,
             "gamma": self._gamma,
             "epsilon": float(self._control["epsilon"]),
             "maxit": int(self._control["maxit"]),
+            "x_attr": x_attr,
         }
 
         # mgcv's estimate.gam general-family branch (mgcv.r:1984+): bundle
@@ -9817,16 +5378,17 @@ class gam:
         gg = _GGeneral(
             n_work=self._work_dim,
             Mp=Mp,
-            wt=self._wt,
+            wt=wt_fit,
             family=family,
             control=self._control,
             gamma=self._gamma,
-            X=X_irp,
-            y=y,
+            X=X_fit,
+            y=y_fit,
             sl=sl,
             md_L=md.L,
+            lsp0=self._lsp0,
             lpi=md.lpi,
-            offsets=md.offsets,
+            offsets=off_fit,
             p=md.p,
             slots=md.slots,
             g5=self._g5,
@@ -9835,7 +5397,7 @@ class gam:
         )
         _res = estimate_gam(
             None,
-            sp,
+            None,
             method,
             rho_full=self._rho_full,
             outer_newton=self._outer_newton,
@@ -9846,9 +5408,12 @@ class gam:
         )
         fit = _res["fit"]
         self._fit5 = fit
+        # gam.fit5 returns no ``weights`` (gam.fit4.r:1451), so mgcv's
+        # ``object$weights`` is NULL.
+        self._working_weights = None
         self._rho_hat = _res["rho_hat"]
         self.sp = _res["sp"]
-        self.full_sp = np.exp(np.asarray(_res["rho_hat"], dtype=float))
+        self.full_sp = r_exp(np.asarray(_res["rho_hat"], dtype=float))
         self._outer_info = _res["outer_info"]
         self.outer_info = _res["outer_info"]
         self.REML_criterion = _res["REML_criterion"]
@@ -9863,10 +5428,17 @@ class gam:
         self.coef = NamedVector(names, coefs)
         self.coefficients = self.coef
         self.bhat = _row_frame(coefs, names)
-        self.lpi = [np.asarray(ix, dtype=int) for ix in md.lpi]
-        self.fitted_values = fit["fitted_values"]  # (n, n_lp)
+        self.lpi = _Lpi.like(md.lpi, [np.asarray(ix, dtype=int) for ix in md.lpi])
+        fitted_values = np.asarray(fit["fitted_values"])  # (n, n_lp)
+        linear_predictors = np.asarray(fit["linear_predictors"])
+        if fit_order is not None:
+            fitted_values = np.empty_like(fitted_values)
+            fitted_values[fit_order] = fit["fitted_values"]
+            linear_predictors = np.empty_like(linear_predictors)
+            linear_predictors[fit_order] = fit["linear_predictors"]
+        self.fitted_values = fitted_values
         self.fitted = self.fitted_values
-        self.linear_predictors = fit["linear_predictors"]
+        self.linear_predictors = linear_predictors
         self.rank = fit["rank"]
         self.scale = 1.0
         self.sigma_squared = 1.0
@@ -9881,15 +5453,26 @@ class gam:
         # families whose postproc/predict need the design (cox.ph forms
         # the baseline-hazard `a` vectors, absent from the 6-arg postproc
         # signature) get it via an optional context hook, set on the
-        # ORIGINAL-basis design + coefficients before postproc runs.
+        # ORIGINAL-basis design + coefficients before postproc runs; a hook
+        # that declares `X_fit` also gets the design the fit used and the
+        # inverse initial repara, which mgcv's general-family postproc
+        # applies to G$X (mgcv.r:2087-2089).
         ctx_hook = getattr(family, "set_fit_context", None)
         if ctx_hook is not None:
-            ctx_hook(X=md.X, coef=coefs, offset=md.offsets[0])
+            import inspect
+
+            ctx_kw = {}
+            if "X_fit" in inspect.signature(ctx_hook).parameters:
+                ctx_kw["X_fit"] = None if isinstance(X_irp, _DiscreteX) else X_irp
+                ctx_kw["unrepara"] = lambda A: _sl_initial_repara(
+                    sl, A, inverse=True, both_sides=False, cov=False
+                )
+            ctx_hook(X=md.X, coef=coefs, offset=md.offsets[0], **ctx_kw)
         pp = family.postproc(
             y,
             prior_weights=self._wt,
-            fitted=fit["fitted_values"],
-            linear_predictors=fit["linear_predictors"],
+            fitted=fitted_values,
+            linear_predictors=linear_predictors,
             offset=md.offsets,
             intercept=True,
         )
@@ -9904,7 +5487,7 @@ class gam:
         self.deviance = (
             float(pp["deviance"])
             if pp.get("deviance") is not None
-            else float(np.sum(np.asarray(self.residuals, dtype=float) ** 2))
+            else r_sum(np.asarray(self.residuals, dtype=float) ** 2)
         )
         self.null_deviance = (
             float(pp["null_deviance"])
@@ -9928,24 +5511,44 @@ class gam:
             ).astype(int)
         else:
             self._param_idx = np.zeros(0, dtype=int)
-        self.parametric_columns = [names[i] for i in self._param_idx]
+        # pstart and nsdf still count what olid dropped, so an index can
+        # run past the coefficients: R's name there is NA
+        self.parametric_columns = [
+            names[i] if i < len(names) else None for i in self._param_idx
+        ]
 
         mv = self._fit5_post_proc(fit)
         self.Vp = mv["Vp"]
         self.Ve = mv["Ve"]
         self.Vc = mv["Vc"]
+        # estimate.gam (mgcv.r:2102-2105), after the family's postproc ran on
+        # the fit parameterization: G$P takes the coefficients and Vp, Ve to
+        # the prediction one; Vc goes with them, as its users (predict, vcov
+        # and summary with unconditional = TRUE) pair it with those. A
+        # discrete fit sets its smooths up with modCon = 2 and, like bam's
+        # discrete fREML, has no estimate.gam step.
+        P = None if isinstance(md.X, _DiscreteX) else _multi_design_P(md)
+        if P is not None:
+            Pt = np.ascontiguousarray(P.T)
+            coefs = r_matprod(P, np.asarray(coefs, dtype=float).reshape(-1, 1))[:, 0]
+            self._beta = coefs
+            self.coef = NamedVector(names, coefs)
+            self.coefficients = self.coef
+            self.bhat = _row_frame(coefs, names)
+            self.Vp = r_matprod(r_matprod(P, self.Vp), Pt)
+            self.Ve = r_matprod(r_matprod(P, self.Ve), Pt)
+            if self.Vc is not None:
+                self.Vc = r_matprod(r_matprod(P, self.Vc), Pt)
         self._V_sp = mv["V_sp"]
         self._R_fit5 = mv["R"]
         self.edf = mv["edf"]
         self.edf1 = mv["edf1"]
         self.edf2 = mv["edf2"]
-        self.edf_total = float(np.sum(self.edf))
-        self.edf1_total = float(np.sum(self.edf1))
-        self.edf2_total = float(np.sum(self.edf2))
+        self.edf_total = r_sum(self.edf)
+        self.edf1_total = r_sum(self.edf1)
+        self.edf2_total = r_sum(self.edf2)
         se = np.sqrt(np.maximum(np.diag(self.Vp), 0.0))
-        self._se = se
         self._beta_report = coefs
-        self._se_report = se
         self.se_bhat = _row_frame(se, names)
         self.df_residuals = float(n) - self.edf_total
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -10075,6 +5678,7 @@ class gam:
                             self._control["newton"]["conv_tol"] / 100.0,
                         ),
                         maxit=g5["maxit"],
+                        x_attr=g5.get("x_attr"),
                     )
                     hess_k = np.asarray(fit1["REML2"], dtype=float)
                     if self._L is not None:
@@ -10121,9 +5725,8 @@ class gam:
         Ve = r_matprod(F, Vb)
         edf = np.diag(F).copy()
         if have_corr:
-            # second correction in the original parameterization —
-            # Vb.corr(R, L, lsp0, S, off, w=NULL, lsp, Vr) ≡ the
-            # _compute_Vc2 chain at σ² = 1 (1709); with edge.correct
+            # second correction in the original parameterization,
+            # Vb.corr(R, L, lsp0, S, off, w=NULL, lsp, Vr) (1709); with edge.correct
             # the reported Vc uses (lsp1, Vr_k2), edf2's Vc1 the
             # fitted-model (lsp, Vr1) pair (gam.fit4.r:1709-1712).
             Vc = Vc + self._vb_corr_fit5(
@@ -10160,7 +5763,7 @@ class gam:
         p = self.p
         H = r_crossprod(R)
         rho_use = np.asarray(self._rho_hat if rho is None else rho, dtype=float)
-        lam = np.exp(rho_use)
+        lam = r_exp(rho_use)
         for k, slot in enumerate(self._slots):
             a, b = slot.col_start, slot.col_end
             H[a:b, a:b] = H[a:b, a:b] + lam[k] * slot.S
@@ -10200,91 +5803,59 @@ class gam:
         return _mgcv_vcorr(dR, np.asarray(Vr, dtype=float))
 
     def sp_vcov(self, edge_correct: bool = True, reg: float = 1e-3):
-        """mgcv ``sp.vcov`` (mgcv.r:4221-4234): covariance of the
-        (working) log smoothing parameters from the outer optimizer's
-        Hessian — ``solve(hess + reg)``, mgcv's literal elementwise
-        regularizer. ``None`` when no Hessian is available (GCV/GACV
-        fits, fixed sp) — mgcv gates on method ∈ {ML, P-ML, REML,
-        P-REML, fREML}; hea's fREML fits carry ``method == "REML"``
-        (the bam alias), so the same set is covered by the four
-        strings below. ``edge_correct`` mirrors mgcv's formal: its
-        branch fires only when the fit stored an edge-corrected
-        Hessian (``attr(hess, "hess1")``, hea's ``_hess1_ec`` —
-        written by ``gam.control(edge_correct=True)`` newton fits)
-        and then solves against hess1 with mgcv's DIAGONAL
-        regularizer (mgcv.r:4228); otherwise — exactly like mgcv on
-        a non-edge-corrected fit — the argument falls through to
-        the elementwise ``solve(hess + reg)``."""
-        H = getattr(self, "_H_aug", None)
-        if H is None or self.method not in ("REML", "ML", "P-REML", "P-ML"):
+        """mgcv ``sp.vcov`` (mgcv.r:4221-4234): the covariance of the
+        working log smoothing parameters (and the family's and scale's, as
+        the outer Hessian has them), ``solve(hess + reg)`` with ``reg``
+        added to every element, or ``solve(hess1 + diag(p)*reg)`` with an
+        edge-corrected Hessian (``gam.control(edge_correct=True)`` newton
+        fits) when ``edge_correct``. ``hess`` is ``outer.info$hess``.
+        ``None`` off (RE)ML-type fits and without a Hessian (GCV/GACV,
+        nothing estimated); hea's fREML fits carry ``method == "REML"``."""
+        if self._method not in ("REML", "ML", "P-REML", "P-ML"):
             return None
+        H = (getattr(self, "_outer_info", None) or {}).get("hess")
+        if H is None or np.size(H) == 0:
+            H = getattr(self, "_H_aug", None)
+        if H is None:
+            return None
+        H = np.asarray(H, dtype=float)
         H1 = getattr(self, "_hess1_ec", None)
         if edge_correct and H1 is not None:
-            H1 = np.asarray(H1, dtype=float)
-            return np.linalg.solve(H1 + np.eye(H1.shape[0]) * reg, np.eye(H1.shape[0]))
-        return np.linalg.solve(np.asarray(H, dtype=float) + reg, np.eye(H.shape[0]))
+            p = H.shape[1]
+            return r_solve(np.asarray(H1, dtype=float) + np.eye(p) * reg)
+        return r_solve(H + reg)
 
-    def _score_all(
-        self,
-        rho,
-        log_phi,
-        fit,
-        deriv,
-        scoreType,
-        *,
-        include_log_phi=False,
-        include_family_theta=False,
-        T_work=None,
-    ):
-        """Shim → free `_gam_fit3_score` (mgcv's gam.fit3 score tail). Sources
-        the 23 fit-independent args from ``self`` and computes the
-        working-weight derivatives POLYMORPHICALLY (``self._dw_deta`` — bam
-        overrides to length-p; see SB1) only when a derivative is requested
-        for a W-dependent criterion (REML/P-REML)."""
-        need_w = scoreType in ("REML", "PREML")
-        dw_deta = self._dw_deta(fit) if (need_w and deriv >= 1) else None
-        d2w_deta2 = self._d2w_deta2(fit) if (need_w and deriv >= 2) else None
-        return _gam_fit3_score(
-            rho,
-            log_phi,
-            fit,
-            deriv,
-            scoreType,
-            T_work=T_work,
-            include_log_phi=include_log_phi,
-            include_family_theta=include_family_theta,
-            dw_deta=dw_deta,
-            d2w_deta2=d2w_deta2,
-            Mp=self._Mp,
-            wt=self._wt,
-            y=self._y_arr,
-            binom_n=self._binom_n,
-            gamma=self._gamma,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            use_ml_proj=self._use_ml_proj,
-            pearson_scale_criterion=self._pearson_scale_criterion,
-            reml_ind=self._reml_ind,
-            penalty_rank=self._penalty_rank,
-            slots=self._slots,
-            p=self.p,
-            UrS=self._UrS,
-            reparam_cache=self._reparam_cache,
-            X=self._X_full,
-            XtX=self._XtX,
-            n=self.n,
-            scale_fixed_value=self._scale_fixed_value,
-            scale_known=self._scale_known_fit,
-            pls_lwork=self._pls_lwork,
+    def _sp_maps(self, fit3: bool):
+        """``(rho_full_fn, T_working_fn, n_work)`` for an outer optimizer:
+        the working log sp to every penalty's, and ``L`` with the extra
+        parameters' block. On gam.fit3 with no free smoothing parameter,
+        mgcv's ``L`` keeps no columns (mgcv.r:1529) and the outer vector
+        holds the family parameters and log scale alone (mgcv.r:2025-2057)."""
+        if not fit3 or (self._fixed_lsp0 is None and self._slots):
+            return self._rho_full, self._T_working, self._work_dim
+        n_sl = len(self._slots)
+        lsp_fixed = (
+            np.zeros(0)
+            if self._fixed_lsp0 is None
+            else np.asarray(self._fixed_lsp0, dtype=float)
         )
+
+        def rho_full_fn(t):
+            return lsp_fixed.copy()
+
+        def T_working_fn(k):
+            T = np.zeros((n_sl + k, k))
+            T[n_sl:, :] = np.eye(k)
+            return T
+
+        return rho_full_fn, T_working_fn, 0
 
     def _outer_newton(
         self,
         theta0: np.ndarray,
         *,
         include_log_phi: bool,
-        criterion: str = "REML",
-        include_family_theta: bool = False,
+        criterion: str = "REML3",
         max_iter: int = 200,
         conv_tol: float = 1e-6,
         max_step: float = 5.0,
@@ -10292,47 +5863,21 @@ class gam:
         max_half: int = 30,
         qerror_thresh: float = 0.8,
     ) -> np.ndarray:
-        """Shim → free `newton` (mgcv gam.fit3.r:1290). Sources data from
-        ``self`` and threads the polymorphic fit/score/view machinery as
-        callables (bam overrides `_fit_given_rho`/`_dw_deta`), then persists
-        the ``outer_info``/``outer_fit``/``edge_theta1`` writes mgcv's newton
-        returns in its result list. With nothing to optimise gam.outer
-        skips the optimiser ("no.sps", mgcv.r:1646) and leaves
-        ``outer.info`` NULL."""
+        """Shim → free `newton` (mgcv gam.fit3.r:1290). Sources the fitter's
+        fixed arguments from ``self``, then keeps the ``outer_info``,
+        ``outer_fit`` and ``edge_theta1`` mgcv's newton returns in its result
+        list. With nothing to optimise gam.outer skips the optimiser
+        ("no.sps", mgcv.r:1646) and leaves ``outer.info`` NULL."""
         if np.asarray(theta0).size == 0:
             self._outer_info = None
             self._outer_fit = None
             self._edge_theta1 = None
             return np.asarray(theta0, dtype=float)
-        work_dim, rho_full_fn, T_working_fn = (
-            self._work_dim,
-            self._rho_full,
-            self._T_working,
-        )
-        if criterion == "REML3" and (self._fixed_lsp0 is not None or not self._slots):
-            # no free sp: mgcv's L keeps no columns, so newton runs over the
-            # log scale alone (mgcv.r:2030-2038)
-            n_sl = len(self._slots)
-            lsp_fixed = (
-                np.zeros(0)
-                if self._fixed_lsp0 is None
-                else np.asarray(self._fixed_lsp0, dtype=float)
-            )
-
-            def rho_full_fn(t):
-                return lsp_fixed.copy()
-
-            def T_working_fn(k):
-                T = np.zeros((n_sl + k, k))
-                T[n_sl:, :] = np.eye(k)
-                return T
-
-            work_dim = 0
+        rho_full_fn, T_working_fn, work_dim = self._sp_maps(criterion == "REML3")
         res = newton(
             theta0,
             include_log_phi=include_log_phi,
             criterion=criterion,
-            include_family_theta=include_family_theta,
             max_iter=max_iter,
             conv_tol=conv_tol,
             max_step=max_step,
@@ -10341,17 +5886,9 @@ class gam:
             qerror_thresh=qerror_thresh,
             family=self.family,
             work_dim=work_dim,
-            X=getattr(self, "_X_full", None),
-            y=getattr(self, "_y_arr", None),
-            wt=getattr(self, "_wt", None),
-            n=self.n,
             scale_fixed_value=self._scale_fixed_value,
-            control=self._control,
             g5=getattr(self, "_g5", None),
             edge_correct=self._edge_correct,
-            fit_fn=self._fit_given_rho,
-            score_fn=self._score_all,
-            fisher_view_fn=self._fisher_view,
             rho_full_fn=rho_full_fn,
             T_working_fn=T_working_fn,
             g3=getattr(self, "_g3", None),
@@ -10386,38 +5923,64 @@ class gam:
         self._outer_info = res["outer_info"]
         return res["theta"]
 
+    def _outer_bfgs3(
+        self,
+        theta0: np.ndarray,
+        *,
+        include_log_phi: bool,
+        conv_tol: float = 1e-6,
+        max_Nstep: float = 3.0,
+    ) -> np.ndarray:
+        """Shim to the free `bfgs3` (mgcv's bfgs over gam.fit3), with the
+        data, ``L`` and the sp map from ``self``; keeps the final fit and
+        the ``outer_info`` gam.outer reads (mgcv.r:1681-1691). With every
+        smoothing parameter fixed, ``L`` keeps no columns and the vector
+        holds the family parameters and log scale alone."""
+        rho_full_fn, T_working_fn, n_work = self._sp_maps(True)
+        T_work = T_working_fn(1 if include_log_phi else 0)
+        res = bfgs3(
+            theta0,
+            conv_tol=conv_tol,
+            maxNstep=max_Nstep,
+            g3=self._g3,
+            family=self.family,
+            rho_full_fn=rho_full_fn,
+            n_work=n_work,
+            T_work=T_work,
+            include_log_phi=include_log_phi,
+        )
+        self._outer_info = res["outer_info"]
+        self._outer_fit = res["object"]
+        self._edge_theta1 = None
+        self._outer_theta = res["theta"]
+        return res["theta"]
+
     def _outer_nlm_optim(
         self,
         theta0: np.ndarray,
         *,
         optimizer2: str,
-        criterion: str,
         include_log_phi: bool,
-        include_family_theta: bool,
         fscale: float,
     ) -> np.ndarray:
         """Shim → free `gam_outer_nlm_optim` (mgcv gam.outer's nlm/optim
-        branch, mgcv.r:1692-1717). Sources the fit/score machinery from
+        branch, mgcv.r:1692-1717). Sources gam.fit3's fixed arguments from
         ``self`` like `_outer_newton` and persists the final deriv-0
         ``gam2objective`` fit + the optimizer return (``outer_info``:
         nlm's minimum/estimate/gradient/code/iterations, optim's
         par/value/counts/convergence/message)."""
+        rho_full_fn, T_working_fn, n_work = self._sp_maps(True)
         res = gam_outer_nlm_optim(
             theta0,
             optimizer2=optimizer2,
-            criterion=criterion,
             fscale=fscale,
             control=self._control,
             include_log_phi=include_log_phi,
-            include_family_theta=include_family_theta,
-            n_work=self._work_dim,
+            n_work=n_work,
             family=self.family,
-            scale_fixed_value=self._scale_fixed_value,
-            fit_fn=self._fit_given_rho,
-            score_fn=self._score_all,
-            rho_full_fn=self._rho_full,
-            T_working_fn=self._T_working,
-            g3=getattr(self, "_g3", None),
+            rho_full_fn=rho_full_fn,
+            T_working_fn=T_working_fn,
+            g3=self._g3,
         )
         self._outer_info = res["outer_info"]
         self._outer_fit = res["fit"]
@@ -10425,308 +5988,44 @@ class gam:
         return res["theta"]
 
     def _outer_efsudr(self, rho0: np.ndarray, log_phi0: float | None) -> dict:
-        """Shim → free `efsudr` (mgcv gam.fit4.r:822): sources the data
-        args from ``self``, forces ``gamma=1`` in the REML evaluations
-        (gam.outer never forwards gamma to efsudr, mgcv.r:1665, and
-        efsudr hard-codes ``gamma=1`` in its gam.fit3 calls), and
-        persists the ``outer_info``/``outer_fit`` writes like
-        `_outer_newton` does. On the gam.fit3 port the iteration is
-        `hea.models._fit3.efsudr3`."""
-        if self._g3 is not None:
-            from ._fit3 import efsudr3
+        """gam.outer's efs branch (mgcv.r:1665): mgcv's ``efsudr``
+        (gam.fit4.r:822) on the gam.fit3 port,
+        `hea.models._fit3.efsudr3`, keeping its ``outer.info`` and final
+        fit as `_outer_newton` keeps newton's."""
+        from ._fit3 import efsudr3
 
-            lsp = np.asarray(rho0, dtype=float)
-            if log_phi0 is not None:
-                lsp = np.append(lsp, log_phi0)
-            nth = int(self._g3.get("nth", 0))
-            if nth:
-                # an extended family's parameters lead (mgcv.r:2048-2056)
-                th0 = np.asarray(self.family.get_theta(), dtype=float)[:nth]
-                lsp = np.concatenate([th0, lsp])
-            ctrl = self._control or _GAM_CONTROL_DEFAULTS
-            fit3 = efsudr3(
-                self._g3,
-                lsp,
-                self.family,
-                lspmax=ctrl["efs_lspmax"],
-                efs_tol=ctrl["efs_tol"],
-            )
-            self._outer_info = fit3["outer.info"]
-            self._outer_fit = fit3
-            self._outer_theta = fit3["lsp"]
-            n_s = len(self._slots)
-            return {
-                "fit": fit3,
-                "rho": fit3["lsp"][nth : nth + n_s],
-                "log_phi_reml": float(fit3["lsp"][-1])
-                if log_phi0 is not None
-                else None,
-            }
-
-        def _reml1(rho_c, lp_c, fit_c):
-            return _reml(
-                rho_c,
-                lp_c,
-                fit_c,
-                Mp=self._Mp,
-                wt=self._wt,
-                y=self._y_arr,
-                binom_n=self._binom_n,
-                gamma=1.0,
-                family=self.family,
-                family_mgcv_extended=self._family_mgcv_extended,
-                use_ml_proj=self._use_ml_proj,
-                pearson_scale_criterion=self._pearson_scale_criterion,
-                reml_ind=self._reml_ind,
-                penalty_rank=self._penalty_rank,
-                slots=self._slots,
-                p=self.p,
-                UrS=self._UrS,
-                reparam_cache=self._reparam_cache,
-            )
-
-        def _scale_est1(fit_c):
-            return _fit3_scale_est(
-                fit_c,
-                family=self.family,
-                y=self._y_arr,
-                wt=self._wt,
-                n=self.n,
-                X=self._X_full,
-                control=self._control,
-                fisher_view_fn=self._fisher_view,
-            )
-
-        res = efsudr(
-            rho0,
-            log_phi0=log_phi0,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            fit_fn=self._fit_given_rho,
-            reml_fn=_reml1,
-            scale_est_fn=_scale_est1,
-            fisher_view_fn=self._fisher_view,
-            UrS=self._UrS,
-            reparam_Y=getattr(self, "_reparam_Y", None),
-            reparam_cache=self._reparam_cache,
-            p=self.p,
-            n=self.n,
-            control=self._control,
-            scale_fixed_value=self._scale_fixed_value,
+        lsp = np.asarray(rho0, dtype=float)
+        if log_phi0 is not None:
+            lsp = np.append(lsp, log_phi0)
+        nth = int(self._g3.get("nth", 0))
+        if nth:
+            # an extended family's parameters lead (mgcv.r:2048-2056)
+            th0 = np.asarray(self.family.get_theta(), dtype=float)[:nth]
+            lsp = np.concatenate([th0, lsp])
+        ctrl = self._control or _GAM_CONTROL_DEFAULTS
+        fit3 = efsudr3(
+            self._g3,
+            lsp,
+            self.family,
+            lspmax=ctrl["efs_lspmax"],
+            efs_tol=ctrl["efs_tol"],
         )
-        self._outer_info = res["outer_info"]
-        self._outer_fit = res["fit"]
-        return res
-
-    def _S_pinv(self, S_full):
-        """Shim → free `_S_pinv` (mgcv gdi1/gdi2 derivative block)."""
-        return _S_pinv(S_full, self._penalty_rank)
-
-    def _make_K(self, A_chol, A_chol_lower):
-        """Shim → free `_make_K` (mgcv gdi1/gdi2 derivative block)."""
-        return _make_K(A_chol, A_chol_lower, self._X_full)
-
-    def _fisher_view(self, fit):
-        """Shim → free `_fisher_view`."""
-        return _fisher_view(
-            fit,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            y=self._y_arr,
-            wt=self._wt,
-            X=self._X_full,
-            pls_lwork=self._pls_lwork,
-            n=self.n,
-        )
-
-    def _dbeta_drho(self, fit, rho):
-        """Shim → free `_dbeta_drho` (mgcv gdi1/gdi2 derivative block)."""
-        return _dbeta_drho(fit, rho, self._slots, self.p)
-
-    def _fit_link_derivs(self, fit):
-        """Shim → free `_fit_link_derivs` (mgcv gdi1/gdi2 derivative block)."""
-        return _fit_link_derivs(fit, self.family)
-
-    def _Dd(self, fit, level):
-        """Shim → free `_Dd`."""
-        return _Dd(fit, level, family=self.family, y=self._y_arr, wt=self._wt)
-
-    def _dDeta(self, fit, level):
-        """Shim → free `_dDeta`."""
-        return _dDeta(fit, level, family=self.family, y=self._y_arr, wt=self._wt)
-
-    def _dw_deta(self, fit):
-        """Shim → free `_dw_deta`."""
-        return _dw_deta(
-            fit,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            family=self.family,
-            wt=self._wt,
-        )
-
-    def _d2beta_drho_drho(self, fit, rho, db_drho=None, dw_deta=None):
-        """Shim → free `_d2beta_drho_drho`."""
-        return _d2beta_drho_drho(
-            fit,
-            rho,
-            db_drho,
-            dw_deta,
-            slots=self._slots,
-            p=self.p,
-            X=self._X_full,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            family=self.family,
-            wt=self._wt,
-        )
-
-    @staticmethod
-    def _as_n_nt(arr, nt):
-        """Shim → free `_as_n_nt`."""
-        return _as_n_nt(arr, nt)
-
-    def _theta2_arr(self, arr, nt, n):
-        """Shim → free `_theta2_arr`."""
-        return _theta2_arr(arr, nt, n)
-
-    def _d2beta_theta(self, fit, rho, *, db_drho, db_dtheta, dd2):
-        """Shim → free `_d2beta_theta`."""
-        return _d2beta_theta(
-            fit,
-            rho,
-            db_drho=db_drho,
-            db_dtheta=db_dtheta,
-            dd2=dd2,
-            X=self._X_full,
-            slots=self._slots,
-            family=self.family,
-            p=self.p,
-        )
-
-    def _d2w_deta2(self, fit):
-        """Shim → free `_d2w_deta2`."""
-        return _d2w_deta2(
-            fit,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            family=self.family,
-            wt=self._wt,
-        )
-
-    def _dlog_det_S_drho(self, rho, S_pinv=None, S_full=None):
-        """Shim → free `_dlog_det_S_drho`."""
-        return _dlog_det_S_drho(
-            rho,
-            S_pinv,
-            S_full,
-            slots=self._slots,
-            p=self.p,
-            penalty_rank=self._penalty_rank,
-        )
-
-    def _d2log_det_S_drho_drho(self, rho, S_pinv=None, S_full=None):
-        """Shim → free `_d2log_det_S_drho_drho`."""
-        return _d2log_det_S_drho_drho(
-            rho,
-            S_pinv,
-            S_full,
-            slots=self._slots,
-            p=self.p,
-            penalty_rank=self._penalty_rank,
-        )
-
-    def _dlog_det_H_drho(self, fit, rho, db_drho=None):
-        """Shim → free `_dlog_det_H_drho`."""
-        return _dlog_det_H_drho(
-            fit,
-            rho,
-            db_drho,
-            X=self._X_full,
-            slots=self._slots,
-            p=self.p,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            family=self.family,
-            wt=self._wt,
-        )
-
-    def _dDp_drho(self, fit, rho):
-        """Shim → free `_dDp_drho` (mgcv gdi1/gdi2 derivative block)."""
-        return _dDp_drho(fit, rho, self._slots)
-
-    def _dbeta_dp_tw(self, fit):
-        """Shim → free `_dbeta_dp_tw`."""
-        return _dbeta_dp_tw(
-            fit, X=self._X_full, wt=self._wt, y=self._y_arr, family=self.family
-        )
-
-    def _dlog_det_H_dp_tw(self, fit, db_dp=None):
-        """Shim → free `_dlog_det_H_dp_tw`."""
-        return _dlog_det_H_dp_tw(
-            fit,
-            db_dp,
-            X=self._X_full,
-            wt=self._wt,
-            y=self._y_arr,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-        )
-
-    def _dW_dp_tw_total(self, fit, db_dp=None):
-        """Shim → free `_dW_dp_tw_total`."""
-        return _dW_dp_tw_total(
-            fit,
-            db_dp,
-            X=self._X_full,
-            wt=self._wt,
-            y=self._y_arr,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-        )
-
-    def _gcv(self, rho, fit=None):
-        """Shim → free `_gcv`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _gcv(
-            rho,
-            fit,
-            gamma=self._gamma,
-            n=self.n,
-            scale_fixed_value=self._scale_fixed_value,
-            scale_known=self._scale_known_fit,
-            X=self._X_full,
-            XtX=self._XtX,
-            p=self.p,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            y=self._y_arr,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-        )
-
-    def _fisher_edf(self, fit):
-        """Shim → free `_fisher_edf`."""
-        return _fisher_edf(
-            fit,
-            X=self._X_full,
-            XtX=self._XtX,
-            p=self.p,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            y=self._y_arr,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-            n=self.n,
-        )
+        self._outer_info = fit3["outer.info"]
+        self._outer_fit = fit3
+        self._outer_theta = fit3["lsp"]
+        n_s = len(self._slots)
+        return {
+            "fit": fit3,
+            "rho": fit3["lsp"][nth : nth + n_s],
+            "log_phi_reml": float(fit3["lsp"][-1]) if log_phi0 is not None else None,
+        }
 
     def _use_am(self) -> bool:
         """estimate.gam's ``outer.looping`` FALSE (mgcv.r:1933): a Gaussian
         identity model (``G$am``, mgcv.r:2327) selected by GCV.Cp, which
         mgcv fits by ``am.fit`` whatever the smoothing parameters."""
         return (
-            self.method == "GCV.Cp"
+            self._method == "GCV.Cp"
             and isinstance(self.family, Gaussian)
             and getattr(self.family.link, "name", None) == "identity"
         )
@@ -10757,8 +6056,8 @@ class gam:
             sp=sp_g,
             L=L,
             lsp0=lsp0,
-            rank=[_penalty_rank(sl.S) for sl in self._slots],
-            H=self._h_fixed_fit(),
+            rank=[_slot_rank(sl) for sl in self._slots],
+            H=self._H_fixed,
             gamma=self._gamma,
             sig2=self._scale_resolved,
             control=self._control or _GAM_CONTROL_DEFAULTS,
@@ -10774,249 +6073,8 @@ class gam:
         return am
 
     def _magic_fit_state(self, am):
-        """Shim → free `_magic_fit_state` at ``am``'s smoothing parameters."""
-        return _magic_fit_state(
-            am,
-            am["rho"],
-            family=self.family,
-            X=self._X_full,
-            offset=self._offset,
-            y=self._y_arr,
-            wt=self._wt,
-            slots=self._slots,
-            p=self.p,
-            UrS=self._UrS,
-            reparam_Y=self._reparam_Y,
-            keep_cols=self._keep_cols,
-            reparam_cache=self._reparam_cache,
-            H_fixed=self._h_fixed_fit(),
-        )
-
-    def _pearson_and_deriv(self, rho, fit, deriv=True):
-        """Shim → free `_pearson_and_deriv`."""
-        return _pearson_and_deriv(
-            rho,
-            fit,
-            deriv,
-            family=self.family,
-            wt=self._wt,
-            y=self._y_arr,
-            slots=self._slots,
-            X=self._X_full,
-            p=self.p,
-        )
-
-    def _pearson_hess(self, fit, rho, *, db_drho=None, d2b=None):
-        """Shim → free `_pearson_hess`."""
-        return _pearson_hess(
-            fit,
-            rho,
-            db_drho=db_drho,
-            d2b=d2b,
-            X=self._X_full,
-            slots=self._slots,
-            wt=self._wt,
-            y=self._y_arr,
-            family=self.family,
-            p=self.p,
-            family_mgcv_extended=self._family_mgcv_extended,
-        )
-
-    def _phi_pearson(self, fit):
-        """Shim → free `_phi_pearson`."""
-        return _phi_pearson(
-            fit,
-            Mp=self._Mp,
-            n=self.n,
-            family=self.family,
-            wt=self._wt,
-            y=self._y_arr,
-            slots=self._slots,
-            X=self._X_full,
-            p=self.p,
-        )
-
-    def _gacv(self, rho, fit=None):
-        """Shim → free `_gacv`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _gacv(
-            rho,
-            fit,
-            gamma=self._gamma,
-            n=self.n,
-            X=self._X_full,
-            XtX=self._XtX,
-            p=self.p,
-            family=self.family,
-            family_mgcv_extended=self._family_mgcv_extended,
-            y=self._y_arr,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-            slots=self._slots,
-        )
-
-    def _gacv_grad(self, rho, fit=None):
-        """Shim → free `_gacv_grad`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _gacv_grad(
-            rho,
-            fit,
-            gamma=self._gamma,
-            slots=self._slots,
-            n=self.n,
-            X=self._X_full,
-            XtX=self._XtX,
-            family=self.family,
-            p=self.p,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-        )
-
-    def _preml_grad(self, rho, fit):
-        """Shim → free `_preml_grad`."""
-        dw_deta = self._dw_deta(fit)
-        return _preml_grad(
-            rho,
-            fit,
-            slots=self._slots,
-            Mp=self._Mp,
-            n=self.n,
-            y=self._y_arr,
-            wt=self._wt,
-            family=self.family,
-            reml_ind=self._reml_ind,
-            X=self._X_full,
-            p=self.p,
-            gamma=self._gamma,
-            pearson_scale_criterion=self._pearson_scale_criterion,
-            use_ml_proj=self._use_ml_proj,
-            family_mgcv_extended=self._family_mgcv_extended,
-            penalty_rank=self._penalty_rank,
-            UrS=self._UrS,
-            reparam_cache=self._reparam_cache,
-            dw_deta=dw_deta,
-        )
-
-    def _gcv_grad(self, rho, fit=None):
-        """Shim → free `_gcv_grad`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _gcv_grad(
-            rho,
-            fit,
-            gamma=self._gamma,
-            slots=self._slots,
-            n=self.n,
-            scale_fixed_value=self._scale_fixed_value,
-            scale_known=self._scale_known_fit,
-            X=self._X_full,
-            XtX=self._XtX,
-            family=self.family,
-            p=self.p,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-        )
-
-    def _gcv_grad_pieces(self, rho, fit):
-        """Shim → free `_gcv_grad_pieces`."""
-        return _gcv_grad_pieces(
-            rho,
-            fit,
-            X=self._X_full,
-            XtX=self._XtX,
-            slots=self._slots,
-            family=self.family,
-            n=self.n,
-            p=self.p,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-        )
-
-    def _gcv_hessian(self, rho, fit=None, *, return_pieces=False):
-        """Shim → free `_gcv_hessian`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _gcv_hessian(
-            rho,
-            fit,
-            return_pieces=return_pieces,
-            X=self._X_full,
-            XtX=self._XtX,
-            gamma=self._gamma,
-            slots=self._slots,
-            n=self.n,
-            p=self.p,
-            scale_fixed_value=self._scale_fixed_value,
-            scale_known=self._scale_known_fit,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            family=self.family,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-        )
-
-    def _gacv_hessian(self, rho, fit=None):
-        """Shim → free `_gacv_hessian`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        return _gacv_hessian(
-            rho,
-            fit,
-            gamma=self._gamma,
-            slots=self._slots,
-            n=self.n,
-            X=self._X_full,
-            XtX=self._XtX,
-            p=self.p,
-            scale_fixed_value=self._scale_fixed_value,
-            scale_known=self._scale_known_fit,
-            y=self._y_arr,
-            family_mgcv_extended=self._family_mgcv_extended,
-            family=self.family,
-            wt=self._wt,
-            pls_lwork=self._pls_lwork,
-        )
-
-    def _preml_hessian(self, rho, fit=None):
-        """Shim → free `_preml_hessian`."""
-        if fit is None:
-            fit = self._fit_given_rho(rho)
-        dw_deta = self._dw_deta(fit)
-        d2w_deta2 = self._d2w_deta2(fit)
-        return _preml_hessian(
-            rho,
-            fit,
-            slots=self._slots,
-            Mp=self._Mp,
-            n=self.n,
-            family=self.family,
-            wt=self._wt,
-            y=self._y_arr,
-            X=self._X_full,
-            p=self.p,
-            gamma=self._gamma,
-            pearson_scale_criterion=self._pearson_scale_criterion,
-            use_ml_proj=self._use_ml_proj,
-            penalty_rank=self._penalty_rank,
-            family_mgcv_extended=self._family_mgcv_extended,
-            UrS=self._UrS,
-            reparam_cache=self._reparam_cache,
-            reml_ind=self._reml_ind,
-            dw_deta=dw_deta,
-            d2w_deta2=d2w_deta2,
-        )
-
-    def _db_drho(self, rho, beta, A_chol, A_chol_lower):
-        """Shim → free `_db_drho` (mgcv gdi1/gdi2 derivative block)."""
-        return _db_drho(rho, beta, A_chol, A_chol_lower, self._slots, self.p)
+        """Shim → free `_magic_fit_state`."""
+        return _magic_fit_state(am, family=self.family, wt=self._wt)
 
     def _test_stat(
         self,
@@ -11051,10 +6109,8 @@ class gam:
             nu = 0.0
             rank = float(r_est)
 
-        if k1 == 0 or U.shape[1] == 0:
-            return 0.0, 1.0, float(rank)
-
-        vec = U[:, :k1].copy() if k1 < U.shape[1] else U.copy()
+        # vec[, 1:k1]: with k1 = 0, R's 1:0 is c(1, 0), the first column.
+        vec = U[:, : max(k1, 1)].copy() if k1 < U.shape[1] else U.copy()
 
         if nu > 0 and k > 0:
             if k > 1:
@@ -11077,10 +6133,11 @@ class gam:
             ).T
             vec[:, k - 1 : k1] = r_matprod(rB, cols_t).T
         else:
-            if k == 0:
-                vec = vec * np.sqrt(1.0 / d_eig[0])
-            else:
-                vec = vec / np.sqrt(d_eig[:k])[None, :]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                if k == 0:
+                    vec = vec * np.sqrt(1.0 / d_eig[0])
+                else:
+                    vec = vec / np.sqrt(d_eig[:k])[None, :]
             if k == 1:
                 rank = 1.0
             vec1 = vec
@@ -11116,7 +6173,9 @@ class gam:
         else:
             pval = 2.0  # force the fallback (mgcv convention)
 
-        if not (pval <= 1.0):
+        if math.isnan(pval):
+            raise ValueError("missing value where TRUE/FALSE needed")
+        if pval > 1.0:
             if res_df <= 0:
                 pval = 0.5 * (
                     float(_dist.pchisq(d, rank1, lower_tail=False))
@@ -11124,34 +6183,35 @@ class gam:
                 )
             else:
                 pval = 0.5 * (
-                    float(_dist.pf(d / rank1, rank1, res_df, lower_tail=False))
-                    + float(_dist.pf(d1 / rank1, rank1, res_df, lower_tail=False))
+                    float(_dist.pf(c_div(d, rank1), rank1, res_df, lower_tail=False))
+                    + float(_dist.pf(c_div(d1, rank1), rank1, res_df, lower_tail=False))
                 )
 
-        return d, float(min(1.0, pval)), float(rank)
+        # R's min() returns NaN when an argument is NaN
+        return d, pval if math.isnan(pval) else min(1.0, pval), float(rank)
 
     def _recov(
         self,
         m_idx: int,
         re_idx: list[int] | tuple[int, ...] = (),
-        v_scale: float = 1.0,
+        Vp: np.ndarray | None = None,
+        Ve: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Port of ``mgcv:::recov`` (mgcv.r:3599-3713). Returns ``(Ve, Rm)``.
-        object covariances (mgcv.r:3897-3898 replaces ``object$Vp``/
-        """
+        ``Vp`` and ``Ve`` are the fit's ``b$Vp`` and ``b$Ve``, which
+        summary.gam's ``dispersion`` rescales before reTest reaches here
+        (mgcv.r:3897-3898); the fit's own by default."""
         p = self.p
         if m_idx in re_idx:
             raise ValueError("m_idx can't be in re_idx")
-        sig2 = (
-            float(self.sigma_squared)
-            if np.isfinite(self.sigma_squared) and self.sigma_squared > 0
-            else 1.0
-        )
+        Vp = self.Vp if Vp is None else Vp
+        Ve = self.Ve if Ve is None else Ve
+        sig2 = float(self.sigma_squared)
         a_m, b_m = self._block_col_ranges[m_idx]
         k_m = b_m - a_m
         # Per-penalty sp — mgcv reads ``b$full.sp`` when id linkage made
         # the working ``b$sp`` shorter (mgcv.r:3612); exp(ρ̂_full) is that.
-        sp = np.exp(np.asarray(self._rho_hat, dtype=float))
+        sp = r_exp(np.asarray(self._rho_hat, dtype=float))
 
         # mgcv's ``b$R``, consumed verbatim by recov (mgcv.r:3624
         # ``rbind(b$R, …)``, :3656 ``b$R[, !rind]``).
@@ -11180,7 +6240,7 @@ class gam:
         if len(re_idx) == 0:
             S_lam = self._build_S_lambda(self._rho_hat)
             Rm = _rm_from(R_factor, _mroot_rows(S_lam), a_m, b_m)
-            return 0.5 * (self.Ve + self.Ve.T) * v_scale, Rm
+            return (Ve.T + Ve) * 0.5, Rm
 
         rind = np.zeros(p, dtype=bool)
         for i in re_idx:
@@ -11226,22 +6286,23 @@ class gam:
         L = r_chol(np.eye(p) + r_crossprod(r_matprod(B2, np.ascontiguousarray(R2.T))))
 
         Rm = _rm_from(
-            L @ R1,
+            r_matprod(L, np.ascontiguousarray(R1)),
             _mroot_rows(S1),
             int(map_idx[a_m]),
             int(map_idx[a_m]) + k_m,
         )
 
-        G = L @ R_factor @ (self.Vp * v_scale)  # (p, p)
-        Ve = (G.T @ G) / sig2
+        # crossprod(L %*% b$R %*% b$Vp)/b$sig2, R's products (mgcv.r:3711)
+        G = r_matprod(r_matprod(L, R_factor), Vp)
+        Ve = r_crossprod(G) / sig2
         return Ve, Rm
 
     def _re_test(
         self,
         m_idx: int,
         beta_b: np.ndarray,
-        Vp_b: np.ndarray,
-        v_scale: float = 1.0,
+        Vp: np.ndarray | None = None,
+        Ve: np.ndarray | None = None,
     ) -> tuple[float, float, float]:
         """Port of ``mgcv:::reTest`` (mgcv.r:3716-3755). Returns ``(stat,
         pval, rank)``. Uses ``psum_chisq`` (Davies 1980) for the p-value.
@@ -11249,17 +6310,13 @@ class gam:
           Biometrika 100(1), 221–228.
         - mgcv source: ``R/mgcv.r``.
         """
-        sig2 = (
-            float(self.sigma_squared)
-            if np.isfinite(self.sigma_squared) and self.sigma_squared > 0
-            else 1.0
-        )
+        sig2 = float(self.sigma_squared)
         re_idx = [
             i
             for i, blk in enumerate(self._blocks)
             if i != m_idx and blk.cls == "re.smooth.spec"
         ]
-        Ve_full, Rm = self._recov(m_idx, re_idx, v_scale=v_scale)
+        Ve_full, Rm = self._recov(m_idx, re_idx, Vp=Vp, Ve=Ve)
         a_m, b_m = self._block_col_ranges[m_idx]
         Ve_b = Ve_full[a_m:b_m, a_m:b_m]
         B = _mroot(Ve_b)  # BB' = Ve
@@ -11300,8 +6357,11 @@ class gam:
         self,
         dispersion: float | None = None,
         re_test: bool = True,
-    ) -> list[tuple[str, float, float, float, float]]:
-        """Per-smooth test rows ``(label, edf, Ref.df, stat_col, p-value)``
+        raw: bool = False,
+    ) -> list[tuple]:
+        """Per-smooth test rows ``(label, edf, Ref.df, stat_col, p-value)``,
+        with ``raw`` the test statistic itself (summary.gam's ``chi.sq``)
+        appended
         — the smooth half of mgcv's ``summary.gam`` (mgcv.r:4008-4040),
         shared by :meth:`summary` and ``anova(m)`` (mgcv's single-model
         ``anova.gam`` *is* ``summary.gam`` reclassed, so the tables must
@@ -11329,29 +6389,34 @@ class gam:
         """
         scale_known = bool(self._scale_known_fit)
         est_disp = (not scale_known) and dispersion is None
-        v_scale = (
-            1.0 if dispersion is None else float(dispersion) / float(self.sigma_squared)
-        )
+        # summary.gam rescales object$Ve and object$Vp by dispersion / sig2
+        # (mgcv.r:3897-3898), left to right as R evaluates them.
+        if dispersion is None:
+            Vp, Ve = self.Vp, self.Ve
+        else:
+            Vp = self.Vp * float(dispersion) / float(self.sigma_squared)
+            Ve = self.Ve * float(dispersion) / float(self.sigma_squared)
+        residual_df = float(np.shape(self._y_arr)[0]) - r_sum(self.edf)
         X_w = self._object_R()
         rows: list[tuple[str, float, float, float, float]] = []
         for m_idx, (b, (a, bcol)) in enumerate(
             zip(self._blocks, self._block_col_ranges)
         ):
             beta_b = self._beta[a:bcol]
-            Vp_b = self.Vp[a:bcol, a:bcol] * v_scale
+            Vp_b = Vp[a:bcol, a:bcol]
             X_b = X_w[:, a:bcol]
-            edf_b = float(self.edf[a:bcol].sum())
-            edf1_b = float(self.edf1[a:bcol].sum()) if hasattr(self, "edf1") else edf_b
+            edf_b = r_sum(self.edf[a:bcol])
+            edf1_b = r_sum(self.edf1[a:bcol]) if hasattr(self, "edf1") else edf_b
             p_b = bcol - a
-            if _null_space_dim(b) == 0:
+            # a random effect or fully penalized term, not fixed
+            # (mgcv.r:4021-4023)
+            if not getattr(b, "fixed", False) and _null_space_dim(b) == 0:
                 if not re_test:
                     continue
-                stat, p_val, ref_df = self._re_test(
-                    m_idx, beta_b, Vp_b, v_scale=v_scale
-                )
+                stat, p_val, ref_df = self._re_test(m_idx, beta_b, Vp=Vp, Ve=Ve)
             else:
                 rank_in = float(min(p_b, edf1_b))
-                res_df = float(self.df_residuals) if est_disp else -1.0
+                res_df = residual_df if est_disp else -1.0
                 stat, p_val, ref_df = self._test_stat(
                     X_b,
                     Vp_b,
@@ -11359,268 +6424,142 @@ class gam:
                     rank_in,
                     res_df=res_df,
                 )
-            col_stat = stat / max(ref_df, 1e-8) if est_disp else stat
-            rows.append((b.label, edf_b, float(ref_df), float(col_stat), float(p_val)))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                col_stat = np.float64(stat) / ref_df if est_disp else stat
+            row = (b.label, edf_b, float(ref_df), float(col_stat), float(p_val))
+            rows.append((*row, float(stat)) if raw else row)
         return rows
 
-    def _compute_edf12(
-        self,
-        rho: np.ndarray,
-        fit: _FitState,
-        sigma_squared: float,
-        A_inv: np.ndarray,
-        A_inv_XtWX: np.ndarray,
-        edf: np.ndarray,
-        H_aug: np.ndarray | None,
-    ):
-        """mgcv's edf1 (frequentist tr(2F−F²) bound) and edf2 (sp-uncertainty
-        corrected). Wood 2017 §6.11.3. Returns ``(edf2_per_coef, edf1_per_coef,
-        Vc_correction)`` where ``Vc_correction = Vc1 + Vc2`` (the smoothing-
-        parameter-uncertainty correction to ``Vp``). Caller adds it to ``Vp``
-        to get mgcv's ``model$Vc`` (the ``unconditional=TRUE`` covariance).
-        """
-        F = A_inv_XtWX
-        edf1 = 2.0 * np.diag(F) - np.einsum("ij,ji->i", F, F)
-        p = F.shape[0]
-
-        n_sp = len(self._slots)
-        if n_sp == 0:
-            return edf.copy(), edf1, np.zeros((p, p))
-
-        db = self._db_drho(rho, fit.beta, fit.A_chol, fit.A_chol_lower)
-        # Working-space chain: ∂β/∂θ = (∂β/∂ρ)·L — mgcv's post-proc does
-        # exactly ``db.drho %*% L`` (gam.fit3.r:996-999). Vr is the working
-        # θ covariance (H_aug is stored in working space).
-        if self._L is not None:
-            db = db @ self._L
-        # Family-θ columns (tw): mgcv's db.drho spans the family
-        # parameters too — Vc1 must propagate θ̂ uncertainty into β
-        # (gam.fit3.r:1018: Vc uses the (θ,ρ) marginal of pinv(hess)).
-        n_th_aug = getattr(self, "_n_theta_aug", 0)
-        if n_th_aug > 0 and H_aug is not None:
-            db = np.hstack([db, self._db_dtheta_fam(fit)])
-            Vr = self._compute_Vr(rho, H_aug, with_theta=True)
-        else:
-            Vr = self._compute_Vr(rho, H_aug)
-        Vr_reg = self._compute_Vr(rho, H_aug, prior_var=0.1)
-
-        # Fisher view once: Vc2's Cholesky seed AND the edf2 metric both
-        # live in post.proc's √(object$weights)·X geometry — Fisher-type
-        # weights for gam.fit3 and gam.fit4 alike (gam.fit4.r:798); see
-        # _compute_Vc2's docstring for the B9 story.
-        fit_F_v = self._fisher_view(fit)
-
-        Vc1 = db @ Vr @ db.T
-        Vc2 = self._compute_Vc2(rho, fit_F_v, Vr_reg, sigma_squared)
-
-        # diag((σ²A_F⁻¹ + Vc1 + Vc2)·X'W_F X)/σ² = edf + diag((Vc1 + Vc2)·
-        # X'W_F X)/σ². Fisher W_F to stay consistent with the edf metric
-        # used at gam.fit3.r:644 (and with the Fisher A_inv_XtWX our caller
-        # passes in). For Gaussian-identity W_F ≡ I and X'W_F X = X'X.
-        # X'W_F X through the Fisher factor (X'WX = C'(K'K)C, K = √W·X·C⁻¹)
-        # — the explicit product squares the condition number.
-        W_F_view = fit_F_v.w
-        if W_F_view is None or np.allclose(W_F_view, 1.0):
-            Xw = self._X_full
-        else:
-            Xw = self._X_full * np.sqrt(np.maximum(W_F_view, 0.0))[:, None]
-        C_v = (
-            np.triu(fit_F_v.A_chol)
-            if not fit_F_v.A_chol_lower
-            else np.triu(fit_F_v.A_chol.T)
-        )
-        Kw_v = solve_triangular(C_v, Xw.T, lower=False, trans="T").T
-        XtWX = C_v.T @ (Kw_v.T @ Kw_v) @ C_v
-        if sigma_squared > 0 and np.isfinite(sigma_squared):
-            Vc_corr = Vc1 + Vc2
-            edf2 = edf + np.einsum("ij,ij->i", Vc_corr, XtWX) / sigma_squared
-        else:
-            Vc_corr = np.zeros_like(Vc1)
-            edf2 = edf.copy()
-
-        if edf2.sum() > edf1.sum():
-            edf2 = edf1.copy()
-        return edf2, edf1, Vc_corr
-
-    def _db_dtheta_fam(self, fit):
-        """Shim → free `_db_dtheta_fam`."""
-        return _db_dtheta_fam(
-            fit, X=self._X_full, family=self.family, y=self._y_arr, wt=self._wt
-        )
-
-    def _compute_Vr(
-        self,
-        rho: np.ndarray,
-        H_aug: np.ndarray | None,
-        prior_var: float | None = None,
-        with_theta: bool = False,
-    ) -> np.ndarray:
-        """Marginal covariance of ρ̂ — top-left ρρ block of inverse of H_aug."""
-        n_w = self._work_dim
-        if H_aug is not None:
-            sel = np.arange(n_w)
-            if with_theta:
-                th_start = n_w + (0 if self._scale_known_fit else 1)
-                if H_aug.shape[0] > th_start:
-                    sel = np.concatenate(
-                        [
-                            sel,
-                            np.arange(th_start, H_aug.shape[0]),
-                        ]
-                    )
-            w, V = _r_eigen_sym(H_aug)
-            VT = np.ascontiguousarray(V.T)
-            if prior_var is not None:
-                # gam.fit3.r:1001-1012: d <- 1/sqrt(max(v, 0) + prior);
-                # Vr <- crossprod(d * t(vectors))
-                d = 1.0 / np.sqrt(np.where(w > 0, w, 0.0) + float(prior_var))
-                H_inv = r_crossprod(d[:, None] * VT)
-                return H_inv[np.ix_(sel, sel)]
-            w_max = float(w.max()) if w.size > 0 else 0.0
-            keep = (w > w_max * 1e-7) if w_max > 0 else np.zeros_like(w, dtype=bool)
-            if not keep.any():
-                return np.zeros((sel.size, sel.size))
-            iv = np.zeros_like(w)
-            iv[keep] = 1.0 / w[keep]
-            H_inv = r_matprod(V, iv[:, None] * VT)
-            return H_inv[np.ix_(sel, sel)]
-        H_full = 0.5 * self._reml_hessian(rho, 0.0, include_log_phi=False)
-        if self._L is not None:
-            H_full = self._L.T @ H_full @ self._L
-        H = 0.5 * (H_full + H_full.T)
-        w, V = _r_eigen_sym(H)
-        VT = np.ascontiguousarray(V.T)
-        if prior_var is not None:
-            d = 1.0 / np.sqrt(np.where(w > 0, w, 0.0) + float(prior_var))
-            return r_crossprod(d[:, None] * VT)
-        w_max = float(w.max()) if w.size > 0 else 0.0
-        keep = (w > w_max * 1e-7) if w_max > 0 else np.zeros_like(w, dtype=bool)
-        if not keep.any():
-            return np.zeros((n_w, n_w))
-        iv = np.zeros_like(w)
-        iv[keep] = 1.0 / w[keep]
-        return r_matprod(V, iv[:, None] * VT)
-
-    def _compute_Vc2(self, rho, fit, Vr, sigma_squared):
-        """Shim → free `_compute_Vc2`."""
-        return _compute_Vc2(
-            rho, fit, Vr, sigma_squared, L_pen=self._L, slots=self._slots, p=self.p
-        )
-
-    def _estimate_rank(self) -> int:
-        """mgcv's fitting-rank estimate ``oo$rank.est`` — the
-        identifiability check from ``gdiPK`` (gdi.c:1740-1758) on the
-        augmented penalized problem.
-        root Eb (``totalPenaltySpace``, gam.fit3.r:2661:
-        ``St = Σ_k S_k/‖S_k‖_F``, which does not depend on the smoothing
-        parameters), each part divided by its own Frobenius norm; then a
-        pivoted QR of the stack and Cline-condition rank reduction at mgcv's
-        ``rank.tol = √eps`` via :func:`_R_rank`.
-        """
-        X = self._X_full
-        if self._fisher_w is not None:
-            Xw = X * np.sqrt(self._fisher_w)[:, None]
-        else:
-            Xw = X
-        rank, _drop, _R = _pls_rank_drop(Xw, self._slots, self.p)
-        return rank
+    def _mgcv_reml_scale(self, fit3, method) -> float | None:
+        """mgcv's ``object$reml.scale``, the scale ``gam.vcomp`` prefers to
+        ``sig2``: what gam.fit3 or gam.fit4 returned when the fit ran on
+        those ports (the (RE)ML scale, given or estimated, Pearson's for
+        P-(RE)ML, NA for the other scores; gam.fit3.r:609-641,
+        gam.fit4.r:807), the same rule on the other fitters' scale, and None
+        where mgcv's object carries none (am.fit's magic, bam's fREML)."""
+        if fit3 is not None:
+            v = fit3.get("reml.scale")
+            return None if v is None else float(v)
+        if (
+            method not in ("REML", "ML", "P-REML", "P-ML")
+            or getattr(self, "_used_magic", False)
+            or getattr(self, "_method_in", None) == "fREML"
+        ):
+            return None
+        log_phi = getattr(self, "_log_phi_hat", None)
+        if log_phi is not None:
+            return r_exp(log_phi)
+        if self._scale_known_fit:
+            return float(self._scale_fixed_value)
+        return None
 
     def _compute_vcomp(
         self, rescale: bool = True, conf_lev: float = 0.95
-    ) -> pl.DataFrame:
-        """Build the variance-component table mgcv calls ``gam.vcomp``.
-        (mgcv.r:4242-4290). Rescaling multiplies σ_k by a constant, so
-        the delta-method SEs of log σ_k (hence the CI ratios) are unchanged.
-        ``rescale=False`` reports σ_k at the fitted scaling.
-        """
-        if conf_lev <= 0.0 or conf_lev >= 1.0:  # mgcv's guard
-            conf_lev = 0.95
-        if len(np.atleast_1d(self.sp)) == 0:
-            # mgcv.r:4245: no smoothing parameter estimated, no table
+    ) -> pl.DataFrame | None:
+        """mgcv ``gam.vcomp`` (mgcv.r:4236-4330), one row per smooth
+        penalty (paraPen's left out) and a last row for the scale.
+
+        mgcv's ``scale`` is ``reml.scale`` when the fit has a finite one,
+        else ``sig2``; ``rescale`` divides each smoothing parameter by its
+        smooth's ``S.scale`` (an id group's first smooth's), and the
+        variance components are ``scale/sp``. With an outer Hessian on an
+        (RE)ML-type fit, mgcv reports ``exp(lsd)`` and the interval
+        ``exp(lsd -/+ crit*sd.lsd)`` for each estimated smoothing parameter
+        (and the scale when it was estimated), ``lsd = log(sqrt(vc))`` and
+        ``sd.lsd`` from ``J V J'``, ``V`` the Hessian's pseudo-inverse.
+        A penalty's row is its working parameter's (id-linked penalties
+        share one); a fixed parameter's is ``sqrt(scale/full.sp)``, mgcv's
+        ``all``, with no interval, and so is a known scale's
+        ``sqrt(scale)``. Without a Hessian every row is ``sqrt(vc)`` with no
+        interval. ``None`` when no smoothing parameter was estimated."""
+        sp_w = np.array(np.atleast_1d(self.sp), dtype=float)
+        if sp_w.size == 0:
             return None
-        n_sp = len(self._slots)
-        scale_sd = float(self.sigma) if np.isfinite(self.sigma) else float("nan")
-
-        if n_sp == 0:
-            return pl.DataFrame(
-                {
-                    "name": ["scale"],
-                    "std_dev": [scale_sd],
-                    "lower": [float("nan")],
-                    "upper": [float("nan")],
-                }
-            )
-
-        names = [slot.block.label for slot in self._slots] + ["scale"]
-        sp_full = np.exp(np.asarray(self._rho_hat, dtype=float))
-        if rescale:
-            sp_full = sp_full / np.array(
-                [slot.S_scale for slot in self._slots], dtype=float
-            )
-        sd2 = np.concatenate(
-            [
-                self.sigma_squared / np.maximum(sp_full, 1e-300),
-                [self.sigma_squared],
-            ]
+        rs = getattr(self, "_reml_scale", None)
+        scale = (
+            rs if rs is not None and math.isfinite(rs) else float(self.sigma_squared)
         )
-        log_sd = 0.5 * np.log(np.clip(sd2, 1e-300, None))
-        sd = np.exp(log_sd)
-
-        # paraPen sps are NOT variance components (mgcv's gam.vcomp starts the
-        # smooth loop past them, mgcv.r:4245-4249). They are the prepended
-        # leading slots — drop their rows from the reported table, keep the
-        # smooth rows and the trailing scale row.
-        row_keep = np.array(
-            [not isinstance(s.block, _ParaPenBlock) for s in self._slots] + [True],
-            dtype=bool,
-        )
-
-        H = self._H_aug
-        if (
-            H is None
-            or self.method not in ("REML", "ML")
-            or not np.isfinite(self.sigma_squared)
-        ):
-            nan_col = [float("nan")] * int(row_keep.sum())
-            return pl.DataFrame(
-                {
-                    "name": [nm for nm, k in zip(names, row_keep) if k],
-                    "std_dev": sd[row_keep].tolist(),
-                    "lower": nan_col,
-                    "upper": nan_col,
-                }
-            )
-
-        w, V = _r_eigen_sym(H)
-        w_max = float(w.max()) if w.size > 0 else 0.0
-        # mgcv.r:4320 tests w > max(w) * .Machine$double.eps^75, which
-        # underflows to w > 0.
-        keep = w > w_max * float(np.finfo(float).eps) ** 75
-        iv = np.zeros_like(w)
-        iv[keep] = 1.0 / w[keep]
-        Hinv = r_matprod(V, iv[:, None] * np.ascontiguousarray(V.T))
-
-        n_work = self._work_dim
-        J = np.zeros((n_sp + 1, H.shape[0]))
+        slots = self._slots
+        n_sl = len(slots)
+        is_pp = [isinstance(sl.block, _ParaPenBlock) for sl in slots]
+        # the working parameter of each slot (-1: fixed)
         if self._L is None:
-            J[np.arange(n_sp), np.arange(n_sp)] = -0.5
+            k_of = list(range(n_sl))
         else:
-            J[:n_sp, :n_work] = -0.5 * self._L
-        if (not self._scale_known_fit) and H.shape[0] > n_work:
-            J[:, n_work] = 0.5
+            Lm = np.asarray(self._L, dtype=float)
+            k_of = [
+                int(np.flatnonzero(Lm[j])[0]) if np.any(Lm[j] != 0.0) else -1
+                for j in range(n_sl)
+            ]
+        # a NULL full.sp (bam's, when it equals sp) has no fixed entry
+        full_sp = np.array(
+            np.atleast_1d(self.sp if self.full_sp is None else self.full_sp),
+            dtype=float,
+        )
+        if rescale:
+            proto: dict[int, float] = {}
+            for j, sl in enumerate(slots):
+                if is_pp[j]:
+                    continue
+                k = k_of[j]
+                if k >= 0 and k not in proto:
+                    proto[k] = float(sl.S_scale)
+                    sp_w[k] = sp_w[k] / proto[k]
+                full_sp[j] = full_sp[j] / (proto[k] if k >= 0 else float(sl.S_scale))
+        vc = scale / sp_w
+        vc_full = scale / full_sp
+        names = [sl.block.label for j, sl in enumerate(slots) if not is_pp[j]]
+        nan = float("nan")
 
-        Vc = J @ Hinv @ J.T
-        se = np.sqrt(np.maximum(np.diag(Vc), 0.0))
-        z = float(_nmath.qnorm5(1.0 - (1.0 - conf_lev) / 2.0))
-        with np.errstate(over="ignore"):  # Inf bounds, silently, as in R
-            lower = np.exp(log_sd - z * se)
-            upper = np.exp(log_sd + z * se)
+        H = getattr(self, "_H_aug", None)
+        if self._method in ("ML", "P-ML", "REML", "P-REML") and H is not None:
+            H = np.asarray(H, dtype=float)
+            scale_est = H.shape[1] > sp_w.size
+            J = np.zeros(H.shape)
+            J[np.arange(H.shape[0]), np.arange(H.shape[0])] = -0.5
+            if scale_est:
+                J[:, -1] = 0.5
+                vc = np.append(vc, scale)
+            ev, evec = _r_eigen_sym(H)
+            ind = ev > float(np.max(ev)) * float(np.finfo(float).eps) ** 75
+            iv = ev * 0.0
+            iv[ind] = 1.0 / ev[ind]
+            V = r_matprod(evec, iv[:, None] * np.ascontiguousarray(evec.T))
+            V = r_matprod(r_matprod(J, V), np.ascontiguousarray(J.T))
+            lsd = np.log(np.sqrt(vc))
+            with np.errstate(invalid="ignore"):
+                sd_lsd = np.sqrt(np.diag(V))
+            if conf_lev <= 0.0 or conf_lev >= 1.0:
+                conf_lev = 0.95
+            crit = float(_nmath.qnorm5(1.0 - (1.0 - conf_lev) / 2.0))
+            with np.errstate(over="ignore"):
+                res = np.column_stack(
+                    [
+                        r_exp(lsd),
+                        r_exp(lsd - crit * sd_lsd),
+                        r_exp(lsd + crit * sd_lsd),
+                    ]
+                )
+            scale_row = res[-1] if scale_est else np.array([math.sqrt(scale), nan, nan])
+        else:
+            res = np.column_stack(
+                [np.sqrt(vc), np.full(vc.size, nan), np.full(vc.size, nan)]
+            )
+            scale_row = np.array([math.sqrt(scale), nan, nan])
+        rows = [
+            res[k_of[j]]
+            if k_of[j] >= 0
+            else np.array([math.sqrt(vc_full[j]), nan, nan])
+            for j in range(n_sl)
+            if not is_pp[j]
+        ]
+        tab = np.vstack(rows + [scale_row])
         return pl.DataFrame(
             {
-                "name": [nm for nm, k in zip(names, row_keep) if k],
-                "std_dev": sd[row_keep].tolist(),
-                "lower": lower[row_keep].tolist(),
-                "upper": upper[row_keep].tolist(),
+                "name": names + ["scale"],
+                "std_dev": tab[:, 0].tolist(),
+                "lower": tab[:, 1].tolist(),
+                "upper": tab[:, 2].tolist(),
             }
         )
 
@@ -11650,28 +6589,73 @@ class gam:
             return None
         return pl.DataFrame({"name": names, "edf": vals})
 
+    def _mgcv_residuals(self, y, eta, mu, am) -> np.ndarray:
+        """mgcv's ``object$residuals``, which ``residuals.gam`` gives as the
+        working residuals: ``am.fit``'s ``(y - offset) - (mu - offset)``
+        (mgcv.r:2630-2631); gam.fit4's ``z - (eta - offset)`` with
+        ``z = (eta - offset) - Deta.Deta2``, NA where not finite
+        (gam.fit4.r:561-571); gam.fit3's ``z - (eta - offset)`` with ``z``
+        the Fisher working response for a canonical link and the full
+        Newton one otherwise, here at the final ``eta`` (gam.fit3.r:486-506,
+        810-811) for a fit that did not run on the gam.fit3 port, whose own
+        residuals take ``z`` from the loop's last iterate as R's do. am.fit
+        and gam.fit3 give NA outside the rows with positive weight (and,
+        for gam.fit3, nonzero ``mu.eta``)."""
+        family = self.family
+        wt = self._wt
+        off = self._offset
+        res = np.full(y.size, np.nan)
+        if am is not None:
+            good = wt > 0
+            res[good] = (y[good] - off[good]) - (mu - off)[good]
+            return res
+        if self._family_mgcv_extended:
+            e = eta - off
+            dd = family.dDeta(y, mu, wt, family.get_theta(), 0)
+            res = (e - np.asarray(dd["Deta.Deta2"], dtype=float)) - e
+            res[~np.isfinite(res)] = np.nan
+            return res
+        link = family.link
+        mev = link.mu_eta(eta)
+        good = (wt > 0) & (mev != 0)
+        mevg, mug, yg = mev[good], mu[good], y[good]
+        e = (eta - off)[good]
+        if family.is_canonical:
+            z = e + (yg - mug) / mevg
+        else:
+            var_mug = family.variance(mu)[good]
+            alpha = 1.0 + (yg - mug) * (
+                family.dvar(mug) / var_mug + link.d2link(mug) * mevg
+            )
+            alpha[alpha == 0] = np.finfo(float).eps
+            z = e + (yg - mug) / (mevg * alpha)
+        res[good] = z - e
+        return res
+
     def _deviance_residuals(self, y, mu, wt) -> np.ndarray:
-        """``sign(y - μ)·√(per-obs deviance)`` — mgcv's default residual."""
-        ext = getattr(self.family, "residuals_extended", None)
-        if ext is not None:
-            return np.asarray(ext(y, mu, wt, "deviance"), dtype=float)
-        d_i = self.family.dev_resids(y, mu, wt)
-        d_i = np.maximum(d_i, 0.0)  # FP cleanup near zero
-        return np.sign(y - mu) * np.sqrt(d_i)
+        """``residuals.gam``'s deviance residuals for the fit's family."""
+        return _deviance_residuals_of(self.family, y, mu, wt)
 
     def _family_residuals_kw(self) -> dict:
         """Extra keyword(s) for a family residuals hook: hooks may
         declare an optional ``prior_weights`` parameter (twlss's
         deviance residuals carry mgcv's ``object$prior.weights``,
-        gamlss.r:2541); the engine passes the fit's prior weights when
-        the parameter is declared."""
+        gamlss.r:2541) and an optional ``model`` parameter, the fitted
+        model (mgcv's family residual functions take ``object``; cox.ph's
+        score residuals read its ``Vp`` and term structure); the engine
+        passes each one the hook declares."""
         import inspect
 
         try:
             params = inspect.signature(self.family.residuals).parameters
         except (TypeError, ValueError):
             return {}
-        return {"prior_weights": self._wt} if "prior_weights" in params else {}
+        kw = {}
+        if "prior_weights" in params:
+            kw["prior_weights"] = self._wt
+        if "model" in params:
+            kw["model"] = self
+        return kw
 
     def residuals_of(self, type: str = "deviance") -> np.ndarray:
         """GLM residuals of the requested ``type``.
@@ -11682,62 +6666,76 @@ class gam:
         ----------
         type : {"deviance", "pearson", "scaled.pearson", "working", "response"}
             - ``"deviance"`` (default): ``sign(y-μ)·√(per-obs deviance)``.
-            - ``"pearson"``: ``(y-μ)·√(wt / V(μ))``.
+            - ``"pearson"``: ``(y-μ)·√wt / √V(μ)``.
             - ``"scaled.pearson"``: pearson / √φ̂ (mgcv residuals.gam,
               mgcv.r:3457).
-            - ``"working"``: ``(y-μ) · g'(μ)`` (η-scale residual).
+
+            - ``"working"``: mgcv's ``object$residuals``, the fitting
+              routine's working residuals (see :meth:`_mgcv_residuals`).
             - ``"response"``: ``y - μ``.
+
+        A family with residuals of its own (the general families, ocat,
+        betar, ziP, and gfam with such a member) computes them instead,
+        with the types it has.
         """
-        # Family-supplied residuals take precedence (mgcv.r:3429) — the
-        # general families (gaulss & co) define deviance/pearson/response
-        # from their (n, n_lp) fitted matrix.
-        fam_res = getattr(self.family, "residuals", None)
-        if fam_res is not None:
-            return np.asarray(
-                fam_res(
-                    self._y_arr, self.fitted_values, type, **self._family_residuals_kw()
-                ),
-                dtype=float,
-            )
-        if type not in ("deviance", "pearson", "scaled.pearson", "working", "response"):
-            raise ValueError(
-                f"type must be one of 'deviance', 'pearson', "
-                f"'scaled.pearson', 'working', 'response'; got {type!r}"
-            )
         return self._residuals_for_y(self._y_arr, type)
 
     def _residuals_for_y(self, y, type: str) -> np.ndarray:
         """Residuals for an arbitrary response vector at the FITTED
         μ̂/weights — qq.gam's ``object$y <- yr`` substitution
         (plots.r:134/158) recomputes residuals exactly this way.
-        Family-supplied residuals hooks (general families: gaulss & co,
-        with their (n, n_lp) fitted matrix) take precedence exactly as
-        in ``residuals_of`` — qq.gam's simulation path needs this for
-        multi-LP rd hooks (gaulss rd, gamlss.r:1089)."""
+        A general family's own residuals (gaulss & co, with their (n, n_lp)
+        fitted matrix) come first, as in ``residuals.gam``; then gfam's,
+        when a member has its own; then :func:`_residuals_gam`."""
         fam_res = getattr(self.family, "residuals", None)
         if fam_res is not None:
-            return np.asarray(
-                fam_res(y, self.fitted_values, type, **self._family_residuals_kw()),
-                dtype=float,
-            )
-        mu = self.fitted_values
+            res = fam_res(y, self.fitted_values, type, **self._family_residuals_kw())
+            # a residual matrix with column names (cox.ph's score and
+            # Schoenfeld residuals) stays a frame
+            return res if isinstance(res, pl.DataFrame) else np.asarray(res, float)
+        y = np.asarray(y, dtype=float)
+        mu = np.asarray(self.fitted_values, dtype=float)
+        if isinstance(self.family, _gfam_family) and self.family.need_rsd:
+            return self._gfam_residuals(y, mu, type)
+        fv = None
+        if isinstance(self.family, _ziP_family) and type in ("response", "deviance"):
+            fv = self.predict(type="response")["fit"].to_numpy()
+        return _residuals_gam(
+            self.family,
+            y,
+            mu,
+            self._wt,
+            type,
+            self._working_resid,
+            self.sigma_squared,
+            fv,
+        )
+
+    def _gfam_residuals(self, y, mu, type: str) -> np.ndarray:
+        """gfam's ``residuals`` (gfam.r:460-482): ``object$residuals`` for
+        ``"working"``; for any other type ``residuals.gam`` on each member's
+        rows with the member's family, the fit's ``sig2`` kept. A ziP
+        member's predictions are the fit's response predictions on its
+        rows, which gfam's ``predict`` makes with ziP's."""
+        rsd = np.asarray(self._working_resid, dtype=float).copy()
+        if type == "working":
+            return rsd
         wt = self._wt
-        if type == "response":
-            ext = getattr(self.family, "residuals_extended", None)
-            if ext is not None:
-                return np.asarray(ext(y, mu, wt, "response"), dtype=float)
-            return y - mu
-        if type == "deviance":
-            return self._deviance_residuals(y, mu, wt)
-        if type in ("pearson", "scaled.pearson"):
-            V = self.family.variance(mu)
-            res = (y - mu) * np.sqrt(wt / np.maximum(V, 0.0))
-            if type == "scaled.pearson":
-                res = res / np.sqrt(self.sigma_squared)
-            return res
-        eta = self.linear_predictors
-        dmu_deta = self.family.link.mu_eta(eta)
-        return (y - mu) / dmu_deta
+        fv = None
+        for f, ii, *_ in self.family._blocks(y.shape[0]):
+            if fv is None and isinstance(f, _ziP_family):
+                fv = self.predict(type="response")["fit"].to_numpy()
+            rsd[ii] = _residuals_gam(
+                f,
+                y[ii],
+                mu[ii],
+                wt[ii],
+                type,
+                rsd[ii],
+                self.sigma_squared,
+                None if fv is None else fv[ii],
+            )
+        return rsd
 
     def predict(
         self,
@@ -11814,10 +6812,11 @@ class gam:
         processing (mgcv's na.action=NULL). ``newdata_guaranteed=True``
         skips the newdata processing entirely (expression re-evaluation
         + NA handling — predict.gam's model.frame stage, mgcv.r:2822).
-        ``block_size`` evaluates the design in row chunks like
-        predict.gam (default 1000; ``< 1`` means all rows) — a memory
-        knob; results agree across block sizes to BLAS rounding
-        (last-ulp matmul differences, exactly as in R).
+        ``block_size`` is predict.gam's: rows are predicted in blocks of
+        that many (with ``newdata`` 1000 by default, ``< 1`` meaning all
+        rows; without it one block), each block's products a BLAS call of
+        its own, so results can differ across block sizes in the last
+        bits, as in R.
         """
         if type not in ("link", "response", "lpmatrix", "terms", "iterms"):
             raise ValueError(
@@ -11835,6 +6834,9 @@ class gam:
             newdata, na_mask = self._process_predict_newdata(
                 newdata, newdata_guaranteed, na_action
             )
+        elif getattr(self, "na_action", "omit") == "exclude":
+            # without newdata, napredict(object$na.action, .) (mgcv.r:2747)
+            na_mask = ~self._na_mask
         if getattr(self, "_md", None) is not None:
             out = self._predict_general(
                 newdata,
@@ -11845,50 +6847,45 @@ class gam:
                 terms,
                 exclude,
                 preprocessed=True,
+                block_size=block_size,
             )
             return _na_pass_expand(out, na_mask)
 
         # predict.gam with no newdata predicts on object$model through the
         # same machinery (mgcv.r:2763-2766): PredictMat on the fit frame,
         # whose design can differ from the fit-time one in the last bits.
-        # The offset is then the fit's. predict.gam's block loop
-        # (mgcv.r:2884-2911) builds the design in row chunks of block.size
-        # (default 1000; <1 means all rows) for memory only - every build
-        # is row-independent.
+        # Either way the offset is the formula's offset() terms on the rows
+        # predicted (model.offset of the parametric model frame,
+        # mgcv.r:3200); gam's offset argument does not enter a prediction.
         pred_data = self.data if newdata is None else newdata
         nrows = pred_data.height
-        bs = 1000 if block_size is None else int(block_size)
-        if bs < 1:
-            bs = max(nrows, 1)
-        if nrows > bs:
-            X_parts = []
-            off_parts = []
-            for s0 in range(0, nrows, bs):
-                Xc, offc = self._predict_design_rows(
-                    pred_data.slice(s0, min(bs, nrows - s0))
-                )
-                X_parts.append(Xc)
-                off_parts.append(offc)
-            X_new = np.vstack(X_parts)
-            off_new = np.concatenate(off_parts)
-        else:
-            X_new, off_new = self._predict_design_rows(pred_data)
-        if newdata is None:
-            off_new = self._offset
+        spans = _predict_spans(nrows, newdata is None, block_size, type)
+        extra = None
         if offset is not None:
             extra = np.asarray(offset, dtype=float).flatten()
-            if extra.shape != off_new.shape:
-                raise ValueError(
-                    f"offset must have length {off_new.shape[0]}, got {extra.shape}"
-                )
-            off_new = off_new + extra
+            if extra.shape != (nrows,):
+                raise ValueError(f"offset must have length {nrows}, got {extra.shape}")
+        groups = None
         if terms is not None or exclude is not None or type in ("terms", "iterms"):
             groups = self._term_column_groups()
-        if terms is not None or exclude is not None:
-            # predict.gam zeroes the de-selected terms' design columns for
-            # every type (mgcv.r:2993-3026) — partial linear predictors.
-            X_new = _zero_terms_exclude(X_new, terms, exclude, *groups)
-        if type in ("terms", "iterms"):
+
+        def block(a, b):
+            # predict.gam's X and offs for rows a:b (mgcv.r:2911-3036)
+            Xb, offb = self._predict_design_rows(pred_data.slice(a, b - a))
+            if extra is not None:
+                offb = offb + extra[a:b]
+            if terms is not None or exclude is not None:
+                # predict.gam zeroes the de-selected terms' design columns for
+                # every type (mgcv.r:2993-3026) — partial linear predictors.
+                Xb = _zero_terms_exclude(Xb, terms, exclude, *groups)
+            return Xb, offb
+
+        if type in ("lpmatrix", "terms", "iterms"):
+            parts = [block(a, b)[0] for a, b in spans]
+            X_new = parts[0] if len(parts) == 1 else np.vstack(parts)
+            if type == "lpmatrix":
+                # mgcv napredicts the lpmatrix too (NaN rows, mgcv.r:3303)
+                return _na_pass_expand(X_new, na_mask)
             return _na_pass_expand(
                 self._terms_frame(
                     X_new,
@@ -11900,58 +6897,59 @@ class gam:
                     terms,
                     exclude,
                     *groups,
+                    spans=spans,
                 ),
                 na_mask,
             )
-        if type == "lpmatrix":
-            # mgcv napredicts the lpmatrix too (NaN rows, mgcv.r:3303)
-            return _na_pass_expand(X_new, na_mask)
-        eta = X_new @ self._beta + off_new
 
-        # Extended-family `predict` hook (mgcv predict.gam, mgcv.r:3171-3198):
-        # on type="response" an extended family that defines `predict` (ocat
-        # returns the per-class probability matrix, not linkinv(η)) is called
-        # with {X, beta, off, Vb} and its {"fit"[, "se_fit"]} used directly.
+        # An extended family that defines `predict` (ocat's per-class
+        # probabilities, ziP's E(y), gfam's per-family dispatch) gives the
+        # response-scale fit and se itself, from {X, beta, off, Vb}
+        # (mgcv.r:3216-3240).
         fam_predict = getattr(self.family, "predict", None)
-        if (
+        hooked = (
             type == "response"
             and fam_predict is not None
             and not isinstance(self.family, GeneralFamily)
-        ):
-            Vb = self._predict_V(unconditional) if se_fit else None
-            ffv = fam_predict(
-                se=se_fit,
-                X=X_new,
-                beta=self._beta,
-                off=off_new,
-                Vb=Vb,
-                eta=None,
-                y=self._gfam_predict_y(newdata),
-                lpi=None,
-            )
-            return _na_pass_expand(
-                self._general_response_frame(
-                    ffv["fit"], ffv.get("se_fit") if se_fit else None
-                ),
-                na_mask,
-            )
-
-        fit = eta if type == "link" else self.family.link.linkinv(eta)
-
-        if not se_fit:
-            return _na_pass_expand(pl.DataFrame({"fit": fit}), na_mask)
-
-        V = self._predict_V(unconditional)
-        var_eta = np.einsum("ij,jk,ik->i", X_new, V, X_new)
-        se_link = np.sqrt(np.maximum(var_eta, 0.0))
-        if type == "link":
-            return _na_pass_expand(
-                pl.DataFrame({"fit": fit, "se.fit": se_link}), na_mask
-            )
-        mu_eta_v = self.family.link.mu_eta(eta)
-        return _na_pass_expand(
-            pl.DataFrame({"fit": fit, "se.fit": np.abs(mu_eta_v) * se_link}), na_mask
         )
+        V = self._predict_V(unconditional) if se_fit else None
+        y_new = self._gfam_predict_y(newdata) if hooked else None
+        fits, ses = [], []
+        for Xb, offb, a, b, finite in _design_chunks(block, spans):
+            if hooked:
+                ffv = fam_predict(
+                    se=se_fit,
+                    X=Xb,
+                    beta=self._beta,
+                    off=offb,
+                    Vb=V,
+                    eta=None,
+                    y=None if y_new is None else y_new[a:b],
+                    lpi=None,
+                )
+                fits.append(np.asarray(ffv["fit"], dtype=float))
+                if se_fit:
+                    ses.append(np.asarray(ffv["se_fit"], dtype=float))
+                continue
+            # fit[start:stop] <- X%*%object$coefficients + offs, se0 <-
+            # sqrt(pmax(0,rowSums((X%*%object$Vp)*X))) (mgcv.r:3201-3202)
+            fit = r_matvec(Xb, self._beta, x_finite=finite) + offb
+            if se_fit:
+                se0 = _r_pred_se(Xb, V, x_finite=finite)
+                if type == "response":
+                    se0 = se0 * np.abs(self.family.link.mu_eta(fit))
+                ses.append(se0)
+            if type == "response":
+                fit = self.family.link.linkinv(fit)
+            fits.append(fit)
+        fit = fits[0] if len(fits) == 1 else np.concatenate(fits)
+        se = None
+        if se_fit:
+            se = ses[0] if len(ses) == 1 else np.concatenate(ses)
+        if hooked:
+            return _na_pass_expand(self._general_response_frame(fit, se), na_mask)
+        out = {"fit": fit} if se is None else {"fit": fit, "se.fit": se}
+        return _na_pass_expand(pl.DataFrame(out), na_mask)
 
     def _process_predict_newdata(
         self, newdata, newdata_guaranteed: bool, na_action: str | None
@@ -12043,15 +7041,41 @@ class gam:
                     "to carry one."
                 )
             cols.append(np.asarray(b.spec.predict_mat(newdata), dtype=float))
-        X_new = np.concatenate(cols, axis=1) if len(cols) > 1 else X_param
-        if self._keep_cols is not None:
-            X_new = X_new[:, self._keep_cols]
+        # column-major, as R holds it, so R's matprod takes it uncopied
+        X_new = np.empty((X_param.shape[0], sum(c.shape[1] for c in cols)), order="F")
+        j = 0
+        for c in cols:
+            X_new[:, j : j + c.shape[1]] = c
+            j += c.shape[1]
         n_new = X_new.shape[0]
         off_new = np.zeros(n_new)
         for off_node in self._expanded.offsets:
             blk = _eval_atom(off_node, newdata)
             off_new = off_new + blk.values.flatten().astype(float)
         return X_new, off_new
+
+    def _newdata_response(self, newdata) -> np.ndarray | None:
+        """predict.gam's ``get.var(yname, newdata)`` (mgcv.r:2782-2801):
+        the response expression evaluated on ``newdata``, one column per
+        argument of a ``cbind()`` response, or None when ``newdata`` lacks
+        a variable it needs. A matrix response stops on any NA; a vector
+        response keeps its NAs, for the family's ``predict`` to judge."""
+        lhs = parse(self.formula[0]).lhs
+        try:
+            if isinstance(lhs, Call) and lhs.fn == "cbind" and not lhs.kwargs:
+                y = np.column_stack(
+                    [
+                        _eval_lhs_series(a, newdata, "_v").to_numpy().astype(float)
+                        for a in lhs.args
+                    ]
+                )
+            else:
+                return _eval_lhs_series(lhs, newdata, "_v").to_numpy().astype(float)
+        except (KeyError, pl.exceptions.ColumnNotFoundError):
+            return None
+        if np.isnan(y).any():
+            raise ValueError("no NAs allowed in response data for this model")
+        return y
 
     def _gfam_predict_y(self, newdata) -> np.ndarray | None:
         """The ``y`` mgcv's predict.gam hands a family ``predict`` hook
@@ -12080,7 +7104,7 @@ class gam:
         (predict.gam's top-of-function swap; GCV fits warn and keep Vp)."""
         if not unconditional:
             return self.Vp
-        if self.method in ("REML", "ML") or getattr(self, "_md", None) is not None:
+        if self._method in ("REML", "ML") or getattr(self, "_md", None) is not None:
             return self.Vc
         import warnings as _w
 
@@ -12110,8 +7134,6 @@ class gam:
             sranges = list(md.block_col_ranges)
         else:
             asgn = np.asarray(getattr(self, "_param_assign", []) or [], dtype=int)
-            if self._keep_cols is not None and asgn.size:
-                asgn = asgn[self._keep_cols[: asgn.size]]
             icols.extend(np.flatnonzero(asgn == 0).tolist())
             for i, t in enumerate(self._expanded.terms, start=1):
                 plabels.append(t.label)
@@ -12135,43 +7157,59 @@ class gam:
         icols,
         slabels,
         sranges,
+        spans=None,
     ):
         """type="terms"/"iterms" assembly (predict.gam mgcv.r:3041-3103 +
-        the trailing terms=/exclude= column selection at 3257-3284).
+        the trailing terms=/exclude= column selection at 3257-3284), each
+        product made per row block of ``spans`` (one block if ``None``).
+
+        A parametric term's column is ``X[,ii] %*% coef[ii]``, a smooth's
+        ``X[,first:last] %*% coef[first:last] + Xoff[,k]`` (zero: hea has no
+        term-specific offsets), each standard error ``sqrt(pmax(0,
+        rowSums((X %*% Vp) * X)))`` over the term's columns. For
+        ``"iterms"`` a constrained smooth's standard error is over every
+        column, the others set to ``cmX`` (``cmX[-(1:nsdf)] <- 0`` for
+        ``iterms_type = 2``) divided by the smooth's ``meanL1`` when it has
+        one.
         """
         beta = np.asarray(beta, dtype=float)
+        if spans is None:
+            spans = [(0, X.shape[0])]
         fit_cols: dict[str, np.ndarray] = {}
         se_cols: dict[str, np.ndarray] = {}
         for lab, idx in zip(plabels, pidx):
             if idx.size == 0:
                 continue
             Xi = X[:, idx]
-            fit_cols[lab] = Xi @ beta[idx]
+            fit_cols[lab] = _blockwise(spans, r_matvec, Xi, beta[idx])
             if se_fit:
-                v = np.einsum("ij,jk,ik->i", Xi, V[np.ix_(idx, idx)], Xi)
-                se_cols[lab] = np.sqrt(np.maximum(v, 0.0))
+                se_cols[lab] = _blockwise(spans, _r_pred_se, Xi, V[np.ix_(idx, idx)])
         blocks = (
             self._md.blocks if getattr(self, "_md", None) is not None else self._blocks
         )
         for (lab, (a, b)), blk in zip(zip(slabels, sranges), blocks):
             Xs = X[:, a:b]
-            fit_cols[lab] = Xs @ beta[a:b]
+            fit_cols[lab] = _blockwise(spans, r_matvec, Xs, beta[a:b]) + 0.0
             if not se_fit:
                 continue
             constrained = blk.spec is not None and blk.spec.absorb is not None
             if type_ == "iterms" and constrained:
-                cmX = getattr(self, "_cmX", None)
-                if cmX is None:
-                    cmX = np.asarray(self._X_full, dtype=float).mean(axis=0)
-                    self._cmX = cmX
-                X1 = np.tile(cmX, (X.shape[0], 1))
+                cmX = np.zeros(X.shape[1])
+                cmX[: self._cmX.shape[0]] = self._cmX
                 if iterms_type == 2:
-                    X1[:, self.p_param :] = 0.0
-                X1[:, a:b] = Xs
-                v = np.einsum("ij,jk,ik->i", X1, V, X1)
+                    cmX[self.p_param :] = 0.0
+                mean_l1 = blk.spec.mean_l1
+
+                def se_iterms(Xb, a=a, b=b, cmX=cmX, mean_l1=mean_l1):
+                    X1 = np.tile(cmX, (Xb.shape[0], 1))
+                    if mean_l1 is not None:
+                        X1 = X1 / mean_l1
+                    X1[:, a:b] = Xb[:, a:b]
+                    return _r_pred_se(X1, V)
+
+                se_cols[lab] = _blockwise(spans, se_iterms, X)
             else:
-                v = np.einsum("ij,jk,ik->i", Xs, V[a:b, a:b], Xs)
-            se_cols[lab] = np.sqrt(np.maximum(v, 0.0))
+                se_cols[lab] = _blockwise(spans, _r_pred_se, Xs, V[a:b, a:b])
         names = list(fit_cols.keys())
         import warnings as _w
 
@@ -12201,12 +7239,16 @@ class gam:
         terms=None,
         exclude=None,
         preprocessed=False,
+        block_size=None,
     ):
         """Multi-LP predict (general families): mgcv's predict.gam
         returns an (n, n_lp) matrix per type — hea returns a DataFrame
         with one column per linear predictor, named ``fit``,
         ``fit.{j}`` (and ``se.fit``/``se.fit.{j}``), matching the
-        ``.{j}`` coefficient-name suffix convention.
+        ``.{j}`` coefficient-name suffix convention. Each linear predictor
+        is ``X[,ind] %*% coef[ind] + offs[[j]]`` with its standard error
+        ``sqrt(pmax(0, rowSums((X[,ind] %*% Vp[ind,ind]) * X[,ind])))``
+        (mgcv.r:3140-3146), per row block.
         """
         if offset is not None:
             raise NotImplementedError(
@@ -12249,6 +7291,7 @@ class gam:
             groups = self._term_column_groups()
         if terms is not None or exclude is not None:
             X_new = _zero_terms_exclude(X_new, terms, exclude, *groups)
+        spans = _predict_spans(X_new.shape[0], newdata is None, block_size, type)
         if type == "terms":
             return self._terms_frame(
                 X_new,
@@ -12260,6 +7303,7 @@ class gam:
                 terms,
                 exclude,
                 *groups,
+                spans=spans,
             )
         if type == "lpmatrix":
             return X_new
@@ -12279,30 +7323,34 @@ class gam:
             if newdata is None:
                 y_new = np.asarray(md.y, dtype=float)
             else:
-                resp = self.formula[0].split("~", 1)[0].strip()
-                y_new = (
-                    newdata_n[resp].to_numpy().astype(float)
-                    if resp in newdata_n.columns
-                    else None
+                y_new = self._newdata_response(newdata_n)
+            fits, ses = [], []
+            for a, b in spans:
+                ffv = fam_predict(
+                    se=se_fit,
+                    X=X_new[a:b],
+                    beta=beta,
+                    off=[None if o is None else o[a:b] for o in offs],
+                    Vb=V,
+                    lpi=md.lpi,
+                    y=None if y_new is None else y_new[a:b],
                 )
-            ffv = fam_predict(
-                se=se_fit, X=X_new, beta=beta, off=offs, Vb=V, lpi=md.lpi, y=y_new
-            )
+                fits.append(np.asarray(ffv["fit"], dtype=float))
+                if se_fit:
+                    ses.append(np.asarray(ffv["se_fit"], dtype=float))
             return self._general_response_frame(
-                ffv["fit"], ffv.get("se_fit") if se_fit else None
+                np.concatenate(fits), np.concatenate(ses) if se_fit else None
             )
         fits = []
         ses = []
         for j in range(K):
             cols = np.asarray(md.lpi[j], dtype=int)
-            eta_j = X_new[:, cols] @ beta[cols]
-            if offs[j] is not None:
-                eta_j = eta_j + offs[j]
+            Xj = X_new[:, cols]
+            eta_j = _blockwise(spans, r_matvec, Xj, beta[cols]) + (
+                0.0 if offs[j] is None else offs[j]
+            )
             if se_fit:
-                Xj = X_new[:, cols]
-                Vjj = V[np.ix_(cols, cols)]
-                var_j = np.einsum("ij,jk,ik->i", Xj, Vjj, Xj)
-                se_j = np.sqrt(np.maximum(var_j, 0.0))
+                se_j = _blockwise(spans, _r_pred_se, Xj, V[np.ix_(cols, cols)])
             if type == "response":
                 mu_j = self.family.links[j].linkinv(eta_j)
                 fits.append(mu_j)
@@ -12348,17 +7396,21 @@ class gam:
     ) -> VisResult:
         """2D model-surface viewer — :func:`vis.gam` parity.
 
-        Builds an ``n_grid × n_grid`` grid over two ``view`` covariates, holds
-        every other variable at its "typical" value (median for numeric, mode
-        for factor — same as mgcv's ``variable.summary``), calls
-        :meth:`predict` on the grid, and returns the surface as a
-        :class:`VisResult` (which carries a ``.plot()`` method).
+        Builds an ``n_grid × n_grid`` grid over two ``view`` covariates, each
+        over the range of its ``var_summary`` (a factor's levels through
+        ``fac.seq``), holds every other variable at its ``var_summary``
+        median or most frequent level, calls :meth:`predict` on the grid,
+        and returns the surface as a :class:`VisResult` (which carries a
+        ``.plot()`` method). A parametric matrix variable is held at its
+        column medians, where vis.gam's ``ma[2]`` holds every column at the
+        second column's median.
 
         Parameters
         ----------
         view : tuple of 2 str, optional
-            Pair of covariate names to vary. If ``None``, picks the first two
-            variables in ``self.data`` that have more than one unique value.
+            Pair of covariate names to vary. If ``None``, the first two
+            variables of ``var_summary`` that are not matrices and take more
+            than one value.
         cond : dict, optional
             Override the typical-value default for any non-view variable, e.g.
             ``cond={"sex": "M", "age": 50}``.
@@ -12377,53 +7429,59 @@ class gam:
         if type not in ("link", "response"):
             raise ValueError(f"type must be 'link' or 'response'; got {type!r}")
 
+        vsum = self.var_summary
         vs = self._var_summary()
 
+        def _varies(v) -> bool:
+            if isinstance(v, _VsFactor):
+                return len(v.levels) > 1
+            return v.ndim == 1 and len(np.unique(v)) > 1
+
         if view is None:
-            view = []
-            for name in vs:
-                if _has_variation(self.data[name]):
-                    view.append(name)
-                    if len(view) == 2:
-                        break
+            view = [name for name, v in vsum.items() if _varies(v)][:2]
             if len(view) < 2:
                 raise ValueError(
-                    "could not auto-pick `view`: need at least two RHS "
-                    "variables with more than one unique value"
+                    "Model does not seem to have enough terms to do anything useful"
                 )
         else:
             view = list(view)
-            if len(view) != 2:
-                raise ValueError(f"view must be a pair of variable names; got {view!r}")
+            if len(view) != 2 or sum(v in vsum for v in view) != 2:
+                raise ValueError(f"view variables must be one of {', '.join(vsum)}")
             for v in view:
-                if v not in self.data.columns:
+                if not isinstance(vsum[v], _VsFactor) and vsum[v].ndim != 1:
                     raise ValueError(
-                        f"view variable {v!r} not in data; available: "
-                        f"{list(self.data.columns)}"
+                        "Don't know what to do with parametric terms that are "
+                        "not simple numeric or factor variables"
                     )
+            if not all(_varies(vsum[v]) for v in view):
+                raise ValueError(
+                    "View variables must contain more than one value. "
+                    f"view = c({view[0]},{view[1]})."
+                )
 
-        m1 = _grid_axis(self.data[view[0]], n_grid)
-        m2 = _grid_axis(self.data[view[1]], n_grid)
+        m1 = _grid_axis(vsum[view[0]], n_grid)
+        m2 = _grid_axis(vsum[view[1]], n_grid)
         n1, n2 = len(m1), len(m2)
 
-        M1, M2 = np.meshgrid(m1, m2, indexing="ij")
-        v1 = M1.ravel()
-        v2 = M2.ravel()
+        # R's row order, v1 <- rep(m1, n.grid) and v2 <- rep(m2, each):
+        # the constraint's qr.qty rounds each row by its place in the matrix
+        v1 = np.tile(m1, n2)
+        v2 = np.repeat(m2, n1)
         n_pts = n1 * n2
 
         cond = dict(cond or {})
         cols: dict[str, object] = {}
-        for name in self.data.columns:
+        for name in vsum:
             if name == view[0]:
                 cols[name] = v1
             elif name == view[1]:
                 cols[name] = v2
-            elif name in cond:
-                cols[name] = np.repeat(cond[name], n_pts)
-            elif name in vs:
-                cols[name] = np.repeat(vs[name], n_pts)
             else:
-                continue
+                held = cond[name] if name in cond else vs[name]
+                if isinstance(vsum[name], np.ndarray) and vsum[name].ndim == 2:
+                    cols[name] = np.tile(np.asarray(held, dtype=float), (n_pts, 1))
+                else:
+                    cols[name] = np.repeat(held, n_pts)
 
         new_df = pl.DataFrame(
             {
@@ -12432,6 +7490,8 @@ class gam:
             }
         )
         for name in new_df.columns:
+            if name not in self.data.columns:
+                continue
             src = self.data[name]
             if src.dtype != new_df[name].dtype:
                 new_df = new_df.with_columns(new_df[name].cast(src.dtype))
@@ -12454,9 +7514,9 @@ class gam:
                 se_arr = np.array(se_arr, dtype=float, copy=True)
                 se_arr[mask] = np.nan
 
-        fit_grid = np.asarray(fit, dtype=float).reshape(n1, n2)
+        fit_grid = np.asarray(fit, dtype=float).reshape(n1, n2, order="F")
         se_grid = (
-            np.asarray(se_arr, dtype=float).reshape(n1, n2)
+            np.asarray(se_arr, dtype=float).reshape(n1, n2, order="F")
             if se_arr is not None
             else None
         )
@@ -12638,28 +7698,30 @@ class gam:
                     p2[:, a:bcol] = 0.0
                     cancelled.append(b.label)
 
+        # itsadug 2.5's arithmetic: as.vector(p %*% coef(model)) and
+        # f * sqrt(rowSums((p %*% vcov(model)) * p)), unclamped
         p = p1 - p2
-        diff = p @ self._beta
+        diff = r_matvec(p, self._beta)
         ci = None
         if se:
-            var_diff = np.einsum("ij,jk,ik->i", p, self.Vp, p)
-            ci = f * np.sqrt(np.maximum(var_diff, 0.0))
+            with np.errstate(invalid="ignore"):
+                ci = f * np.sqrt(r_rowsums_xvx(p, self.Vp))
 
         # --- simultaneous CI (Wood 2017 §6.10 / Marra & Wood 2012) ----------
         sim_ci_arr = None
         crit_val = None
         if sim_ci:
             Vb = self.Vc  # unconditional=TRUE covariance
-            var_fit = np.einsum("ij,jk,ik->i", p, Vb, p)
-            se_fit = np.sqrt(np.maximum(var_fit, 0.0))
+            with np.errstate(invalid="ignore"):
+                se_fit = np.sqrt(r_rowsums_xvx(p, Vb))
             rng_obj = _resolve_sim_rng(rng)
             mu0 = np.zeros(Vb.shape[0])
             sim = rng_obj.multivariate_normal(mu0, Vb, size=n_sim)
-            simDev = p @ sim.T
+            simDev = r_matprod(p, np.ascontiguousarray(sim.T))
             absDev = np.abs(simDev / se_fit[:, None])
             masd = absDev.max(axis=0)
-            prob = 1.0 - round(2.0 * (1.0 - float(_nmath.pnorm5(f))), 2)
-            crit_val = float(np.quantile(masd, prob, method="median_unbiased"))
+            prob = 1.0 - _nmath.fround(2.0 * (1.0 - float(_nmath.pnorm5(f))), 2)
+            crit_val = float(r_quantile(masd, prob, type=8)[0])
             sim_ci_arr = crit_val * se_fit
 
         if print_summary:
@@ -13244,25 +8306,17 @@ class gam:
         return ax
 
     def _var_summary(self) -> dict:
-        """mgcv ``variable.summary`` parity: typical value per variable."""
-        from ..formula import referenced_columns  # local to avoid cycle
-
-        rhs_vars = referenced_columns(self._expanded)
+        """The value vis.gam and itsadug's ``get_difference`` hold a
+        variable at, from ``var_summary``: a number's median, a factor's
+        most frequent level, a parametric matrix's column medians."""
         out: dict = {}
-        for name in self.data.columns:
-            if name not in rhs_vars:
-                continue
-            col = self.data[name]
-            if _is_factor_like_col(col):
-                vals = col.drop_nulls()
-                if len(vals) == 0:
-                    continue
-                out[name] = vals.mode().to_list()[0]
+        for name, v in self.var_summary.items():
+            if isinstance(v, _VsFactor):
+                out[name] = v.level
+            elif v.ndim == 2:
+                out[name] = v[0]
             else:
-                arr = col.drop_nulls().to_numpy().astype(float)
-                if arr.size == 0:
-                    continue
-                out[name] = float(np.median(arr))
+                out[name] = float(v[1])
         return out
 
     def _family_display_name(self) -> str:
@@ -13278,32 +8332,26 @@ class gam:
         return self.family.name
 
     def _print_score(self) -> tuple[str, float]:
-        """The ``{method} score:`` label + value of print.gam (= ``x$method`` +
-        ``x$gcv.ubre``). REML/ML report the Laplace criterion (hea stores 2×);
-        P-REML/P-ML the Pearson-Laplace variant; bam's fREML keeps its label;
-        GACV.Cp (scale est) reports GACV; otherwise UBRE (known scale) or GCV."""
-        if self.method == "P-REML":
-            return "P-REML", self.REML_criterion / 2.0
-        if self.method == "P-ML":
-            return "P-ML", self.ML_criterion / 2.0
-        if self.method == "REML":
-            label = "fREML" if getattr(self, "_method_in", None) == "fREML" else "REML"
-            return label, self.REML_criterion / 2.0
-        if self.method == "ML":
-            return "ML", self.ML_criterion / 2.0
-        if self.method == "GACV.Cp" and not self._scale_known_fit:
-            return "GACV", self.GCV_score
-        return ("UBRE" if self._scale_known_fit else "GCV"), self.GCV_score
+        """print.gam's ``{method} score:`` label and value, ``x$method`` and
+        ``x$gcv.ubre``: the REML or ML criterion (hea stores twice it), the
+        Pearson-Laplace one for P-REML and P-ML, the GCV, GACV or UBRE score
+        otherwise."""
+        if self._method in ("REML", "P-REML"):
+            return self.method, self.REML_criterion / 2.0
+        if self._method in ("ML", "P-ML"):
+            return self.method, self.ML_criterion / 2.0
+        return self.method, self.GCV_score
 
     def __repr__(self) -> str:
         # mgcv print.gam (mgcv.r:2443-2467): family block → Formula → per-smooth
         # estimated edf (round-4/3-sig, 7 per line, ``total =``) → method score
         # → optional rank. Family/link/formula displays mirror summary()'s
         # multi-LP handling (one link name per LP, one formula per line).
-        if getattr(self.family, "is_general", False):
-            link_disp = " ".join(link.name for link in self.family.links)
-        else:
-            link_disp = self.family.link.name
+        words = (
+            list(self.family.r_link)
+            if getattr(self.family, "is_general", False)
+            else [self.family.link.name]
+        )
         formulas = (
             self.formula if isinstance(self.formula, (list, tuple)) else [self.formula]
         )
@@ -13311,18 +8359,16 @@ class gam:
         out = [
             "",
             f"Family: {self._family_display_name()} ",
-            f"Link function: {link_disp} ",
+            "Link function: " + "".join(f"{w} " for w in words),
             "",
             "Formula:",
-            *[str(f) for f in formulas],
+            *[ln for f in formulas for ln in deparse_lines(parse(f))],
         ]
 
         if not self._blocks:
             out.append(f"Total model degrees of freedom {_r_cat_num(self.edf_total)} ")
         else:
-            edf_per = [
-                float(self.edf[a:bcol].sum()) for (a, bcol) in self._block_col_ranges
-            ]
+            edf_per = [r_sum(self.edf[a:bcol]) for (a, bcol) in self._block_col_ranges]
             edf_str = _format_edf_vector(edf_per)
             out.append("")
             out.append("Estimated degrees of freedom:")
@@ -13351,12 +8397,14 @@ class gam:
         self,
         freq: bool = False,
         dispersion: float | None = None,
-    ) -> list[tuple[str, int, float, float]]:
+        raw: bool = False,
+    ) -> list[tuple]:
         """mgcv summary.gam's pTerms block (mgcv.r:3928-3977): one joint
         Wald test per whole parametric term — a factor's columns are
         tested together, which the per-coefficient p.table can't do.
 
-        Returns ``(label, df, stat, p)`` rows. ``stat`` is Chi.sq with a
+        Returns ``(label, df, stat, p)`` rows, with ``raw`` the Wald
+        statistic itself (summary.gam's ``pTerms.chi.sq``) appended. ``stat`` is Chi.sq with a
         pchisq p-value when ``est.disp`` is FALSE (known scale, or any
         ``dispersion=`` override), else F = Chi.sq/df with
         pf(·, df, residual.df) (mgcv's est.disp dispatch; residual.df =
@@ -13397,27 +8445,24 @@ class gam:
                 )
             ]
         est_disp = (not bool(self._scale_known_fit)) and dispersion is None
-        residual_df = float(self.n) - float(self.edf_total)
+        residual_df = float(np.shape(self._y_arr)[0]) - r_sum(self.edf)
 
-        # summary.gam's covmat: Ve when freq else Vp (mgcv.r:3890),
-        # times dispersion/sig2 under an override — in report
-        # (original-p) space: zero rows/cols at dropped columns (mgcv
-        # reinserts zeros for dropped coefficients).
+        # summary.gam's covmat: Ve when freq else Vp (mgcv.r:3890), under
+        # an override dispersion * (covmat / sig2)
         covmat = self.Ve if freq else self.Vp
         if dispersion is not None:
-            covmat = covmat * (float(dispersion) / float(self.sigma_squared))
-        if self._keep_cols is not None:
-            keep = self._keep_cols
-            Vp_rep = np.zeros((keep.size, keep.size))
-            Vp_rep[np.ix_(keep, keep)] = covmat
-        else:
-            Vp_rep = covmat
+            covmat = float(dispersion) * (covmat / float(self.sigma_squared))
+        Vp_rep = covmat
         beta = self._beta_report
 
         rank_tol = float(np.finfo(float).eps) ** 0.5
         rows: list[tuple[str, int, float, float]] = []
         for j, (labels, asgn, pstart) in enumerate(pterms_list):
             asgn = np.asarray(asgn, dtype=int)
+            if labels and pstart + asgn.size > beta.size:
+                # Vb <- covmat[ind, ind, drop = FALSE] over the formula's
+                # columns, which pstart still places as before olid's drop
+                raise IndexError("subscript out of bounds")
             for i, label in enumerate(labels, start=1):
                 idx = pstart + np.flatnonzero(asgn == i)
                 if idx.size == 0:
@@ -13427,40 +8472,28 @@ class gam:
                 if idx.size == 1:
                     nb = 1
                     with np.errstate(divide="ignore", invalid="ignore"):
-                        chi = float(b[0] * b[0] / V[0, 0])
+                        chi = float((1.0 / V[0, 0]) * b[0] * b[0])
                 else:
                     Vi, nb = _wald_pinv(V, idx.size, rank_tol)
-                    chi = float(b @ Vi @ b)
+                    chi = float(
+                        r_matprod(r_matprod(b.reshape(1, -1), Vi), b.reshape(-1, 1))[
+                            0, 0
+                        ]
+                    )
                 lab = label if j == 0 else f"{label}.{j}"
                 if not est_disp:
                     pv = float(_dist.pchisq(chi, nb, lower_tail=False))
-                    rows.append((lab, nb, chi, pv))
+                    row = (lab, nb, chi, pv)
                 else:
-                    stat = chi / nb
+                    stat = c_div(chi, float(nb))
                     pv = (
                         float(_dist.pf(stat, nb, residual_df, lower_tail=False))
                         if residual_df > 0
                         else float("nan")
                     )
-                    rows.append((lab, nb, stat, pv))
+                    row = (lab, nb, stat, pv)
+                rows.append((*row, chi) if raw else row)
         return rows
-
-    def _se_report_for(self, freq: bool, dispersion: float | None) -> np.ndarray:
-        """Report-space coefficient SEs from summary.gam's covmat choice:
-        ``Ve`` when ``freq`` else ``Vp`` (mgcv.r:3890), rescaled by
-        ``dispersion/sig2`` under an override (mgcv.r:3895-3899).
-        Defaults return the precomputed ``_se_report`` unchanged."""
-        if not freq and dispersion is None:
-            return self._se_report
-        V = self.Ve if freq else self.Vp
-        se = np.sqrt(np.clip(np.diag(V), 0.0, None))
-        if dispersion is not None:
-            se = se * np.sqrt(float(dispersion) / float(self.sigma_squared))
-        if self._keep_cols is not None:
-            se_rep = np.zeros(self._keep_cols.size)
-            se_rep[self._keep_cols] = se
-            return se_rep
-        return se
 
     def summary(
         self,
@@ -13468,192 +8501,91 @@ class gam:
         freq: bool = False,
         dispersion: float | None = None,
         re_test: bool = True,
-    ) -> None:
-        """mgcv-style summary: parametric table + smooth-edf table + fit stats.
+    ) -> SummaryGam:
+        """mgcv's ``summary.gam``: the parametric coefficients' table, the
+        whole-term tests of the parametric terms, the smooths' approximate
+        significance, r-squared, deviance explained and the smoothing
+        criterion; its repr is ``print.summary.gam`` at ``digits``.
+        ``freq=True`` takes the frequentist ``Ve`` instead of the Bayesian
+        ``Vp`` for the parametric tests (smooth tests always use ``Vp``).
+        ``dispersion=`` replaces the scale: every covariance is rescaled
+        by ``dispersion/sig2`` and the tests take their known-scale forms
+        (z, Chi.sq). ``re_test=False`` leaves the random-effect and fully
+        penalized smooths out of the smooth table (summary.gam's
+        ``re.test``)."""
+        return SummaryGam(
+            self, dispersion=dispersion, freq=freq, re_test=re_test, digits=digits
+        )
 
-        ``freq=True`` uses the frequentist ``Ve`` instead of the Bayesian
-        ``Vp`` for the parametric tables (summary.gam's ``freq``;
-        smooth tests always use ``Vp``). ``dispersion=`` overrides the
-        scale: every covariance is rescaled by ``dispersion/sig2``, the
-        tests switch to their known-scale forms (z / Chi.sq), and the
-        printed ``Scale est.`` shows the supplied value — exactly
-        ``summary.gam(..., dispersion=)``. ``re_test=False`` omits the
-        random-effect/fully-penalized smooths from the significance
-        table (summary.gam's ``re.test``; mgcv.r:4024 skips those rows
-        rather than rerouting them).
-        """
-        if getattr(self.family, "is_general", False):
-            link_disp = " ".join(link.name for link in self.family.links)
-        else:
-            link_disp = self.family.link.name
-        if isinstance(self.formula, (list, tuple)):
-            formula_disp = "\n".join(str(f) for f in self.formula)
-        else:
-            formula_disp = str(self.formula)
-        out = [
-            "",
-            f"Family: {self._family_display_name()}",
-            f"Link function: {link_disp}",
-            "",
-            f"Formula: {formula_disp}",
-            "",
-        ]
-        # mgcv print.summary.gam (mgcv.r:4089): show the rank line only
-        # when the model is rank deficient (against the original p).
-        p_orig = getattr(self, "_p_orig", None) or self.p
-        if self.rank is not None and self.rank < p_orig:
-            out.insert(-1, f"Rank: {self.rank}/{p_orig}")
+    _set_frame_rows = _lm._set_frame_rows
+    _na_pad = _lm._na_pad
+    _na_pad_frame = _lm._na_pad_frame
 
-        scale_known = bool(self._scale_known_fit)
-        est_disp = (not scale_known) and dispersion is None
-        se_report = self._se_report_for(freq, dispersion)
-        n_par = len(self.parametric_columns)
-        if n_par > 0:
-            out.append("Parametric coefficients:")
-            # multi-LP fits: the parametric columns sit at each LP's
-            # pstart, not a single prefix (mgcv.r:3907-3912's
-            # length(nsdf)>1 branch); ``_param_idx`` carries them.
-            par_idx = getattr(self, "_param_idx", None)
-            if par_idx is not None:
-                est = self._beta_report[par_idx]
-                se = se_report[par_idx]
-            else:
-                est = self._beta_report[:n_par]
-                se = se_report[:n_par]
-            with np.errstate(divide="ignore", invalid="ignore"):
-                t_stats = est / se
-            if not est_disp:
-                pv = 2 * _nmath.pnorm5_vec(np.abs(t_stats), lower_tail=False)
-                stat_col = "z value"
-                pcol = "Pr(>|z|)"
-            elif self.df_residuals > 0 and np.isfinite(self.df_residuals):
-                pv = 2 * _dist.pt(np.abs(t_stats), self.df_residuals, lower_tail=False)
-                stat_col = "t value"
-                pcol = "Pr(>|t|)"
-            else:
-                pv = np.full_like(t_stats, np.nan)
-                stat_col = "t value"
-                pcol = "Pr(>|t|)"
-            sig = significance_code(pv)
-            est_s, se_s = format_signif_jointly([est, se], digits=digits)
-            tbl = pl.DataFrame(
-                {
-                    "": self.parametric_columns,
-                    "Estimate": est_s,
-                    "Std. Error": se_s,
-                    stat_col: format_signif(t_stats, digits=digits),
-                    pcol: format_pval(pv, digits=_dig_tst(digits)),
-                    " ": sig,
-                }
+    def _model_frame(self, formula, data, subset, na_action, **extra):
+        """gam's ``model.frame`` call (mgcv.r:2268-2280; bam.r's alike):
+        over the model's variables (every formula's, responses included)
+        and the ``extra`` columns (``(weights)``, ``(offset)``, bam's
+        ``(AR.start)``), ``subset`` keeps its rows, then ``na.action``
+        drops (``omit``, ``exclude``), stops at (``fail``) or keeps
+        (``pass``) those with an NA. Records R's ``na.action`` and the
+        frame's rows of ``data``, which ``naresid``/``napredict`` pad by.
+        Returns the frame's data, the extra columns cut to its rows, and
+        the data as given, which ``variable.summary`` reads."""
+        na = _NA_ACTIONS.get(str(na_action))
+        if na is None:
+            raise ValueError("unrecognised na.action")
+        self.na_action = na
+        data = normalize_data(data)
+        given = data
+        n0 = data.height
+        cols: dict = {}
+        for k, v in extra.items():
+            if v is None:
+                cols[k] = None
+                continue
+            a = np.asarray(v)
+            if a.dtype.kind in "iuf":
+                a = a.astype(float)
+            a = a.reshape(-1)
+            if a.shape[0] != n0:
+                raise ValueError(f"variable lengths differ (found for '({k})')")
+            cols[k] = a
+        rows = np.arange(n0)
+        if subset is not None:
+            rows = np.asarray(
+                _subset_keep(n0, _resolve_subset(subset, data)), dtype=np.intp
             )
-            out.append(
-                format_df(
-                    tbl,
-                    align={
-                        c: "right" for c in ("Estimate", "Std. Error", stat_col, pcol)
-                    },
-                )
-            )
-            out.append("---")
-            out.append("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-            out.append("")
-
-        # -- smooth-edf table ----------------------------------------------
-        # Rows from ``_smooth_significance_rows`` — reTest / testStat
-        # dispatch on null.space.dim, mixture p-values, Chi.sq↔F column by
-        # ``family.scale_known``. Ref.df reports the rank used in the test.
-        # mgcv's print gates the section on m>0 only (mgcv.r:4084) — with
-        # every row skipped (re_test=False, all-re model) R still prints
-        # the header over an empty printCoefmat; mirror that.
-        if self._blocks:
-            out.append("Approximate significance of smooth terms:")
-            sm_rows = self._smooth_significance_rows(
-                dispersion=dispersion, re_test=re_test
-            )
-            rows_label = [r[0] for r in sm_rows]
-            rows_edf = [r[1] for r in sm_rows]
-            rows_refdf = [r[2] for r in sm_rows]
-            rows_stat = [r[3] for r in sm_rows]
-            rows_p = [r[4] for r in sm_rows]
-            sig = significance_code(rows_p)
-            stat_col = "F" if est_disp else "Chi.sq"
-            sm_tbl = pl.DataFrame(
-                {
-                    "": rows_label,
-                    "edf": format_signif(rows_edf, digits=digits),
-                    "Ref.df": format_signif(rows_refdf, digits=digits),
-                    stat_col: format_signif(rows_stat, digits=digits),
-                    "p-value": format_pval(rows_p, digits=_dig_tst(digits)),
-                    " ": sig,
-                }
-            )
-            out.append(
-                format_df(
-                    sm_tbl,
-                    align={c: "right" for c in ("edf", "Ref.df", stat_col, "p-value")},
-                )
-            )
-            out.append("---")
-            out.append("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
-            out.append("")
-
-        # -- fit stats ------------------------------------------------------
-        # mgcv: `formatC(r.sq, digits=3, width=5)`, `formatC(dev.expl*100,
-        # digits=3)`, `formatC(REML/GCV/scale, digits=5)`. Match that.
-        # General families have no r² (mgcv's no.r.sq — summary.gam sets
-        # r.sq NULL and the print skips it, mgcv.r:4055).
-        if np.isfinite(getattr(self, "r_squared_adjusted", float("nan"))):
-            out.append(
-                f"R-sq.(adj) = {self.r_squared_adjusted:.3g}  "
-                f"Deviance explained = {self.deviance_explained * 100:.3g}%"
-            )
-        else:
-            out.append(f"Deviance explained = {self.deviance_explained * 100:.3g}%")
-        method_label = getattr(self, "_method_in", self.method)
-        # print.summary.gam shows x$scale — the dispersion override when
-        # one was supplied (mgcv.r:3900/4097).
-        disp_print = float(dispersion) if dispersion is not None else self.sigma_squared
-        if self.method == "REML":
-            tag = "fREML" if method_label == "fREML" else "-REML"
-            out.append(
-                f"{tag} = {self.REML_criterion / 2:.5g}  "
-                f"Scale est. = {disp_print:.5g}  n = {self.n}"
-            )
-        elif self.method == "ML":
-            out.append(
-                f"-ML = {self.ML_criterion / 2:.5g}  "
-                f"Scale est. = {disp_print:.5g}  n = {self.n}"
-            )
-        elif self.method == "P-REML":
-            out.append(
-                f"P-REML = {self.REML_criterion / 2:.5g}  "
-                f"Scale est. = {disp_print:.5g}  n = {self.n}"
-            )
-        elif self.method == "P-ML":
-            out.append(
-                f"P-ML = {self.ML_criterion / 2:.5g}  "
-                f"Scale est. = {disp_print:.5g}  n = {self.n}"
-            )
-        elif self.method == "GACV.Cp" and not self._scale_known_fit:
-            out.append(
-                f"GACV = {self.GCV_score:.5g}  "
-                f"Scale est. = {disp_print:.5g}  n = {self.n}"
-            )
-        else:
-            label = "UBRE" if self._scale_known_fit else "GCV"
-            out.append(
-                f"{label} = {self.GCV_score:.5g}  "
-                f"Scale est. = {disp_print:.5g}  n = {self.n}"
-            )
-        print("\n".join(out))
+            data = data[rows]
+            cols = {k: (None if a is None else a[rows]) for k, a in cols.items()}
+        self._n_full = data.height
+        keep = np.ones(data.height, dtype=bool)
+        if na != "pass":
+            forms = formula if isinstance(formula, (list, tuple)) else [formula]
+            for f in forms:
+                keep &= _model_frame_keep_mask(str(f), data)
+            for a in cols.values():
+                if a is not None and a.dtype.kind == "f":
+                    keep &= ~np.isnan(a)
+            if na == "fail" and not keep.all():
+                raise ValueError("missing values in object")
+        self._na_mask = keep
+        self._set_frame_rows(rows, keep)
+        if not keep.all():
+            data = data.filter(pl.Series(keep))
+            cols = {k: (None if a is None else a[keep]) for k, a in cols.items()}
+        if data.height < 2:
+            raise ValueError("Not enough (non-NA) data to do anything meaningful")
+        return data, cols, given
 
     @property
-    def _reported_method(self) -> str:
-        """mgcv's ``b$method`` — the criterion actually optimized, which is what
-        ``gam.check`` prints (plots.r:300) and what ``summary.gam`` labels its
-        score line with.
-        """
-        m = getattr(self, "_method_in", None) or self.method
+    def method(self) -> str:
+        """mgcv's ``object$method``, the criterion estimate.gam selected
+        (mgcv.r:1946-1970, 2077): "GCV" or "GACV" for GCV.Cp or GACV.Cp
+        with the scale estimated, "UBRE" for either with it known, else
+        REML, ML, P-REML or P-ML, the Pearson variants becoming REML and ML
+        when the scale is known. ``gam.check`` prints it (plots.r:300), and
+        print.gam and summary.gam label the score with it."""
+        m = self._method
         if m in ("GCV.Cp", "GACV.Cp"):
             if self._scale_known_fit:
                 return "UBRE"
@@ -13662,89 +8594,104 @@ class gam:
 
     def _k_check(
         self,
-        type: str = "deviance",
         subsample: int = 5000,
-        n_rep: int = 200,
-        seed: int | None = None,
+        n_rep: int = 400,
+        seed: int | RMersenneTwister | None = None,
     ) -> pl.DataFrame | None:
-        """Port of mgcv's ``k.check`` — basis-dimension test per smooth."""
+        """mgcv's ``k.check`` (plots.r:182-262): for each smooth, its
+        coefficient count ``k'``, its edf, the k-index and a permutation
+        p-value. The deviance residuals, a ``subsample`` of them drawn when
+        there are more, are put in the order of the smooth's covariate (the
+        three nearest neighbours by ``nearest`` for several covariates, whose
+        distances a tensor product first rescales by its mean absolute
+        gradient along each); the k-index is half the mean squared
+        difference between neighbouring residuals over ``mean(rsd^2)``, the
+        p-value the share of ``n_rep`` shuffles giving a smaller one. A
+        factor covariate, a matrix argument or an ``fs`` smooth whose first
+        covariate is its factor gives NaN. ``seed`` is ``set.seed``'s, or an
+        ``RMersenneTwister`` to continue; the subsample and shuffles are R's
+        ``sample`` draws."""
+        from ._kdtree import nearest
+
         if not self._blocks:
             return None
-
-        rsd = self.residuals_of(type=type)
-        n_full = len(rsd)
-        if seed is None:
-            seed = int(np.random.default_rng().integers(2**31 - 1))
-        from ..R.rng import RMersenneTwister
-
-        r_rng = RMersenneTwister(seed)
-
-        if n_full > subsample:
-            idx = r_rng.sample_int(n_full, subsample)
-            rsd = rsd[idx]
-        else:
-            idx = np.arange(n_full)
-        nr = len(rsd)
-        rsd_sq_mean = float(np.mean(rsd**2))
-        if rsd_sq_mean <= 0:
-            rsd_sq_mean = 1.0
-
-        rows: list[tuple[str, float, float, float, float]] = []
+        rsd = np.asarray(self.residuals_of("deviance"), dtype=float)
+        r_rng = _r_stream(seed)
+        n = self.data.height
+        rows = np.arange(n)
+        if n > subsample:
+            rows = np.asarray(r_rng.sample_int(n, subsample), dtype=np.int64)
+            rsd = rsd[rows]
+        nr = rsd.size
+        beta = np.asarray(self.coefficients, dtype=float)
+        out_rows: list[tuple[str, float, float, float, float]] = []
         for b, (a, bcol) in zip(self._blocks, self._block_col_ranges):
             kc = float(bcol - a)
-            edf_b = float(self.edf[a:bcol].sum())
-            var_names = list(b.term)
-
-            ok = bool(var_names)
+            edf_b = r_sum(self.edf[a:bcol])
+            term = list(b.term)
+            nc = len(term) - 1 if b.cls == "fs.interaction" else len(term)
+            ok = True
             cols: list[np.ndarray] = []
-            for v in var_names:
-                if v not in self.data.columns:
+            for v in term[:nc]:
+                s_ = self.data[v] if v in self.data.columns else None
+                if s_ is None or is_matrix_col(s_):
                     ok = False
                     break
-                s = self.data[v]
-                if not s.dtype.is_numeric():
+                if s_.dtype == pl.Boolean:
+                    s_ = s_.cast(pl.Float64)
+                if not s_.dtype.is_numeric():
                     ok = False
                     break
-                cols.append(s.to_numpy().astype(float)[idx])
+                cols.append(s_.to_numpy().astype(float)[rows])
             if not ok:
-                rows.append((b.label, kc, edf_b, float("nan"), float("nan")))
+                out_rows.append((b.label, kc, edf_b, float("nan"), float("nan")))
                 continue
-
-            shufs = np.empty((n_rep, nr))
-            for i in range(n_rep):
-                shufs[i] = rsd[r_rng.sample_int(nr, nr)]
-
-            if len(cols) == 1:
-                order = np.argsort(cols[0], kind="stable")
-                rsd_o = rsd[order]
-                v_obs = float(np.mean(np.diff(rsd_o) ** 2) / 2)
-                diffs = np.diff(shufs, axis=1)
-                ve = np.mean(diffs * diffs, axis=1) / 2
+            ve = np.empty(n_rep)
+            if nc == 1:
+                e = np.diff(rsd[np.argsort(cols[0], kind="stable")])
+                v_obs = r_mean(e * e) / 2
+                for i in range(n_rep):
+                    e = np.diff(rsd[np.asarray(r_rng.sample_int(nr, nr))])
+                    ve[i] = r_mean(e * e) / 2
             else:
-                from scipy.spatial import cKDTree
+                dat = np.column_stack(cols)
+                if b.cls in ("tensor.smooth", "t2.smooth"):
+                    bk = beta[a:bcol].reshape(-1, 1)
 
-                Xnn = np.column_stack(cols)
-                nn = 3
-                tree = cKDTree(Xnn)
-                _, ni = tree.query(Xnn, k=nn + 1)
-                ni = ni[:, 1:]
-                e_parts = [rsd - rsd[ni[:, j]] for j in range(nn)]
-                v_obs = float(np.mean(np.concatenate(e_parts) ** 2) / 2)
-                parts_3d = shufs[:, :, None] - shufs[:, ni]
-                parts_flat = parts_3d.transpose(0, 2, 1).reshape(n_rep, -1)
-                ve = np.mean(parts_flat * parts_flat, axis=1) / 2
+                    def _f(X, _b=b, _bk=bk, _names=tuple(term[:nc])):
+                        df = pl.DataFrame({t: X[:, j] for j, t in enumerate(_names)})
+                        return r_matprod(
+                            self._block_predict_mat(_b, df, apply_by=False), _bk
+                        )[:, 0]
 
-            p_val = float(np.mean(ve < v_obs))
-            k_index = v_obs / rsd_sq_mean
-            rows.append((b.label, kc, edf_b, float(k_index), p_val))
+                    f0 = _f(dat)
+                    gr_f = np.zeros(nc)
+                    for i in range(nc):
+                        datp = dat.copy()
+                        dx = (np.max(dat[:, i]) - np.min(dat[:, i])) / 1000
+                        datp[:, i] = datp[:, i] + dx
+                        gr_f[i] = r_mean(np.abs(_f(datp) - f0)) / dx
+                    for i in range(nc):
+                        dat[:, i] = dat[:, i] - np.min(dat[:, i])
+                        dat[:, i] = gr_f[i] * dat[:, i] / np.max(dat[:, i])
+                ni, _dist = nearest(3, dat)
+                e = np.concatenate([rsd - rsd[ni[:, j]] for j in range(3)])
+                v_obs = r_mean(e * e) / 2
+                for i in range(n_rep):
+                    rsdr = rsd[np.asarray(r_rng.sample_int(nr, nr))]
+                    e = np.concatenate([rsdr - rsdr[ni[:, j]] for j in range(3)])
+                    ve[i] = r_mean(e * e) / 2
+            p_val = r_mean_int(ve < v_obs)
+            k_index = v_obs / r_mean(rsd * rsd)
+            out_rows.append((b.label, kc, edf_b, float(k_index), float(p_val)))
 
         return pl.DataFrame(
             {
-                "": [r[0] for r in rows],
-                "k'": [r[1] for r in rows],
-                "edf": [r[2] for r in rows],
-                "k-index": [r[3] for r in rows],
-                "p-value": [r[4] for r in rows],
+                "": [r[0] for r in out_rows],
+                "k'": [r[1] for r in out_rows],
+                "edf": [r[2] for r in out_rows],
+                "k-index": [r[3] for r in out_rows],
+                "p-value": [r[4] for r in out_rows],
             }
         )
 
@@ -13776,8 +8723,8 @@ class gam:
         Parameters
         ----------
         type : {"deviance", "pearson", "response"}
-            Residual type for the plots and ``_k_check``. Default
-            matches mgcv.
+            Residual type for the plots; ``k.check`` always uses the
+            deviance residuals, as mgcv's does.
         k_sample : int
             Maximum residuals to use for the basis check
             (mgcv's ``k.sample``).
@@ -13785,19 +8732,26 @@ class gam:
             Permutation reps for the k-check p-value
             (mgcv's ``k.rep``).
         seed : int | None
-            Seeds the permutations/subsample and the qq randomization.
-            ``None`` uses fresh randomness each call.
+            ``set.seed(seed)`` before mgcv's ``gam.check``: one stream for
+            ``qq.gam``'s randomization, drawn with or without ``plots``,
+            then ``k.check``'s subsample and shuffles. ``None`` uses a fresh
+            seed each call.
         plots : bool
             Draw the 2×2 diagnostic panel (``plot_check``).
         rep, level, s_rep
             Passed to ``qq_gam`` (see there).
         """
+        mt = _r_stream(seed)
         if plots:
-            self.plot_check(type=type, rep=rep, level=level, s_rep=s_rep, seed=seed)
+            self.plot_check(type=type, rep=rep, level=level, s_rep=s_rep, seed=mt)
+        else:
+            self._qq_gam_quantiles(
+                type=type, rep=rep, level=level, s_rep=s_rep, seed=mt
+            )
         out: list[str] = []
 
         # --- method / optimizer header (plots.r:300) ---
-        method_label = self._reported_method
+        method_label = self.method
         info = self._outer_info
         # `object$optimizer` (mgcv.r:2426): `if (G$am && !(method %in%
         # c("REML","ML","P-ML","P-REML"))) "magic" else optimizer`. A REPORTING
@@ -13807,7 +8761,7 @@ class gam:
         # Gaussian + identity (mgcv.r:2327). bam's own rails (bgam.fitd's
         # ("perf","chol"), bam.r:784; the fast-REML ("perf","newton"), :1249)
         # set `_rail_optimizer` and win, since bam labels outside this rule.
-        raw_method = getattr(self, "_method_in", None) or self.method
+        raw_method = getattr(self, "_method_in", None) or self._method
         is_am = (
             isinstance(self.family, Gaussian)
             and getattr(self.family.link, "name", None) == "identity"
@@ -13892,45 +8846,30 @@ class gam:
                 )
                 out.append(f"{pd_text}eigenvalue range [{ev_min:.7g},{ev_max:.7g}].")
         rank_disp = self.rank if self.rank is not None else self.p
-        p_disp = getattr(self, "_p_orig", None) or self.p
+        p_disp = self.p
         out.append(f"Model rank =  {rank_disp} / {p_disp} ")
         out.append("")
 
-        ktab = self._k_check(
-            type=type,
-            subsample=k_sample,
-            n_rep=k_rep,
-            seed=seed,
-        )
+        ktab = self._k_check(subsample=k_sample, n_rep=k_rep, seed=mt)
         if ktab is not None:
             out.append(
                 "Basis dimension (k) checking results. Low p-value (k-index<1) may"
             )
             out.append("indicate that k is too low, especially if edf is close to k'.")
             out.append("")
-            kc_vals = ktab["k'"].to_list()
-            edf_vals = ktab["edf"].to_list()
-            ki_vals = ktab["k-index"].to_list()
-            pv_vals = ktab["p-value"].to_list()
-            sig = significance_code(pv_vals)
-            disp = pl.DataFrame(
-                {
-                    "": ktab[""].to_list(),
-                    "k'": format_signif(kc_vals, digits=3, min_decimals=2),
-                    "edf": format_signif(edf_vals, digits=3, min_decimals=2),
-                    "k-index": format_signif(ki_vals, digits=3, min_decimals=2),
-                    "p-value": format_pval(pv_vals, digits=2),
-                    " ": sig,
-                }
-            )
             out.append(
-                format_df(
-                    disp,
-                    align={c: "right" for c in ("k'", "edf", "k-index", "p-value")},
-                )
+                r_print_coefmat(
+                    np.column_stack(
+                        [
+                            ktab[c].to_numpy()
+                            for c in ("k'", "edf", "k-index", "p-value")
+                        ]
+                    ),
+                    ktab[""].to_list(),
+                    ["k'", "edf", "k-index", "p-value"],
+                    digits=3,
+                ).rstrip("\n")
             )
-            out.append("---")
-            out.append("Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1")
 
         print("\n".join(out))
 
@@ -13963,8 +8902,7 @@ class gam:
         Columns in no block (the other parametric columns; LP ≥ 2's
         parametric columns on multi-formula fits) participate in the
         ``full`` complement but not in the pairwise comparison — also
-        mgcv's behavior. The design is the unweighted model matrix; on
-        rank-dropped fits it is the reduced (identifiable) design.
+        mgcv's behavior. The design is the unweighted model matrix.
         """
         if not self._blocks:
             raise ValueError("nothing to do for this model")
@@ -14032,36 +8970,30 @@ class gam:
             for k, nm in enumerate(names)
         }
 
-    def influence(self) -> np.ndarray:
-        """mgcv's ``influence.gam`` (mgcv.r:4415): the penalized
-        hat-matrix diagonal ``model$hat`` (sums to the total edf).
-
-        General-family (multi-LP) fits carry no hat values in mgcv
-        either (``model$hat`` is NULL there, making influence empty and
-        cooks.distance all-NA) — hea raises instead of mirroring the
-        silent NULL."""
+    def influence(self) -> np.ndarray | None:
+        """mgcv's ``influence.gam`` (mgcv.r:4415), ``model$hat``: the
+        penalized hat-matrix diagonal, which sums to the total edf.
+        ``None`` for a general-family (multi-LP) fit, which stores no
+        ``hat``. A bam's is the per-observation diagonal ``gamObject``
+        documents; mgcv's bam stores instead ``Sl.postproc``'s ``hat`` of
+        its QR factor's rows, one per coefficient."""
         lev = getattr(self, "leverage", None)
-        if lev is None:
-            raise NotImplementedError(
-                "mgcv stores no hat values for general-family fits "
-                "(model$hat is NULL); influence()/cooks_distance() are "
-                "undefined here."
-            )
-        return np.asarray(lev, dtype=float)
+        return None if lev is None else np.asarray(lev, dtype=float)
 
     def cooks_distance(self) -> np.ndarray:
         """mgcv's ``cooks.distance.gam`` (mgcv.r:4212-4218):
 
-            (pearson / (1 − hat))² · hat / (φ̂ · Σedf)
+            (res/(1 - hat))^2 * hat/(sig2 * sum(edf))
 
-        with the Pearson residuals, the fitted dispersion ``sig2`` and
-        the penalized hat diagonal. The same quantity drives
-        ``plot_leverage``'s contour labels; this is the per-observation
-        accessor."""
-        hat = self.influence()
+        with ``res`` the Pearson residuals, taken first (a general family
+        without a ``"pearson"`` type stops there), and the fit's ``hat``;
+        empty for a general-family fit, whose ``hat`` is NULL."""
         res = np.asarray(self.residuals_of("pearson"), dtype=float)
-        p_edf = float(self.edf_total)
-        return (res / (1.0 - hat)) ** 2 * hat / (float(self.sigma_squared) * p_edf)
+        hat = self.influence()
+        if hat is None:
+            return np.empty(0)
+        p = r_sum(self.edf)
+        return (res / (1.0 - hat)) ** 2 * hat / (float(self.sigma_squared) * p)
 
     def vcov(
         self,
@@ -14088,7 +9020,7 @@ class gam:
                 else np.asarray(self.Vp, dtype=float)
             )
         if dispersion is not None:
-            vc = dispersion * vc / float(self.scale)
+            vc = dispersion * vc / float(self.sigma_squared)
         return vc
 
     def _gam_sandwich(self, freq: bool = False) -> np.ndarray:
@@ -14107,7 +9039,7 @@ class gam:
         X = self._md.X if getattr(fam, "is_general", False) else self._X_full
         n = X.shape[0]
         m = n / (n - float(self.edf_total))
-        sig2 = float(self.scale)
+        sig2 = float(self.sigma_squared)
         mu = np.asarray(self.fitted_values, dtype=float)
         if getattr(fam, "is_general", False):
             # general family: meat from ``family$sandwich`` (mgcv.r:4380-4382)
@@ -14173,7 +9105,7 @@ class gam:
         ax.scatter(eta, r, facecolor=facecolor, edgecolor=edgecolor)
         ax.axhline(0, color="black", linestyle="--")
         if smooth:
-            xs, ys = _lowess(eta, r)
+            xs, ys = _lowess(eta, r, iter=0)
             ax.plot(xs, ys, color="red", linewidth=1.0)
         _label_top_n(ax, eta, r, scores=r, n=label_n)
         ax.set_xlabel("Predicted values")
@@ -14198,13 +9130,14 @@ class gam:
         rep: int = 0,
         level: float = 0.9,
         s_rep: int = 10,
-        seed: int | None = None,
+        seed: int | RMersenneTwister | None = None,
     ) -> dict:
-        """qq.gam's quantile computation (plots.r:116-163)."""
+        """qq.gam's quantile computation (plots.r:116-163). ``seed`` is
+        ``set.seed``'s, or an ``RMersenneTwister`` whose stream the draws
+        continue."""
         D = np.asarray(self.residuals_of(type), dtype=float)
         n = D.size
-        if seed is None:
-            seed = int(np.random.default_rng().integers(2**31 - 1))
+        mt = _r_stream(seed)
         fam = self.family
         lim = Dq = dm_out = None
         if rep == 0:
@@ -14227,28 +9160,27 @@ class gam:
                 return out
 
             try:
-                dm = _simulate(RGenerator(seed))
+                dm = _simulate(RGenerator(mt))
             except (NotImplementedError, AttributeError):
-                dm = _simulate(np.random.default_rng(seed))
-            Dq = np.quantile(dm.ravel(), (np.arange(1, n + 1) - 0.5) / n)
+                dm = _simulate(np.random.default_rng(int(mt.unif_rand() * 2147483647)))
+            Dq = r_quantile(dm.ravel(), (np.arange(1, n + 1) - 0.5) / n)
             alpha = (1.0 - level) / 2.0
             if alpha > 0.5 or alpha < 0:
                 alpha = 0.05
             if 0 < level < 1:
-                lim = np.quantile(dm, [alpha, 1.0 - alpha], axis=1)
+                lim = np.column_stack(
+                    [r_quantile(row, [alpha, 1.0 - alpha]) for row in dm]
+                )
             elif level >= 1:
                 dm_out = dm
         else:  # direct: randomized uniform quantiles through qf
-            from ..R.rng import RMersenneTwister
-
-            r_rng = RMersenneTwister(seed)
             U = (np.arange(1, n + 1) - 0.5) / n
-            dm = np.empty((n, s_rep))
+            dm = np.empty((n, s_rep), order="F")
             for i in range(s_rep):
-                U = U[r_rng.sample_int(n, n)]  # R: U <- sample(U, n)
+                U = U[mt.sample_int(n, n)]  # R: U <- sample(U, n)
                 q0 = fam.qf(U, mu, wt, scale)
                 dm[:, i] = np.sort(self._residuals_for_y(q0, type))
-            Dq = np.sort(dm.mean(axis=1))
+            Dq = np.sort(r_rowsums(dm, mean=True))
         return {"D": D, "Dq": Dq, "lim": lim, "dm": dm_out}
 
     def qq_gam(
@@ -14257,7 +9189,7 @@ class gam:
         rep: int = 0,
         level: float = 0.9,
         s_rep: int = 10,
-        seed: int | None = None,
+        seed: int | RMersenneTwister | None = None,
         ax=None,
         figsize=None,
         rl_col: str = "red",
@@ -14322,7 +9254,7 @@ class gam:
         rep: int = 0,
         level: float = 0.9,
         s_rep: int = 10,
-        seed: int | None = None,
+        seed: int | RMersenneTwister | None = None,
         figsize=None,
     ):
         """The graphical half of mgcv's ``gam.check`` (plots.r:277-288):
@@ -14342,9 +9274,9 @@ class gam:
         axes[0, 1].set_xlabel("linear predictor")
         axes[0, 1].set_ylabel("residuals")
         axes[0, 1].set_title("Resids vs. linear pred.")
-        axes[1, 0].hist(resid, color="0.85", edgecolor="black")
-        axes[1, 0].set_xlabel("Residuals")
-        axes[1, 0].set_title("Histogram of residuals")
+        from ..plot.hist import hist
+
+        hist(resid, xlab="Residuals", main="Histogram of residuals", ax=axes[1, 0])
         fv = np.asarray(self.fitted_values, dtype=float)
         y = np.asarray(self._y_arr, dtype=float)
         if fv.ndim == 2 and y.ndim == 1:
@@ -14371,7 +9303,7 @@ class gam:
         s = np.sqrt(np.abs(self.std_dev_residuals))
         ax.scatter(eta, s, facecolor=facecolor, edgecolor=edgecolor)
         if smooth:
-            xs, ys = _lowess(eta, s)
+            xs, ys = _lowess(eta, s, iter=0)
             ax.plot(xs, ys, color="red", linewidth=1.0)
         _label_top_n(ax, eta, s, scores=self.std_dev_residuals, n=label_n)
         ax.set_xlabel("Predicted values")
@@ -14396,7 +9328,7 @@ class gam:
         ax.scatter(h, r, facecolor=facecolor, edgecolor=edgecolor)
         ax.axhline(0, color="black", linestyle="--", linewidth=0.8)
         if smooth:
-            xs, ys = _lowess(h, r)
+            xs, ys = _lowess(h, r, iter=0)
             ax.plot(xs, ys, color="red", linewidth=1.0)
         k = max(float(self.edf_total), 1.0)
         ymin, ymax = ax.get_ylim()
@@ -14407,8 +9339,7 @@ class gam:
             ax.plot(h_grid, rline, color="red", linestyle="--", linewidth=0.8)
             ax.plot(h_grid, -rline, color="red", linestyle="--", linewidth=0.8)
         ax.set_ylim(ymin, ymax)
-        cook = (r**2 / k) * h / np.clip(1 - h, 1e-12, None)
-        _label_top_n(ax, h, r, scores=cook, n=label_n)
+        _label_top_n(ax, h, r, scores=self.cooks_distance(), n=label_n)
         ax.set_xlabel("Leverage")
         ax.set_ylabel("Std. Pearson resid.")
         ax.set_title("Residuals vs. Leverage")
@@ -14556,6 +9487,8 @@ class gam:
                 continue
             if b.cls in ("re.smooth.spec", "fs.interaction", "sz.interaction"):
                 continue
+            if not b.plot_me:
+                continue
             plottable.append(("smooth", b, a, bcol))
 
         if all_terms and self._expanded.terms:
@@ -14598,7 +9531,7 @@ class gam:
             kind = item[0]
             if kind == "smooth":
                 _, block, a, bcol = item
-                edf_b = float(self.edf[a:bcol].sum())
+                edf_b = r_sum(self.edf[a:bcol])
                 label_inner = block.label.rstrip(")")
                 title = f"{label_inner},{round(edf_b, 2):g})"
                 if len(block.term) == 1:
@@ -14852,10 +9785,10 @@ class gam:
         B = self._block_predict_mat(block, grid_df, apply_by=False)
         beta = self._beta[a:bcol]
         Vp = self.Vp[a:bcol, a:bcol]
-        fhat = B @ beta
-        # se.fit = sqrt(pmax(0, rowSums((X %*% Vp) * X))) (plots.r:1409).
-        var_f = ((B @ Vp) * B).sum(axis=1)
-        se_f = np.sqrt(np.clip(var_f, 0.0, None))
+        # P$fit <- P$X %*% p and se.fit <- sqrt(pmax(0, rowSums((P$X %*%
+        # Vp) * P$X))) (plots.r:1390, 1409)
+        fhat = r_matvec(B, beta)
+        se_f = _r_pred_se(B, Vp)
 
         ax.axhline(0, color="black", linestyle="--", linewidth=0.5)
         ax.fill_between(
@@ -14872,7 +9805,8 @@ class gam:
         # by-variable term contributes 0 to rows outside its level, so its
         # partial residuals are off unless asked for.
         if partial_residuals and (by_resids or block.spec.by is None):
-            f_data = self._block_predict_mat(block, self.data) @ beta
+            # predict(x, type = "terms")'s column for the term
+            f_data = r_matvec(self._block_predict_mat(block, self.data), beta) + 0.0
             if raw.shape[0] != f_data.shape[0]:
                 import warnings
 
@@ -14949,9 +9883,9 @@ class gam:
         B = self._block_predict_mat(block, grid_df)
         beta = self._beta[a:bcol]
         Vp = self.Vp[a:bcol, a:bcol]
-        fit = (B @ beta).reshape(XX.shape)
-        var_f = np.einsum("ij,jk,ik->i", B, Vp, B).reshape(XX.shape)
-        se_f = np.sqrt(np.maximum(var_f, 0.0))
+        # plot.gam's P$fit and se.fit (plots.r:1390, 1409)
+        fit = r_matvec(B, beta).reshape(XX.shape)
+        se_f = _r_pred_se(B, Vp).reshape(XX.shape)
 
         if too_far > 0.0:
             mask = _too_far_mask(
@@ -15030,7 +9964,7 @@ class gam:
 
         B = self._block_predict_mat(block, grid_df)
         beta = self._beta[a:bcol]
-        Z = (B @ beta).reshape(XX.shape)
+        Z = r_matvec(B, beta).reshape(XX.shape)
 
         if too_far > 0.0:
             mask = _too_far_mask(
@@ -15247,7 +10181,7 @@ def _add_null_space_penalties(blocks: list[SmoothBlock]) -> list[SmoothBlock]:
             # gets the complementary 0/1 diagonal directly.
             S1 = S_list[0]
             S11 = float(S1[0, 0])
-            rank = _penalty_rank(S1)
+            rank = b.rank[0] if b.rank is not None else _penalty_rank(S1)
             D = np.diag(np.concatenate([np.full(rank, S11), np.zeros(p - rank)]))
             if float(np.max(np.abs(S1 - D))) <= abs(S11) * eps**0.8:
                 need_full = False
@@ -15269,16 +10203,12 @@ def _add_null_space_penalties(blocks: list[SmoothBlock]) -> list[SmoothBlock]:
         if Sf is None:
             out.append(b)
             continue
+        # smooth.r:4241-4243/4256-4259: the smooth keeps every other field
         out.append(
-            SmoothBlock(
-                label=b.label,
-                term=b.term,
-                cls=b.cls,
-                X=b.X,
+            dataclasses.replace(
+                b,
                 S=S_list + [Sf],
-                spec=b.spec,
                 S_scale=(None if b.S_scale is None else list(b.S_scale) + [1.0]),
-                margin_X=b.margin_X,
             )
         )
     return out
@@ -15300,14 +10230,16 @@ def _augment_smX(
     if ns == 0 and nc == 0:
         return np.vstack([X, np.zeros((np_tot, X.shape[1]))])
     S0 = np.asarray(b.S[0], dtype=float)
-    ind = np.mean(np.abs(S0), axis=0) != 0
-    sqrmaX = float(np.mean(np.abs(X[:, ind]))) ** 2
-    alpha = sqrmaX / float(np.mean(np.abs(S0[np.ix_(ind, ind)])))
+    ind = r_colsums(np.abs(S0), mean=True) != 0
+    # mean() of a matrix runs down its columns
+    maX = r_mean(np.abs(X[:, ind]).ravel(order="F"))
+    sqrmaX = maX * maX
+    alpha = sqrmaX / r_mean(np.abs(S0[np.ix_(ind, ind)]).ravel(order="F"))
     St = S0 * alpha
     for Sj in b.S[1:]:
         Sj = np.asarray(Sj, dtype=float)
-        indj = np.mean(np.abs(Sj), axis=0) != 0
-        alpha = sqrmaX / float(np.mean(np.abs(Sj[np.ix_(indj, indj)])))
+        indj = r_colsums(np.abs(Sj), mean=True) != 0
+        alpha = sqrmaX / r_mean(np.abs(Sj[np.ix_(indj, indj)]).ravel(order="F"))
         St = St + Sj * alpha
     rS = _mroot(St, rank=St.shape[1])  # chol root, k columns
     Xa = np.vstack([X, np.zeros((np_tot + nc, X.shape[1]))])
@@ -15321,9 +10253,9 @@ def _r_qr_rank(S: np.ndarray, tol: float) -> int:
     S = np.asarray(S, dtype=float)
     if S.size == 0:
         return 0
-    from ..R.linalg import dqrdc2
+    from ..R.linalg import dqrls_rank
 
-    return int(dqrdc2(S, tol=tol)[3])
+    return dqrls_rank(S, tol=tol)[0]
 
 
 def _apply_gam_side(
@@ -15358,7 +10290,7 @@ def _apply_gam_side(
             if lev is not None:
                 by_suffix += str(lev)
         vns.append([t + by_suffix for t in b.term])
-        max_dim = max(max_dim, len(b.term))
+        max_dim = max(max_dim, _smooth_dim(b))
     all_names = [nm for vn in vns for nm in vn]
     if len(all_names) == len(set(all_names)):
         return blocks  # no repeats => no nesting
@@ -15382,8 +10314,8 @@ def _apply_gam_side(
     sm_id: dict[str, list[int]] = {}
     for d in range(1, max_dim + 1):
         for i, b in enumerate(blocks):
-            if len(b.term) == d and _side_constrain(b):
-                for nm in vns[i]:
+            if _smooth_dim(b) == d and _side_constrain(b):
+                for nm in vns[i][:d]:
                     sm_id.setdefault(nm, []).append(i)
     if max_dim == 1:
         import warnings as _warnings
@@ -15415,7 +10347,7 @@ def _apply_gam_side(
     for d in range(1, max_dim + 1):
         for i in range(m):
             b = out[i]
-            if len(b.term) != d or not _side_constrain(b):
+            if _smooth_dim(b) != d or not _side_constrain(b):
                 continue
             if with_pen:
                 if intercept:
@@ -15426,7 +10358,7 @@ def _apply_gam_side(
             else:
                 X1 = np.ones((nobs, 1 if intercept else 0))
             x1comp: list[int] = []
-            for nm in vns[i]:
+            for nm in vns[i][:d]:
                 blist = sm_id[nm]
                 k_pos = blist.index(i)
                 for ell in blist[:k_pos]:
@@ -15454,6 +10386,7 @@ def _apply_gam_side(
             # tol, mgcv.r:672-675), delete rank-0 penalties together
             # with their S.scale entries (mgcv.r:676-681)
             new_S: list[np.ndarray] = []
+            new_rank: list[int] = []
             new_scale: list[float] | None = [] if b.S_scale is not None else None
             for j, Sj in enumerate(b.S):
                 Sj = np.asarray(Sj, dtype=float)[np.ix_(keep, keep)]
@@ -15464,31 +10397,49 @@ def _apply_gam_side(
                 if rank == 0:
                     continue
                 new_S.append(Sj)
+                new_rank.append(rank)
                 if new_scale is not None:
                     new_scale.append(_block_s_scale(b, j))
             if b.spec is None:
                 new_spec = None
             else:
-                keep_arr = np.asarray(keep, dtype=np.intp)
+                pkeep, Xp = keep, b.spec.Xp
+                if Xp is not None:
+                    # the prediction basis differs from the fit one: its
+                    # columns to delete, as many as in the fit basis, from
+                    # the prediction model matrix and penalties
+                    # (mgcv.r:704-716), which PredictMat drops
+                    Xp = np.asarray(Xp, dtype=float)
+                    if with_pen:
+                        smi = SmoothBlock(
+                            label=b.label,
+                            term=b.term,
+                            cls=b.cls,
+                            X=Xp,
+                            S=list(b.spec.Sp or []),
+                        )
+                        Xpa = _augment_smX(smi, p_inds[i], nobs, np_tot, nc)
+                        ind_p = _fix_dependence(X1, Xpa, tol=tol, rank_def=len(ind))
+                    else:
+                        ind_p = _fix_dependence(X1, Xp, tol=tol, rank_def=len(ind))
+                    pkeep = [c for c in range(Xp.shape[1]) if c not in set(ind_p)]
+                    Xp = Xp[:, pkeep]
+                keep_arr = np.asarray(pkeep, dtype=np.intp)
                 prior = b.spec.keep_cols
                 new_keep = keep_arr if prior is None else prior[keep_arr]
-                new_spec = BasisSpec(
-                    raw=b.spec.raw,
-                    by=b.spec.by,
-                    absorb=b.spec.absorb,
-                    keep_cols=new_keep,
-                )
-            out[i] = SmoothBlock(
-                label=b.label,
-                term=b.term,
-                cls=b.cls,
-                X=new_X,
-                S=new_S,
-                spec=new_spec,
-                S_scale=new_scale,
-                margin_X=b.margin_X,
+                new_spec = dataclasses.replace(b.spec, keep_cols=new_keep, Xp=Xp)
+            # gam.side changes the smooth's X, penalties, their ranks and
+            # scale (mgcv.r:666-680); its other fields stay
+            out[i] = dataclasses.replace(
+                b, X=new_X, S=new_S, spec=new_spec, S_scale=new_scale, rank=new_rank
             )
     return out
+
+
+def _smooth_dim(b: SmoothBlock) -> int:
+    """mgcv's ``sm$dim``: the block's own record where its constructor set
+    one apart from the term count, else the number of terms."""
+    return b.dim if b.dim is not None else len(b.term)
 
 
 def _side_constrain(b: SmoothBlock) -> bool:
@@ -15532,17 +10483,6 @@ def _fix_dependence(
     if r0 > r:
         return []
     return [int(c) - 1 for c in qr2["pivot"][r0 - 1 : r]]
-
-
-def _sym_rank(S: np.ndarray) -> int:
-    """Numerical rank of a symmetric matrix via eigendecomposition."""
-    if S.size == 0:
-        return 0
-    w = np.linalg.eigvalsh(0.5 * (S + S.T))
-    if w.size == 0:
-        return 0
-    tol = max(1e-12, w.max() * 1e-10) if w.max() > 0 else 1e-12
-    return int(np.sum(w > tol))
 
 
 def _r_cond(R: np.ndarray) -> float:
@@ -15661,60 +10601,6 @@ def _R_rank(R: np.ndarray, tol: float = float(np.finfo(float).eps) ** 0.9) -> in
     return rank
 
 
-def _pls_rank_drop(
-    Xw: np.ndarray, slots: list[_PenaltySlot], p: int
-) -> tuple[int, np.ndarray]:
-    """mgcv's fitting-rank determination from ``gdiPK``
-    (gdi.c:1740-1775): stack the R factor of QR(√W·X) on the *balanced*
-    penalty square root (totalPenaltySpace's E — λ-independent, so
-    identifiability doesn't drift with λ̂), each part divided by its own
-    Frobenius norm; pivoted QR of the stack; reduce rank by the Cline
-    condition estimate at ``rank.tol = √eps``; the dropped columns are
-    the trailing pivots (sorted ascending, like gdi.c's qsort).
-    Exact-alias columns (bit-identical up to sign) are canonicalized so
-    the earliest twin is kept on every BLAS build — see below.
-    Returns ``(rank, drop)``."""
-    R1 = np.linalg.qr(Xw, mode="r")
-    if slots and any(np.any(sl.S) for sl in slots):
-        _Y, _Z, E = _total_penalty_space(slots, p)  # E'E = St
-    else:
-        E = np.zeros((0, p))
-    R1_norm = float(np.sqrt(np.sum(R1 * R1)))
-    parts = [R1 / R1_norm if R1_norm > 0 else R1]
-    if E.shape[0] > 0:
-        E_norm = float(np.sqrt(np.sum(E * E)))
-        if E_norm > 0:
-            parts.append(E / E_norm)
-    aug = np.vstack(parts)
-    if p > 1:
-        cn = np.einsum("ij,ij->j", Xw, Xw)
-        if E.shape[0]:
-            cn = cn + np.einsum("ij,ij->j", E, E)
-        norm_groups: dict[float, list[int]] = {}
-        for j in range(p):
-            norm_groups.setdefault(float(cn[j]), []).append(j)
-        for group in norm_groups.values():
-            if len(group) < 2:
-                continue
-            seen: dict[tuple[bytes, bytes], int] = {}
-            for j in group:
-                key = (Xw[:, j].tobytes(), E[:, j].tobytes())
-                neg = ((-Xw[:, j]).tobytes(), (-E[:, j]).tobytes())
-                if key in seen or neg in seen:
-                    aug[:, j] = 0.0
-                else:
-                    seen[key] = j
-    from scipy.linalg import qr as _scipy_qr
-
-    R_piv, piv = _scipy_qr(aug, mode="r", pivoting=True)
-    # gam.fit3 overrides the fitting-path rank tolerance to eps*100
-    # (gam.fit3.r:133) — both pls_fit1 and gdi1 receive that value, not
-    # gam.control's √eps (which magic's GCV path uses).
-    rank = _R_rank(R_piv, tol=float(np.finfo(float).eps) * 100.0)
-    drop = np.sort(piv[rank:]) if rank < p else np.zeros(0, dtype=int)
-    return rank, drop, R1
-
-
 def _r_eigen_sym(A: np.ndarray, only_values: bool = False):
     """R ``eigen(A, symmetric=TRUE)`` (``hea._rlinalg.r_eigen_sym``).
 
@@ -15760,7 +10646,7 @@ def _mroot(A: np.ndarray, rank: int | None = None, method: str = "chol") -> np.n
 def _mgcv_mmult(B: np.ndarray, C: np.ndarray, bt: int = 0, ct: int = 0) -> np.ndarray:
     """mgcv's ``mgcv_mmult`` (mat.c) for distinct operands: one ``dgemm``
     with B and C transposed as ``bt``/``ct`` say."""
-    from scipy.linalg.blas import dgemm
+    from .._rblas import dgemm
 
     return np.asarray(
         dgemm(1.0, np.asfortranarray(B), np.asfortranarray(C), trans_a=bt, trans_b=ct)
@@ -15770,7 +10656,7 @@ def _mgcv_mmult(B: np.ndarray, C: np.ndarray, bt: int = 0, ct: int = 0) -> np.nd
 def _mgcv_getXXt(X: np.ndarray) -> np.ndarray:
     """mgcv's ``getXXt``: ``dsyrk('L', 'N')`` for the lower triangle of
     ``X X'``, then the upper filled from it."""
-    from scipy.linalg.blas import dsyrk
+    from .._rblas import dsyrk
 
     out = np.array(dsyrk(1.0, np.asfortranarray(X), lower=1, trans=0))
     iu = np.triu_indices(out.shape[0], 1)
@@ -15888,7 +10774,7 @@ def _get_stable_S(
             for i in range(Mf):
                 if alpha[i]:
                     Sb = Sb + Si[i] / frob[i]
-            ev_asc = _r_eigen_sym(Sb, only_values=True)[::-1]  # ascending
+            ev_asc = r_mgcv_symeig(Sb, only_values=True)[::-1]  # ascending
             r = 1
             while r < Q and ev_asc[Q - r - 1] > ev_asc[Q - 1] * r_tol:
                 r += 1
@@ -15904,7 +10790,7 @@ def _get_stable_S(
         for i in range(Mf):
             if alpha[i]:
                 Sb = _rfma_vec(Si[i], spf[i], Sb)
-        ev, U = _r_eigen_sym(Sb)  # mgcv_symeig, descending
+        ev, U = r_mgcv_symeig(Sb)  # descending
         if it == 1:
             Qf = U.copy()  # Q == q here
         else:
@@ -15959,7 +10845,7 @@ def _gam_reparam(
     r_tol = float(np.finfo(float).eps) ** 0.75
     S, Qs, rS_t, det, det1, det2 = _get_stable_S(
         rS_list,
-        np.exp(np.asarray(lsp, dtype=float)),
+        r_exp(np.asarray(lsp, dtype=float)),
         deriv,
         d_tol,
         r_tol,
@@ -16095,20 +10981,28 @@ def _sl_setup(slots: list[_PenaltySlot], p: int) -> _Sl:
     ``E`` used for rank tests.
     """
     eps = float(np.finfo(float).eps)
-    groups: list[tuple[int, int, list[np.ndarray]]] = []
+    # each block's penalties with their G$rank entries, which a singleton
+    # and the penalties of a split block keep (fast-REML.r:130, 169, 212)
+    groups: list[tuple[int, int, list[np.ndarray], list[int | None]]] = []
     for slot in slots:
         if groups and groups[-1][0] == slot.col_start and groups[-1][1] == slot.col_end:
             groups[-1][2].append(np.asarray(slot.S, dtype=float))
+            groups[-1][3].append(slot.rank)
         else:
             groups.append(
-                (slot.col_start, slot.col_end, [np.asarray(slot.S, dtype=float)])
+                (
+                    slot.col_start,
+                    slot.col_end,
+                    [np.asarray(slot.S, dtype=float)],
+                    [slot.rank],
+                )
             )
 
-    raw_blocks: list[tuple[int, int, list[np.ndarray]]] = []
-    for a, b, S_list in groups:
+    raw_blocks: list[tuple[int, int, list[np.ndarray], int | None]] = []
+    for a, b, S_list, ranks in groups:
         m = len(S_list)
         if m == 1:
-            raw_blocks.append((a, b, S_list))
+            raw_blocks.append((a, b, S_list, ranks[0]))
             continue
         # Split test (fast-REML.r:179-204): no overlap in penalty
         # footprints; all-diagonal penalties may interleave.
@@ -16142,16 +11036,21 @@ def _sl_setup(slots: list[_PenaltySlot], p: int) -> _Sl:
             for j in range(m):
                 ind = slice(sb_start[j], sb_stop[j] + 1)
                 raw_blocks.append(
-                    (a + sb_start[j], a + sb_stop[j] + 1, [S_list[j][ind, ind]])
+                    (
+                        a + sb_start[j],
+                        a + sb_stop[j] + 1,
+                        [S_list[j][ind, ind]],
+                        ranks[j],
+                    )
                 )
         else:
-            raw_blocks.append((a, b, S_list))
+            raw_blocks.append((a, b, S_list, None))
 
     blocks: list[_SlBlock] = []
     E = np.zeros((p, p))
     S_bal = np.zeros((p, p))
     lam0_parts: list[float] = []
-    for a, b, S_list in raw_blocks:
+    for a, b, S_list, rank_g in raw_blocks:
         if len(S_list) == 1:
             S1 = S_list[0]
             k = S1.shape[0]
@@ -16175,9 +11074,14 @@ def _sl_setup(slots: list[_PenaltySlot], p: int) -> _Sl:
                     ind=ind,
                 )
             else:
-                # Eigen reparameterization (fast-REML.r:288-302).
+                # Eigen reparameterization (fast-REML.r:288-302), at the
+                # rank G$rank gives, estimated where it gives none
                 w, U = _r_eigen_sym(S1)
-                rank = int(np.sum(w > eps**0.8 * float(w.max())))
+                rank = (
+                    rank_g
+                    if rank_g is not None
+                    else int(np.sum(w > eps**0.8 * float(w.max())))
+                )
                 Dv = w.copy()
                 ind = np.zeros(k, dtype=bool)
                 ind[:rank] = True
@@ -16331,7 +11235,7 @@ def _mgcv_pcrossprod(A: np.ndarray, nb: int = 30) -> np.ndarray:
     accumulated over ``nb``-row blocks of ``A`` (``dsyrk`` on the diagonal,
     ``dgemm('T', 'N')`` off it) - then the lower triangle copied from the
     upper."""
-    from scipy.linalg.blas import dgemm, dsyrk
+    from .._rblas import dgemm, dsyrk
 
     A = np.asarray(A, dtype=float)
     R, C = A.shape
@@ -16386,7 +11290,7 @@ def _ldet_s_block(
     cross products are mgcv's ``pcrossprod``, the factor R's ``chol(pivot =
     TRUE)``, the solves ``pforwardsolve`` (one ``dtrsm``), the sums R's."""
     rho = np.asarray(rho, dtype=float)
-    lam = np.exp(rho)
+    lam = r_exp(rho)
     m = len(rS_list)
     S = _mgcv_pcrossprod(np.asarray(rS_list[0], dtype=float).T) * lam[0]
     p = S.shape[1]
@@ -16475,10 +11379,10 @@ def _ldet_s(
                 k_deriv += 1
             pcols = blk.pen_cols()
             if root:
-                E[pcols, pcols] = np.exp(rho[k_sp] * 0.5)
+                E[pcols, pcols] = r_exp(rho[k_sp] * 0.5)
             if stot:
-                S[pcols, pcols] = np.exp(rho[k_sp])
-            blk.lam = np.array([np.exp(rho[k_sp])])
+                S[pcols, pcols] = r_exp(rho[k_sp])
+            blk.lam = np.array([r_exp(rho[k_sp])])
             k_sp += 1
         else:
             # Linear multi-S block (fast-REML.r:899-1007): gam.reparam
@@ -16490,7 +11394,7 @@ def _ldet_s(
                 grp = _gam_reparam(blk.rS, rho[ind_sp], deriv)
             else:
                 grp = _ldet_s_block(blk.rS, rho[ind_sp], deriv=deriv, root=False)
-            blk.lam = np.exp(rho[ind_sp])
+            blk.lam = r_exp(rho[ind_sp])
             ldS += grp["det"]
             free = ~fixed[ind_sp]
             if deriv > 0:
@@ -16617,11 +11521,14 @@ def _sl_inirep(sl: _Sl, X: np.ndarray, lt: int = 0, r: int = 0):
     the Sl.setup INITIAL block transforms (the ``Sl.repa`` analog of
     ``Sl.initial.repara``). ``lt``/``r`` ∈ {−2,−1,0,1,2}: 0 = skip,
     1 = D, 2 = D', −1 = Di (D' when Di is None — orthogonal D),
-    −2 = Di'. Vector D blocks get the diagonal row/col scaling
-    (Sl.initial.repara's vector semantics; mgcv's matrix-only ``%*%``
-    would mangle them — no such block reaches this in practice). Note
-    mgcv's r-branch tests ``lt`` for the transform choice (a quirk);
-    hea keys it on ``r`` — gam.fit5.post.proc only ever calls (1, 0).
+    −2 = Di'. A vector D (a diagonal block: a ``t2`` smooth, a random
+    effect) is ``diag(D)``, its inverse ``diag(1/D)``, as
+    Sl.initial.repara reads it (fast-REML.r:531-538); mgcv's ``%*%`` on
+    such a D gives one row of column sums, recycled over the block, which
+    gam.fit5.post.proc's ``db.drho`` (and with it ``Vc`` and ``edf2``)
+    would carry. Note mgcv's r-branch tests ``lt`` for the transform
+    choice (a quirk); hea keys it on ``r`` — gam.fit5.post.proc only ever
+    calls (1, 0).
     """
     X = np.array(X, dtype=float, copy=True)
     if len(sl) == 0 or (not lt and not r):
@@ -16779,6 +11686,8 @@ class _LpDesign:
         "X",
         "basis_state",
         "block_col_ranges",
+        "block_sps",
+        "block_work_info",
         "blocks",
         "column_names",
         "data",
@@ -16797,7 +11706,10 @@ class _LpDesign:
 
 
 class _MultiDesign:
-    """gam.setup.list analog: the stacked multi-LP design."""
+    """gam.setup.list analog: the stacked multi-LP design. ``lps`` holds
+    one design per formula, ``lpi`` the columns of each linear predictor;
+    ``drop_ind`` the columns ``olid`` dropped (``attr(G$nsdf,
+    "drop.ind")``, 0-based), which ``pstart`` and ``nsdf`` still count."""
 
     __slots__ = (
         "L",
@@ -16805,6 +11717,7 @@ class _MultiDesign:
         "block_col_ranges",
         "blocks",
         "column_names",
+        "drop_ind",
         "lpi",
         "lps",
         "n",
@@ -16819,8 +11732,85 @@ class _MultiDesign:
     )
 
     def __init__(self, **kw):
+        self.drop_ind = None
         for k, v in kw.items():
             setattr(self, k, v)
+
+
+class _Lpi(list):
+    """mgcv's ``lpi``: each linear predictor's model-matrix columns
+    (0-based), with ``attr(lpi, "overlap")``, set when a formula list has
+    more formulas than linear predictors so that terms may be shared
+    (gam.setup.list, mgcv.r:936, 1074). R's ``lpi[[i]] <- ...`` keeps the
+    attribute, so code that rebuilds the list goes through :meth:`like`."""
+
+    def __init__(self, items=(), overlap: bool = False):
+        super().__init__(items)
+        self.overlap = bool(overlap)
+
+    @staticmethod
+    def like(lpi, items) -> _Lpi:
+        """``items`` with ``lpi``'s ``overlap``."""
+        return _Lpi(items, getattr(lpi, "overlap", False))
+
+
+def _get_numeric_response(formula: str) -> list[int]:
+    """mgcv ``getNumericResponse`` (mgcv.r:838-860): the numbers on the lhs
+    of ``formula`` when the lhs names no variable (``1 + 26 ~ s(x)`` gives
+    1 and 26), else none: the digit runs of the deparsed lhs, ``unique``
+    and ``round``."""
+    from ..R.formula_helpers import _all_vars
+
+    lhs = parse(formula).lhs
+    if lhs is None:
+        return []
+    found: list[str] = []
+    _all_vars(lhs, found)
+    if found:
+        return []
+    text = " ".join(deparse_lines(lhs))
+    out: list[int] = []
+    for tok in re.split(r"[^0-9]+", text):
+        if tok and int(tok) not in out:
+            out.append(int(tok))
+    return out
+
+
+def _olid(X, nsdf, pstart, flpi, lpi) -> tuple[np.ndarray, list[np.ndarray]]:
+    """mgcv ``olid`` (mgcv.r:863-920): the parametric columns to drop when
+    shared terms leave them unidentifiable. Each formula's unpenalized
+    columns sit in the row block of every linear predictor it feeds
+    (``Xp``); the trailing pivots of LAPACK's pivoted QR of ``Xp`` past
+    its ``Rrank`` are dropped, as model-matrix columns in decreasing
+    order, and ``lpi`` closed up around them. ``pstart`` and ``lpi`` are
+    0-based, ``flpi`` holds 1-based linear-predictor labels."""
+    from .._rlinalg import r_qr_lapack
+
+    nlp = len(lpi)
+    n = X.shape[0]
+    Xp = np.zeros((n * nlp, int(sum(nsdf))))
+    start = 0
+    tind: list[int] = []
+    for i in range(len(nsdf)):
+        stop = start + nsdf[i]
+        if stop > start:
+            ind = pstart[i] + np.arange(nsdf[i])
+            for k in flpi[i]:
+                Xp[(k - 1) * n : k * n, start:stop] = X[:, ind]
+            tind.extend(int(c) for c in ind)
+            start += nsdf[i]
+    qrx = r_qr_lapack(Xp)
+    m = min(Xp.shape)
+    r = _R_rank(np.triu(qrx["qr"][:m, :]))
+    lpi = [np.asarray(ix, dtype=int) for ix in lpi]
+    if r == Xp.shape[1]:
+        return np.zeros(0, dtype=int), lpi
+    dind = np.asarray(tind, dtype=int)[np.sort(qrx["pivot"][r:])[::-1] - 1]
+    for d in dind:
+        for i in range(nlp):
+            ix = lpi[i][lpi[i] != d]
+            lpi[i] = np.where(ix > d, ix - 1, ix)
+    return dind, lpi
 
 
 def _suffix_smooth_label(label: str, suffix: str) -> str:
@@ -16833,7 +11823,13 @@ def _suffix_smooth_label(label: str, suffix: str) -> str:
 
 
 def _build_lp_design(
-    formula: str, data, knots: dict | None, select: bool, label_suffix: str | None
+    formula: str,
+    data,
+    knots: dict | None,
+    select: bool,
+    label_suffix: str | None,
+    xt: dict | None = None,
+    id_links_bases: bool = True,
 ) -> _LpDesign:
     """One formula through the same design pipeline as gam.__init__
     (prepare_design → smooth-arg materialization → formula offsets →
@@ -16845,6 +11841,7 @@ def _build_lp_design(
         _apply_smooth_arg_exprs,
         _smooth_arg_expr_map,
         _smooth_id_value,
+        _smooth_sp_value,
     )
 
     basis_state: dict = {}
@@ -16864,14 +11861,18 @@ def _build_lp_design(
         has_off = True
 
     sb_lists = (
-        materialize_smooths(d.expanded, data_m, knots=knots)
+        materialize_smooths(
+            d.expanded, data_m, knots=knots, xt=xt, id_links_bases=id_links_bases
+        )
         if d.expanded.smooths
         else []
     )
     blocks = [b for group in sb_lists for b in group]
     block_ids: list[str | None] = []
+    block_sps: list[tuple[float, ...] | None] = []
     for call_node, group_blocks in zip(d.expanded.smooths, sb_lists):
         block_ids.extend([_smooth_id_value(call_node)] * len(group_blocks))
+        block_sps.extend([_smooth_sp_value(call_node)] * len(group_blocks))
     if select:
         blocks = _add_null_space_penalties(blocks)
     blocks = _apply_gam_side(blocks, X_param)
@@ -16897,6 +11898,7 @@ def _build_lp_design(
                     col_end=bcol,
                     S=np.asarray(S_j, dtype=float),
                     S_scale=_block_s_scale(b, j),
+                    rank=_block_rank(b, j),
                 )
             )
         cursor = bcol
@@ -16912,15 +11914,20 @@ def _build_lp_design(
     slot_work_col: list[int] = []
     n_work = 0
     id_first: dict[str, tuple[int, int]] = {}
+    # each term's working sp columns, and whether it defines its id group
+    # (only the defining term's s(..., sp=) is read, mgcv.r:1430-1438)
+    block_work_info: list[tuple[int, int, bool]] = []
     for b, bid in zip(blocks, block_ids):
         nS = len(b.S)
         if nS == 0:
+            block_work_info.append((0, 0, False))
             continue
         if bid is None or bid not in id_first:
             start = n_work
             n_work += nS
             if bid is not None:
                 id_first[bid] = (start, nS)
+            block_work_info.append((start, nS, True))
         else:
             start, nc = id_first[bid]
             if nS > nc:
@@ -16928,6 +11935,7 @@ def _build_lp_design(
                     "Later terms sharing an `id' can not have more "
                     "smoothing parameters than the first such term"
                 )
+            block_work_info.append((start, nS, False))
         slot_work_col.extend(range(start, start + nS))
     if n_work == len(slots):
         L = None
@@ -16950,7 +11958,91 @@ def _build_lp_design(
         n_work=n_work,
         param_assign=list(d.param_assign or []),
         basis_state=basis_state,
+        block_sps=block_sps,
+        block_work_info=block_work_info,
     )
+
+
+def _fold_sp_list(lps, sp):
+    """gam.setup.list's smoothing parameters (mgcv.r:937-1044): each
+    formula's gam.setup reads the ``sp`` the earlier formulas left
+    (``length(lsp0)`` entries stripped after each), takes its terms'
+    ``s(..., sp = )`` values, and folds the fixed ones into ``lsp0``,
+    dropping their columns of ``L`` (mgcv.r:1397-1538); the formulas'
+    ``L`` then join block-diagonally (mgcv.r:1017-1022). Each ``lp``
+    carries ``slots``, ``L``, ``block_sps`` and ``block_work_info``.
+    Returns ``(L, lsp0, n_work)``, ``L`` None for the identity and
+    ``lsp0`` None when nothing is fixed."""
+    sp_rem = None if sp is None else np.asarray(sp, dtype=float).ravel()
+    eps = float(np.finfo(float).eps)
+    parts: list[tuple[int, np.ndarray | None, np.ndarray]] = []
+    any_fixed = False
+    # free entries a formula without smoothing parameters keeps from
+    # ``sp[1:0]``: they lengthen G$sp past ncol(L)
+    n_extra = 0
+    for lp in lps:
+        n_s = len(lp.slots)
+        L_j = lp.L if lp.L is not None else np.eye(n_s)
+        n_w = L_j.shape[1]
+        sp_j = _gam_setup_sp(sp_rem, n_w)
+        for (wstart, nS, defining), bsp in zip(lp.block_work_info, lp.block_sps):
+            if bsp is None or not defining or nS == 0:
+                continue
+            if len(bsp) != nS:
+                raise ValueError(
+                    "incorrect number of smoothing parameters supplied for a "
+                    "smooth term"
+                )
+            sp_j[wstart : wstart + nS] = bsp
+        fixed = sp_j >= 0.0
+        if fixed.size > n_w and np.any(fixed):
+            raise IndexError("(subscript) logical subscript too long")
+        n_extra += fixed.size - n_w
+        sp_j, fixed = sp_j[:n_w], fixed[:n_w]
+        lsp0_j = np.zeros(n_s)
+        if np.any(fixed):
+            any_fixed = True
+            vals = sp_j[fixed]
+            log_fixed = np.empty(vals.size)
+            zero = vals == 0.0
+            log_fixed[~zero] = np.log(vals[~zero])
+            # the effective zero (mgcv.r:1519-1527): the i-th zero reads the
+            # formula's i-th penalty, i the loop counter
+            for i, dst in enumerate(np.flatnonzero(zero)):
+                sl = lp.slots[i]
+                nx = r_norm(np.asarray(sl.block.X, dtype=float), "F")
+                log_fixed[dst] = np.log(nx * nx / r_norm(sl.S, "F") * eps * 0.1)
+            lsp0_j = r_matprod(L_j[:, fixed], log_fixed.reshape(-1, 1))[:, 0]
+            L_j = L_j[:, ~fixed]
+        if L_j.shape[0] == L_j.shape[1] and np.array_equal(L_j, np.eye(n_s)):
+            L_j = None
+        parts.append((n_s, L_j, lsp0_j))
+        if sp_rem is not None and n_s > 0:
+            sp_rem = sp_rem[n_s:]
+    n_work = sum(n_s if L_j is None else L_j.shape[1] for n_s, L_j, _ in parts)
+    if n_extra:
+        # estimate.gam names the initial smoothing parameters with G$sp's
+        # names, or, with none to estimate, indexes past them
+        if n_work:
+            raise ValueError(
+                f"'names' attribute [{n_work + n_extra}] must be the same "
+                f"length as the vector [{n_work}]"
+            )
+        raise IndexError("subscript out of bounds")
+    n_slots = sum(n_s for n_s, _, _ in parts)
+    if all(L_j is None for _, L_j, _ in parts):
+        L = None
+    else:
+        L = np.zeros((n_slots, n_work))
+        r0 = c0 = 0
+        for n_s, L_j, _ in parts:
+            nc = n_s if L_j is None else L_j.shape[1]
+            if n_s:
+                L[r0 : r0 + n_s, c0 : c0 + nc] = np.eye(n_s) if L_j is None else L_j
+            r0 += n_s
+            c0 += nc
+    lsp0 = np.concatenate([q for _, _, q in parts]) if any_fixed else None
+    return L, lsp0, n_work
 
 
 def _prepare_multi_design(
@@ -16960,62 +12052,131 @@ def _prepare_multi_design(
     select: bool = False,
     allow_single: bool = False,
     matrix_response: bool = False,
+    cbind_response: bool = False,
+    xt: dict | None = None,
+    id_links_bases: bool = True,
 ) -> _MultiDesign:
-    """mgcv ``gam.setup.list`` (mgcv.r:922-1092) for hea: a list of
-    formula strings → one stacked design with ``lpi``.
-    keep gam.setup happy, mgcv.r:962-963, and so does this). Columns
+    """mgcv ``gam.setup.list`` (mgcv.r:922-1092), after ``interpret.gam``'s
+    list branch (mgcv.r:430-498), for hea: a list of formula strings → one
+    stacked design with ``lpi``.
+
+    The first formula carries the response. A later formula is either the
+    base formula of the next linear predictor, or, with numbers alone on
+    its lhs (``1 + 2 ~ s(w) - 1``), terms shared by the linear predictors
+    it names: its columns join each of them. With more formulas than
+    linear predictors ``lpi`` has ``overlap`` set, and ``olid`` drops the
+    parametric columns that sharing leaves unidentifiable (``drop_ind``,
+    with R's warning). A formula without a response takes the first one's
+    (mgcv.r:962-963). Columns append in formula order; offsets are per
+    formula (``None`` without an ``offset()`` atom); penalties carry
+    global column offsets; the id L-matrix is block-diagonal across
+    formulas. With ``cbind_response`` a ``cbind(a, b, ...)`` response is
+    R's matrix response, one column per argument, a row with any of them
+    NA dropped as ``model.frame`` drops it.
     """
     if len(formulas) < 1 or (len(formulas) < 2 and not allow_single):
         raise ValueError(
             "multi-formula gam needs at least 2 formulas; pass a plain "
             "string for single-predictor models"
         )
+    for j, f in enumerate(formulas):
+        if "~" not in f:
+            raise ValueError(
+                f"first formula must contain '~': {f!r}"
+                if j == 0
+                else f"formula {j} must contain '~': {f!r}"
+            )
+    # interpret.gam (mgcv.r:456-495): the linear predictors (1-based) each
+    # formula feeds; numeric labels make a formula shared, its lhs dropped
+    flpi: list[list[int]] = []
+    shared: list[bool] = []
+    nlp = 0
+    stripped: list[str] = []
+    for f in formulas:
+        labels = _get_numeric_response(f)
+        if len(labels) == 1:
+            warnings.warn("single linear predictor indices are ignored", stacklevel=4)
+        shared.append(bool(labels))
+        if labels:
+            f = f"~ {f.split('~', 1)[1].strip()}"
+        else:
+            nlp += 1
+            labels = [nlp]
+        flpi.append(labels)
+        stripped.append(f)
+    for labels in flpi:
+        if max(labels) > nlp or min(labels) < 1:
+            raise ValueError("linear predictor labels out of range")
+    overlap = nlp < len(formulas)
+    formulas = stripped
     first = formulas[0]
-    if "~" not in first:
-        raise ValueError(f"first formula must contain '~': {first!r}")
     resp = first.split("~", 1)[0].strip()
     if not resp:
         raise ValueError("first formula must have a response on the lhs")
+    cbind_cols = None
+    if cbind_response:
+        lhs = parse(first).lhs
+        if isinstance(lhs, Call) and lhs.fn == "cbind" and not lhs.kwargs:
+            # the columns as frame columns, the first null wherever any is,
+            # so the design's NA-omit keeps them row-aligned
+            data = normalize_data(data)
+            cols = [_eval_lhs_series(a, data, "_v") for a in lhs.args]
+            null = np.zeros(data.height, dtype=bool)
+            for c in cols:
+                null |= c.is_null().to_numpy()
+            cbind_cols = [f"_hea_cbind_y{k}" for k in range(len(cols))]
+            data = data.with_columns(
+                [
+                    (c.scatter(np.flatnonzero(null), None) if k == 0 else c).alias(nm)
+                    for k, (c, nm) in enumerate(zip(cols, cbind_cols))
+                ]
+            )
+            resp = f"`{cbind_cols[0]}`"
+            first = f"{resp} ~ {first.split('~', 1)[1].strip()}"
     full_formulas = [first]
     resp_exprs = [resp]
     for j, f in enumerate(formulas[1:], start=1):
-        if "~" not in f:
-            raise ValueError(f"formula {j} must contain '~': {f!r}")
         lhs = f.split("~", 1)[0].strip()
-        if matrix_response:
-            if not lhs:
-                raise ValueError(
-                    "matrix-response family: every formula must carry a "
-                    f"response on the lhs; formula {j} is response-less"
-                )
+        if matrix_response and lhs:
+            # gam.setup.list's mv.response: this formula's response is
+            # another column of the matrix response (mgcv.r:960-966)
             resp_exprs.append(lhs)
             full_formulas.append(f)
             continue
+        if matrix_response and not shared[j]:
+            raise ValueError(
+                "matrix-response family: every formula must carry a "
+                f"response on the lhs; formula {j} is response-less"
+            )
         if lhs:
             raise NotImplementedError(
-                "formulas after the first must be response-less "
-                f"('~ ...'); got lhs {lhs!r}. mgcv's numeric-label "
-                "shared-term syntax ('1 + 2 ~ s(x)') is not supported "
-                "yet (multi-formula shared-term front end, out-of-scope "
-                "list)."
+                "formulas after the first must be response-less ('~ ...') "
+                "or name the linear predictors they add to ('1 + 2 ~ ...'); "
+                f"got lhs {lhs!r}"
             )
         full_formulas.append(f"{resp} {f.strip()}")
 
     lps: list[_LpDesign] = []
     for j, f in enumerate(full_formulas):
         build_f = f"{resp} ~ {f.split('~', 1)[1].strip()}" if matrix_response else f
-        lps.append(
-            _build_lp_design(
-                build_f,
-                data,
-                knots,
-                select,
-                label_suffix=(f".{j}" if j > 0 else None),
-            )
+        lp = _build_lp_design(
+            build_f,
+            data,
+            knots,
+            select,
+            label_suffix=(f".{j}" if j > 0 else None),
+            xt=xt,
+            id_links_bases=id_links_bases,
         )
+        if j >= nlp and lp.offset is not None:
+            raise ValueError("shared offsets not allowed")
+        lps.append(lp)
 
     n = lps[0].X.shape[0]
-    if matrix_response:
+    if cbind_cols is not None:
+        frame = prepare_design(full_formulas[0], data).data
+        y = np.column_stack([frame[c].to_numpy().astype(float) for c in cbind_cols])
+    elif matrix_response:
         y = np.column_stack(
             [
                 prepare_design(f"{r} ~ 1", data).y.to_numpy().astype(float)
@@ -17025,7 +12186,9 @@ def _prepare_multi_design(
     else:
         y = prepare_design(full_formulas[0], data).y.to_numpy().astype(float)
     X = np.concatenate([lp.X for lp in lps], axis=1)
-    lpi: list[np.ndarray] = []
+    # lpi (mgcv.r:953-972): the first formula's columns are linear predictor
+    # 1's; every later formula's join each linear predictor it names
+    lpi_parts: list[list[np.ndarray]] = [[] for _ in range(nlp)]
     blocks: list[SmoothBlock] = []
     ranges: list[tuple[int, int]] = []
     slots: list[_PenaltySlot] = []
@@ -17035,9 +12198,10 @@ def _prepare_multi_design(
     offsets: list[np.ndarray | None] = []
     L_parts: list[np.ndarray | None] = []
     pof = 0
-    for lp in lps:
+    for j, lp in enumerate(lps):
         p_lp = lp.X.shape[1]
-        lpi.append(np.arange(pof, pof + p_lp))
+        for k in [1] if j == 0 else flpi[j]:
+            lpi_parts[k - 1].append(np.arange(pof, pof + p_lp))
         pstart.append(pof)
         nsdf.append(lp.nsdf)
         offsets.append(lp.offset)
@@ -17053,6 +12217,7 @@ def _prepare_multi_design(
                     col_end=s.col_end + pof,
                     S=s.S,
                     S_scale=s.S_scale,
+                    rank=s.rank,
                 )
             )
         L_parts.append(
@@ -17078,10 +12243,46 @@ def _prepare_multi_design(
             r0 += nr
             c0 += nc
 
+    lpi = [
+        np.concatenate(parts) if parts else np.zeros(0, dtype=int)
+        for parts in lpi_parts
+    ]
+    drop_ind = None
+    if overlap:
+        # gam.setup.list's identifiability check (mgcv.r:1049-1072): the
+        # columns olid drops leave X, the names, the smooths' and the
+        # penalties' first columns (each moved down by the dropped columns
+        # before it) and lpi; pstart and nsdf keep counting them
+        dind, lpi = _olid(X, nsdf, pstart, flpi, lpi)
+        if dind.size:
+            warnings.warn(
+                "dropping unidentifiable parametric terms from model", stacklevel=4
+            )
+            X = np.delete(X, dind, axis=1)
+            gone = set(dind.tolist())
+            names = [nm for c, nm in enumerate(names) if c not in gone]
+
+            def _down(c):
+                return int(np.sum(dind < c))
+
+            ranges = [(a - _down(a), b - _down(a)) for a, b in ranges]
+            slots = [
+                _PenaltySlot(
+                    block=s.block,
+                    col_start=s.col_start - _down(s.col_start),
+                    col_end=s.col_end - _down(s.col_start),
+                    S=s.S,
+                    S_scale=s.S_scale,
+                    rank=s.rank,
+                )
+                for s in slots
+            ]
+            drop_ind = dind
+
     return _MultiDesign(
         lps=lps,
         X=X,
-        lpi=lpi,
+        lpi=_Lpi(lpi, overlap),
         y=y,
         blocks=blocks,
         block_col_ranges=ranges,
@@ -17090,12 +12291,39 @@ def _prepare_multi_design(
         nsdf=nsdf,
         pstart=pstart,
         offsets=offsets,
-        n_lp=len(lps),
+        n_lp=nlp,
         L=L,
         n_work=n_work,
         p=X.shape[1],
         n=n,
+        drop_ind=drop_ind,
     )
+
+
+def _multi_design_P(md: _MultiDesign) -> np.ndarray | None:
+    """gam.setup.list's ``G$P`` (mgcv.r:1035-1040): each formula's gam.setup
+    ``G$P`` (:func:`_gam_setup_P` on the formula's model matrix and the one
+    with its smooths' prediction bases in their place), the identity for a
+    formula without one, block-diagonal over the formulas. ``None`` when no
+    smooth has a prediction basis."""
+    if not any(b.spec is not None and b.spec.Xp is not None for b in md.blocks):
+        return None
+    if md.drop_ind is not None:
+        # G$P is assembled before olid drops columns and keeps their size,
+        # so estimate.gam's G$P %*% object$coefficients stops
+        raise ValueError("non-conformable arguments")
+    bounds = [*md.pstart, md.p]
+    P = np.zeros((md.p, md.p))
+    for a, e in itertools.pairwise(bounds):
+        X = np.ascontiguousarray(md.X[:, a:e], dtype=float)
+        Xp = None
+        for b, (c0, c1) in zip(md.blocks, md.block_col_ranges):
+            if a <= c0 and c1 <= e and b.spec is not None and b.spec.Xp is not None:
+                if Xp is None:
+                    Xp = X.copy()
+                Xp[:, c0 - a : c1 - a] = b.spec.Xp
+        P[a:e, a:e] = np.eye(e - a) if Xp is None else _gam_setup_P(X, Xp)
+    return P
 
 
 def _drop_general_intercept(md: _MultiDesign) -> _MultiDesign:
@@ -17123,6 +12351,7 @@ def _drop_general_intercept(md: _MultiDesign) -> _MultiDesign:
             col_end=_shift(s.col_end),
             S=s.S,
             S_scale=s.S_scale,
+            rank=s.rank,
         )
         for s in md.slots
     ]
@@ -17190,7 +12419,11 @@ def _multi_lpmatrix(md: _MultiDesign, newdata) -> tuple[np.ndarray, list[np.ndar
                 )
             parts.append(np.asarray(b.spec.predict_mat(nd), dtype=float))
         cols.append(np.concatenate(parts, axis=1) if len(parts) > 1 else X_param)
-    return np.concatenate(cols, axis=1), md.lpi
+    X = np.concatenate(cols, axis=1)
+    if md.drop_ind is not None:
+        # predict.gam drops what olid dropped (mgcv.r:3017)
+        X = np.delete(X, md.drop_ind, axis=1)
+    return X, md.lpi
 
 
 def _check_in_out(in_out, n_sp: int) -> tuple[np.ndarray, float]:
@@ -17224,24 +12457,133 @@ def _get_na_action(na_action) -> str:
     raise ValueError("na.action not character")
 
 
+def _deviance_residuals_of(fam, y, mu, wt) -> np.ndarray:
+    """``residuals.gam``'s deviance residuals: ``sqrt(pmax(dev.resids, 0))
+    * s``, ``s`` the ``"sign"`` attribute the family's ``dev.resids`` sets
+    (bcg, ocat: their ``residuals_extended``) or ``sign(y - mu)``."""
+    ext = getattr(fam, "residuals_extended", None)
+    if ext is not None:
+        return np.asarray(ext(y, mu, wt, "deviance"), dtype=float)
+    d_i = fam.dev_resids(y, mu, wt)
+    return np.sqrt(r_pmax(d_i, 0.0)) * np.sign(y - mu)
+
+
+def _residuals_gam(fam, y, mu, wt, type, working, sig2, fv=None) -> np.ndarray:
+    """mgcv's ``residuals.gam`` (mgcv.r:3426-3462) for one family that is
+    not a general one. A family with its own ``residuals`` (ocat, betar,
+    ziP) branches on ``type ==`` and leaves ``res`` unset for a type it has
+    no branch for; ziP's take ``fv``, ``predict.gam(object, type =
+    "response")``. Otherwise ``match.arg`` over the five types: working
+    ``object$residuals``, response ``y - mu``, deviance, and Pearson ``(y -
+    mu) * sqrt(wts) / sqrt(var(mu))`` (over ``sqrt(sig2)`` when scaled);
+    without a variance R warns and returns the deviance residuals."""
+    own = getattr(fam, "residual_types", None)
+    if own is not None:
+        if type not in own:
+            raise ValueError("object 'res' not found")
+        if type == "working":
+            return np.asarray(working, dtype=float).copy()
+        if isinstance(fam, _ziP_family):
+            return np.asarray(
+                fam.residuals_extended(y, mu, wt, type, fv=fv), dtype=float
+            )
+        return np.asarray(fam.residuals_extended(y, mu, wt, type), dtype=float)
+    type = match_arg(
+        type, ("deviance", "pearson", "scaled.pearson", "working", "response")
+    )
+    if type == "working":
+        return np.asarray(working, dtype=float).copy()
+    if type == "response":
+        return y - mu
+    if type == "deviance":
+        return _deviance_residuals_of(fam, y, mu, wt)
+    try:
+        V = fam.variance(mu)
+    except NotImplementedError:
+        warnings.warn(
+            "Pearson residuals not available for this family - returning "
+            "deviance residuals",
+            stacklevel=4,
+        )
+        return _deviance_residuals_of(fam, y, mu, wt)
+    res = (y - mu) * np.sqrt(wt) / np.sqrt(V)
+    if type == "scaled.pearson":
+        res = res / np.sqrt(sig2)
+    return res
+
+
+def _predict_spans(
+    nrows: int, no_newdata: bool, block_size: int | None, type_: str
+) -> list[tuple[int, int]]:
+    """predict.gam's row blocks (mgcv.r:2862-2890) as ``(start, stop)``
+    pairs: one block without newdata and block.size, or for an lpmatrix;
+    else blocks of block.size rows (1000 by default, ``< 1`` meaning all
+    rows), the last one shorter."""
+    if type_ == "lpmatrix" or (no_newdata and block_size is None):
+        bs = nrows
+    else:
+        bs = 1000 if block_size is None else int(block_size)
+        if bs < 1:
+            bs = nrows
+    if nrows == 0 or bs < 1:
+        return [(0, nrows)]
+    return [(a, min(a + bs, nrows)) for a in range(0, nrows, bs)]
+
+
+def _blockwise(spans, f, X, *args) -> np.ndarray:
+    """``f(X, *args)`` for each block of rows of ``X`` in turn, the results
+    stacked, as predict.gam's block loop evaluates it (mgcv.r:2911-3240)."""
+    if len(spans) <= 1:
+        return f(X, *args)
+    return np.concatenate([f(X[a:b], *args) for a, b in spans])
+
+
+def _r_pred_se(X, V, x_finite: bool = False) -> np.ndarray:
+    """``sqrt(pmax(0, rowSums((X %*% V) * X)))``, predict.gam's standard
+    error of each row's linear predictor."""
+    return np.sqrt(r_pmax(0.0, r_rowsums_xvx(X, V, x_finite=x_finite)))
+
+
+_DESIGN_CHUNK_ROWS = 50000
+
+
+def _design_chunks(block, spans):
+    """Yield ``(X, off, start, stop, x_finite)`` for each of predict.gam's
+    row blocks ``spans``. ``block(a, b)`` builds rows ``a:b`` of the
+    design, which is row-independent, so it is built for runs of whole
+    blocks up to :data:`_DESIGN_CHUNK_ROWS` rows (a basis evaluates faster
+    on more rows at once) and each block's rows cut from its run.
+    ``x_finite`` is R's ``mayHaveNaNOrInf`` test passed by the whole run,
+    so by every block in it."""
+    size = max(b - a for a, b in spans) if spans else 1
+    per = max(1, _DESIGN_CHUNK_ROWS // max(size, 1))
+    for g in range(0, len(spans), per):
+        run = spans[g : g + per]
+        A, B = run[0][0], run[-1][1]
+        X, off = block(A, B)
+        finite = r_matprod_safe(X)
+        for a, b in run:
+            yield X[a - A : b - A], off[a - A : b - A], a, b, finite
+
+
 def _na_pass_expand(out, na_mask):
     """predict.gam's ``napredict`` re-expansion (mgcv.r:3295-3313):
-    scatter the computed rows back over the original row count, NaN at
+    scatter the computed rows back over the original row count, NA at
     the dropped (incomplete) positions. Applies to every output shape —
-    fit/se frames, terms frames, and the lpmatrix (mgcv NaN-pads H
+    fit/se frames, terms frames, and the lpmatrix (mgcv NA-pads H
     too)."""
     if na_mask is None:
         return out
     n = int(na_mask.size)
     keep = np.flatnonzero(~na_mask)
     if isinstance(out, np.ndarray):
-        full = np.full((n,) + out.shape[1:], np.nan)
+        full = np.full((n,) + out.shape[1:], NA_REAL)
         full[keep] = out
         return full
     if isinstance(out, pl.DataFrame):
         data = {}
         for c in out.columns:
-            col = np.full(n, np.nan)
+            col = np.full(n, NA_REAL)
             col[keep] = out[c].to_numpy().astype(float)
             data[c] = col
         return pl.DataFrame(data)
@@ -17360,6 +12702,7 @@ def _gam_fit5(
     lpi,
     epsilon: float = 1e-7,
     maxit: int = 200,
+    x_attr=None,
 ) -> dict:
     """mgcv ``gam.fit5`` (gam.fit4.r:941-1477): penalized-likelihood fit of
     a general family (gaulss, mvn, cox.ph, …) at fixed log smoothing
@@ -17372,7 +12715,14 @@ def _gam_fit5(
     described in the section header above, and returns coefficients and
     ``db_drho`` with ``rp`` undone. ``epsilon`` and ``maxit`` are
     gam.control's ``epsilon`` and ``maxit`` after whatever cap the caller
-    applies; the main loop runs to ``2·maxit`` iterations.
+    applies; the main loop runs to ``2·maxit`` iterations. mgcv returns no
+    convergence flag; the ``converged`` returned here is true when the loop
+    converged or ended on a failed step with the gradient inside the
+    accuracy gam.fit5 can reach, the step failure it does not warn about.
+    ``x_attr`` holds the attributes the family's ``preinitialize`` attached
+    to ``x`` (mvn's ``XX``); the family's ``initialize`` reparameterizes
+    them with ``x``, and every ``ll`` call receives them, with ``drop``
+    once columns are dropped, as mgcv's ``ll`` reads them off ``x``.
     """
     if scoreType != "REML":
         raise NotImplementedError(
@@ -17410,7 +12760,7 @@ def _gam_fit5(
     warn: list[str] = []
     eps_mach = float(np.finfo(float).eps)
 
-    lpi = [np.asarray(ix, dtype=int) for ix in lpi]
+    lpi = _Lpi.like(lpi, [np.asarray(ix, dtype=int) for ix in lpi])
     if weights is None:
         weights = np.ones(nobs)
     if offset is None:
@@ -17423,6 +12773,8 @@ def _gam_fit5(
         rp = _ldet_s(sl, lsp, root=True, stot=True, deriv=2)
         if not discrete:
             x = _sl_repara(rp["rp"], x)
+            if x_attr:
+                x_attr = family.initialize_x_attributes(dict(x_attr), rp["rp"])
         Sb = _sl_repa(rp["rp"], sl.S, lt=-2, r=-1)  # balanced penalty
         St = np.asarray(rp["S"], dtype=float)
         E = rp["E"]
@@ -17476,6 +12828,7 @@ def _gam_fit5(
     start = coef.copy()  # kept for the iconv first-step-fail path
 
     _keep_x: dict = {"keep": None}
+    _xat = dict(x_attr or {})
 
     if discrete:
 
@@ -17520,7 +12873,9 @@ def _gam_fit5(
     else:
 
         def llf(b, d, **kw):
-            return family.ll(y, x, b, weights, lpi=lpi, offset=offset, deriv=d, **kw)
+            return family.ll(
+                y, x, b, weights, lpi=lpi, offset=offset, deriv=d, **_xat, **kw
+            )
 
     ll = llf(coef, 1)
     ll0 = ll["l"] - _r_quad(coef, St) / 2.0
@@ -17533,6 +12888,7 @@ def _gam_fit5(
     drop = None
     bdrop = np.zeros(q, dtype=bool)
     perturbed = 0
+    quiet_fail = False
     L = piv = ipiv = D = None
     iter_ = 0
 
@@ -17648,7 +13004,7 @@ def _gam_fit5(
                         alt = np.resize([0.0, 1.0], coef.size)
                         coef = (
                             coef * (1.0 + (alt * 0.02 - 0.01) * perturbed)
-                            + (alt - 0.5) * np.mean(np.abs(coef)) * 1e-5 * perturbed
+                            + (alt - 0.5) * r_mean(np.abs(coef)) * 1e-5 * perturbed
                         )
                         ll = llf(coef, 1)
                         ll0 = ll["l"] - _r_quad(coef, St) / 2.0
@@ -17657,29 +13013,24 @@ def _gam_fit5(
                     else:
                         rank_checked = True
                         # fundamental rank check on the balanced penalized
-                        # Hessian (gam.fit4.r:1162-1199). Recompute lbb with
-                        # the row/col-consistent crossprod (family.gamlss_gH
-                        # under deterministic_xwx) so the dropped column is
-                        # platform-stable: the hot-path `@` lbb is alignment-
-                        # sensitive at the ~1e-13 that decides the QR pivot tie.
-                        with _deterministic_xwx():
-                            lbb = llf(coef, 1)["lbb"]
+                        # Hessian, pre-conditioned so that a badly scaled
+                        # problem does not drop the wrong coefficients
+                        # (gam.fit4.r:1162-1171)
+                        lbb = ll["lbb"]
                         if penalized:
                             Hb = -lbb / r_norm(lbb, "F") + Sb / r_norm(Sb, "F")
                         else:
                             Hb = -lbb / r_norm(lbb, "F")
                         Db = np.abs(np.diag(Hb)).copy()
                         Db[Db < 1e-50] = 1.0
-                        Db = Db**-0.5
-                        Hb = (Db * Hb).T * Db
-                        from scipy.linalg import qr as _scipy_qr
-
-                        Rq, piv_q = _scipy_qr(Hb, mode="r", pivoting=True)
-                        rank = _R_rank(Rq, tol=eps_mach**0.9)
+                        Db = _rpow(Db, -0.5)
+                        Hb = (Db[:, None] * Hb).T * Db[:, None]  # t(D*Hb)*D
+                        qrh = r_qr_lapack(Hb)
+                        rank = _R_rank(np.triu(qrh["qr"]))
                         if rank < q:
                             # drop unidentifiable params and continue
-                            # (gam.fit4.r:1170-1199)
-                            drop = np.sort(piv_q[rank:q])
+                            # (gam.fit4.r:1172-1199)
+                            drop = np.sort(qrh["pivot"][rank:q] - 1)
                             bdrop = np.isin(np.arange(q), drop)
                             keep = ~bdrop
                             coef = coef[keep]
@@ -17690,7 +13041,13 @@ def _gam_fit5(
                                 x = x[:, keep]
                                 ij = np.full(q, -1, dtype=int)
                                 ij[keep] = np.arange(int(keep.sum()))
-                                lpi = [ij[ix[~np.isin(ix, drop)]] for ix in lpi]
+                                lpi = _Lpi.like(
+                                    lpi, [ij[ix[~np.isin(ix, drop)]] for ix in lpi]
+                                )
+                            # attr(x, "drop") <- drop, for what the family
+                            # precomputed from x (gam.fit4.r:1193)
+                            if _xat:
+                                _xat["drop"] = drop
                             ll = llf(coef, 1)
                             ll0 = ll["l"] - _r_quad(coef, St) / 2.0
                             grad = ll["lb"] - _r_mv(St, coef)
@@ -17717,23 +13074,24 @@ def _gam_fit5(
                     kappaH
                     * max(
                         1.0,
-                        float(np.mean(np.abs(gradp - grad)))
-                        / float(np.mean(np.abs(coefp - coef))),
+                        float(r_mean(np.abs(gradp - grad)))
+                        / float(r_mean(np.abs(coefp - coef))),
                     )
                     * eps_mach,
                 )
                 if np.max(np.abs(grad / ll0)) > max(err, epsilon * 2):
                     warn.append(
-                        "gam.fit5 step failed: max magnitude relative "
-                        f"grad = {np.max(np.abs(grad / ll0))}"
+                        "gam.fit5 step failed: max magnitude relative grad = "
+                        + r_as_character_double(np.max(np.abs(grad / ll0)))
                     )
                 else:
-                    converged = True
+                    quiet_fail = True
             break  # no need to recompute L and D
 
     if iter_ == 2 * maxit and not converged:
         warn.append(
-            f"gam.fit5 iteration limit reached: max abs grad = {np.max(np.abs(grad))}"
+            "gam.fit5 iteration limit reached: max abs grad = "
+            + r_sprintf_g(np.max(np.abs(grad)))
         )
 
     ldetHp = 2.0 * r_sum(np.log(np.diag(L))) - 2.0 * r_sum(np.log(D))
@@ -17764,9 +13122,8 @@ def _gam_fit5(
         else:
             fd1b = d1b
 
-        invU = solve_triangular(L, np.eye(L.shape[0]), lower=False)
-        Hp_inv_perm = invU @ invU.T
-        Hp_inv = D[:, None] * (D[:, None] * Hp_inv_perm[np.ix_(ipiv, ipiv)]).T
+        # fh = D*t(D*chol2inv(L)[ipiv,ipiv]) (gam.fit4.r:1265)
+        Hp_inv = D[:, None] * (D[:, None] * r_chol2inv(L)[np.ix_(ipiv, ipiv)]).T
         ll = llf(coef, 2 + (1 if deriv > 1 else 0), d1b=d1b, fh=Hp_inv)
 
         if deriv > 1:  # second derivatives of β̂
@@ -17914,7 +13271,7 @@ def _gam_fit5(
         "lpi": lpi,
         "ldetHp": ldetHp,
         "ldetS": rp["ldetS"],
-        "converged": converged,
+        "converged": converged or quiet_fail,
     }
 
 
@@ -17932,6 +13289,7 @@ def _efsud(
     control=None,
     Mp: int = -1,
     start=None,
+    x_attr=None,
 ) -> tuple[dict, np.ndarray, int]:
     """mgcv ``efsud`` (gam.fit4.r:1479-1569): the extended
     Fellner-Schall outer loop for general families. Every gam.fit5
@@ -17980,6 +13338,7 @@ def _efsud(
             gamma=1.0,
             epsilon=epsilon,
             maxit=maxit,
+            x_attr=x_attr,
         )
 
     fit = fit_at(lsp, start)
@@ -18006,7 +13365,7 @@ def _efsud(
         Sb, _ = _sl_term_mult(sl_setup, st_arr, full=True)
         bSb = np.array([float(np.sum(st_arr * Sb[i])) for i in range(len(Sb))])
 
-        a = np.maximum(tiny, np.asarray(fit["S1"], dtype=float) * np.exp(-lsp) - trVS)
+        a = np.maximum(tiny, np.asarray(fit["S1"], dtype=float) * r_exp(-lsp) - trVS)
         with np.errstate(divide="ignore", invalid="ignore"):
             r = a / np.maximum(tiny, bSb)
         r[(a == 0) & (bSb == 0)] = 1.0
@@ -18074,7 +13433,7 @@ def _single_sp(X, S, target: float = 0.5, tol: float | None = None) -> float:
     d = d[d > d.max() * tol]
 
     def ff(lam):
-        return r_mean(1.0 / (1.0 + math.exp(lam) * d)) - target
+        return r_mean(1.0 / (1.0 + r_exp(lam) * d)) - target
 
     lower = 0.0
     while ff(lower) <= 0.0:
@@ -18082,7 +13441,7 @@ def _single_sp(X, S, target: float = 0.5, tol: float | None = None) -> float:
     upper = lower
     while ff(upper) > 0.0:
         upper += 1.0
-    return math.exp(uniroot(ff, lower, upper))
+    return r_exp(uniroot(ff, lower, upper))
 
 
 def _initial_sp_general(
@@ -18095,7 +13454,9 @@ def _initial_sp_general(
     weights=None,
     offsets=None,
     L=None,
+    lsp0=None,
     start=None,
+    x_attr=None,
 ) -> np.ndarray:
     """mgcv ``initial.spg``'s general-family branch (mgcv.r:4541-4557
     plus the L-regression tail at :4615-4620): per penalty,
@@ -18137,14 +13498,18 @@ def _initial_sp_general(
     # transform is gam.fit5's boundary seam there).
     if start is None:
         start = family.initialize_coef(y, X, lpi, E=Eb, offset=offsets)
-    lbb = family.ll(y, X, start, weights, lpi=lpi, offset=offsets, deriv=1)["lbb"]
+    # x carries the attributes preinitialize attached, unreparameterized:
+    # initial.spg has no rp for the family's initialize (mgcv.r:4540)
+    lbb = family.ll(
+        y, X, start, weights, lpi=lpi, offset=offsets, deriv=1, **(x_attr or {})
+    )["lbb"]
 
     lam = np.zeros(len(slots))
     for i, s in enumerate(slots):
         a, b = s.col_start, s.col_end
         S_i = np.asarray(s.S, dtype=float)
         k = S_i.shape[1]
-        rank_i = _penalty_rank(S_i)
+        rank_i = _slot_rank(s)
         if rank_i < k:
             _U, piv_i, _r = _pivoted_chol(S_i)
             Z = S_i[:, piv_i[:rank_i]]
@@ -18158,7 +13523,7 @@ def _initial_sp_general(
         lam[i] = 0.3 * float(np.abs(ZHZ).max()) / float(np.abs(ZSZ).max())
     lsp = np.log(lam)
     if L is not None:
-        lsp = _lsp_on_L(lsp, L)
+        lsp = _lsp_on_L(lsp, L, lsp0)
     return lsp
 
 
@@ -18178,6 +13543,36 @@ class _ParaPenBlock:
         self.label = label
         self.cls = "paraPen"
         self.S_scale = None
+
+
+def _gam_setup_sp(sp, ncol_L: int) -> np.ndarray:
+    """gam.setup's intake of the ``sp`` argument (mgcv.r:1397-1411), after
+    parametricPenalty has taken its share: a vector shorter than the
+    ``ncol_L`` working smoothing parameters, or one holding NA, is ignored
+    with mgcv's warning, and a longer one keeps its first ``ncol_L``
+    entries. R's ``sp[1:ncol(L)]`` reads ``1:0`` as ``c(1, 0)``, so with no
+    smoothing parameters the first entry is kept, and its caller stops when
+    that entry is fixed (``L[, fix.ind]``, mgcv.r:1530)."""
+    ok = sp is not None
+    if ok:
+        sp = np.asarray(sp, dtype=float).ravel()
+        if sp.size < ncol_L:
+            warnings.warn(
+                "Supplied smoothing parameter vector is too short - ignored.",
+                stacklevel=3,
+            )
+            ok = False
+        if np.isnan(sp).any():
+            warnings.warn(
+                "NA's in supplied smoothing parameter vector - ignoring.",
+                stacklevel=3,
+            )
+            ok = False
+        if sp.size == 0:
+            ok = False
+    if not ok:
+        return np.full(ncol_L, -1.0)
+    return sp[: max(ncol_L, 1)].copy()
 
 
 def _parametric_penalty(terms, assign, paraPen, sp0):
@@ -18284,9 +13679,11 @@ class _PenaltySlot:
     ``S_scale`` is mgcv's ``sm$S.scale`` entry for this penalty — the
     ``maS`` factor ``_scale_penalty`` divided it by (1 where no rescale
     applied, incl. select's appended null-space penalty, smooth.r:4241).
-    ``vcomp``'s default ``rescale=True`` divides the slot's sp by it."""
+    ``vcomp``'s default ``rescale=True`` divides the slot's sp by it.
+    ``rank`` is the penalty's rank where the model supplies it (paraPen, a
+    re smooth's ``xt``), None where the fit counts it (:func:`_slot_rank`)."""
 
-    __slots__ = ("S", "S_scale", "block", "col_end", "col_start")
+    __slots__ = ("S", "S_scale", "block", "col_end", "col_start", "rank")
 
     def __init__(
         self,
@@ -18296,12 +13693,22 @@ class _PenaltySlot:
         col_end: int,
         S: np.ndarray,
         S_scale: float = 1.0,
+        rank: int | None = None,
     ):
         self.block = block
         self.col_start = col_start
         self.col_end = col_end
         self.S = S
         self.S_scale = S_scale
+        self.rank = rank
+
+
+def _block_rank(b: SmoothBlock, j: int) -> int | None:
+    """``sm$rank[j]`` where the block carries it; penalties appended after
+    construction (select's null-space Sf) and blocks that carry none are
+    counted by the fit."""
+    rank = getattr(b, "rank", None)
+    return rank[j] if rank is not None and j < len(rank) else None
 
 
 def _block_s_scale(b: SmoothBlock, j: int) -> float:
@@ -18331,136 +13738,161 @@ def _wald_pinv(V: np.ndarray, M: int, rank_tol: float) -> tuple[np.ndarray, int]
 
 
 class _FitState:
-    """Fit-at-one-ρ bundle, populated by either the Gaussian closed-form
-    solver or the PIRLS loop. ``rss`` is kept as an alias for ``dev`` so
-    the Gaussian-only post-fit code reads cleanly; for non-Gaussian
-    families ``rss`` is the deviance (``rss == dev``)."""
+    """The fit at one set of smoothing parameters that the post-fit
+    assembly reads: coefficients, deviance, linear predictor, fitted
+    values, working weights and the fit's warnings, and for bam the
+    covariance ``(X'WX + Sλ)⁻¹`` of the fitter it ran."""
 
     __slots__ = (
-        "A_chol",
-        "A_chol_lower",
         "A_inv",
-        "E_aug",
-        "S_full",
-        "_d2wdeta2",
-        "_ddeta",
-        "_ddraw",
-        "_dwdeta",
-        "_lderivs",
-        "alpha",
         "beta",
-        "boundary",
-        "converged",
         "dev",
         "eta",
-        "is_fisher_fallback",
-        "is_working_gaussian",
-        "log_det_A",
         "mu",
-        "pen",
-        "rss",
-        "scale_est",
         "w",
         "warn",
-        "z",
     )
 
     def __init__(
         self,
         *,
         beta,
-        dev,
-        pen,
-        A_chol,
-        A_chol_lower,
-        S_full,
-        log_det_A,
+        dev=None,
+        A_inv=None,
         eta=None,
         mu=None,
         w=None,
-        z=None,
-        alpha=None,
-        is_fisher_fallback=False,
-        is_working_gaussian=False,
-        converged=True,
-        boundary=False,
         warn=None,
-        E_aug=None,
-        A_inv=None,
-        scale_est=None,
     ):
         self.beta = beta
         self.dev = dev
-        self.rss = dev  # back-compat alias for Gaussian path
-        self.pen = pen
+        self.A_inv = A_inv
         self.eta = eta
         self.mu = mu
         self.w = w
-        self.z = z
-        self.alpha = alpha
-        self.A_chol = A_chol
-        self.A_chol_lower = A_chol_lower
-        self.A_inv = A_inv
-        self.S_full = S_full
-        self.log_det_A = log_det_A
-        self.converged = converged
-        self.boundary = boundary
         self.warn = [] if warn is None else warn
-        self.E_aug = E_aug
-        # gam.fit4's ``scale.est`` (gam.fit4.r:807 — the local scale, i.e.
-        # the estimate.theta-updated φ for scale-unknown extended families).
-        # Set only by `_gam_fit4` in EFS mode; `efsudr` reads it as mgcv's
-        # ``fit$scale`` (R's $ partial-matches scale → scale.est).
-        self.scale_est = scale_est
-        self.is_fisher_fallback = is_fisher_fallback
-        # True for bam's reduced Gaussian working fits (β̂ solved on the
-        # compressed (R, f) with the IRLS weights already absorbed into
-        # R). mgcv swaps ``G$family <- gaussian()`` / ``G$w <- 1`` before
-        # its compressed refits (bam.r:932, 1266-1267), so every
-        # criterion-tail quantity is the *working-Gaussian* one there:
-        # dW/dη ≡ 0, Pearson ≡ deviance ≡ the working RSS, V ≡ 1. The
-        # n-side readers (`_dw_deta`, `_pearson_and_deriv`,
-        # `_fit3_scale_est`, ...) consult this flag to read those
-        # quantities from the p-space fit instead of recomputing
-        # response-scale statistics that don't exist on the reduced
-        # problem.
-        self.is_working_gaussian = is_working_gaussian
-        self._lderivs = None
-        self._dwdeta = None
-        self._d2wdeta2 = None
-        self._ddeta = None
-        self._ddraw = None
 
 
 def _is_factor_like_col(col: pl.Series) -> bool:
     return col.dtype in (pl.Categorical, pl.Enum, pl.String, pl.Utf8, pl.Object)
 
 
-def _has_variation(col: pl.Series) -> bool:
-    vals = col.drop_nulls()
-    if len(vals) <= 1:
-        return False
-    return vals.n_unique() > 1
+class _VsFactor(NamedTuple):
+    """variable.summary's entry for a factor: its most frequent level, kept
+    with every level, as R's ``factor(lx[ii], levels = lx)``."""
+
+    level: object
+    levels: list
 
 
-def _grid_axis(col: pl.Series, n_grid: int) -> np.ndarray:
-    """Build a 1D grid for one ``view`` axis."""
-    if _is_factor_like_col(col):
-        from ..formula import _factor_levels  # local import to avoid cycle
+class _OrderedNames(dict):
+    """An insertion-ordered name set for ``_collect_names``."""
 
-        levels = list(_factor_levels(col))
+    def add(self, name) -> None:
+        self.setdefault(name, None)
+
+
+def _summary_vars(expandeds, later_lhs=()) -> tuple[list[str], set[str]]:
+    """``all_vars1(gp$fake.formula[-2])`` (mgcv.r:2290) and the parametric
+    names ``all.vars(gp$pf[-2])`` (variable.summary): the variables in the
+    order interpret.gam's fake formula holds them, per formula its
+    parametric terms in term order, its offsets, then each smooth's
+    covariates and ``by`` variable (mgcv.r:383-412), then for a list of
+    formulas the response of each one after the first (mgcv.r:476-482),
+    each name once. A list of formulas has no ``gp$pf``, so no name is
+    parametric there."""
+    from ..formula import _collect_names
+
+    names = _OrderedNames()
+    para = _OrderedNames()
+    for k, ex in enumerate(expandeds):
+        for t in ex.terms:
+            for a in t.atoms:
+                _collect_names(a, names)
+                _collect_names(a, para)
+        for o in ex.offsets:
+            _collect_names(o, names)
+            _collect_names(o, para)
+        for sm in ex.smooths:
+            for a in sm.args:
+                _collect_names(a, names)
+            if sm.kwargs.get("by") is not None:
+                _collect_names(sm.kwargs["by"], names)
+        if k > 0 and k - 1 < len(later_lhs) and later_lhs[k - 1] is not None:
+            _collect_names(later_lhs[k - 1], names)
+    return list(names), (set(para) if len(expandeds) == 1 else set())
+
+
+def _variable_summary(data: pl.DataFrame, names, para) -> dict:
+    """mgcv's ``variable.summary`` (mgcv.r), over ``data`` as given: every
+    row, before ``subset`` and the NA rows go (mgcv.r:2296-2298). Per
+    variable of ``names`` that ``data`` holds: a parametric matrix's
+    column medians as a 1 x k matrix; a factor's (or a string's) most
+    frequent level, the first in level order among ties and the first
+    level when every entry is NA, as :class:`_VsFactor`; anything else as
+    numbers, its ``min``, ``quantile(x, 0.5, type = 3)`` and ``max``, NAs
+    removed."""
+    from ..formula import _factor_levels
+
+    vs: dict = {}
+    for name in names:
+        if name not in data.columns:
+            continue
+        col = data[name]
+        if isinstance(col.dtype, pl.Array):
+            mat = np.asarray(col.to_numpy(), dtype=float)
+            if name in para and mat.shape[1] > 1:
+                vs[name] = np.array(
+                    [[_median_type3(mat[:, j]) for j in range(mat.shape[1])]]
+                )
+                continue
+            x = mat.ravel()
+        elif _is_factor_like_col(col):
+            levels = list(_factor_levels(col))
+            if not levels:
+                continue
+            counts = dict(
+                col.drop_nulls().rename("v").value_counts(name="n").iter_rows()
+            )
+            top = max(counts.values(), default=0)
+            vs[name] = _VsFactor(
+                next(lv for lv in levels if counts.get(lv, 0) == top), levels
+            )
+            continue
+        else:
+            x = col.cast(pl.Float64).to_numpy()
+        x = x[~np.isnan(x)]
+        if x.size:
+            vs[name] = np.array([x.min(), _median_type3(x), x.max()])
+        else:
+            vs[name] = np.array([np.inf, np.nan, -np.inf])
+    return vs
+
+
+def _median_type3(x: np.ndarray) -> float:
+    """``quantile(x, 0.5, type = 3, na.rm = TRUE)``, an observed value."""
+    x = np.asarray(x, dtype=float)
+    x = x[~np.isnan(x)]
+    return float(r_quantile(x, [0.5], type=3)[0]) if x.size else float("nan")
+
+
+def _grid_axis(v, n_grid: int) -> np.ndarray:
+    """vis.gam's grid for one ``view`` axis from its ``var_summary``
+    entry: a factor's ``fac.seq`` (the first ``n_grid`` levels when there
+    are more, else runs of ``n_grid %/% levels`` of each level, padded with
+    the last), a number's ``seq(min, max, length = n_grid)``."""
+    if isinstance(v, _VsFactor):
+        levels = list(v.levels)
         fn = len(levels)
-        if fn >= n_grid:
+        if fn > n_grid:
             return np.array(levels[:n_grid], dtype=object)
         ln = n_grid // fn
-        out = np.array(
+        return np.array(
             [lev for lev in levels for _ in range(ln)]
             + [levels[-1]] * (n_grid - ln * fn),
             dtype=object,
         )
-        return out
-    arr = col.drop_nulls().to_numpy().astype(float)
-    return np.linspace(float(arr.min()), float(arr.max()), n_grid)
+    return np.linspace(float(np.min(v)), float(np.max(v)), n_grid)
 
 
 def _too_far_mask(

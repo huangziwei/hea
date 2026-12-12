@@ -12,5 +12,8 @@
       "levels": ["nonchilled", "chilled"],
       "ordered": false
     }
+  },
+  "storage": {
+    "conc": "double"
   }
 }

@@ -6,7 +6,8 @@ ports of R's ``src/nmath/`` C kernels (Cody pnorm, Wichura qnorm, Welinder
 pgamma, TOMS 708 pbeta, Loader dpois/dbinom, AS 91/109 qgamma/qbeta) — so
 ``hea.R`` d/p/q is 0-ulp to R, not scipy's ~1-3 ulp approximations. ``unif`` is
 an exact closed-form port of nmath/{dunif,punif,qunif}.c (no special functions).
-The **non-central** variants (``ncp != 0``), the studentized range
+The **non-central** variants (any ``ncp`` given, 0 included, as R
+dispatches on ``missing(ncp)``), the studentized range
 (``ptukey``/``qtukey``) and the hypergeometric (``dhyper``/``phyper``) are also
 ported from nmath (dnt/pnt/qnt, dnf/pnf/qnf, dnchisq/pnchisq/qnchisq, pnbeta,
 ptukey/qtukey, dhyper/phyper). The pure-Python reference is 0-ulp to R (except a
@@ -28,11 +29,14 @@ omitted — ``df`` is too common as a DataFrame variable; use
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
 
+from .._rmath1 import r_exp, r_expm1, r_log1p
+from .._rpow import _r_pow_scalar, _rpow
 from . import nmath as _nm
-from ._shared import NamedVector
+from ._shared import NamedVector, _rfma_vec
 from .rng import RMersenneTwister
 
 _R_RNG: RMersenneTwister | None = None
@@ -48,6 +52,12 @@ def _r_rng() -> RMersenneTwister:
 
         _R_RNG = RMersenneTwister(int(time.time()) & 0x7FFFFFFF)
     return _R_RNG
+
+
+def _nas_produced(nan: np.ndarray) -> None:
+    """R's ``random1``/``random2`` warning when a draw is NaN."""
+    if nan.any():
+        warnings.warn("NAs produced", RuntimeWarning, stacklevel=3)
 
 
 def _recycle(p, n: int) -> np.ndarray:
@@ -95,40 +105,43 @@ def rnorm(n, mean=0, sd=1):
     if isinstance(n, pl.Expr):
         rng = _r_rng()
         return pl.int_range(0, n).map_elements(
-            lambda _: mean + sd * rng.norm_rand(),
+            lambda _: rng.rnorm(None, mean, sd),
             return_dtype=pl.Float64,
         )
     return _r_rng().rnorm(int(n), mean=mean, sd=sd)
 
 
-def dt(x, df, ncp=0, log=False):
-    """R's ``dt`` — bit-exact via ported dt / dnt (nmath/dt.c, dnt.c)."""
-    if np.all(np.asarray(ncp) == 0):
+def dt(x, df, ncp=None, log=False):
+    """R's ``dt`` — bit-exact via ported dt / dnt (nmath/dt.c, dnt.c): ``dt``
+    when ``ncp`` is not given, ``dnt`` when it is (R's ``missing(ncp)``)."""
+    if ncp is None:
         return _nm._disp("dt", _nm.dt, [x, df], (log,))
     return _nm._disp("dnt", _nm.dnt, [x, df, ncp], (log,))
 
 
-def pt(q, df, ncp=0, lower_tail=True, log_p=False):
-    """R's ``pt`` — bit-exact via ported pt / pnt (nmath/pt.c, pnt.c AS 243)."""
-    if np.all(np.asarray(ncp) == 0):
+def pt(q, df, ncp=None, lower_tail=True, log_p=False):
+    """R's ``pt`` — bit-exact via ported pt / pnt (nmath/pt.c, pnt.c AS 243):
+    ``pt`` when ``ncp`` is not given, ``pnt`` when it is."""
+    if ncp is None:
         return _nm._disp("pt", _nm.pt, [q, df], (lower_tail, log_p))
     return _nm._disp("pnt", _nm.pnt, [q, df, ncp], (lower_tail, log_p))
 
 
-def qt(p, df, ncp=0, lower_tail=True, log_p=False):
-    """R's ``qt`` — bit-exact via ported qt / qnt (nmath/qt.c, qnt.c)."""
-    if np.all(np.asarray(ncp) == 0):
+def qt(p, df, ncp=None, lower_tail=True, log_p=False):
+    """R's ``qt`` — bit-exact via ported qt / qnt (nmath/qt.c, qnt.c): ``qt``
+    when ``ncp`` is not given, ``qnt`` when it is."""
+    if ncp is None:
         return _nm._disp("qt", _nm.qt, [p, df], (lower_tail, log_p))
     return _nm._disp("qnt", _nm.qnt, [p, df, ncp], (lower_tail, log_p))
 
 
-def rt(n, df, ncp=0):
-    """R: ``rt(n, df, ncp=0)`` on R's MT stream (bit-exact). Central: per-element
-    ``norm_rand()/sqrt(rchisq(df)/df)``. Noncentral: R's block form
-    ``rnorm(n, ncp)/sqrt(rchisq(n, df)/df)``."""
+def rt(n, df, ncp=None):
+    """R: ``rt(n, df, ncp)`` on R's MT stream (bit-exact). Without ``ncp``:
+    per-element ``norm_rand()/sqrt(rchisq(df)/df)``. With it (0 included):
+    R's block form ``rnorm(n, ncp)/sqrt(rchisq(n, df)/df)``."""
     rng = _r_rng()
     nn = int(n)
-    if np.all(np.asarray(ncp) == 0):
+    if ncp is None:
         return rng.rt_n(_recycle(df, nn))
     num = rng.rnorm(nn, mean=_recycle(ncp, nn))
     dfv = _recycle(df, nn)
@@ -136,29 +149,39 @@ def rt(n, df, ncp=0):
     return num / np.sqrt(den / dfv)
 
 
-def pf(q, df1, df2, ncp=0, lower_tail=True, log_p=False):
-    """R's ``pf`` — bit-exact via ported pf / pnf (nmath/pf.c, pnf.c)."""
-    if np.all(np.asarray(ncp) == 0):
+def df(x, df1, df2, ncp=None, log=False):
+    """R's ``df`` — the F density (nmath/df.c), or ``dnf`` (nmath/dnf.c)
+    when ``ncp`` is given."""
+    if ncp is None:
+        return _nm._disp("df", _nm.df, [x, df1, df2], (log,))
+    return _nm._disp("dnf", _nm.dnf, [x, df1, df2, ncp], (log,))
+
+
+def pf(q, df1, df2, ncp=None, lower_tail=True, log_p=False):
+    """R's ``pf`` — bit-exact via ported pf / pnf (nmath/pf.c, pnf.c): ``pf``
+    when ``ncp`` is not given, ``pnf`` when it is."""
+    if ncp is None:
         return _nm._disp("pf", _nm.pf, [q, df1, df2], (lower_tail, log_p))
     return _nm._disp("pnf", _nm.pnf, [q, df1, df2, ncp], (lower_tail, log_p))
 
 
-def qf(p, df1, df2, ncp=0, lower_tail=True, log_p=False):
-    """R's ``qf`` — bit-exact via ported qf / qnf (nmath/qf.c, qnf.c)."""
-    if np.all(np.asarray(ncp) == 0):
+def qf(p, df1, df2, ncp=None, lower_tail=True, log_p=False):
+    """R's ``qf`` — bit-exact via ported qf / qnf (nmath/qf.c, qnf.c): ``qf``
+    when ``ncp`` is not given, ``qnf`` when it is."""
+    if ncp is None:
         return _nm._disp("qf", _nm.qf, [p, df1, df2], (lower_tail, log_p))
     return _nm._disp("qnf", _nm.qnf, [p, df1, df2, ncp], (lower_tail, log_p))
 
 
-def rf(n, df1, df2, ncp=0):
-    """R: ``rf(n, df1, df2, ncp=0)`` on R's MT stream (bit-exact). Central:
-    per-element. Noncentral: R's block form
+def rf(n, df1, df2, ncp=None):
+    """R: ``rf(n, df1, df2, ncp)`` on R's MT stream (bit-exact). Without
+    ``ncp``: per-element. With it (0 included): R's block form
     ``(rchisq(n, df1, ncp)/df1)/(rchisq(n, df2)/df2)``."""
     rng = _r_rng()
     nn = int(n)
     d1 = _recycle(df1, nn)
     d2 = _recycle(df2, nn)
-    if np.all(np.asarray(ncp) == 0):
+    if ncp is None:
         return rng.rf_n(d1, d2)
     ncpv = _recycle(ncp, nn)
     num = rng.rchisq_n(d1, ncpv) / d1
@@ -166,43 +189,49 @@ def rf(n, df1, df2, ncp=0):
     return num / den
 
 
-def dchisq(x, df, ncp=0):
-    if np.all(np.asarray(ncp) == 0):
+def dchisq(x, df, ncp=None, log=False):
+    """R's ``dchisq``: ``dgamma(x, df/2, 2)`` (nmath/dchisq.c) when ``ncp`` is
+    not given, ``dnchisq`` when it is (R's ``missing(ncp)``)."""
+    if ncp is None:
         return _nm._disp(
-            "dgamma", _nm.dgamma, [x, np.asarray(df, float) / 2.0, 2.0], (False,)
+            "dgamma", _nm.dgamma, [x, np.asarray(df, float) / 2.0, 2.0], (log,)
         )
-    return _nm._disp("dnchisq", _nm.dnchisq, [x, df, ncp], (False,))
+    return _nm._disp("dnchisq", _nm.dnchisq, [x, df, ncp], (log,))
 
 
-def pchisq(q, df, ncp=0, lower_tail=True):
-    if np.all(np.asarray(ncp) == 0):
+def pchisq(q, df, ncp=None, lower_tail=True, log_p=False):
+    """R's ``pchisq``: ``pgamma(q, df/2, 2)`` (nmath/pchisq.c) when ``ncp`` is
+    not given, ``pnchisq`` when it is, 0 included."""
+    if ncp is None:
         return _nm._disp(
             "pgamma",
             _nm.pgamma,
             [q, np.asarray(df, float) / 2.0, 2.0],
-            (lower_tail, False),
+            (lower_tail, log_p),
         )
-    return _nm._disp("pnchisq", _nm.pnchisq, [q, df, ncp], (lower_tail, False))
+    return _nm._disp("pnchisq", _nm.pnchisq, [q, df, ncp], (lower_tail, log_p))
 
 
-def qchisq(p, df, ncp=0, lower_tail=True):
-    if np.all(np.asarray(ncp) == 0):
+def qchisq(p, df, ncp=None, lower_tail=True, log_p=False):
+    """R's ``qchisq``: ``qgamma(p, df/2, 2)`` (nmath/qchisq.c) when ``ncp`` is
+    not given, ``qnchisq`` when it is, 0 included."""
+    if ncp is None:
         return _nm._disp(
             "qgamma",
             _nm.qgamma,
             [p, np.asarray(df, float) / 2.0, 2.0],
-            (lower_tail, False),
+            (lower_tail, log_p),
         )
-    return _nm._disp("qnchisq", _nm.qnchisq, [p, df, ncp], (lower_tail, False))
+    return _nm._disp("qnchisq", _nm.qnchisq, [p, df, ncp], (lower_tail, log_p))
 
 
-def rchisq(n, df, ncp=0):
-    """R: ``rchisq(n, df, ncp=0)`` — per-element ``rnchisq`` on R's MT stream
-    (bit-exact)."""
+def rchisq(n, df, ncp=None):
+    """R: ``rchisq(n, df, ncp)`` on R's MT stream (bit-exact): per-element
+    ``rnchisq``, which at ``ncp`` 0 is ``rchisq``'s ``rgamma(df/2, 2)``."""
     rng = _r_rng()
     nn = int(n)
     dfv = _recycle(df, nn)
-    ncpv = _recycle(ncp, nn)
+    ncpv = _recycle(0.0 if ncp is None else ncp, nn)
     return rng.rchisq_n(dfv, ncpv)
 
 
@@ -258,74 +287,55 @@ def _scalar_in(*xs) -> bool:
 
 
 def dunif(x, min=0, max=1, log=False):
-    """R's ``dunif`` — exact port of nmath/dunif.c."""
-    x = np.asarray(x, float)
-    a = np.asarray(min, float)
-    b = np.asarray(max, float)
-    inside = (a <= x) & (x <= b)
+    """R's ``dunif`` (nmath/dunif.c)."""
+    xx, a, b = np.broadcast_arrays(*(np.asarray(v, float) for v in (x, min, max)))
     with np.errstate(divide="ignore", invalid="ignore"):
-        out = (
-            np.where(inside, -np.log(b - a), -np.inf)
-            if log
-            else np.where(inside, 1.0 / (b - a), 0.0)
-        )
-    out = np.asarray(out, float)
-    out = np.where((b <= a) | np.isnan(x) | np.isnan(a) | np.isnan(b), np.nan, out)
-    return float(out) if _scalar_in(x, a, b) else out
+        inside = -np.log(b - a) if log else 1.0 / (b - a)
+    out = np.where((a <= xx) & (xx <= b), inside, -np.inf if log else 0.0)
+    out = np.where(b <= a, np.nan, out)
+    out = np.where(np.isnan(xx) | np.isnan(a) | np.isnan(b), xx + a + b, out)
+    return float(out) if _scalar_in(x, min, max) else out
 
 
 def punif(q, min=0, max=1, lower_tail=True, log_p=False):
-    """R's ``punif`` — exact port of nmath/punif.c."""
-    q = np.asarray(q, float)
-    a = np.asarray(min, float)
-    b = np.asarray(max, float)
+    """R's ``punif`` (nmath/punif.c)."""
+    x, a, b = np.broadcast_arrays(*(np.asarray(v, float) for v in (q, min, max)))
     with np.errstate(divide="ignore", invalid="ignore"):
-        lower = np.clip((q - a) / (b - a), 0.0, 1.0)  # x>=b -> 1, x<=a -> 0
-    p = lower if lower_tail else 1.0 - lower
-    if log_p:
-        with np.errstate(divide="ignore"):
-            p = np.log(p)
-    p = np.asarray(p, float)
-    bad = (
-        (b < a)
-        | ~np.isfinite(a)
-        | ~np.isfinite(b)
-        | np.isnan(q)
-        | np.isnan(a)
-        | np.isnan(b)
-    )
-    p = np.where(bad, np.nan, p)
-    return float(p) if _scalar_in(q, a, b) else p
+        v = (x - a) / (b - a) if lower_tail else (b - x) / (b - a)
+        if log_p:
+            v = np.log(v)
+    d0, d1 = (-np.inf, 0.0) if log_p else (0.0, 1.0)  # R_D__0, R_D__1
+    if not lower_tail:
+        d0, d1 = d1, d0
+    out = np.where(x >= b, d1, np.where(x <= a, d0, v))
+    out = np.where((b < a) | ~np.isfinite(a) | ~np.isfinite(b), np.nan, out)
+    out = np.where(np.isnan(x) | np.isnan(a) | np.isnan(b), x + a + b, out)
+    return float(out) if _scalar_in(q, min, max) else out
 
 
 def qunif(p, min=0, max=1, lower_tail=True, log_p=False):
-    """R's ``qunif`` — exact port of nmath/qunif.c."""
-    p = np.asarray(p, float)
-    a = np.asarray(min, float)
-    b = np.asarray(max, float)
-    if log_p:
-        pv = np.exp(p) if lower_tail else -np.expm1(p)
-    else:
-        pv = p if lower_tail else 1.0 - p
-    out = np.asarray(a + pv * (b - a), float)
-    p01_bad = (pv < 0.0) | (pv > 1.0)
-    bad = (
-        p01_bad
-        | (b < a)
-        | ~np.isfinite(a)
-        | ~np.isfinite(b)
-        | np.isnan(p)
-        | np.isnan(a)
-        | np.isnan(b)
-    )
-    out = np.where(bad, np.nan, out)
-    return float(out) if _scalar_in(p, a, b) else out
+    """R's ``qunif`` (nmath/qunif.c): ``a + R_DT_qIv(p) * (b - a)``, one
+    multiply-add."""
+    pp, a, b = np.broadcast_arrays(*(np.asarray(v, float) for v in (p, min, max)))
+    with np.errstate(over="ignore", invalid="ignore"):
+        if log_p:
+            qiv = np.exp(pp) if lower_tail else -np.expm1(pp)
+        else:
+            qiv = pp if lower_tail else 0.5 - pp + 0.5
+        out = _rfma_vec(qiv, b - a, a)
+    out = np.where(b == a, a, out)
+    p01 = (pp > 0.0) if log_p else ((pp < 0.0) | (pp > 1.0))  # R_Q_P01_check
+    out = np.where(p01 | ~np.isfinite(a) | ~np.isfinite(b) | (b < a), np.nan, out)
+    out = np.where(np.isnan(pp) | np.isnan(a) | np.isnan(b), pp + a + b, out)
+    return float(out) if _scalar_in(p, min, max) else out
 
 
 def runif(n, min=0, max=1):
-    """R: ``runif(n, min=0, max=1)`` — on R's global MT stream (bit-exact)."""
-    u = _r_rng().unif_rand(int(n))
-    return min + (max - min) * u
+    """R: ``runif(n, min=0, max=1)`` on R's MT stream — nmath's ``runif`` per
+    element: NaN for a non-finite bound or ``max < min``, ``min`` itself
+    (drawing nothing) when ``min == max``, otherwise ``min + (max - min)*u``
+    fused as R's arm64 build computes it."""
+    return _r_rng().runif(int(n), min, max)
 
 
 def dexp(x, rate=1, log=False):
@@ -387,29 +397,46 @@ def rgamma(n, shape, rate=1, scale=None):
     return rng.rgamma_n(sh, sc)
 
 
-def dbeta(x, shape1, shape2, log=False):
-    """R's ``dbeta`` — bit-exact via ported dbeta (nmath/dbeta.c)."""
-    return _nm._disp("dbeta", _nm.dbeta, [x, shape1, shape2], (log,))
+def dbeta(x, shape1, shape2, ncp=None, log=False):
+    """R's ``dbeta`` — bit-exact via ported dbeta / dnbeta (nmath/dbeta.c,
+    dnbeta.c): ``dbeta`` when ``ncp`` is not given, ``dnbeta`` when it is."""
+    if ncp is None:
+        return _nm._disp("dbeta", _nm.dbeta, [x, shape1, shape2], (log,))
+    return _nm._disp("dnbeta", _nm.dnbeta, [x, shape1, shape2, ncp], (log,))
 
 
-def pbeta(q, shape1, shape2, lower_tail=True, log_p=False):
-    """R's ``pbeta`` — bit-exact via ported pbeta (nmath/toms708 bratio)."""
-    return _nm._disp("pbeta", _nm.pbeta, [q, shape1, shape2], (lower_tail, log_p))
+def pbeta(q, shape1, shape2, ncp=None, lower_tail=True, log_p=False):
+    """R's ``pbeta`` — bit-exact via ported pbeta (nmath/toms708 bratio) when
+    ``ncp`` is not given, ``pnbeta`` (pnbeta.c) when it is."""
+    if ncp is None:
+        return _nm._disp("pbeta", _nm.pbeta, [q, shape1, shape2], (lower_tail, log_p))
+    return _nm._disp(
+        "pnbeta", _nm.pnbeta, [q, shape1, shape2, ncp], (lower_tail, log_p)
+    )
 
 
-def qbeta(p, shape1, shape2, lower_tail=True, log_p=False):
-    """R's ``qbeta`` — bit-exact via ported qbeta (nmath/qbeta.c, AS 109)."""
-    return _nm._disp("qbeta", _nm.qbeta, [p, shape1, shape2], (lower_tail, log_p))
+def qbeta(p, shape1, shape2, ncp=None, lower_tail=True, log_p=False):
+    """R's ``qbeta`` — bit-exact via ported qbeta (nmath/qbeta.c, AS 109) when
+    ``ncp`` is not given, ``qnbeta`` (qnbeta.c) when it is."""
+    if ncp is None:
+        return _nm._disp("qbeta", _nm.qbeta, [p, shape1, shape2], (lower_tail, log_p))
+    return _nm._disp(
+        "qnbeta", _nm.qnbeta, [p, shape1, shape2, ncp], (lower_tail, log_p)
+    )
 
 
-def rbeta(n, shape1, shape2):
-    """R: ``rbeta(n, shape1, shape2)`` — Cheng's BB/BC algorithm on R's MT
-    stream (bit-exact)."""
+def rbeta(n, shape1, shape2, ncp=None):
+    """R: ``rbeta(n, shape1, shape2, ncp)`` on R's MT stream (bit-exact).
+    Without ``ncp``: Cheng's BB/BC algorithm. With it (0 included): R's
+    ``X <- rchisq(n, 2*shape1, ncp = ncp); X/(X + rchisq(n, 2*shape2))``."""
     rng = _r_rng()
     nn = int(n)
     s1 = _recycle(shape1, nn)
     s2 = _recycle(shape2, nn)
-    return rng.rbeta_n(s1, s2)
+    if ncp is None:
+        return rng.rbeta_n(s1, s2)
+    x = rng.rchisq_n(2.0 * s1, _recycle(ncp, nn))
+    return x / (x + rng.rchisq_n(2.0 * s2, np.zeros(nn)))
 
 
 def dcauchy(x, location=0, scale=1, log=False):
@@ -428,14 +455,22 @@ def qcauchy(p, location=0, scale=1, lower_tail=True, log_p=False):
 
 
 def rcauchy(n, location=0, scale=1):
-    """R: ``rcauchy(n, location=0, scale=1)`` — ``location + scale*tan(pi*U)``
-    on R's MT stream (bit-exact for finite location, scale > 0)."""
-    rng = _r_rng()
+    """R: ``rcauchy(n, location=0, scale=1)`` on R's MT stream — nmath's
+    ``rcauchy`` per element: NaN for a NaN location or a non-finite or
+    negative scale, ``location`` (drawing nothing) for a zero scale or an
+    infinite location, otherwise ``location + scale*tan(pi*u)`` fused as R's
+    arm64 build computes it."""
     nn = int(n)
     loc = _recycle(location, nn)
     sc = _recycle(scale, nn)
-    u = np.asarray(rng.unif_rand(nn), dtype=float)
-    return loc + sc * np.tan(np.pi * u)
+    nan = np.isnan(loc) | ~np.isfinite(sc) | (sc < 0.0)
+    draw = ~nan & (sc != 0.0) & np.isfinite(loc)
+    out = np.where(nan, np.nan, loc)
+    if draw.any():
+        u = np.asarray(_r_rng().unif_rand(int(draw.sum())), dtype=float)
+        out[draw] = _rfma_vec(sc[draw], np.tan(np.pi * u), loc[draw])
+    _nas_produced(nan)
+    return out
 
 
 def dlogis(x, location=0, scale=1, log=False):
@@ -454,14 +489,22 @@ def qlogis(p, location=0, scale=1, lower_tail=True, log_p=False):
 
 
 def rlogis(n, location=0, scale=1):
-    """R: ``rlogis(n, location=0, scale=1)`` — ``location + scale*log(U/(1-U))``
-    on R's MT stream (bit-exact for finite location, scale > 0)."""
-    rng = _r_rng()
+    """R: ``rlogis(n, location=0, scale=1)`` on R's MT stream — nmath's
+    ``rlogis`` per element: NaN for a NaN location or a non-finite scale,
+    ``location`` (drawing nothing) for a zero scale or an infinite location,
+    otherwise ``location + scale*log(u/(1-u))`` fused as R's arm64 build
+    computes it."""
     nn = int(n)
     loc = _recycle(location, nn)
     sc = _recycle(scale, nn)
-    u = np.asarray(rng.unif_rand(nn), dtype=float)
-    return loc + sc * np.log(u / (1.0 - u))
+    nan = np.isnan(loc) | ~np.isfinite(sc)
+    draw = ~nan & (sc != 0.0) & np.isfinite(loc)
+    out = np.where(nan, np.nan, loc)
+    if draw.any():
+        u = np.asarray(_r_rng().unif_rand(int(draw.sum())), dtype=float)
+        out[draw] = _rfma_vec(sc[draw], np.log(u / (1.0 - u)), loc[draw])
+    _nas_produced(nan)
+    return out
 
 
 def dlnorm(x, meanlog=0, sdlog=1, log=False):
@@ -480,9 +523,18 @@ def qlnorm(p, meanlog=0, sdlog=1, lower_tail=True, log_p=False):
 
 
 def rlnorm(n, meanlog=0, sdlog=1):
-    """R: ``rlnorm(n, meanlog=0, sdlog=1)`` — ``exp(rnorm(meanlog, sdlog))`` on
-    R's MT stream (bit-exact)."""
-    return np.exp(rnorm(n, meanlog, sdlog))
+    """R: ``rlnorm(n, meanlog=0, sdlog=1)`` — nmath's ``rlnorm``,
+    ``exp(rnorm(meanlog, sdlog))`` per element, NaN for a NaN ``meanlog`` or
+    a non-finite or negative ``sdlog``, on R's MT stream."""
+    nn = int(n)
+    ml = _recycle(meanlog, nn)
+    sl = _recycle(sdlog, nn)
+    nan = np.isnan(ml) | ~np.isfinite(sl) | (sl < 0.0)
+    out = np.full(nn, np.nan)
+    if (~nan).any():
+        out[~nan] = np.exp(_r_rng().rnorm(int((~nan).sum()), ml[~nan], sl[~nan]))
+    _nas_produced(nan)
+    return out
 
 
 def dweibull(x, shape, scale=1, log=False):
@@ -558,22 +610,34 @@ def qsignrank(p, n, lower_tail=True, log_p=False):
 
 
 def dwilcox(x, m, n, log=False):
-    """R's ``dwilcox`` — density of the Wilcoxon rank-sum (Mann-Whitney) stat."""
-    return _nm._vec(lambda xx, mm, nn: _nm.dwilcox(xx, mm, nn, log), x, m, n)
+    """R's ``dwilcox`` — density of the Wilcoxon rank-sum (Mann-Whitney) stat.
+    The elements share nmath's cache, which is freed on return, as in R."""
+    try:
+        return _nm._vec(lambda xx, mm, nn: _nm.dwilcox(xx, mm, nn, log), x, m, n)
+    finally:
+        _nm.wilcox_free()
 
 
 def pwilcox(q, m, n, lower_tail=True, log_p=False):
-    """R's ``pwilcox`` — CDF of the Wilcoxon rank-sum (Mann-Whitney) statistic."""
-    return _nm._vec(
-        lambda qq, mm, nn: _nm.pwilcox(qq, mm, nn, lower_tail, log_p), q, m, n
-    )
+    """R's ``pwilcox`` — CDF of the Wilcoxon rank-sum (Mann-Whitney) statistic.
+    The elements share nmath's cache, which is freed on return, as in R."""
+    try:
+        return _nm._vec(
+            lambda qq, mm, nn: _nm.pwilcox(qq, mm, nn, lower_tail, log_p), q, m, n
+        )
+    finally:
+        _nm.wilcox_free()
 
 
 def qwilcox(p, m, n, lower_tail=True, log_p=False):
-    """R's ``qwilcox`` — quantile of the Wilcoxon rank-sum (Mann-Whitney) stat."""
-    return _nm._vec(
-        lambda pp, mm, nn: _nm.qwilcox(pp, mm, nn, lower_tail, log_p), p, m, n
-    )
+    """R's ``qwilcox`` — quantile of the Wilcoxon rank-sum (Mann-Whitney) stat.
+    The elements share nmath's cache, which is freed on return, as in R."""
+    try:
+        return _nm._vec(
+            lambda pp, mm, nn: _nm.qwilcox(pp, mm, nn, lower_tail, log_p), p, m, n
+        )
+    finally:
+        _nm.wilcox_free()
 
 
 def dhyper(x, m, n, k, log=False):
@@ -705,6 +769,75 @@ def rnbinom(n, size, prob=None, mu=None):
     return np.array([rng.rnbinom_prob(float(sz[i]), float(pr[i])) for i in range(nn)])
 
 
+def _rinvgauss(rng, n, mean=1.0, shape=None, dispersion=1.0):
+    """statmod 1.5.2's ``rinvgauss`` (``R/invgauss.R``) on ``rng``, line by
+    line: ``1/shape`` replaces the dispersion, ``mean`` and the dispersion are
+    recycled to ``n``; an infinite mean with a valid dispersion is
+    ``rnorm(m)^(-2) / phi``, drawn first; an infinite dispersion gives 0 and
+    any other non-positive or non-finite parameter NA. The rest draw
+    ``Y = rnorm(n)^2`` and then ``runif(n)``: with ``Yphi = Y*phi*mu`` the
+    smaller root ``X1`` is ``1 + Yphi/2*(1 - sqrt(1 + 4/Yphi))``, or
+    ``1/Yphi`` past ``Yphi > 5e5``, taken when ``u < 1/(1 + X1)`` and
+    ``1/X1`` otherwise, times ``mu``. Each step is one R vector operation, so
+    numpy's elementwise arithmetic in the same order is R's."""
+    if shape is not None:
+        with np.errstate(divide="ignore"):
+            dispersion = 1.0 / np.asarray(shape, dtype=float)
+    n = np.size(n) if np.ndim(n) > 0 and np.size(n) > 1 else int(np.asarray(n).item())
+    if n < 0:
+        raise ValueError("n can't be negative")
+    mean = np.atleast_1d(np.asarray(mean, dtype=float))
+    dispersion = np.atleast_1d(np.asarray(dispersion, dtype=float))
+    if n == 0 or mean.size == 0 or dispersion.size == 0:
+        return np.zeros(0)
+    mu = np.resize(mean, n)
+    phi = np.resize(dispersion, n)
+    r = np.zeros(n)
+    with np.errstate(invalid="ignore"):
+        phi_ok = (phi > 0) & np.isfinite(phi)
+        i = (mu > 0) & np.isfinite(mu) & phi_ok
+    if not i.all():
+        j = ~i
+        jj = np.flatnonzero(j)
+        invchisq = jj[(mu[jj] == np.inf) & phi_ok[jj]]
+        if invchisq.size:
+            r[invchisq] = (
+                _rpow(np.asarray(rng.rnorm(invchisq.size)), -2.0) / phi[invchisq]
+            )
+            j[invchisq] = False
+        jj = np.flatnonzero(j)
+        infdisp = jj[phi[jj] == np.inf]
+        r[infdisp] = 0.0
+        j[infdisp] = False
+        r[j] = np.nan
+        n = int(i.sum())
+        if n == 0:
+            return r
+    z = np.asarray(rng.rnorm(n), dtype=float)
+    y = z * z
+    yphi = y * phi[i] * mu[i]
+    big = yphi > 5e5
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if big.any():
+            x1 = y.copy()
+            x1[big] = 1.0 / yphi[big]
+            sm = yphi[~big]
+            x1[~big] = 1.0 + sm / 2.0 * (1.0 - np.sqrt(1.0 + 4.0 / sm))
+        else:
+            x1 = 1.0 + yphi / 2.0 * (1.0 - np.sqrt(1.0 + 4.0 / yphi))
+        firstroot = np.asarray(rng.runif(n), dtype=float) < 1.0 / (1.0 + x1)
+        ri = np.where(firstroot, x1, 1.0 / x1)
+    r[i] = mu[i] * ri
+    return r
+
+
+def rinvgauss(n, mean=1.0, shape=None, dispersion=1.0):
+    """statmod's ``rinvgauss(n, mean = 1, shape = NULL, dispersion = 1)``:
+    inverse Gaussian variates on R's MT stream, bit-exact (the sampler
+    lme4's ``simulate`` uses for an ``inverse.gaussian`` GLMM)."""
+    return _rinvgauss(_r_rng(), n, mean, shape, dispersion)
+
+
 def rhyper(nn, m, n, k):
     """R: ``rhyper(nn, m, n, k)`` — ``nn`` hypergeometric variates: white balls
     drawn when ``k`` are taken from ``m`` white + ``n`` black, on R's MT stream
@@ -769,26 +902,33 @@ def r2dtable(n, r, c):
 
 
 def rWishart(n, df, Sigma):
-    """R: ``rWishart(n, df, Sigma)`` — ``n`` draws from Wishart(df, Sigma) on R's
-    MT stream (rWishart.c, Bartlett decomposition). Returns a (p, p, n) array.
-    The RNG stream is bit-exact; the Cholesky/crossprod carry platform-BLAS
-    rounding (a few ulp vs R's reference BLAS, not a port discrepancy)."""
-    from scipy.linalg import cholesky
+    """R: ``rWishart(n, df, Sigma)`` (rWishart.c) — ``n`` draws from
+    Wishart(df, Sigma) on R's MT stream, as a (p, p, n) array: LAPACK
+    ``dpotrf('U')`` of ``Sigma`` once, then per draw the upper Bartlett
+    factor ``A`` (``std_rWishart_factor``), ``A := A U`` by BLAS
+    ``dtrmm('R', 'U', 'N', 'N')`` and ``A'A`` by ``dsyrk('U', 'T')``, its
+    upper triangle copied to the lower — R's LAPACK and BLAS calls
+    (:func:`hea._rlinalg.r_dpotrf`, :mod:`hea._rblas`)."""
+    from hea._rblas import dsyrk, dtrmm
+    from hea._rlinalg import r_dpotrf
 
     Sigma = np.asarray(Sigma, dtype=float)
     if Sigma.ndim != 2 or Sigma.shape[0] != Sigma.shape[1]:
-        raise ValueError("'Sigma' must be a square, real matrix")
+        raise ValueError("'scal' must be a square, real matrix")
     p = Sigma.shape[0]
     nn = int(n)
     if nn <= 0:
         nn = 1
-    r_chol = cholesky(Sigma, lower=False)  # dpotrf "U": R'R = Sigma
+    U, info = r_dpotrf(Sigma)
+    if info:
+        raise ValueError("'scal' matrix is not positive-definite")
     rng = _r_rng()
     out = np.empty((p, p, nn), dtype=float)
     for j in range(nn):
-        a = rng.std_rwishart_factor(float(df), p)  # upper-tri Bartlett factor
-        m = a @ r_chol  # tmp = A · R  (dtrmm)
-        out[:, :, j] = m.T @ m  # crossprod (dsyrk)
+        a = rng.std_rwishart_factor(float(df), p)
+        a = dtrmm(1.0, U, a, side=1)
+        c = dsyrk(1.0, a, trans=1)
+        out[:, :, j] = np.triu(c) + np.triu(c, 1).T
     return out
 
 
@@ -809,9 +949,9 @@ def pbirthday(n, classes=365, coincident=2):
         return 0.0
     if n > c * (k - 1):
         return 1.0
-    lhs = n * math.exp(-n / (c * k)) / (1 - n / (c * (k + 1))) ** (1.0 / k)
+    lhs = n * r_exp(-n / (c * k)) / _r_pow_scalar(1 - n / (c * (k + 1)), 1.0 / k)
     lxx = k * math.log(lhs) - (k - 1) * math.log(c) - _nm._lgammafn(k + 1)
-    return float(-math.expm1(-math.exp(lxx)))
+    return float(-r_expm1(-r_exp(lxx)))
 
 
 def qbirthday(prob=0.5, classes=365, coincident=2):
@@ -825,8 +965,8 @@ def qbirthday(prob=0.5, classes=365, coincident=2):
         return 1
     if p >= 1:
         return int(c * (k - 1) + 1)
-    nn = math.exp(
-        ((k - 1) * math.log(c) + _nm._lgammafn(k + 1) + math.log(-math.log1p(-p))) / k
+    nn = r_exp(
+        ((k - 1) * math.log(c) + _nm._lgammafn(k + 1) + math.log(-r_log1p(-p))) / k
     )
     nn = math.ceil(nn)
     if pbirthday(nn, c, k) < prob:
@@ -874,4 +1014,4 @@ def dmultinom(x, size=None, prob=None, log=False):
     for xi, pi in zip(x, prob):
         acc += np.longdouble(xi * math.log(pi) - _nm._lgammafn(float(xi) + 1))
     r = _nm._lgammafn(float(size) + 1) + float(acc)
-    return r if log else math.exp(r)
+    return r if log else r_exp(r)

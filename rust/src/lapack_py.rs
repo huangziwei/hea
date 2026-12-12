@@ -5,6 +5,8 @@ use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2}
 use pyo3::prelude::*;
 
 use crate::lapack::chol::{dpotrf_u, dpotri_u, dpstrf_u};
+use crate::lapack::gecon::dgecon;
+use crate::lapack::geev::dgeev_nn;
 use crate::lapack::gesdd::{dgesdd, dgesdd_lwork};
 use crate::lapack::lu::dgesv;
 use crate::lapack::ormtr::{dormqr_l, dormqr_l_lwork};
@@ -249,6 +251,75 @@ fn r_dsyevr<'py>(
     Ok((w.into_pyarray(py), zt.into_pyarray(py), info))
 }
 
+/// LAPACK `dgeev('N', 'N', ...)` with the workspace its query returns, the
+/// call base R's `La_rg` makes for `eigen(symmetric = FALSE, only.values =
+/// TRUE)`: the copy of the matrix, `wR`, `wI` and the workspace sit where
+/// `R_alloc` puts them (each an R raw vector one byte longer, i.e. a double
+/// vector one element longer). `at` holds the columns of the matrix as its
+/// rows. Returns `(wr, wi, info)`; a negative `info` is `DGEBAL`'s, which R
+/// reports through `XERBLA`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn r_dgeev_nn<'py>(
+    py: Python<'py>,
+    at: PyReadonlyArray2<'py, f64>,
+) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>, i32)> {
+    let av = at.as_array();
+    let n = av.shape()[0];
+    if av.shape()[1] != n {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "r_dgeev_nn: the matrix must be square",
+        ));
+    }
+    let mut x = RVec::zeros(n * n + 1);
+    {
+        let s = x.as_mut_slice();
+        for j in 0..n {
+            for i in 0..n {
+                s[i + j * n] = av[[j, i]];
+            }
+        }
+    }
+    let mut wr = RVec::zeros(n + 1);
+    let mut wi = RVec::zeros(n + 1);
+    let ld = n.max(1) as i32;
+    let info = py.allow_threads(|| {
+        let mut tmp = [0.0f64; 1];
+        // SAFETY: `x` holds the `n`-by-`n` matrix at leading dimension `n`,
+        // `wr` and `wi` `n` doubles each and `tmp` the one double of the
+        // workspace query, then `work` the `lwork` doubles it returned;
+        // none of them alias.
+        unsafe {
+            let q = dgeev_nn(
+                n as i32,
+                x.as_mut_slice().as_mut_ptr(),
+                ld,
+                wr.as_mut_slice().as_mut_ptr(),
+                wi.as_mut_slice().as_mut_ptr(),
+                tmp.as_mut_ptr(),
+                -1,
+            );
+            if q != 0 {
+                return q;
+            }
+            let lwork = tmp[0] as i32;
+            let mut work = RVec::zeros(lwork.max(0) as usize + 1);
+            dgeev_nn(
+                n as i32,
+                x.as_mut_slice().as_mut_ptr(),
+                ld,
+                wr.as_mut_slice().as_mut_ptr(),
+                wi.as_mut_slice().as_mut_ptr(),
+                work.as_mut_slice().as_mut_ptr(),
+                lwork,
+            )
+        }
+    });
+    let wr = wr.as_slice()[..n].to_vec();
+    let wi = wi.as_slice()[..n].to_vec();
+    Ok((wr.into_pyarray(py), wi.into_pyarray(py), info))
+}
+
 /// LAPACK `dgeqp3` with every column free and the workspace its query
 /// returns, base R's `La_qr` for `qr(x, LAPACK = TRUE)`; `at` holds the
 /// columns of `x` as its rows. Returns `(qrt, tau, jpvt)`: the factored
@@ -483,6 +554,70 @@ fn r_dgesv<'py>(
     ))
 }
 
+/// LAPACK `dgecon`, the reciprocal condition number in the 1-norm (`norm`
+/// `"1"` or `"O"`) or the infinity norm (`"I"`) from the LU factors `lut`
+/// (the columns of the `n`-by-`n` factor as its rows) and `anorm =
+/// dlange(norm, a)`: base R's `La_solve` estimate (the 1-norm, the factor
+/// where `R_alloc` puts it, an R raw vector one byte longer, i.e. a double
+/// vector of `n*n + 1`) or, with `duplicate`, `La_dgecon`'s (the factor in
+/// `duplicate(A)`, a double vector of `n*n`). The `4 n` workspace is
+/// `R_alloc`'s in both. Returns `(rcond, info)`.
+#[pyfunction]
+#[pyo3(signature = (lut, anorm, norm = "1", duplicate = false))]
+fn r_dgecon(
+    py: Python<'_>,
+    lut: PyReadonlyArray2<'_, f64>,
+    anorm: f64,
+    norm: &str,
+    duplicate: bool,
+) -> PyResult<(f64, i32)> {
+    let lv = lut.as_array();
+    let n = lv.shape()[0];
+    if lv.shape()[1] != n {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "r_dgecon: the factor must be square",
+        ));
+    }
+    let nb = match norm.as_bytes() {
+        [c] => *c,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "r_dgecon: norm must be one character",
+            ))
+        }
+    };
+    let mut a = RVec::zeros(if duplicate { n * n } else { n * n + 1 });
+    {
+        let s = a.as_mut_slice();
+        for j in 0..n {
+            for i in 0..n {
+                s[i + j * n] = lv[[j, i]];
+            }
+        }
+    }
+    let mut work = RVec::zeros(4 * n + 1);
+    let mut iwork = vec![0i32; n.max(1)];
+    let mut rcond = 0.0f64;
+    let info = py.allow_threads(|| {
+        // SAFETY: `a` holds the `n`-by-`n` factor at leading dimension `n`
+        // (`max(1, n)` when `n` is 0, never read), `work` `4 n` doubles and
+        // `iwork` `n` integers; none of them alias.
+        unsafe {
+            dgecon(
+                nb,
+                n as i32,
+                a.as_slice().as_ptr(),
+                n.max(1) as i32,
+                anorm,
+                &mut rcond,
+                work.as_mut_slice().as_mut_ptr(),
+                iwork.as_mut_ptr(),
+            )
+        }
+    });
+    Ok((rcond, info))
+}
+
 /// LAPACK `dgesdd` with the workspace its `lwork = -1` query returns, as
 /// base R's `La_svd` calls it (`jobz` 'N', 'S' or 'A', every buffer an R
 /// vector) or mgcv's `mgcv_svd_full` (`jobz` 'O', `ldu = m`, the workspace
@@ -586,6 +721,7 @@ fn r_dgesdd<'py>(
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(r_dstedc, m)?)?;
     m.add_function(wrap_pyfunction!(r_dsyevr, m)?)?;
+    m.add_function(wrap_pyfunction!(r_dgeev_nn, m)?)?;
     m.add_function(wrap_pyfunction!(r_dgeqp3, m)?)?;
     m.add_function(wrap_pyfunction!(r_dgeqp3_jpvt, m)?)?;
     m.add_function(wrap_pyfunction!(r_dpstrf, m)?)?;
@@ -593,6 +729,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(r_dpotri, m)?)?;
     m.add_function(wrap_pyfunction!(r_dormqr_l, m)?)?;
     m.add_function(wrap_pyfunction!(r_dgesv, m)?)?;
+    m.add_function(wrap_pyfunction!(r_dgecon, m)?)?;
     m.add_function(wrap_pyfunction!(r_dgesdd, m)?)?;
     Ok(())
 }

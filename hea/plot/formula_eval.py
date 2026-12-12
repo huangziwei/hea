@@ -18,9 +18,13 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
+from .._rbase import r_max, r_min, r_sum
+from .._rmath1 import r_cos, r_exp, r_sin, r_tan
+from .._rpow import _r_mod, _rpow_ew
 from ..formula import (
     BinOp,
     Call,
+    Dot,
     Literal,
     Name,
     Paren,
@@ -58,12 +62,72 @@ def _coef(model):
 
 
 def _factor(series, levels=None, ordered=False):
-    """Lazy bridge to ``hea.R.factor`` for the formula-eval env."""
+    """``hea.R.factor`` for the formula-eval env. ``ordered`` marks only
+    the value returned, as R's ``factor(x, ordered = TRUE)`` leaves ``x``
+    as it is; the session's ordered-column names are not changed."""
     from ..R import factor as _f
 
-    if isinstance(series, pl.Series):
-        return _f(series, levels=levels, ordered=ordered)
-    return _f(pl.Series(values=series), levels=levels, ordered=ordered)
+    if not isinstance(series, pl.Series):
+        series = pl.Series(values=series)
+    out = _f(series, levels=levels)
+    if ordered:
+        out._hea_ordered = True
+    return out
+
+
+def _round(x, digits=0):
+    """Lazy bridge to ``hea.R.round`` (R's ``round``) for the formula-eval
+    env."""
+    from ..R import round as _r
+
+    return _r(_arr(x), digits)
+
+
+def _r_c(*args):
+    """base's ``c`` of atomic vectors: their values in one vector of the
+    highest of their types (logical < integer < double < character), each
+    as ``as.character`` writes it when that is character; NULL for none."""
+    from ..R.coerce import _character_values
+
+    parts = []
+    for a in args:
+        if a is None:
+            continue
+        v = a.to_numpy() if isinstance(a, pl.Series) else a
+        parts.append(np.atleast_1d(np.asarray(v)))
+    if not parts:
+        return None
+    kinds = {p.dtype.kind for p in parts}
+    if kinds & {"U", "S", "O"}:
+        return np.array(
+            [s for a in args if a is not None for s in _character_values(a)],
+            dtype=object,
+        )
+    if "f" in kinds:
+        return np.concatenate([p.astype(float) for p in parts])
+    if kinds & {"i", "u"}:
+        return np.concatenate([p.astype(np.int64) for p in parts])
+    return np.concatenate(parts)
+
+
+def _r_base(name: str):
+    """hea.R's ``name``, looked up when called."""
+
+    def call(*args, **kwargs):
+        import importlib
+
+        return getattr(importlib.import_module("hea.R"), name)(
+            *(_arr(a) for a in args), **kwargs
+        )
+
+    return call
+
+
+def _r_mean(x, na_rm=False):
+    """base's ``mean`` (hea.R's, which accumulates as R does)."""
+    from ..R import mean
+
+    return mean(_arr(x), na_rm=na_rm)
 
 
 DEFAULT_ENV: dict = {
@@ -72,20 +136,31 @@ DEFAULT_ENV: dict = {
     "coef": _coef,
     "predict": lambda m: _fitted(m),
     "factor": _factor,
-    "log": np.log,
+    "log": _r_base("log"),
     "log2": np.log2,
     "log10": np.log10,
-    "exp": np.exp,
+    "exp": r_exp,
     "sqrt": np.sqrt,
     "abs": np.abs,
-    "sin": np.sin,
-    "cos": np.cos,
-    "tan": np.tan,
-    "head": lambda x, n: np.asarray(x)[: int(n)],
-    "tail": lambda x, n: np.asarray(x)[-int(n) :],
-    "sort": np.sort,
-    "unique": np.unique,
+    "round": _round,
+    "floor": np.floor,
+    "ceiling": np.ceil,
+    "trunc": np.trunc,
+    "sin": r_sin,
+    "cos": r_cos,
+    "tan": r_tan,
+    "head": lambda x, n=6: np.asarray(_r_base("head")(x, int(n))),
+    "tail": lambda x, n=6: np.asarray(_r_base("tail")(x, int(n))),
+    "sort": _r_base("sort"),
+    "unique": _r_base("unique"),
     "rev": lambda x: np.asarray(x)[::-1],
+    "c": _r_c,
+    # base R's, missing values kept (``na.rm = FALSE``)
+    "max": r_max,
+    "min": r_min,
+    "sum": r_sum,
+    "mean": lambda x, na_rm=False: _r_mean(x, na_rm=na_rm),
+    "length": lambda x: len(_arr(x)),
 }
 
 
@@ -98,6 +173,76 @@ def _arr(x):
     return np.asarray(x)
 
 
+_COMPARE = {
+    "==": np.equal,
+    "!=": np.not_equal,
+    "<": np.less,
+    ">": np.greater,
+    "<=": np.less_equal,
+    ">=": np.greater_equal,
+}
+
+
+def _is_na(v) -> np.ndarray:
+    """R's ``is.na`` of an operand: NaN, or ``None`` (a polars null)."""
+    a = np.asarray(v)
+    if a.dtype.kind == "f":
+        return np.isnan(a)
+    if a.dtype.kind == "O":
+        return np.array(
+            [x is None or (isinstance(x, float) and np.isnan(x)) for x in a.ravel()],
+            dtype=bool,
+        ).reshape(a.shape)
+    return np.zeros(a.shape, dtype=bool)
+
+
+def _logical(values, na) -> pl.Series:
+    """A logical vector: ``values`` with NA (a polars null) where ``na``."""
+    values = np.atleast_1d(np.asarray(values, dtype=bool))
+    na = np.broadcast_to(np.atleast_1d(na), values.shape)
+    out = pl.Series(values)
+    if na.any():
+        out = out.set(pl.Series(na), None)
+    return out
+
+
+def _truth(v) -> tuple[np.ndarray, np.ndarray]:
+    """A logical operand as ``(value, is NA)``: a number is true where it is
+    not 0."""
+    na = _is_na(v)
+    a = np.asarray(v)
+    if a.dtype.kind == "O":
+        a = np.array([False if m else bool(x) for x, m in zip(a.ravel(), na.ravel())])
+        a = a.reshape(na.shape)
+    with np.errstate(invalid="ignore"):
+        return np.where(na, False, a != 0), na
+
+
+def _compare(op: str, L, R) -> pl.Series:
+    """R's comparison ``L op R``: NA where either side is NA; a number
+    compared with text compared as its text."""
+    na = _is_na(L) | _is_na(R)
+    la, ra = np.asarray(L), np.asarray(R)
+    l_text, r_text = la.dtype.kind in "OUS", ra.dtype.kind in "OUS"
+    if l_text != r_text:
+        la, ra = la.astype(str), ra.astype(str)
+    with np.errstate(invalid="ignore"):
+        if la.dtype.kind == "O" or ra.dtype.kind == "O":
+            res = np.array(
+                [
+                    False if m else bool(_COMPARE[op](a, b))
+                    for a, b, m in zip(
+                        np.broadcast_to(la, na.shape).ravel(),
+                        np.broadcast_to(ra, na.shape).ravel(),
+                        na.ravel(),
+                    )
+                ]
+            ).reshape(na.shape)
+        else:
+            res = _COMPARE[op](la, ra)
+    return _logical(res, na)
+
+
 def eval_node(node, data: pl.DataFrame | None, env: dict):
     """Walk an ``hea.formula`` AST node and return a numpy array (or scalar)."""
     if isinstance(node, Name):
@@ -105,10 +250,14 @@ def eval_node(node, data: pl.DataFrame | None, env: dict):
             return data[node.ident]  # keep as polars Series so dtype check works
         if node.ident in env:
             return env[node.ident]
-        raise NameError(
-            f"name {node.ident!r} not found in data columns or env "
-            f"(available cols: {list(data.columns) if data is not None else []})"
-        )
+        err = NameError(f"object '{node.ident}' not found")
+        # R's evaluation error has no call
+        err.r_call = None
+        raise err
+
+    if isinstance(node, Dot):
+        # outside a model formula ``.`` is an ordinary symbol
+        return eval_node(Name("."), data, env)
 
     if isinstance(node, Literal):
         if node.kind == "num":
@@ -132,7 +281,19 @@ def eval_node(node, data: pl.DataFrame | None, env: dict):
         if op == "/":
             return L / R
         if op == "^":
-            return L**R
+            return _rpow_ew(L, R)
+        if op in _COMPARE:
+            return _compare(op, L, R)
+        if op in ("&", "|"):
+            (lv, ln), (rv, rn) = _truth(L), _truth(R)
+            if op == "&":
+                # FALSE wins over NA
+                known_false = (~lv & ~ln) | (~rv & ~rn)
+                return _logical(lv & rv, (ln | rn) & ~known_false)
+            known_true = (lv & ~ln) | (rv & ~rn)
+            return _logical(lv | rv, (ln | rn) & ~known_true)
+        if op == "%%":
+            return _r_mod(np.asarray(L, dtype=float), np.asarray(R, dtype=float))
         raise ValueError(f"unsupported binary op {op!r} in expression")
 
     if isinstance(node, UnaryOp):
@@ -141,6 +302,9 @@ def eval_node(node, data: pl.DataFrame | None, env: dict):
             return -v
         if node.op == "+":
             return v
+        if node.op == "!":
+            tv, na = _truth(v)
+            return _logical(~tv, na)
         raise ValueError(f"unsupported unary op {node.op!r}")
 
     if isinstance(node, Call):

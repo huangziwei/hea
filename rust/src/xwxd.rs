@@ -8,6 +8,11 @@
 //! fusing only the remainder. The cross products are BLAS `dgemm` calls to
 //! the vendor library, as R's are.
 //!
+//! The main blocks are formed in parallel, each in its own buffer. A
+//! sub-block whose every row product is a signed zero (two levels of a
+//! factor `by`) skips its accumulation, which would leave its sums at their
+//! +0 start ([`block_is_zero`]); the result is the same bits.
+//!
 //! Layout (mgcv's): `x` is `unlist(X)`, each marginal column-major and
 //! `m[q] x p[q]`; `k` is the `n x nk` index matrix column-major and 0-based;
 //! `ks` is `nx x 2` column-major (start, end) into the columns of `k`; `ts`
@@ -16,6 +21,7 @@
 //! `ptot x ptot` matrix, column-major.
 
 use crate::lapack::blas::dgemm;
+use crate::rsort::revsort;
 use numpy::{PyArray1, PyReadonlyArray1};
 use pyo3::prelude::*;
 use rayon::prelude::*;
@@ -77,6 +83,10 @@ struct Ctx<'a> {
     ws: Vec<f64>,
     tri: bool,
     ht: [u64; 256],
+    /// `max |w|`, infinite under AR1 weights or with a non-finite weight.
+    wmax: f64,
+    /// Each marginal's `max |X|`, infinite if it holds a non-finite value.
+    xmax: Vec<f64>,
 }
 
 impl Ctx<'_> {
@@ -112,8 +122,14 @@ fn tensor_xj(cx: &Ctx, xj: &mut [f64], q0: usize, dt: usize, j: usize, koff: usi
         let mi = cx.m[qi] as usize;
         let col = &cx.x[cx.off[qi] + mi * l..cx.off[qi] + mi * (l + 1)];
         let kp = cx.kcol(cx.ks0(qi) + koff);
-        for kk in 0..n {
-            xj[kk] *= col[kp[kk] as usize];
+        assert!(xj.len() >= n);
+        // SAFETY: `xwxd0_py`/`xwxd1_py` checked every index of `kp` against
+        // the marginal's rows, which `col` holds; `kp` and `xj` hold `n`.
+        unsafe {
+            let (xp, kpp, cp) = (xj.as_mut_ptr(), kp.as_ptr(), col.as_ptr());
+            for kk in 0..n {
+                *xp.add(kk) *= *cp.add(*kpp.add(kk) as usize);
+            }
         }
     }
 }
@@ -218,6 +234,76 @@ fn ind_reduce(
     }
 }
 
+/// `max |w|` (infinite under AR1 weights or with a non-finite weight) and
+/// each marginal's `max |X|` (infinite if it holds a non-finite value): the
+/// bounds under which [`block_is_zero`]'s products are finite.
+fn zero_guards(x: &[f64], off: &[usize], nx: usize, w: &[f64], tri: bool) -> (f64, Vec<f64>) {
+    let amax = |v: &[f64]| {
+        v.iter().fold(0.0f64, |a, &b| {
+            if b.is_finite() {
+                a.max(b.abs())
+            } else {
+                f64::INFINITY
+            }
+        })
+    };
+    let wmax = if tri { f64::INFINITY } else { amax(w) };
+    let xmax = (0..nx).map(|q| amax(&x[off[q]..off[q + 1]])).collect();
+    (wmax, xmax)
+}
+
+/// Whether sub-block `(r, c)` of the term block `(i, j)` accumulates only
+/// signed zeros: for every summation pair `(s, t)`, a non-final marginal of
+/// each term, read through the same index column, has the columns `r` and
+/// `c` select never both nonzero (two levels of a factor `by`), so every
+/// row's `(w dXi) dXj` is a signed zero. That needs `w`, the marginals and
+/// the products bounded by their maxima finite. `XWXijs` then adds those
+/// zeros, or their products with finite `X` values, to a `W̄`, `C` or `D`
+/// that starts at +0, which leaves it +0.
+fn block_is_zero(cx: &Ctx, i: usize, j: usize, r: usize, c: usize, si: usize, sj: usize) -> bool {
+    let (q0i, ddti) = (cx.ts[i] as usize, cx.dt[i] as usize - 1);
+    let (q0j, ddtj) = (cx.ts[j] as usize, cx.dt[j] as usize - 1);
+    if cx.tri || ddti == 0 || ddtj == 0 {
+        return false;
+    }
+    let all_i = cx.xmax[q0i..=q0i + ddti].iter().all(|v| v.is_finite());
+    let all_j = cx.xmax[q0j..=q0j + ddtj].iter().all(|v| v.is_finite());
+    let bi = cx.xmax[q0i..q0i + ddti].iter().fold(cx.wmax, |a, &b| a * b);
+    let bj = cx.xmax[q0j..q0j + ddtj].iter().fold(1.0f64, |a, &b| a * b);
+    if !(all_i && all_j && bi.is_finite() && bj.is_finite()) {
+        return false;
+    }
+    // the column of each non-final marginal `tensorXj` selects for `jp`
+    let cols = |q0: usize, dd: usize, mut jp: usize| -> Vec<usize> {
+        let mut q: usize = (0..dd).map(|t| cx.p[q0 + t] as usize).product();
+        (0..dd)
+            .map(|t| {
+                q /= cx.p[q0 + t] as usize;
+                let l = jp / q;
+                jp %= q;
+                l
+            })
+            .collect()
+    };
+    let (ci, cj) = (cols(q0i, ddti, r), cols(q0j, ddtj, c));
+    (0..si).all(|s| {
+        (0..sj).all(|t| {
+            (0..ddti).any(|a| {
+                (0..ddtj).any(|b| {
+                    let (qa, qb) = (q0i + a, q0j + b);
+                    let m = cx.m[qa] as usize;
+                    if cx.ks0(qa) + s != cx.ks0(qb) + t || cx.m[qb] as usize != m {
+                        return false;
+                    }
+                    let xa = &cx.x[cx.off[qa] + m * ci[a]..cx.off[qa] + m * (ci[a] + 1)];
+                    let xb = &cx.x[cx.off[qb] + m * cj[b]..cx.off[qb] + m * (cj[b] + 1)];
+                    xa.iter().zip(xb).all(|(u, v)| u * v == 0.0)
+                })
+            })
+        })
+    })
+}
+
 /// `XWXijs`: sub-block `(r, c)` of the term block `(i, j)` of `X'WX`,
 /// written at `xwx[base..]` with leading dimension `nxwx`.
 #[allow(clippy::too_many_arguments)]
@@ -310,9 +396,16 @@ fn xwxijs(
         let kf = cx.kcol(cx.ks0(im));
         if dtt(i) > 1 {
             let dxjr: &[f64] = if r != c { &dxj } else { &dxi };
-            for kk in 0..n {
-                let b = kf[kk] as usize;
-                wb[b] = fma(dxi[kk] * dxjr[kk], w[kk], wb[b]);
+            assert!(dxi.len() >= n && dxjr.len() >= n && w.len() >= n);
+            // SAFETY: indices checked by `xwxd0_py`; `wb` holds `mim`, the
+            // rest `n` entries.
+            unsafe {
+                let (pi, pj, wp) = (dxi.as_ptr(), dxjr.as_ptr(), w.as_ptr());
+                let (kp, wbp) = (kf.as_ptr(), wb.as_mut_ptr());
+                for kk in 0..n {
+                    let b = *kp.add(kk) as usize;
+                    *wbp.add(b) = fma(*pi.add(kk) * *pj.add(kk), *wp.add(kk), *wbp.add(b));
+                }
             }
         } else {
             // SAFETY: indices checked by `xwxd0_py`; `wb` holds `mim`.
@@ -421,9 +514,14 @@ fn general_block(
     let wl_all: &[f64] = if tri { cx.wl() } else { &[] };
     let xi_all = &cx.x[cx.off[im]..cx.off[im] + mim * pim];
     let xj_all = &cx.x[cx.off[jm]..cx.off[jm] + mjm * pjm];
+    let (si_run, sj_run) = if block_is_zero(cx, i, j, r, c, si, sj) {
+        (0, 0)
+    } else {
+        (si, sj)
+    };
 
-    for s in 0..si {
-        for t in 0..sj {
+    for s in 0..si_run {
+        for t in 0..sj_run {
             if tensi {
                 dxi.iter_mut().for_each(|v| *v = 1.0);
                 tensor_xj(cx, dxi, ts(i), ddti, r, s);
@@ -498,14 +596,29 @@ fn general_block(
                         }
                     }
                 } else {
-                    for q in 0..n {
-                        let a = wi(kiu(q), kju(q));
-                        wbar[a] = match (tensi, tensj) {
-                            (true, true) => fma(w[q] * dxi[q], dxj[q], wbar[a]),
-                            (true, false) => fma(w[q], dxi[q], wbar[a]),
-                            (false, true) => fma(w[q], dxj[q], wbar[a]),
-                            (false, false) => wbar[a] + w[q],
-                        };
+                    assert!(w.len() >= n && dxi.len() >= n && dxj.len() >= n);
+                    // SAFETY: as above, and a tensor term's `dxi`/`dxj` hold
+                    // `n` entries.
+                    unsafe {
+                        let (wp, kip, kjp, wb) =
+                            (w.as_ptr(), ki.as_ptr(), kj.as_ptr(), wbar.as_mut_ptr());
+                        let (pi, pj) = (dxi.as_ptr(), dxj.as_ptr());
+                        if tensi && tensj {
+                            for q in 0..n {
+                                let a = *kip.add(q) as usize + mim * *kjp.add(q) as usize;
+                                *wb.add(a) = fma(*wp.add(q) * *pi.add(q), *pj.add(q), *wb.add(a));
+                            }
+                        } else if tensi {
+                            for q in 0..n {
+                                let a = *kip.add(q) as usize + mim * *kjp.add(q) as usize;
+                                *wb.add(a) = fma(*wp.add(q), *pi.add(q), *wb.add(a));
+                            }
+                        } else {
+                            for q in 0..n {
+                                let a = *kip.add(q) as usize + mim * *kjp.add(q) as usize;
+                                *wb.add(a) = fma(*wp.add(q), *pj.add(q), *wb.add(a));
+                            }
+                        }
                     }
                 }
             } else if (rfac && pjm > 15) || (!rfac && pim > 15) {
@@ -621,14 +734,35 @@ fn general_block(
                             }
                         }
                     } else {
-                        for l in 0..n {
-                            let (a, b) = (kiu(l), kju(l));
-                            cq[a] = match (tensi, tensj) {
-                                (true, true) => fma(w[l] * dxi[l] * dxj[l], xj[b], cq[a]),
-                                (true, false) => fma(w[l] * dxi[l], xj[b], cq[a]),
-                                (false, true) => fma(w[l] * dxj[l], xj[b], cq[a]),
-                                (false, false) => fma(w[l], xj[b], cq[a]),
-                            };
+                        assert!(w.len() >= n && dxi.len() >= n && dxj.len() >= n);
+                        // SAFETY: indices checked by `xwxd0_py`; `cq` holds
+                        // `mim` and `xj` `mjm` entries, the rest `n`.
+                        unsafe {
+                            let (wp, kip, kjp) = (w.as_ptr(), ki.as_ptr(), kj.as_ptr());
+                            let (xjp, cqp) = (xj.as_ptr(), cq.as_mut_ptr());
+                            let (pi, pj) = (dxi.as_ptr(), dxj.as_ptr());
+                            if tensi && tensj {
+                                for l in 0..n {
+                                    let a = *kip.add(l) as usize;
+                                    let b = *kjp.add(l) as usize;
+                                    let t = *wp.add(l) * *pi.add(l) * *pj.add(l);
+                                    *cqp.add(a) = fma(t, *xjp.add(b), *cqp.add(a));
+                                }
+                            } else if tensi {
+                                for l in 0..n {
+                                    let a = *kip.add(l) as usize;
+                                    let b = *kjp.add(l) as usize;
+                                    let t = *wp.add(l) * *pi.add(l);
+                                    *cqp.add(a) = fma(t, *xjp.add(b), *cqp.add(a));
+                                }
+                            } else {
+                                for l in 0..n {
+                                    let a = *kip.add(l) as usize;
+                                    let b = *kjp.add(l) as usize;
+                                    let t = *wp.add(l) * *pj.add(l);
+                                    *cqp.add(a) = fma(t, *xjp.add(b), *cqp.add(a));
+                                }
+                            }
                         }
                     }
                 }
@@ -687,14 +821,35 @@ fn general_block(
                             }
                         }
                     } else {
-                        for l in 0..n {
-                            let (a, b) = (kiu(l), kju(l));
-                            dq[b] = match (tensi, tensj) {
-                                (true, true) => fma(w[l] * dxi[l] * dxj[l], xi[a], dq[b]),
-                                (true, false) => fma(w[l] * dxi[l], xi[a], dq[b]),
-                                (false, true) => fma(w[l] * dxj[l], xi[a], dq[b]),
-                                (false, false) => fma(w[l], xi[a], dq[b]),
-                            };
+                        assert!(w.len() >= n && dxi.len() >= n && dxj.len() >= n);
+                        // SAFETY: indices checked by `xwxd0_py`; `dq` holds
+                        // `mjm` and `xi` `mim` entries, the rest `n`.
+                        unsafe {
+                            let (wp, kip, kjp) = (w.as_ptr(), ki.as_ptr(), kj.as_ptr());
+                            let (xip, dqp) = (xi.as_ptr(), dq.as_mut_ptr());
+                            let (pi, pj) = (dxi.as_ptr(), dxj.as_ptr());
+                            if tensi && tensj {
+                                for l in 0..n {
+                                    let a = *kip.add(l) as usize;
+                                    let b = *kjp.add(l) as usize;
+                                    let t = *wp.add(l) * *pi.add(l) * *pj.add(l);
+                                    *dqp.add(b) = fma(t, *xip.add(a), *dqp.add(b));
+                                }
+                            } else if tensi {
+                                for l in 0..n {
+                                    let a = *kip.add(l) as usize;
+                                    let b = *kjp.add(l) as usize;
+                                    let t = *wp.add(l) * *pi.add(l);
+                                    *dqp.add(b) = fma(t, *xip.add(a), *dqp.add(b));
+                                }
+                            } else {
+                                for l in 0..n {
+                                    let a = *kip.add(l) as usize;
+                                    let b = *kjp.add(l) as usize;
+                                    let t = *wp.add(l) * *pj.add(l);
+                                    *dqp.add(b) = fma(t, *xip.add(a), *dqp.add(b));
+                                }
+                            }
                         }
                     }
                 }
@@ -825,54 +980,6 @@ fn ztb(a: &mut [f64], o1: usize, o0: usize, v: &[f64], qc: i32, di: usize, p: us
     }
 }
 
-/// R's `revsort` (sort.c): `a` into descending order by heapsort, `ib`
-/// carried alongside.
-fn revsort(a: &mut [f64], ib: &mut [usize]) {
-    let n = a.len();
-    if n <= 1 {
-        return;
-    }
-    // 1-based, as R writes it
-    let mut l = (n >> 1) + 1;
-    let mut ir = n;
-    loop {
-        let (ra, ii);
-        if l > 1 {
-            l -= 1;
-            ra = a[l - 1];
-            ii = ib[l - 1];
-        } else {
-            ra = a[ir - 1];
-            ii = ib[ir - 1];
-            a[ir - 1] = a[0];
-            ib[ir - 1] = ib[0];
-            ir -= 1;
-            if ir == 1 {
-                a[0] = ra;
-                ib[0] = ii;
-                return;
-            }
-        }
-        let mut i = l;
-        let mut j = l << 1;
-        while j <= ir {
-            if j < ir && a[j - 1] > a[j] {
-                j += 1;
-            }
-            if ra > a[j - 1] {
-                a[i - 1] = a[j - 1];
-                ib[i - 1] = ib[j - 1];
-                i = j;
-                j += i;
-            } else {
-                j = ir + 1;
-            }
-        }
-        a[i - 1] = ra;
-        ib[i - 1] = ii;
-    }
-}
-
 /// mgcv's `XWXd1`: the `X'WX` blocks of the row terms `rs` against the
 /// column terms `cs` (0-based), as a compact `ptot x ctot` matrix
 /// (column-major), each constrained as `XWXd0` does. With `symmetric` (one
@@ -983,6 +1090,7 @@ fn xwxd1(
     } else {
         (w_in.to_vec(), Vec::new())
     };
+    let (wmax, xmax) = zero_guards(x, &off, nx, &w, tri);
     let cx = Ctx {
         x,
         k,
@@ -998,6 +1106,8 @@ fn xwxd1(
         ws,
         tri,
         ht: sm_inihash(),
+        wmax,
+        xmax,
     };
     // the main blocks, their sub-block counts and rough costs; the
     // sub-blocks are formed most costly first (R's revsort), the order
@@ -1351,6 +1461,7 @@ fn xwxd0(
     } else {
         (w_in.to_vec(), Vec::new())
     };
+    let (wmax, xmax) = zero_guards(x, &off, nx, &w, tri);
     let cx = Ctx {
         x,
         k,
@@ -1366,27 +1477,46 @@ fn xwxd0(
         ws,
         tri,
         ht: sm_inihash(),
+        wmax,
+        xmax,
     };
-    let mut xwx = vec![0.0f64; nxwx * nxwx];
-    for rb in 0..nt {
-        for cb in rb..nt {
+    // Sub-blocks write only inside their main block: each main block is
+    // formed in its own buffer, its sub-blocks in XWXd0's order, the blocks
+    // in parallel.
+    let pairs: Vec<(usize, usize)> = (0..nt)
+        .flat_map(|rb| (rb..nt).map(move |cb| (rb, cb)))
+        .collect();
+    let blocks: Vec<Vec<f64>> = pairs
+        .par_iter()
+        .map(|&(rb, cb)| {
+            let ld = pt[rb];
+            let mut blk = vec![0.0f64; (pt[rb] * pt[cb]).max(1)];
             let si = cx.ksn(ts[rb] as usize);
             let rt = pt[rb] / pd[rb];
             let ct = pt[cb] / pd[cb];
-            let base = tpsu[rb] + nxwx * tpsu[cb];
             if rb == cb && si == 1 && !tri {
                 for r in 0..rt {
                     for c in r..rt {
-                        xwxijs(&cx, &mut xwx, base, nxwx, rb, cb, r, c);
+                        xwxijs(&cx, &mut blk, 0, ld, rb, cb, r, c);
                     }
                 }
             } else {
                 for r in 0..rt {
                     for c in 0..ct {
-                        xwxijs(&cx, &mut xwx, base, nxwx, rb, cb, r, c);
+                        xwxijs(&cx, &mut blk, 0, ld, rb, cb, r, c);
                     }
                 }
             }
+            blk
+        })
+        .collect();
+    let mut xwx = vec![0.0f64; nxwx * nxwx];
+    for (&(rb, cb), blk) in pairs.iter().zip(&blocks) {
+        let ld = pt[rb];
+        let base = tpsu[rb] + nxwx * tpsu[cb];
+        for jj in 0..pt[cb] {
+            xwx[base + jj * nxwx..base + jj * nxwx + ld]
+                .copy_from_slice(&blk[jj * ld..jj * ld + ld]);
         }
     }
     for r in 0..nt {

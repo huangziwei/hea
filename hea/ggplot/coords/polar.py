@@ -70,8 +70,8 @@ class CoordPolar(Coord):
         ``-1`` = counterclockwise (mathematical). The translation
         flips for matplotlib (whose ``set_theta_direction`` uses the
         opposite sign): we pass ``-direction`` in :meth:`apply_to_axes`.
-    clip : {"on", "off"}
-        Reserved for ggplot2 API parity; matplotlib polar always clips.
+    clip : {"on", "off", "inherit"}
+        Whether the panel clips what is drawn in it ("on").
     """
 
     theta: str = "x"
@@ -79,6 +79,14 @@ class CoordPolar(Coord):
     direction: int = 1
     clip: str = "on"
     is_linear: bool = False
+
+    def is_free(self) -> bool:
+        """``CoordPolar$is_free``: TRUE."""
+        return True
+
+    def aspect(self, ranges: dict) -> float | None:
+        """``CoordPolar$aspect``: square panels."""
+        return 1.0
 
     def transform(self, data: pl.DataFrame) -> pl.DataFrame:
         """Identity. No 2D reprojection.
@@ -102,16 +110,16 @@ class CoordPolar(Coord):
         For data already in ``[0, 2π]`` (radians) the factor is
         1.0 — no-op.
 
-        ``x``/``xmin``/``xmax``/``xend`` get the full affine transform
-        (``(v - lo) * factor``). ``width`` is a delta — multiplicative
-        factor only, no offset.
+        ``x``/``xmin``/``xmax``/``xend``/``xintercept`` get the full affine
+        transform (``(v - lo) * factor``). ``width`` is a delta —
+        multiplicative factor only, no offset.
         """
         lo, hi = x_range
         span = hi - lo
         if span <= 0:
             return df
         factor = (2 * math.pi) / span
-        affine_cols = ("x", "xmin", "xmax", "xend")
+        affine_cols = ("x", "xmin", "xmax", "xend", "xintercept")
         exprs = []
         for c in affine_cols:
             if c in df.columns and df[c].dtype.is_numeric():

@@ -8,5 +8,12 @@
       "levels": ["CIRO", "COSA", "LOFO", "thal"],
       "ordered": false
     }
+  },
+  "storage": {
+    "egg.count": "double",
+    "b.depth": "double",
+    "flow": "double",
+    "s.depth": "double",
+    "vessel.haul": "double"
   }
 }

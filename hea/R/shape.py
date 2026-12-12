@@ -17,11 +17,14 @@ def head(x, n=6):
 
 
 def tail(x, n=6):
-    """R: last ``n`` rows / elements. Dispatches to ``x.tail(n)`` if defined."""
+    """R: last ``n`` rows / elements, or with a negative ``n`` all but the
+    first ``-n``. Dispatches to ``x.tail(n)`` if defined."""
     if hasattr(x, "tail"):
         return x.tail(n)
     seq_ = list(x)
-    return seq_[-n:] if n > 0 else seq_[:n]
+    if n >= 0:
+        return seq_[len(seq_) - min(n, len(seq_)) :]
+    return seq_[min(-n, len(seq_)) :]
 
 
 def nrow(df):
@@ -74,8 +77,9 @@ def summary(x, **kwargs):
     """R: ``summary()`` — dispatches to ``x.summary(**kwargs)``.
 
     Works on hea models (``lm``/``glm``/``gam``/``gmm``/``bam``) and on
-    ``hea.DataFrame``. For raw arrays / Series, wrap first:
-    ``hea.tbl(pl.DataFrame({"x": arr})).summary()``.
+    data frames (``summary.data.frame``). A number vector (a numeric
+    ``pl.Series``, array or list) gets ``summary.default``: see
+    :func:`hea.tidy.summary.summary_default`.
 
     Special case: emmeans contrasts DataFrames (``rem.contrasts``) route
     to ``hea.emmeans.summary_emmgrid_contrasts`` so R's
@@ -90,6 +94,21 @@ def summary(x, **kwargs):
         return summary_emmgrid_contrasts(x, **kwargs)
     if hasattr(x, "summary"):
         return x.summary(**kwargs)
+    if isinstance(x, pl.DataFrame):
+        from ..tidy.dataframe import DataFrame
+
+        return DataFrame(x).summary(**kwargs)
+    if isinstance(x, pl.Series):
+        numeric = x.dtype.is_numeric()
+    elif isinstance(x, (np.ndarray, list, tuple)):
+        a = np.asarray(x)
+        numeric = a.dtype.kind in "iuf" and a.ndim == 1
+    else:
+        numeric = False
+    if numeric:
+        from ..tidy.summary import summary_default
+
+        return summary_default(x, **kwargs)
     raise TypeError(f"summary(): {type(x).__name__} has no .summary() method")
 
 

@@ -1414,54 +1414,51 @@ class DataFrame(pl.DataFrame):
         digits: int = 4,
         width: int | None = None,
     ) -> Summary:
-        """R-style per-column summary, mirroring ``summary(data.frame)``.
+        """R's ``summary.data.frame``: each column summarised by its class
+        and printed as ``print.table`` prints the result.
 
         Complements :meth:`describe` (polars' wide-format numeric stats)
         with R's per-column, dtype-dispatched view:
 
-        * Numeric — Min, 1st Qu, Median, Mean, 3rd Qu, Max.
-        * Boolean — Mode, FALSE count, TRUE count.
-        * Enum / Categorical — top ``maxsum`` levels with counts; the
-          remaining levels collapse into ``(Other)``. Empty levels show
-          a count of 0 (matches R's ``summary.factor``).
-        * String — Length, Class, Mode (R's ``character`` summary).
-        * Date / Datetime / Time — six-stat summary, formatted as dates.
+        * Numeric — Min., 1st Qu., Median, Mean, 3rd Qu., Max. (``quantile``
+          type 7 and ``mean``), formatted together at ``digits``.
+        * Boolean — Mode ``logical`` and the count of each value present.
+        * Enum / Categorical — the count of each level (``summary.factor``);
+          past ``maxsum`` levels the largest are kept and the rest pooled
+          into ``(Other)``.
+        * String — Length, N.unique, N.blank, Min.nchar, Max.nchar.
+        * Date / Datetime — the six statistics as dates or times.
 
-        An ``NA's : N`` row is appended whenever the column has nulls.
+        A final ``NAs`` row counts the missing values (and NaN).
 
         Parameters
         ----------
         maxsum
-            Maximum number of distinct levels to enumerate for factor-like
-            columns before pooling the rest into ``(Other)``. Matches R's
-            ``summary.data.frame`` default of 7.
+            Number of rows a factor-like column may take before its smaller
+            levels collapse into ``(Other)``. R's default of 7.
         digits
-            Significant digits for non-integer numeric values, applied
-            R-style: integer-valued stats (``Min``/``Max``/etc on integer
-            columns) print verbatim; non-integer values get ``signif`` at
-            ``digits`` and the block aligns to common decimals.
+            Significant digits the numbers are formatted to (R's
+            ``max(3, getOption("digits") - 3)``, 4).
         width
-            Override the terminal width used to wrap blocks. Defaults to
-            the current terminal width.
+            The line width the columns are wrapped at (R's
+            ``getOption("width")``, 80 when ``None``).
 
         Returns
         -------
         Summary
-            A small value object whose ``__repr__`` lays the blocks out
-            side-by-side. Use :attr:`Summary.blocks` to access the raw
-            ``(label, value)`` entries programmatically.
+            Prints as R prints the summary. :attr:`Summary.blocks` holds each
+            column's ``(label, value)`` entries. A time series (``ts``) frame
+            is summarised as R summarises a ``ts``, by ``summary.default`` of
+            its values: a :class:`~hea.tidy.summary.SummaryDefault`.
         """
-        from .summary import Summary, _summary_block, _SummaryBlock
+        from .summary import Summary, _summary_block, summary_default
 
         if getattr(self, "_ts_meta", None) is not None:
-            cols_to_summarize = ["value"]
-        else:
-            cols_to_summarize = list(self.columns)
-        blocks: list[_SummaryBlock] = []
-        for col in cols_to_summarize:
-            blocks.append(
-                _summary_block(col, self.get_column(col), maxsum=maxsum, digits=digits)
-            )
+            return summary_default(self.get_column("value"), digits=digits, width=width)
+        blocks = [
+            _summary_block(col, self.get_column(col), maxsum=maxsum, digits=digits)
+            for col in self.columns
+        ]
         return Summary(blocks, width=width)
 
     def as_ts(self, *, start: float | None = None, frequency: float = 1.0) -> DataFrame:
@@ -1580,6 +1577,8 @@ def ts(data, start: float = 1.0, frequency: float = 1.0) -> DataFrame:
         values_series = data[data.columns[0]]
     elif isinstance(data, pl.Series):
         values_series = data
+    elif isinstance(data, (list, tuple)):
+        values_series = pl.Series("value", list(data), strict=False)
     else:
         values_series = pl.Series("value", np.asarray(data))
 

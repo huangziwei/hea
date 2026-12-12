@@ -19,10 +19,20 @@ AST shape is evaluated as an expression.
 
 from __future__ import annotations
 
-_AES_ALIASES = {
+# ggplot2's ``ggplot_global$base_to_ggplot``: base graphics' names
+_BASE_TO_GGPLOT = {
+    "col": "colour",
     "color": "colour",
-    "gray": "grey",
-    "outlier_color": "outlier_colour",
+    "pch": "shape",
+    "cex": "size",
+    "lty": "linetype",
+    "lwd": "linewidth",
+    "srt": "angle",
+    "adj": "hjust",
+    "bg": "fill",
+    "fg": "colour",
+    "min": "ymin",
+    "max": "ymax",
 }
 
 _POSITIONAL_AES = ("x", "y")
@@ -80,24 +90,19 @@ _ALL_AES_NAMES = frozenset(
 
 
 def _canon(name: str) -> str:
-    return _AES_ALIASES.get(name, name)
+    """ggplot2's ``standardise_aes_names``: the first ``color`` in the name
+    spelled ``colour`` (``point_color`` is ``point_colour``), then a base
+    graphics name (``pch``, ``lty``, ...) as ggplot2's."""
+    name = name.replace("color", "colour", 1)
+    return _BASE_TO_GGPLOT.get(name, name)
 
 
 def split_layer_kwargs(kwargs: dict) -> tuple[dict, dict]:
-    """Split a geom factory's ``**kwargs`` into ``(aes_params, geom_params)``.
-
-    Keys named after any aesthetic — see :data:`_ALL_AES_NAMES` —
-    become ``aes_params`` (which build-time promotion may further
-    route to the mapping when the value is a string matching a data
-    column). Everything else stays in ``geom_params``."""
-    aes_params: dict = {}
-    geom_params: dict = {}
-    for k, v in kwargs.items():
-        if k in _ALL_AES_NAMES:
-            aes_params[k] = v
-        else:
-            geom_params[k] = v
-    return aes_params, geom_params
+    """A geom factory's ``**kwargs`` as ``(aes_params, geom_params)``: all
+    of them geom parameters, in the order given, which ``Layer`` splits
+    as ggplot2's ``layer()`` does (an aesthetic's name makes an
+    aesthetic parameter) and checks in that order."""
+    return {}, dict(kwargs)
 
 
 class Aes(dict):
@@ -132,6 +137,14 @@ class AfterStat:
         return f"after_stat({self.expr!r})"
 
 
+def defaults_aes(x, y) -> Aes:
+    """ggplot2's ``defaults(x, y)`` of two mappings: ``x``'s aesthetics,
+    then those of ``y`` that ``x`` lacks."""
+    x = x if x is not None else {}
+    y = y if y is not None else {}
+    return Aes({**x, **{k: v for k, v in y.items() if k not in x}})
+
+
 def after_stat(expr) -> AfterStat:
     return AfterStat(expr)
 
@@ -151,6 +164,122 @@ class AfterScale:
 
 def after_scale(expr) -> AfterScale:
     return AfterScale(expr)
+
+
+class FromTheme:
+    """ggplot2's ``from_theme()``: an aesthetic computed from the theme's
+    ``geom`` element, an R expression (a string) in its properties
+    (``ink``, ``paper``, ``accent``, ``linewidth``, ``borderwidth``,
+    ``linetype``, ``bordertype``, ``family``, ``fontsize``, ``pointsize``,
+    ``pointshape``, ``colour``, ``fill``) or a function of them."""
+
+    __slots__ = ("expr",)
+
+    def __init__(self, expr):
+        self.expr = expr
+
+    def __repr__(self) -> str:
+        return f"from_theme({self.expr})"
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, FromTheme) and other.expr == self.expr
+
+    def __hash__(self) -> int:
+        return hash(("from_theme", self.expr))
+
+    def evaluate(self, props: dict):
+        """The value with the element's properties as the data mask
+        (``eval_tidy(expr, data = props)``): a property left ``NULL`` and
+        ``NA`` are ``None``, ``%||%`` takes its right side for ``None``,
+        and a call finds hea.ggplot's exports, scales' ``col_mix`` and the
+        expression functions; a value of length one is that element."""
+        if callable(self.expr):
+            return self.expr(props)
+        from ..formula import parse
+
+        return _eval_themed(parse(f"~ {self.expr}").rhs, props)
+
+
+def _eval_themed(node, props: dict):
+    """One node of a ``from_theme()`` expression (:meth:`FromTheme.evaluate`)."""
+    import operator
+
+    from ..formula import BinOp, Call, Literal, Name, Paren, UnaryOp
+
+    if isinstance(node, Paren):
+        return _eval_themed(node.expr, props)
+    if isinstance(node, Literal):
+        return None if node.kind == "NA" else node.value
+    if isinstance(node, Name):
+        if node.ident in props:
+            return props[node.ident]
+        if node.ident == "NULL":
+            return None
+        raise NameError(f"object '{node.ident}' not found")
+    if isinstance(node, BinOp):
+        left = _eval_themed(node.left, props)
+        if node.op == "%||%":
+            return _eval_themed(node.right, props) if left is None else left
+        right = _eval_themed(node.right, props)
+        ops = {
+            "+": operator.add,
+            "-": operator.sub,
+            "*": operator.mul,
+            "/": operator.truediv,
+        }
+        if node.op not in ops:
+            raise ValueError(f"unsupported operator {node.op!r} in from_theme()")
+        if left is None or right is None:
+            return None
+        return ops[node.op](left, right)
+    if isinstance(node, UnaryOp) and node.op in ("-", "+"):
+        value = _eval_themed(node.operand, props)
+        return value if value is None or node.op == "+" else -value
+    if isinstance(node, Call):
+        fn = _themed_functions().get(node.fn)
+        if fn is None:
+            raise NameError(f'could not find function "{node.fn}"')
+        args = [_eval_themed(a, props) for a in node.args]
+        kwargs = {k: _eval_themed(v, props) for k, v in (node.kwargs or {}).items()}
+        out = fn(*args, **kwargs)
+        if isinstance(out, (list, tuple)) and len(out) == 1:
+            return out[0]
+        return out
+    raise ValueError(f"unsupported expression in from_theme(): {node!r}")
+
+
+def _themed_functions() -> dict:
+    """The functions a ``from_theme()`` expression calls: hea.ggplot's
+    exports and the expression functions, with scales' ``col_mix``."""
+    from .. import ggplot as ggplot2
+    from ..plot.formula_eval import DEFAULT_ENV
+    from .scales._palettes import col_mix
+
+    return {
+        **DEFAULT_ENV,
+        **{name: getattr(ggplot2, name) for name in ggplot2.__all__},
+        "col_mix": col_mix,
+    }
+
+
+def from_theme(expr) -> FromTheme:
+    return FromTheme(expr)
+
+
+class Unlabelled(Aes):
+    """ggplot2's ``unlabelled`` mapping (``aes_all()``'s): a layer that maps
+    with it and does not inherit the plot's mapping gives the plot no
+    labels (``setup_plot_labels``)."""
+
+
+def aes_all(names) -> Aes:
+    """ggplot2's ``aes_all(vars)``: each name mapped to the column of that
+    name, the aesthetics' names standardised (``rename_aes``), in the
+    order given (``aes()`` puts ``x`` and ``y`` first); ``unlabelled``."""
+    out = Unlabelled()
+    for name in names:
+        out[_canon(name)] = name
+    return out
 
 
 def aes(*args, **kwargs) -> Aes:
@@ -199,15 +328,28 @@ def aes(*args, **kwargs) -> Aes:
        reference / expression — no SET ambiguity.
 
     For everything else, kwargs are usually clearer.
+
+    As ggplot2's ``aes(x, y, ...)``, the mapping has ``x`` and ``y`` first
+    (positional or named), then the other aesthetics in the order given.
     """
+    if len(args) > len(_POSITIONAL_AES):
+        raise TypeError(
+            f"aes() takes at most {len(_POSITIONAL_AES)} positional args "
+            f"({_POSITIONAL_AES}); got {len(args)}"
+        )
+    formals = dict(zip(_POSITIONAL_AES, args))
+    for name in _POSITIONAL_AES:
+        if name in kwargs:
+            if name in formals:
+                raise TypeError(
+                    f'formal argument "{name}" matched by multiple actual arguments'
+                )
+            formals[name] = kwargs[name]
     out = Aes()
-    for i, v in enumerate(args):
-        if i >= len(_POSITIONAL_AES):
-            raise TypeError(
-                f"aes() takes at most {len(_POSITIONAL_AES)} positional args "
-                f"({_POSITIONAL_AES}); got {len(args)}"
-            )
-        out[_POSITIONAL_AES[i]] = v
+    for name in _POSITIONAL_AES:
+        if name in formals:
+            out[name] = formals[name]
     for k, v in kwargs.items():
-        out[_canon(k)] = v
+        if k not in _POSITIONAL_AES:
+            out[_canon(k)] = v
     return out

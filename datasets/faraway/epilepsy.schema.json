@@ -1,0 +1,9 @@
+{
+  "storage": {
+    "seizures": "double",
+    "treat": "double",
+    "expind": "double",
+    "timeadj": "double",
+    "age": "double"
+  }
+}

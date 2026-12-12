@@ -4,5 +4,8 @@
       "levels": ["mild", "normal", "severe"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Freq": "double"
   }
 }

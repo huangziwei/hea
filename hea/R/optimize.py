@@ -31,6 +31,7 @@ import numpy as np
 
 from .._dispatch import rs_fn
 from .lbfgsb import lbfgsb as _lbfgsb_driver
+from .nmath import _DBL_EPSILON, _brent_fmin
 from .uncmin import fdhess as _fdhess
 from .uncmin import optif9 as _optif9
 
@@ -196,6 +197,55 @@ class _FunctionInfo:
         hess = np.asarray(self.table[ind][3], dtype=float).reshape(self.n, self.n)
         for j in range(self.n):
             a[j:, j] = hess[j:, j]
+
+
+def _fcn1(f):
+    """optimize.c's ``fcn1``: ``f`` as ``Brent_fmin`` sees it, its value as
+    a double, ``-Inf`` replaced by ``-DBL_MAX`` and NaN or ``+Inf`` by
+    ``DBL_MAX``, each with R's warning."""
+
+    def g(x):
+        v = float(f(x))
+        if not math.isfinite(v):
+            if v == -math.inf:
+                warnings.warn("-Inf replaced by maximally negative value", stacklevel=3)
+                return -_DBL_MAX
+            what = "NA/NaN" if math.isnan(v) else "Inf"
+            warnings.warn(f"{what} replaced by maximum positive value", stacklevel=3)
+            return _DBL_MAX
+        return v
+
+    return g
+
+
+def optimize(f, interval=None, *, lower=None, upper=None, maximum=False, tol=None):
+    """R's ``optimize`` (nlm.R) and ``do_fmin`` (optimize.c): ``Brent_fmin``
+    of ``f`` (of ``-f`` with ``maximum``) between ``lower = min(interval)``
+    and ``upper = max(interval)``, ``tol`` defaulting to
+    ``.Machine$double.eps^0.25``. Returns ``{"minimum": x, "objective":
+    f(x)}`` (``"maximum"`` with ``maximum``), ``f`` evaluated once more at
+    ``x`` as R does."""
+    if lower is None:
+        lower = min(interval)
+    if upper is None:
+        upper = max(interval)
+    if tol is None:
+        tol = _DBL_EPSILON**0.25
+    xmin, xmax, tol = float(lower), float(upper), float(tol)
+    if not math.isfinite(xmin):
+        raise ValueError("invalid 'xmin' value")
+    if not math.isfinite(xmax):
+        raise ValueError("invalid 'xmax' value")
+    if xmin >= xmax:
+        raise ValueError("'xmin' not less than 'xmax'")
+    if not math.isfinite(tol) or tol <= 0.0:
+        raise ValueError("invalid 'tol' value")
+    g = (lambda x: -f(x)) if maximum else f
+    val, _ = _brent_fmin(_fcn1(g), xmin, xmax, tol)
+    return {"maximum" if maximum else "minimum": val, "objective": f(val)}
+
+
+optimise = optimize
 
 
 def nlm(

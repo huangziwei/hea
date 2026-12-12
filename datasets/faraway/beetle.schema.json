@@ -1,0 +1,6 @@
+{
+  "storage": {
+    "affected": "double",
+    "exposed": "double"
+  }
+}

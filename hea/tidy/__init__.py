@@ -40,8 +40,8 @@ This package is the result of splitting the legacy ``hea/tidy.py`` (one
   ``pl.Series`` / the lazy GroupBy class so subclass identity survives
   through chains.
 * :mod:`hea.tidy.groupby` — the :class:`GroupBy` wrapper.
-* :mod:`hea.tidy.summary` — :class:`Summary` print object + per-dtype
-  block builders.
+* :mod:`hea.tidy.summary` — R's ``summary.data.frame`` and its
+  :class:`Summary` print object.
 * :mod:`hea.tidy.basics` — small standalone utilities (``tbl``, ``desc``,
   ``exclude``, ``n`` / ``n_distinct``, ``if_else`` / ``case_when``,
   ``glimpse``).

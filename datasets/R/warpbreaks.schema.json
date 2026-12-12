@@ -8,5 +8,8 @@
       "levels": ["L", "M", "H"],
       "ordered": false
     }
+  },
+  "storage": {
+    "breaks": "double"
   }
 }

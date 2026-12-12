@@ -4,5 +4,9 @@
       "levels": ["no", "yes"],
       "ordered": false
     }
+  },
+  "storage": {
+    "germ": "double",
+    "moisture": "double"
   }
 }

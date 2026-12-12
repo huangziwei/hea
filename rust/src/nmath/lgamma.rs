@@ -131,12 +131,10 @@ pub fn gammafn(x: f64) -> f64 {
         }
         value = v;
     } else {
-        let corr = if (2.0 * y) == (2.0 * y).trunc() {
-            stirlerr(y)
-        } else {
-            lgammacor(y)
-        };
-        value = (rfma(y - 0.5, y.ln(), -y) + M_LN_SQRT_2PI + corr).exp();
+        // gamma.c guards this with `(2*y == (int)2*y) ? stirlerr(y) :
+        // lgammacor(y)`; the cast binds to the literal 2, so the test is
+        // 2*y == 2*y and R takes stirlerr for every finite y.
+        value = (rfma(y - 0.5, y.ln(), -y) + M_LN_SQRT_2PI + stirlerr(y)).exp();
     }
     if x > 0.0 {
         return value;

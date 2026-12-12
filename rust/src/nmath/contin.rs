@@ -6,7 +6,8 @@ use pyo3::prelude::*;
 use std::f64::consts::PI;
 
 use super::consts::{M_1_SQRT_2PI, M_LN_SQRT_2PI};
-use super::gamma::{r_dt_clog, r_log1_exp};
+use super::gamma::{dgamma_scalar, r_dt_clog, r_log1_exp};
+use super::loader::dbinom_raw;
 use super::norm::{dt0, dt1, pnorm5_scalar, qnorm5_scalar};
 use super::tf::tanpi;
 use super::util::rfma;
@@ -73,10 +74,67 @@ pub(crate) fn dcauchy_scalar(x: f64, location: f64, scale: f64, give_log: bool) 
         return f64::NAN;
     }
     let y = (x - location) / scale;
+    let d = PI * scale * rfma(y, y, 1.0);
     if give_log {
-        -(PI * scale * (1.0 + y * y)).ln()
+        -d.ln()
     } else {
-        1.0 / (PI * scale * (1.0 + y * y))
+        1.0 / d
+    }
+}
+
+pub(crate) fn df_scalar(x: f64, m: f64, n: f64, give_log: bool) -> f64 {
+    if x.is_nan() || m.is_nan() || n.is_nan() {
+        return x + m + n;
+    }
+    if m <= 0.0 || n <= 0.0 {
+        return f64::NAN;
+    }
+    let d0 = if give_log { f64::NEG_INFINITY } else { 0.0 };
+    if x < 0.0 {
+        return d0;
+    }
+    if x == 0.0 {
+        return if m > 2.0 {
+            d0
+        } else if m == 2.0 {
+            if give_log {
+                0.0
+            } else {
+                1.0
+            }
+        } else {
+            f64::INFINITY
+        };
+    }
+    if !m.is_finite() && !n.is_finite() {
+        return if x == 1.0 { f64::INFINITY } else { d0 };
+    }
+    if !n.is_finite() {
+        return dgamma_scalar(x, m / 2.0, 2.0 / m, give_log);
+    }
+    if m > 1e14 {
+        let dens = dgamma_scalar(1.0 / x, n / 2.0, 2.0 / n, give_log);
+        return if give_log {
+            rfma(-2.0, x.ln(), dens)
+        } else {
+            dens / (x * x)
+        };
+    }
+    let mut f = 1.0 / rfma(x, m, n);
+    let q = n * f;
+    let p = x * m * f;
+    let dens;
+    if m >= 2.0 {
+        f = m * q / 2.0;
+        dens = dbinom_raw((m - 2.0) / 2.0, (m + n - 2.0) / 2.0, p, q, give_log);
+    } else {
+        f = m * m * q / (2.0 * p * (m + n));
+        dens = dbinom_raw(m / 2.0, (m + n) / 2.0, p, q, give_log);
+    }
+    if give_log {
+        f.ln() + dens
+    } else {
+        f * dens
     }
 }
 
@@ -243,7 +301,7 @@ pub(crate) fn qlogis_scalar(
     } else {
         ((1.0 - p) / p).ln()
     };
-    location + scale * p
+    rfma(scale, p, location)
 }
 
 pub(crate) fn dlnorm_scalar(x: f64, meanlog: f64, sdlog: f64, give_log: bool) -> f64 {
@@ -434,6 +492,7 @@ macro_rules! wrap_pq3 {
 }
 
 wrap_d3!("dcauchy", dcauchy, dcauchy_scalar);
+wrap_d3!("df", df, df_scalar);
 wrap_pq3!("pcauchy", pcauchy, pcauchy_scalar);
 wrap_pq3!("qcauchy", qcauchy, qcauchy_scalar);
 wrap_d3!("dlogis", dlogis, dlogis_scalar);

@@ -8,5 +8,8 @@
       "levels": ["extremity", "head", "trunk"],
       "ordered": false
     }
+  },
+  "storage": {
+    "count": "double"
   }
 }

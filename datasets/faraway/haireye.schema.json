@@ -8,5 +8,8 @@
       "levels": ["BLACK", "BROWN", "RED", "BLOND"],
       "ordered": false
     }
+  },
+  "storage": {
+    "y": "double"
   }
 }

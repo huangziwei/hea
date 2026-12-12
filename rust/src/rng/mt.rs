@@ -258,33 +258,32 @@ impl RsMt {
         Ok(out.into_pyarray(py))
     }
 
+    /// rpois.c. Its persistent table (`mu < 10`) and parameters hold values a
+    /// fresh call recomputes identically, so they are recomputed: a call
+    /// draws the same variates as R's at any position of the stream. The
+    /// table walk redraws `u` past `pp[35]`, as R's `continue` does.
     fn rpois(&mut self, mu: f64) -> f64 {
+        if !mu.is_finite() || mu < 0.0 {
+            return f64::NAN;
+        }
         if mu <= 0.0 {
             return 0.0;
         }
         if mu < 10.0 {
-            let u = self.next_unif();
             let p0 = (-mu).exp();
-            let mut p = p0;
-            let mut q = p0;
-            if u <= p0 {
-                return 0.0;
-            }
-            let mut k = 0i64;
-            while k < 35 {
-                k += 1;
-                p *= mu / k as f64;
-                q += p;
-                if u <= q {
-                    return k as f64;
-                }
-            }
             loop {
-                k += 1;
-                p *= mu / k as f64;
-                q += p;
-                if u <= q || p == 0.0 {
-                    return k as f64;
+                let u = self.next_unif();
+                if u <= p0 {
+                    return 0.0;
+                }
+                let mut p = p0;
+                let mut q = p0;
+                for k in 1..=35 {
+                    p *= mu / k as f64;
+                    q += p;
+                    if u <= q {
+                        return k as f64;
+                    }
                 }
             }
         }
@@ -307,11 +306,12 @@ impl RsMt {
         let b1 = ONE_24 / mu;
         let b2 = 0.3 * b1 * b1;
         let c3 = ONE_7 * b1 * b2;
-        let c2 = b2 - 15.0 * c3;
-        let c1 = b1 - 6.0 * b2 + 45.0 * c3;
-        let c0 = 1.0 - b1 + 3.0 * b2 - 15.0 * c3;
+        let c2 = rfma(-15.0, c3, b2);
+        let c1 = rfma(45.0, c3, rfma(-6.0, b2, b1));
+        let c0 = rfma(-15.0, c3, rfma(3.0, b2, 1.0 - b1));
         let c = 0.1069 / mu;
 
+        // Step F: px, py, fx, fy.
         let step_f = |pois: f64, fk: f64, difmuk: f64| -> (f64, f64, f64, f64) {
             let (px, py);
             if pois < 10.0 {
@@ -319,29 +319,37 @@ impl RsMt {
                 py = mu.powf(pois) / FACT[pois as usize];
             } else {
                 let mut del = ONE_12 / fk;
-                del = del * (1.0 - 4.8 * del * del);
+                del *= rfma(-4.8 * del, del, 1.0);
                 let v = difmuk / fk;
                 if v.abs() <= 0.25 {
-                    px = fk
-                        * v
-                        * v
-                        * (((((((A7 * v + A6) * v + A5) * v + A4) * v + A3) * v + A2) * v + A1)
-                            * v
-                            + A0)
-                        - del;
+                    let poly = rfma(
+                        rfma(
+                            rfma(
+                                rfma(rfma(rfma(rfma(A7, v, A6), v, A5), v, A4), v, A3),
+                                v,
+                                A2,
+                            ),
+                            v,
+                            A1,
+                        ),
+                        v,
+                        A0,
+                    );
+                    px = rfma(fk * v * v, poly, -del);
                 } else {
-                    px = fk * (1.0 + v).ln() - difmuk - del;
+                    px = rfma(fk, (1.0 + v).ln(), -difmuk) - del;
                 }
                 py = M_1_SQRT_2PI / fk.sqrt();
             }
-            let x = (0.5 - difmuk) / s;
-            let xx = x * x;
-            let fx = -0.5 * xx;
-            let fy = omega * (((c3 * xx + c2) * xx + c1) * xx + c0);
+            let mut x = (0.5 - difmuk) / s;
+            x *= x;
+            let fx = -0.5 * x;
+            let fy = omega * rfma(rfma(rfma(c3, x, c2), x, c1), x, c0);
             (px, py, fx, fy)
         };
 
-        let g = mu + s * self.next_norm();
+        // Step N: normal sample; I: immediate, S: squeeze acceptance.
+        let g = rfma(s, self.next_norm(), mu);
         if g >= 0.0 {
             let pois = g.floor();
             if pois >= big_l {
@@ -353,55 +361,72 @@ impl RsMt {
             if d * u >= difmuk * difmuk * difmuk {
                 return pois;
             }
+            // Step Q: quotient acceptance.
             let (px, py, fx, fy) = step_f(pois, fk, difmuk);
-            if fy - u * fy <= py * (px - fx).exp() {
+            if rfma(-u, fy, fy) <= py * (px - fx).exp() {
                 return pois;
             }
         }
         loop {
+            // Step E: exponential sample; H: hat acceptance.
             let e = self.next_exp();
-            let u = 2.0 * self.next_unif() - 1.0;
-            let t = 1.8 + e.copysign(u);
-            if t <= -0.6744 {
-                continue;
-            }
-            let pois = (mu + s * t).floor();
-            let fk = pois;
-            let difmuk = mu - fk;
-            let (px, py, fx, fy) = step_f(pois, fk, difmuk);
-            if c * u.abs() <= py * (px + e).exp() - fy * (fx + e).exp() {
-                return pois;
+            let u = rfma(2.0, self.next_unif(), -1.0);
+            let t = 1.8 + if u >= 0.0 { e.abs() } else { -e.abs() };
+            if t > -0.6744 {
+                let pois = rfma(s, t, mu).floor();
+                let fk = pois;
+                let difmuk = mu - fk;
+                let (px, py, fx, fy) = step_f(pois, fk, difmuk);
+                if c * u.abs() <= rfma(py, (px + e).exp(), -(fy * (fx + e).exp())) {
+                    return pois;
+                }
             }
         }
     }
 
     #[pyo3(signature = (size, prob))]
+    /// rbinom.c (Kachitvichyanukul & Schmeiser's BTPE). Its persistent setup
+    /// holds values a fresh call recomputes identically.
     fn rbinom(&mut self, size: f64, prob: f64) -> f64 {
-        let n = crate::nmath::util::round_half_even(size) as i64;
-        if n == 0 || prob <= 0.0 {
+        if !size.is_finite() {
+            return f64::NAN;
+        }
+        let r_n = size.round_ties_even();
+        if r_n != size || !prob.is_finite() || r_n < 0.0 || !(0.0..=1.0).contains(&prob) {
+            return f64::NAN;
+        }
+        if r_n == 0.0 || prob == 0.0 {
             return 0.0;
         }
-        if prob >= 1.0 {
-            return n as f64;
+        if prob == 1.0 {
+            return r_n;
         }
+        if r_n >= i32::MAX as f64 {
+            let u = self.next_unif();
+            return crate::nmath::discrete::qbinom_scalar(u, r_n, prob, false, false);
+        }
+        let n = r_n as i64;
+        let finis = |ix: i64| {
+            if prob > 0.5 {
+                (n - ix) as f64
+            } else {
+                ix as f64
+            }
+        };
         let p = prob.min(1.0 - prob);
         let q = 1.0 - p;
         let np_ = n as f64 * p;
+        let r = p / q;
+        let g = r * (n + 1) as f64;
         if np_ < 30.0 {
             let qn = r_pow_di(q, n);
-            let r = p / q;
-            let g = r * (n as f64 + 1.0);
             loop {
                 let mut ix = 0i64;
                 let mut f = qn;
                 let mut u = self.next_unif();
                 loop {
                     if u < f {
-                        return if prob <= 0.5 {
-                            ix as f64
-                        } else {
-                            (n - ix) as f64
-                        };
+                        return finis(ix);
                     }
                     if ix > 110 {
                         break;
@@ -416,112 +441,106 @@ impl RsMt {
         let m = ffm as i64;
         let fm = m as f64;
         let npq = np_ * q;
-        let p1 = (2.195 * npq.sqrt() - 4.6 * q).floor() + 0.5;
+        let p1 = (rfma(npq.sqrt(), 2.195, -4.6 * q) as i32) as f64 + 0.5;
         let xm = fm + 0.5;
         let xl = xm - p1;
         let xr = xm + p1;
         let c = 0.134 + 20.5 / (15.3 + fm);
-        let mut al = (ffm - xl) / (ffm - xl * p);
-        let xll = al * (1.0 + 0.5 * al);
+        let mut al = (ffm - xl) / rfma(-xl, p, ffm);
+        let xll = al * rfma(al, 0.5, 1.0);
         al = (xr - ffm) / (xr * q);
-        let xlr = al * (1.0 + 0.5 * al);
+        let xlr = al * rfma(al, 0.5, 1.0);
         let p2 = p1 * (1.0 + c + c);
         let p3 = p2 + c / xll;
         let p4 = p3 + c / xlr;
         loop {
             let u = self.next_unif() * p4;
             let mut v = self.next_unif();
-            let ix: i64;
+            // triangular region
             if u <= p1 {
-                let ixv = (xm - p1 * v + u) as i64;
-                return if prob <= 0.5 {
-                    ixv as f64
-                } else {
-                    (n - ixv) as f64
-                };
+                return finis((rfma(-p1, v, xm) + u) as i32 as i64);
             }
+            let ix: i64;
             if u <= p2 {
+                // parallelogram region
                 let x = xl + (u - p1) / c;
-                v = v * c + 1.0 - (xm - x).abs() / p1;
+                v = rfma(v, c, 1.0) - (xm - x).abs() / p1;
                 if v > 1.0 || v <= 0.0 {
                     continue;
                 }
-                ix = x as i64;
-            } else if u <= p3 {
-                ix = (xl + v.ln() / xll) as i64;
-                if ix < 0 {
-                    continue;
-                }
-                v = v * (u - p2) * xll;
-            } else {
-                ix = (xr - v.ln() / xlr) as i64;
+                ix = x as i32 as i64;
+            } else if u > p3 {
+                // right tail
+                ix = (xr - v.ln() / xlr) as i32 as i64;
                 if ix > n {
                     continue;
                 }
                 v = v * (u - p3) * xlr;
+            } else {
+                // left tail
+                ix = (xl + v.ln() / xll) as i32 as i64;
+                if ix < 0 {
+                    continue;
+                }
+                v = v * (u - p2) * xll;
             }
             let k = (ix - m).abs();
             if k <= 20 || k as f64 >= npq / 2.0 - 1.0 {
+                // explicit evaluation
                 let mut f = 1.0;
-                let r = p / q;
-                let g = (n as f64 + 1.0) * r;
                 if m < ix {
                     for i in (m + 1)..=ix {
                         f *= g / i as f64 - r;
                     }
-                } else if m > ix {
+                } else if m != ix {
                     for i in (ix + 1)..=m {
                         f /= g / i as f64 - r;
                     }
                 }
                 if v <= f {
-                    return if prob <= 0.5 {
-                        ix as f64
-                    } else {
-                        (n - ix) as f64
-                    };
+                    return finis(ix);
                 }
-                continue;
-            }
-            let amaxp = (k as f64 / npq)
-                * ((k as f64 * (k as f64 / 3.0 + 0.625) + 0.1666666666666) / npq + 0.5);
-            let ynorm = -(k as f64) * k as f64 / (2.0 * npq);
-            let alv = v.ln();
-            if alv < ynorm - amaxp {
-                return if prob <= 0.5 {
-                    ix as f64
-                } else {
-                    (n - ix) as f64
-                };
-            }
-            if alv > ynorm + amaxp {
-                continue;
-            }
-            let x1 = (ix + 1) as f64;
-            let f1 = fm + 1.0;
-            let z = (n + 1) as f64 - fm;
-            let w = (n - ix) as f64 + 1.0;
-            let z2 = z * z;
-            let x2 = x1 * x1;
-            let f2 = f1 * f1;
-            let w2 = w * w;
-            let t = xm * (f1 / x1).ln()
-                + (n as f64 - fm + 0.5) * (z / w).ln()
-                + (ix - m) as f64 * (w * p / (x1 * q)).ln()
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / f2) / f2) / f2) / f2)
-                    / f1
-                    / 166320.0
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / z2) / z2) / z2) / z2) / z / 166320.0
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2)
-                    / x1
-                    / 166320.0
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / w2) / w2) / w2) / w2) / w / 166320.0;
-            if alv <= t {
-                return if prob <= 0.5 {
-                    ix as f64
-                } else {
-                    (n - ix) as f64
-                };
+            } else {
+                // squeezing using upper and lower bounds on log(f(x))
+                let kf = k as f64;
+                let amaxp = (kf / npq) * (rfma(kf, kf / 3.0 + 0.625, 0.1666666666666) / npq + 0.5);
+                let ynorm = (-k * k) as f64 / (2.0 * npq);
+                let alv = v.ln();
+                if alv < ynorm - amaxp {
+                    return finis(ix);
+                }
+                if alv <= ynorm + amaxp {
+                    // Stirling's formula to machine accuracy
+                    let x1 = (ix + 1) as f64;
+                    let f1 = fm + 1.0;
+                    let z = (n + 1) as f64 - fm;
+                    let w = (n - ix) as f64 + 1.0;
+                    let z2 = z * z;
+                    let x2 = x1 * x1;
+                    let f2 = f1 * f1;
+                    let w2 = w * w;
+                    let head = rfma(
+                        (ix - m) as f64,
+                        (w * p / (x1 * q)).ln(),
+                        rfma(xm, (f1 / x1).ln(), ((n - m) as f64 + 0.5) * (z / w).ln()),
+                    );
+                    let bound = head
+                        + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / f2) / f2) / f2) / f2)
+                            / f1
+                            / 166320.0
+                        + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / z2) / z2) / z2) / z2)
+                            / z
+                            / 166320.0
+                        + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2)
+                            / x1
+                            / 166320.0
+                        + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / w2) / w2) / w2) / w2)
+                            / w
+                            / 166320.0;
+                    if alv <= bound {
+                        return finis(ix);
+                    }
+                }
             }
         }
     }
@@ -694,56 +713,67 @@ impl RsMt {
         v1 / v2
     }
 
+    /// rbeta.c (Cheng's algorithms BB and BC).
     fn rbeta(&mut self, aa: f64, bb: f64) -> PyResult<f64> {
-        if aa < 0.0 || bb < 0.0 {
-            return Err(PyValueError::new_err("rbeta: shapes must be >= 0"));
+        if aa.is_nan() || bb.is_nan() || aa < 0.0 || bb < 0.0 {
+            return Ok(f64::NAN);
+        }
+        if !aa.is_finite() && !bb.is_finite() {
+            return Ok(0.5);
         }
         if aa == 0.0 && bb == 0.0 {
             return Ok(if self.next_unif() < 0.5 { 0.0 } else { 1.0 });
         }
-        let a = if aa < bb { aa } else { bb }; // min(aa, bb)
-        let b = if aa < bb { bb } else { aa }; // max(aa, bb)
+        if !aa.is_finite() || bb == 0.0 {
+            return Ok(1.0);
+        }
+        if !bb.is_finite() || aa == 0.0 {
+            return Ok(0.0);
+        }
+        let a = aa.min(bb);
+        let b = aa.max(bb);
         let alpha = a + b;
         if a <= 1.0 {
+            // Algorithm BC
             let beta = 1.0 / a;
             let delta = 1.0 + b - a;
-            let k1 = delta * (0.0138889 + 0.0416667 * a) / (b * beta - 0.777778);
-            let k2 = 0.25 + (0.5 + 0.25 / delta) * a;
+            let k1 = delta * rfma(a, 0.0416667, 0.0138889) / rfma(b, beta, -0.777778);
+            let k2 = rfma(0.5 + 0.25 / delta, a, 0.25);
             let w = loop {
                 let u1 = self.next_unif();
                 let u2 = self.next_unif();
                 let z;
                 if u1 < 0.5 {
                     let y = u1 * u2;
-                    z = u1 * y; // u1*(u1*u2)
-                    if 0.25 * u2 + z - y >= k1 {
+                    z = u1 * y;
+                    if rfma(0.25, u2, z) - y >= k1 {
                         continue;
                     }
                 } else {
-                    z = u1 * u1 * u2; // (u1*u1)*u2
+                    z = u1 * u1 * u2;
                     if z <= 0.25 {
-                        let (_v, ww) = beta_vw(b, u1, beta);
-                        break ww;
+                        break beta_vw(b, u1, beta).1;
                     }
                     if z >= k2 {
                         continue;
                     }
                 }
                 let (v, ww) = beta_vw(b, u1, beta);
-                if alpha * ((alpha / (a + ww)).ln() + v) - 1.3862944 >= z.ln() {
+                if rfma(alpha, (alpha / (a + ww)).ln() + v, -1.3862944) >= z.ln() {
                     break ww;
                 }
             };
             return Ok(if aa == a { a / (a + w) } else { w / (a + w) });
         }
-        let beta = ((alpha - 2.0) / (2.0 * a * b - alpha)).sqrt();
+        // Algorithm BB
+        let beta = ((alpha - 2.0) / rfma(2.0 * a, b, -alpha)).sqrt();
         let gamma = a + 1.0 / beta;
         let w = loop {
             let u1 = self.next_unif();
             let u2 = self.next_unif();
             let (v, ww) = beta_vw(a, u1, beta);
             let z = u1 * u1 * u2;
-            let r = gamma * v - 1.3862944;
+            let r = rfma(gamma, v, -1.3862944);
             let s = a + r - ww;
             if s + 2.609438 >= 5.0 * z {
                 break ww;
@@ -752,7 +782,7 @@ impl RsMt {
             if s > t {
                 break ww;
             }
-            if r + alpha * (alpha / (b + ww)).ln() >= t {
+            if rfma(alpha, (alpha / (b + ww)).ln(), r) >= t {
                 break ww;
             }
         };

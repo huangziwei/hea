@@ -8,5 +8,8 @@
       "levels": ["oil exports", "no oil exports"],
       "ordered": false
     }
+  },
+  "storage": {
+    "income": "double"
   }
 }

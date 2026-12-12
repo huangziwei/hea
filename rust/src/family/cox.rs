@@ -430,11 +430,107 @@ fn cox_d2h<'py>(
         .into_pyarray(py)
 }
 
+/// mgcv `coxpp` (src/coxph.c:61-137): the baseline cumulative hazard `h`,
+/// its variance `q`, the Kaplan-Meier hazard `km` and the `a` vectors
+/// (`nt` blocks of `p`, the C's overwritten `X`). Rows arrive in descending
+/// time with `r[i]` the 0-based unique-time group (non-decreasing); `d` is
+/// `as.integer(wt)`, summed per group as the C counts events. `gamma` is
+/// `exp(eta)`, or 1 when `p == 0`. The back-in-time sweep keeps running
+/// `gamma_p`, `gamma_np` and `b`, each `b += X*gamma` one contracted
+/// multiply-add; the forward recursion forms `x = dc/gamma_p` then
+/// `x /= gamma_p`, and `a = a_next + b*x` contracted, in the C's order.
+#[pyfunction]
+#[pyo3(name = "cox_pp")]
+#[allow(clippy::type_complexity)]
+fn cox_pp<'py>(
+    py: Python<'py>,
+    eta: PyReadonlyArray1<'py, f64>,
+    x: PyReadonlyArray2<'py, f64>,
+    d: PyReadonlyArray1<'py, i64>,
+    r: PyReadonlyArray1<'py, i64>,
+    nt: usize,
+) -> (
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray1<f64>>,
+    Bound<'py, PyArray2<f64>>,
+) {
+    let eta = eta.as_slice().unwrap();
+    let p = x.as_array().shape()[1];
+    let x_flat = x.as_slice().unwrap(); // (n,p) row-major
+    let d = d.as_slice().unwrap();
+    let r = r.as_slice().unwrap();
+    let n = eta.len();
+    let gamma: Vec<f64> = if p > 0 {
+        eta.iter().map(|&e| e.exp()).collect()
+    } else {
+        vec![1.0; n]
+    };
+    let mut b = vec![0.0f64; nt * p];
+    let mut gamma_p = vec![0.0f64; nt];
+    let mut gamma_np = vec![0.0f64; nt];
+    let mut dc = vec![0i64; nt];
+    let mut i = 0usize;
+    for j in 0..nt {
+        if j > 0 {
+            gamma_p[j] = gamma_p[j - 1];
+            gamma_np[j] = gamma_np[j - 1];
+            b.copy_within((j - 1) * p..j * p, j * p);
+        }
+        while i < n && r[i] == j as i64 {
+            let gi = gamma[i];
+            gamma_p[j] += gi;
+            gamma_np[j] += 1.0;
+            dc[j] += d[i];
+            let xi = &x_flat[i * p..i * p + p];
+            let bj = &mut b[j * p..j * p + p];
+            for k in 0..p {
+                bj[k] = rfma(xi[k], gi, bj[k]); // *p1 += *Xp * gamma_i
+            }
+            i += 1;
+        }
+    }
+    let mut h = vec![0.0f64; nt];
+    let mut q = vec![0.0f64; nt];
+    let mut km = vec![0.0f64; nt];
+    let mut a = vec![0.0f64; nt * p];
+    if nt > 0 {
+        let j = nt - 1;
+        let mut xx = dc[j] as f64 / gamma_p[j];
+        h[j] = xx;
+        km[j] = dc[j] as f64 / gamma_np[j];
+        xx /= gamma_p[j];
+        q[j] = xx;
+        for k in 0..p {
+            a[j * p + k] = b[j * p + k] * xx;
+        }
+        for j in (0..nt - 1).rev() {
+            let mut y = dc[j] as f64;
+            let mut xx = y / gamma_p[j];
+            y /= gamma_np[j];
+            h[j] = h[j + 1] + xx;
+            km[j] = km[j + 1] + y;
+            xx /= gamma_p[j];
+            q[j] = q[j + 1] + xx;
+            for k in 0..p {
+                a[j * p + k] = rfma(b[j * p + k], xx, a[(j + 1) * p + k]); // *aj1 + *p2 * x
+            }
+        }
+    }
+    (
+        h.into_pyarray(py),
+        q.into_pyarray(py),
+        km.into_pyarray(py),
+        Array2::from_shape_vec((nt, p), a).unwrap().into_pyarray(py),
+    )
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cox_l, m)?)?;
     m.add_function(wrap_pyfunction!(cox_lpl0, m)?)?;
     m.add_function(wrap_pyfunction!(cox_lpl_d1, m)?)?;
     m.add_function(wrap_pyfunction!(cox_d2h, m)?)?;
+    m.add_function(wrap_pyfunction!(cox_pp, m)?)?;
     Ok(())
 }
 

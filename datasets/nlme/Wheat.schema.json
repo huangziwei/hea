@@ -4,5 +4,9 @@
       "levels": ["3", "1", "2", "4", "5", "6", "8", "9", "7", "12", "11", "10"],
       "ordered": true
     }
+  },
+  "storage": {
+    "Moisture": "double",
+    "fertilizer": "double"
   }
 }

@@ -8,5 +8,9 @@
       "levels": ["Female", "Male"],
       "ordered": false
     }
+  },
+  "storage": {
+    "ID": "double",
+    "Ht": "double"
   }
 }

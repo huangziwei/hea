@@ -1,157 +1,124 @@
-"""``geom_contour`` and ``geom_contour_filled`` — 2D contour plots.
-
-Both expect a regular ``(x, y)`` grid with a ``z`` column (one row per
-cell). matplotlib's ``ax.contour`` / ``ax.contourf`` does the actual
-contour computation given the reshaped grid.
-
-Following ggplot2's split: ``geom_contour`` draws iso-lines as a
-:class:`matplotlib.contour.QuadContourSet` of lines; ``geom_contour_filled``
-draws filled bands between successive iso-levels.
-"""
+"""ggplot2's contour geoms (geom-contour.R): ``GeomContour``, a
+``GeomPath`` drawing ``stat_contour``'s lines, and ``GeomContourFilled``,
+a ``GeomPolygon`` drawing ``stat_contour_filled``'s bands, each band one
+group whose rings are its subgroups."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-import numpy as np
-
-from ..aes import split_layer_kwargs
-from .geom import Geom
-
-_PT_PER_MM = 72.27 / 25.4
-
-
-def _reshape_grid(data):
-    """Turn a long-form ``(x, y, z)`` frame on a regular grid into the
-    ``(X, Y, Z)`` 2D arrays matplotlib's contour expects."""
-    x = data["x"].to_numpy()
-    y = data["y"].to_numpy()
-    z = data["z"].to_numpy()
-    xs = np.unique(x)
-    ys = np.unique(y)
-    if len(x) != len(xs) * len(ys):
-        raise ValueError(
-            "geom_contour: data must form a regular (x, y) grid; "
-            f"got {len(x)} rows but {len(xs)} × {len(ys)} = "
-            f"{len(xs) * len(ys)} cells"
-        )
-    Z = np.zeros((len(ys), len(xs)))
-    x_idx = np.searchsorted(xs, x)
-    y_idx = np.searchsorted(ys, y)
-    Z[y_idx, x_idx] = z
-    X, Y = np.meshgrid(xs, ys)
-    return X, Y, Z
+from ..aes import FromTheme
+from .path import GeomPath
+from .polygon import GeomPolygon
 
 
 @dataclass
-class GeomContour(Geom):
+class GeomContour(GeomPath):
+    """ggplot2's ``GeomContour``: a ``GeomPath`` in the theme's accent
+    colour."""
+
     default_aes: dict = field(
         default_factory=lambda: {
-            "colour": "#3366FF",
-            "size": 0.5,
-            "linetype": "solid",
-            "alpha": 1.0,
+            "weight": 1.0,
+            "colour": FromTheme("colour %||% accent"),
+            "linewidth": FromTheme("linewidth"),
+            "linetype": FromTheme("linetype"),
+            "alpha": None,
         }
     )
-    required_aes: tuple = ("x", "y", "z")
-    key_glyph: str = "path"
-
-    def draw_panel(self, data, ax) -> None:
-        from ...plot._util import r_lty
-        from .._util import r_color
-
-        if len(data) == 0:
-            return
-        X, Y, Z = _reshape_grid(data)
-        bins = data["bins"][0] if "bins" in data.columns else None
-        n = bins if isinstance(bins, int) else 10
-        ax.contour(
-            X,
-            Y,
-            Z,
-            levels=n,
-            colors=r_color(_first(data, "colour", "black") or "black"),
-            linewidths=float(_first(data, "size", 0.5) or 0.5) * _PT_PER_MM,
-            linestyles=r_lty(_first(data, "linetype", "solid") or "solid"),
-            alpha=float(_first(data, "alpha", 1.0) or 1.0),
-        )
 
 
 @dataclass
-class GeomContourFilled(Geom):
-    default_aes: dict = field(
-        default_factory=lambda: {
-            "fill": None,  # auto via colormap when unset
-            "alpha": 1.0,
-        }
-    )
-    required_aes: tuple = ("x", "y", "z")
-    key_glyph: str = "polygon"
-
-    def draw_panel(self, data, ax) -> None:
-        if len(data) == 0:
-            return
-        X, Y, Z = _reshape_grid(data)
-        bins = data["bins"][0] if "bins" in data.columns else None
-        n = bins if isinstance(bins, int) else 10
-        ax.contourf(
-            X,
-            Y,
-            Z,
-            levels=n,
-            alpha=float(_first(data, "alpha", 1.0) or 1.0),
-        )
-
-
-def _first(df, col, default):
-    if col not in df.columns or len(df) == 0:
-        return default
-    val = df[col][0]
-    return default if val is None else val
+class GeomContourFilled(GeomPolygon):
+    """ggplot2's ``GeomContourFilled``: a ``GeomPolygon``."""
 
 
 def geom_contour(
-    mapping=None, data=None, *, stat="identity", position="identity", bins=10, **kwargs
+    mapping=None,
+    data=None,
+    *,
+    stat="contour",
+    position="identity",
+    bins=None,
+    binwidth=None,
+    breaks=None,
+    arrow=None,
+    arrow_fill=None,
+    lineend="butt",
+    linejoin="round",
+    linemitre=10,
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
 ):
-    """Iso-lines on a regular ``(x, y)`` grid of ``z`` values.
+    """ggplot2's ``geom_contour``: the lines where ``z`` on an ``(x, y)``
+    grid crosses each contour break (``stat_contour``)."""
+    from ..layer import layer
 
-    Pass ``bins=`` for the number of contour levels (default 10).
-    """
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
-
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-    aes_params["bins"] = bins
-    return Layer(
-        geom=GeomContour(),
-        stat=resolve_stat(stat) if isinstance(stat, str) else stat,
-        position=resolve_position(position),
+    return layer(
         mapping=mapping,
         data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
+        geom=GeomContour(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "bins": bins,
+            "binwidth": binwidth,
+            "breaks": breaks,
+            "arrow": arrow,
+            "arrow_fill": arrow_fill,
+            "lineend": lineend,
+            "linejoin": linejoin,
+            "linemitre": linemitre,
+            **kwargs,
+        },
     )
 
 
 def geom_contour_filled(
-    mapping=None, data=None, *, stat="identity", position="identity", bins=10, **kwargs
+    mapping=None,
+    data=None,
+    *,
+    stat="contour_filled",
+    position="identity",
+    bins=None,
+    binwidth=None,
+    breaks=None,
+    rule="evenodd",
+    lineend="butt",
+    linejoin="round",
+    linemitre=10,
+    na_rm=False,
+    show_legend=None,
+    inherit_aes=True,
+    **kwargs,
 ):
-    """Filled bands between successive iso-levels on a regular ``(x, y)``
-    grid of ``z`` values.
-    """
-    from ..layer import Layer
-    from ..positions import resolve_position
-    from ..stats import resolve_stat
+    """ggplot2's ``geom_contour_filled``: the bands of ``z`` on an ``(x,
+    y)`` grid between successive contour breaks (``stat_contour_filled``),
+    filled by band."""
+    from ..layer import layer
 
-    aes_params, geom_params = split_layer_kwargs(kwargs)
-    aes_params["bins"] = bins
-    return Layer(
-        geom=GeomContourFilled(),
-        stat=resolve_stat(stat) if isinstance(stat, str) else stat,
-        position=resolve_position(position),
+    return layer(
         mapping=mapping,
         data=data,
-        aes_params=aes_params,
-        geom_params=geom_params,
+        geom=GeomContourFilled(),
+        stat=stat,
+        position=position,
+        show_legend=show_legend,
+        inherit_aes=inherit_aes,
+        params={
+            "na_rm": na_rm,
+            "bins": bins,
+            "binwidth": binwidth,
+            "breaks": breaks,
+            "rule": rule,
+            "lineend": lineend,
+            "linejoin": linejoin,
+            "linemitre": linemitre,
+            **kwargs,
+        },
     )

@@ -8,5 +8,8 @@
       "levels": ["200", "300"],
       "ordered": false
     }
+  },
+  "storage": {
+    "index": "double"
   }
 }

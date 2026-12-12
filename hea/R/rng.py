@@ -35,11 +35,13 @@ hea.models.bam).
 from __future__ import annotations
 
 import math
+import warnings
 
 import numpy as np
-from scipy.linalg.lapack import dpstrf
 
 from .._dispatch import rs as _rs_mod
+from .._rpow import _r_pow_di
+from .._rsort import revsort
 from ._shared import _rfma, _rfma_vec
 
 __all__ = ["RGenerator", "RMersenneTwister"]
@@ -52,33 +54,6 @@ def _make_impl(seed):
     overhead in the rejection-sampling loops."""
     m = _rs_mod()
     return m.RsMt(int(seed)) if m is not None else None
-
-
-def _R_pow_di(x: float, n: int) -> float:
-    """R's ``R_pow_di(x, n)`` (arithmetic.c): integer power by repeated squaring.
-    Deliberately NOT ``x ** n`` (libm ``pow``): R uses this in ``rbinom``'s
-    ``qn = q^n`` and the two differ by up to hundreds of ulp, which can flip a
-    rejection-sampling result. Bit-exact mirror of R's loop."""
-    pow_ = 1.0
-    if math.isnan(x):
-        return x
-    if n != 0:
-        if not math.isfinite(x):
-            return x ** float(n)  # R: R_pow(x, (double)n)
-        is_neg = n < 0
-        if is_neg:
-            n = -n
-        while True:
-            if n & 1:
-                pow_ *= x
-            n >>= 1
-            if n:
-                x *= x
-            else:
-                break
-        if is_neg:
-            pow_ = 1.0 / pow_
-    return pow_
 
 
 # Period parameters (RNG.c:646-650).
@@ -228,68 +203,36 @@ def _beta_vw(AA: float, u1: float, beta: float) -> tuple[float, float]:
 
 
 def _revsort(a: np.ndarray, ib: np.ndarray) -> None:
-    """R's ``revsort`` (sort.c): heapsort ``a`` into **descending** order,
-    applying the same permutation to ``ib``. In place; reproduces R's exact
-    (non-stable) tie order so weighted ``sample`` is bit-exact."""
-    n = len(a)
-    if n <= 1:
-        return
-    A = [0.0] + list(a)  # 1-based: A[1..n]
-    B = [0] + [int(x) for x in ib]
-    lo = (n >> 1) + 1
-    ir = n
-    while True:
-        if lo > 1:
-            lo -= 1
-            ra = A[lo]
-            ii = B[lo]
-        else:
-            ra = A[ir]
-            ii = B[ir]
-            A[ir] = A[1]
-            B[ir] = B[1]
-            ir -= 1
-            if ir == 1:
-                A[1] = ra
-                B[1] = ii
-                break
-        i = lo
-        j = lo + lo
-        while j <= ir:
-            if j < ir and A[j] > A[j + 1]:
-                j += 1
-            if ra > A[j]:
-                A[i] = A[j]
-                B[i] = B[j]
-                i = j
-                j += j
-            else:
-                j = ir + 1
-        A[i] = ra
-        B[i] = ii
-    for idx in range(n):
-        a[idx] = A[idx + 1]
-        ib[idx] = B[idx + 1]
+    """R's ``revsort`` (sort.c) on arrays, in place: heapsort ``a`` into
+    descending order and ``ib`` alongside, in R's (non-stable) tie order, so
+    weighted ``sample`` is bit-exact."""
+    al = [float(v) for v in a]
+    bl = [int(v) for v in ib]
+    revsort(al, bl)
+    a[:] = al
+    ib[:] = bl
 
 
 def _mroot_chol(V: np.ndarray) -> np.ndarray:
-    """``mgcv::mroot(V, rank=ncol(V), method="chol")`` — a pivoted-Cholesky
-    matrix square root ``R`` (p×p) with ``R @ R.T == V``.
-    """
+    """mgcv's ``mroot(V, rank = ncol(V), method = "chol")``: R's
+    ``chol(V, pivot = TRUE, tol = 0)`` (:func:`hea._rlinalg.r_chol`) with the
+    block past its rank zeroed, its columns put back in the original order
+    (``L[, order(attr(L, "pivot"))]``) and transposed, so ``R R' = V``.
+    ``V`` must be symmetric to ``all.equal``."""
+    from .._rlinalg import r_chol
+    from .._rsum import r_all_equal
+
     V = np.asarray(V, dtype=float)
     if V.ndim != 2 or V.shape[0] != V.shape[1]:
         raise ValueError("V must be a square matrix")
-    p = V.shape[1]
-    c, piv, rank, info = dpstrf(V, lower=0, tol=0.0)
-    if info < 0:
-        raise ValueError(f"dpstrf: illegal argument {-info}")
-    U = np.triu(c[:p, :p])
-    r = int(rank)
+    if not r_all_equal(V, V.T):
+        raise ValueError("Supplied matrix not symmetric")
+    L, piv, r = r_chol(V, pivot=True, tol=0.0)
+    p = L.shape[1]
     if r < p:
-        U[r:p, r:p] = 0.0  # mroot: zero the trailing block
-    oo = np.argsort(piv, kind="stable")  # order(attr(L, "pivot")), 0-based
-    Lp = U[:, oo]  # un-pivot columns: t(Lp) Lp == V
-    return Lp.T.copy()  # t(L[1:rank,]) with rank == ncol(V)
+        L[r:p, r:p] = 0.0
+    L = L[:, np.argsort(piv, kind="stable")]
+    return np.ascontiguousarray(L[:p, :].T)
 
 
 _M_LN_SQRT_2PI = 0.918938533204672741780329736406
@@ -307,22 +250,87 @@ _AFC_AL = (
 
 
 def _afc(i: int) -> float:
-    """``afc(i) = ln(i!)`` (rhyper.c) — table lookup for i <= 7, else Stirling."""
+    """``afc(i) = ln(i!)`` (rhyper.c) — table lookup for i <= 7, else Stirling,
+    whose leading ``(di + 0.5) * log(di) - di`` R's build fuses."""
     if i <= 7:
         return _AFC_AL[i]
     di = float(i)
     i2 = di * di
     return (
-        (di + 0.5) * math.log(di)
-        - di
+        _rfma(di + 0.5, math.log(di), -di)
         + _M_LN_SQRT_2PI
         + (0.0833333333333333 - 0.00277777777777778 / i2) / di
     )
 
 
+def _h2pe_bounds(ix: int, m: int, n1: int, n2: int, k: int) -> tuple[float, float]:
+    """rhyper.c's H2PE squeeze for candidate ``ix``: the upper bound ``ub``
+    on ``log f(ix)/f(m)`` and the lower bound it is tested against after.
+    R's arm64 build fuses each ``a * b + c`` below."""
+    deltal = 0.0078
+    deltau = 0.0034
+    y = float(ix)
+    y1 = y + 1.0
+    ym = y - m
+    yn = n1 - y + 1.0
+    yk = k - y + 1.0
+    nk = n2 - k + y1
+    r = -ym / y1
+    sq = ym / yn
+    t = ym / yk
+    e = -ym / nk
+    g = yn * yk / (y1 * nk) - 1.0
+    dg = 1.0 + g if g < 0.0 else 1.0
+    gu = g * _rfma(g, -0.5 + g / 3.0, 1.0)
+    gl = gu - 0.25 * (g * g * g * g) / dg
+    xm = m + 0.5
+    xn = n1 - m + 0.5
+    xk = k - m + 0.5
+    nm = n2 - k + xm
+    ub = _rfma(y, gu, -(m * gl)) + deltau
+    ub = _rfma(xm * r, _rfma(r, -0.5 + r / 3.0, 1.0), ub)
+    ub = _rfma(xn * sq, _rfma(sq, -0.5 + sq / 3.0, 1.0), ub)
+    ub = _rfma(xk * t, _rfma(t, -0.5 + t / 3.0, 1.0), ub)
+    ub = _rfma(nm * e, _rfma(e, -0.5 + e / 3.0, 1.0), ub)
+    dr = xm * (r * r * r * r)
+    if r < 0.0:
+        dr /= 1.0 + r
+    ds = xn * (sq * sq * sq * sq)
+    if sq < 0.0:
+        ds /= 1.0 + sq
+    dt = xk * (t * t * t * t)
+    if t < 0.0:
+        dt /= 1.0 + t
+    de = nm * (e * e * e * e)
+    if e < 0.0:
+        de /= 1.0 + e
+    lb = _rfma(y + m, gl - gu, _rfma(dr + ds + dt + de, -0.25, ub)) - deltal
+    return ub, lb
+
+
 class RMersenneTwister:
     """R's default RNG after ``set.seed(seed)``, bit-exact and
     platform-independent."""
+
+    # rgamma.c's q1..q7 (q0 = sum q_k a^-k) and a1..a7 (q = q0 + t²/2 sum a_k v^k).
+    _GA_Q = (
+        0.04166669,
+        0.02083148,
+        0.00801191,
+        0.00144121,
+        -7.388e-5,
+        2.4511e-4,
+        2.424e-4,
+    )
+    _GA_A = (
+        0.3333333,
+        -0.250003,
+        0.2000062,
+        -0.1662921,
+        0.1423657,
+        -0.1367177,
+        0.1233795,
+    )
 
     __slots__ = ("_buf", "_impl", "_mt", "_pos")
 
@@ -422,27 +430,78 @@ class RMersenneTwister:
         u1 = float(int(big * u1)) + self.unif_rand()
         return _qnorm5(u1 / big)
 
-    def rnorm(self, n: int | None = None, mean: float = 0.0, sd: float = 1.0):
-        """R's ``rnorm(n, mean, sd)`` on R's MT stream (Inversion normals).
-
-        ``n=None`` returns one draw; otherwise a length-``n`` array consuming
-        the identical sequence. Use this (not numpy / ``hea.R.rnorm``) whenever
-        the draws must line up with R's ``set.seed(); rnorm()``.
-
-        Vectorized: the 2n Inversion uniforms are drawn in one batch (same
-        stream as 2n scalar draws) and run through ``_qnorm5_vec`` — bit-
-        identical to the per-draw scalar path, but without the Python loop.
-        """
+    def _norm_rand_n(self, n: int) -> np.ndarray:
+        """``n`` standard normals: ``norm_rand`` repeated, vectorized. The 2n
+        Inversion uniforms are drawn in one batch (the stream of 2n scalar
+        draws) and run through ``_qnorm5_vec``."""
         if self._impl is not None:
-            if n is None:
-                return mean + sd * self._impl.norm_rand()
-            return mean + sd * self._impl.rnorm_n(int(n))
-        if n is None:
-            return mean + sd * self.norm_rand()
+            return np.asarray(self._impl.rnorm_n(int(n)))
         big = 134217728.0  # 2^27
         u = self.unif_rand(2 * int(n))
         comb = np.floor(big * u[0::2]) + u[1::2]
-        return mean + sd * _qnorm5_vec(comb / big)
+        return _qnorm5_vec(comb / big)
+
+    def rnorm(self, n: int | None = None, mean=0.0, sd=1.0):
+        """R's ``rnorm(n, mean, sd)`` on R's MT stream (Inversion normals).
+
+        Per element, nmath's ``rnorm``: NaN for a NaN ``mean`` or a non-finite
+        or negative ``sd``; ``mean`` itself, drawing nothing, when ``sd`` is 0
+        or ``mean`` is infinite; otherwise ``mean + sd*norm_rand()``, fused
+        as R's arm64 build computes it. ``mean`` and ``sd`` recycle to ``n``.
+        ``n=None`` returns one draw. Use this (not numpy / ``hea.R.rnorm``)
+        whenever the draws must line up with R's ``set.seed(); rnorm()``.
+        """
+        if n is None:
+            return float(self.rnorm(1, mean, sd)[0])
+        n = int(n)
+        if n == 0:
+            return np.zeros(0)
+        if np.ndim(mean) == 0 and np.ndim(sd) == 0 and mean == 0.0 and sd == 1.0:
+            return self._norm_rand_n(n)
+        mu = np.asarray(mean, dtype=float).ravel()
+        sigma = np.asarray(sd, dtype=float).ravel()
+        if mu.size == 0 or sigma.size == 0:
+            warnings.warn("NAs produced", RuntimeWarning, stacklevel=2)
+            return np.full(n, np.nan)
+        mu = np.resize(mu, n)
+        sigma = np.resize(sigma, n)
+        nan = np.isnan(mu) | ~np.isfinite(sigma) | (sigma < 0.0)
+        draw = ~nan & (sigma != 0.0) & np.isfinite(mu)
+        out = np.where(nan, np.nan, mu)
+        out[draw] = _rfma_vec(sigma[draw], self._norm_rand_n(int(draw.sum())), mu[draw])
+        if nan.any():
+            warnings.warn("NAs produced", RuntimeWarning, stacklevel=2)
+        return out
+
+    def runif(self, n: int | None = None, a=0.0, b=1.0):
+        """R's ``runif(n, a, b)`` on R's MT stream.
+
+        Per element, nmath's ``runif``: NaN for a non-finite bound or
+        ``b < a``; ``a`` itself, drawing nothing, when ``a == b``; otherwise
+        ``a + (b - a)*u``, fused as R's arm64 build computes it. ``a`` and
+        ``b`` recycle to ``n``; ``n=None`` returns one draw.
+        """
+        if n is None:
+            return float(self.runif(1, a, b)[0])
+        n = int(n)
+        if n == 0:
+            return np.zeros(0)
+        lo = np.asarray(a, dtype=float).ravel()
+        hi = np.asarray(b, dtype=float).ravel()
+        if lo.size == 0 or hi.size == 0:
+            warnings.warn("NAs produced", RuntimeWarning, stacklevel=2)
+            return np.full(n, np.nan)
+        lo = np.resize(lo, n)
+        hi = np.resize(hi, n)
+        nan = ~np.isfinite(lo) | ~np.isfinite(hi) | (hi < lo)
+        draw = ~nan & (lo != hi)
+        out = np.where(nan, np.nan, lo)
+        if draw.any():
+            u = np.asarray(self.unif_rand(int(draw.sum())), dtype=float)
+            out[draw] = _rfma_vec(hi[draw] - lo[draw], u, lo[draw])
+        if nan.any():
+            warnings.warn("NAs produced", RuntimeWarning, stacklevel=2)
+        return out
 
     def _rbits(self, bits: int) -> int:
         # rbits (RNG.c:875-885): 16 bits per unif_rand draw.
@@ -552,30 +611,28 @@ class RMersenneTwister:
         return _rfma(umin, q[0], a)
 
     def rpois(self, mu: float) -> float:
-        """R's ``rpois(mu)`` — rpois.c. Inversion for ``mu < 10`` (one uniform
-        per draw, CDF walk), transformed rejection (PTRS) for ``mu >= 10``."""
+        """R's ``rpois(mu)`` — rpois.c: the inversion table for ``mu < 10``
+        (redrawing past ``pp[35]``), Ahrens & Dieter's PD otherwise. R's
+        persistent table and parameters hold values a fresh call recomputes
+        identically, so they are recomputed."""
         if self._impl is not None:
             return self._impl.rpois(float(mu))
+        if not math.isfinite(mu) or mu < 0.0:
+            return math.nan
         if mu <= 0.0:
             return 0.0
-        if mu < 10.0:  # inversion (consumes 1 uniform)
-            u = self.unif_rand()
-            p = q = p0 = math.exp(-mu)
-            if u <= p0:
-                return 0.0
-            k = 0
-            while k < 35:
-                k += 1
-                p *= mu / k
-                q += p
-                if u <= q:
-                    return float(k)
+        if mu < 10.0:
+            p0 = math.exp(-mu)
             while True:
-                k += 1
-                p *= mu / k
-                q += p
-                if u <= q or p == 0.0:
-                    return float(k)
+                u = self.unif_rand()
+                if u <= p0:
+                    return 0.0
+                p = q = p0
+                for k in range(1, 36):
+                    p *= mu / k
+                    q += p
+                    if u <= q:
+                        return float(k)
         M_1_SQRT_2PI = 0.398942280401432677939946059934
         a0, a1, a2, a3 = -0.5, 0.3333333, -0.2500068, 0.2000118
         a4, a5, a6, a7 = -0.1661269, 0.1421878, -0.1384794, 0.1250060
@@ -592,48 +649,33 @@ class RMersenneTwister:
         b1 = one_24 / mu
         b2 = 0.3 * b1 * b1
         c3 = one_7 * b1 * b2
-        c2 = b2 - 15.0 * c3
-        c1 = b1 - 6.0 * b2 + 45.0 * c3
-        c0 = 1.0 - b1 + 3.0 * b2 - 15.0 * c3
+        c2 = _rfma(-15.0, c3, b2)
+        c1 = _rfma(45.0, c3, _rfma(-6.0, b2, b1))
+        c0 = _rfma(-15.0, c3, _rfma(3.0, b2, 1.0 - b1))
         c = 0.1069 / mu
 
         def step_f(pois, fk, difmuk):
             if pois < 10:
                 px = -mu
-                py = mu**pois / fact[int(pois)]
+                py = math.pow(mu, pois) / fact[int(pois)]
             else:
                 del_ = one_12 / fk
-                del_ = del_ * (1.0 - 4.8 * del_ * del_)
+                del_ *= _rfma(-4.8 * del_, del_, 1.0)
                 v = difmuk / fk
                 if abs(v) <= 0.25:
-                    px = (
-                        fk
-                        * v
-                        * v
-                        * (
-                            (
-                                (
-                                    ((((a7 * v + a6) * v + a5) * v + a4) * v + a3) * v
-                                    + a2
-                                )
-                                * v
-                                + a1
-                            )
-                            * v
-                            + a0
-                        )
-                        - del_
-                    )
+                    poly = _rfma(_rfma(_rfma(_rfma(a7, v, a6), v, a5), v, a4), v, a3)
+                    poly = _rfma(_rfma(_rfma(poly, v, a2), v, a1), v, a0)
+                    px = _rfma(fk * v * v, poly, -del_)
                 else:
-                    px = fk * math.log(1.0 + v) - difmuk - del_
+                    px = _rfma(fk, math.log(1.0 + v), -difmuk) - del_
                 py = M_1_SQRT_2PI / math.sqrt(fk)
             x = (0.5 - difmuk) / s
-            xx = x * x
-            fx = -0.5 * xx
-            fy = omega * (((c3 * xx + c2) * xx + c1) * xx + c0)
+            x *= x
+            fx = -0.5 * x
+            fy = omega * _rfma(_rfma(_rfma(c3, x, c2), x, c1), x, c0)
             return px, py, fx, fy
 
-        g = mu + s * self.norm_rand()
+        g = _rfma(s, self.norm_rand(), mu)
         if g >= 0.0:
             pois = math.floor(g)
             if pois >= big_l:
@@ -644,45 +686,59 @@ class RMersenneTwister:
             if d * u >= difmuk * difmuk * difmuk:
                 return float(pois)
             px, py, fx, fy = step_f(pois, fk, difmuk)
-            if fy - u * fy <= py * math.exp(px - fx):
+            if _rfma(-u, fy, fy) <= py * math.exp(px - fx):
                 return float(pois)
         while True:
             e = self.exp_rand()
-            u = 2.0 * self.unif_rand() - 1.0
-            t = 1.8 + math.copysign(e, u)
-            if t <= -0.6744:
-                continue
-            pois = math.floor(mu + s * t)
-            fk = float(pois)
-            difmuk = mu - fk
-            px, py, fx, fy = step_f(pois, fk, difmuk)
-            if c * abs(u) <= py * math.exp(px + e) - fy * math.exp(fx + e):
-                return float(pois)
+            u = _rfma(2.0, self.unif_rand(), -1.0)
+            t = 1.8 + (abs(e) if u >= 0.0 else -abs(e))
+            if t > -0.6744:
+                pois = math.floor(_rfma(s, t, mu))
+                fk = float(pois)
+                difmuk = mu - fk
+                px, py, fx, fy = step_f(pois, fk, difmuk)
+                if c * abs(u) <= _rfma(py, math.exp(px + e), -(fy * math.exp(fx + e))):
+                    return float(pois)
 
     def rbinom(self, size: float, prob: float) -> float:
-        """R's ``rbinom(size, prob)`` — rbinom.c. Inversion for small
-        ``size·min(p,1-p)``, BTPE rejection otherwise."""
+        """R's ``rbinom(size, prob)`` — rbinom.c: inversion for
+        ``size·min(p, 1-p) < 30``, BTPE rejection otherwise. A non-integer
+        ``size`` is NaN, as in R."""
         if self._impl is not None:
             return self._impl.rbinom(float(size), float(prob))
-        n = round(size)
-        if n == 0 or prob <= 0.0:
+        if not math.isfinite(size):
+            return math.nan
+        rn = float(np.rint(size))
+        if rn != size or not math.isfinite(prob) or rn < 0.0 or not 0.0 <= prob <= 1.0:
+            return math.nan
+        if rn == 0.0 or prob == 0.0:
             return 0.0
-        if prob >= 1.0:
-            return float(n)
+        if prob == 1.0:
+            return rn
+        if rn >= 2147483647.0:
+            from .distributions import qbinom
+
+            u = self.unif_rand()
+            return float(qbinom(u, rn, prob, lower_tail=False))
+        n = int(rn)
+
+        def finis(ix):
+            return float(n - ix if prob > 0.5 else ix)
+
         p = min(prob, 1.0 - prob)
         q = 1.0 - p
         np_ = n * p
-        if np_ < 30.0:  # inversion (BINV)
-            qn = _R_pow_di(q, n)  # R_pow_di, NOT q**n (libm pow); see helper
-            r = p / q
-            g = r * (n + 1)
+        r = p / q
+        g = r * (n + 1)
+        if np_ < 30.0:
+            qn = _r_pow_di(q, n)
             while True:
                 ix = 0
                 f = qn
                 u = self.unif_rand()
                 while True:
                     if u < f:
-                        return float(ix if prob <= 0.5 else n - ix)
+                        return finis(ix)
                     if ix > 110:
                         break
                     u -= f
@@ -690,109 +746,103 @@ class RMersenneTwister:
                     f *= g / ix - r
         ffm = np_ + p
         m = int(ffm)
-        fm = m
+        fm = float(m)
         npq = np_ * q
-        p1 = math.floor(2.195 * math.sqrt(npq) - 4.6 * q) + 0.5
+        p1 = int(_rfma(math.sqrt(npq), 2.195, -4.6 * q)) + 0.5
         xm = fm + 0.5
         xl = xm - p1
         xr = xm + p1
         c = 0.134 + 20.5 / (15.3 + fm)
-        al = (ffm - xl) / (ffm - xl * p)
-        xll = al * (1.0 + 0.5 * al)
+        al = (ffm - xl) / _rfma(-xl, p, ffm)
+        xll = al * _rfma(al, 0.5, 1.0)
         al = (xr - ffm) / (xr * q)
-        xlr = al * (1.0 + 0.5 * al)
+        xlr = al * _rfma(al, 0.5, 1.0)
         p2 = p1 * (1.0 + c + c)
         p3 = p2 + c / xll
         p4 = p3 + c / xlr
         while True:
             u = self.unif_rand() * p4
             v = self.unif_rand()
-            if u <= p1:
-                ix = int(xm - p1 * v + u)
-                return float(ix if prob <= 0.5 else n - ix)
-            if u <= p2:
+            if u <= p1:  # triangular region
+                return finis(int(_rfma(-p1, v, xm) + u))
+            if u <= p2:  # parallelogram region
                 x = xl + (u - p1) / c
-                v = v * c + 1.0 - abs(xm - x) / p1
+                v = _rfma(v, c, 1.0) - abs(xm - x) / p1
                 if v > 1.0 or v <= 0.0:
                     continue
                 ix = int(x)
-            elif u <= p3:
-                ix = int(xl + math.log(v) / xll)
-                if ix < 0:
-                    continue
-                v = v * (u - p2) * xll
-            else:
+            elif u > p3:  # right tail
                 ix = int(xr - math.log(v) / xlr)
                 if ix > n:
                     continue
                 v = v * (u - p3) * xlr
+            else:  # left tail
+                ix = int(xl + math.log(v) / xll)
+                if ix < 0:
+                    continue
+                v = v * (u - p2) * xll
             k = abs(ix - m)
-            if k <= 20 or k >= npq / 2 - 1:
+            if k <= 20 or k >= npq / 2 - 1:  # explicit evaluation
                 f = 1.0
-                r = p / q
-                g = (n + 1) * r
                 if m < ix:
                     for i in range(m + 1, ix + 1):
                         f *= g / i - r
-                elif m > ix:
+                elif m != ix:
                     for i in range(ix + 1, m + 1):
                         f /= g / i - r
                 if v <= f:
-                    return float(ix if prob <= 0.5 else n - ix)
-                continue
-            amaxp = (k / npq) * ((k * (k / 3.0 + 0.625) + 0.1666666666666) / npq + 0.5)
-            ynorm = -k * k / (2.0 * npq)
-            alv = math.log(v)
-            if alv < ynorm - amaxp:
-                return float(ix if prob <= 0.5 else n - ix)
-            if alv > ynorm + amaxp:
-                continue
-            x1 = ix + 1
-            f1 = fm + 1.0
-            z = n + 1 - fm
-            w = n - ix + 1.0
-            z2 = z * z
-            x2 = x1 * x1
-            f2 = f1 * f1
-            w2 = w * w
-            t = (
-                xm * math.log(f1 / x1)
-                + (n - m + 0.5) * math.log(z / w)
-                + (ix - m) * math.log(w * p / (x1 * q))
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / f2) / f2) / f2) / f2)
-                / f1
-                / 166320.0
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / z2) / z2) / z2) / z2)
-                / z
-                / 166320.0
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2)
-                / x1
-                / 166320.0
-                + (13860.0 - (462.0 - (132.0 - (99.0 - 140.0 / w2) / w2) / w2) / w2)
-                / w
-                / 166320.0
-            )
-            if alv <= t:
-                return float(ix if prob <= 0.5 else n - ix)
-
-    _GA_Q = (
-        0.04166669,
-        0.02083148,
-        0.00801191,
-        0.00144121,
-        -7.388e-5,
-        2.4511e-4,
-        2.424e-4,
-    )
-    _GA_A = (
-        0.3333333,
-        -0.250003,
-        0.2000062,
-        -0.1662921,
-        0.1423657,
-        -0.1367177,
-        0.1233795,
-    )
+                    return finis(ix)
+            else:  # squeeze with bounds on log(f(x))
+                amaxp = (k / npq) * (
+                    _rfma(k, k / 3.0 + 0.625, 0.1666666666666) / npq + 0.5
+                )
+                ynorm = -k * k / (2.0 * npq)
+                alv = math.log(v)
+                if alv < ynorm - amaxp:
+                    return finis(ix)
+                if alv <= ynorm + amaxp:  # Stirling's formula
+                    x1 = ix + 1.0
+                    f1 = fm + 1.0
+                    z = n + 1 - fm
+                    w = n - ix + 1.0
+                    z2 = z * z
+                    x2 = x1 * x1
+                    f2 = f1 * f1
+                    w2 = w * w
+                    head = _rfma(
+                        float(ix - m),
+                        math.log(w * p / (x1 * q)),
+                        _rfma(xm, math.log(f1 / x1), (n - m + 0.5) * math.log(z / w)),
+                    )
+                    bound = (
+                        head
+                        + (
+                            13860.0
+                            - (462.0 - (132.0 - (99.0 - 140.0 / f2) / f2) / f2) / f2
+                        )
+                        / f1
+                        / 166320.0
+                        + (
+                            13860.0
+                            - (462.0 - (132.0 - (99.0 - 140.0 / z2) / z2) / z2) / z2
+                        )
+                        / z
+                        / 166320.0
+                        + (
+                            13860.0
+                            - (462.0 - (132.0 - (99.0 - 140.0 / x2) / x2) / x2) / x2
+                        )
+                        / x1
+                        / 166320.0
+                        + (
+                            13860.0
+                            - (462.0 - (132.0 - (99.0 - 140.0 / w2) / w2) / w2) / w2
+                        )
+                        / w
+                        / 166320.0
+                    )
+                    if alv <= bound:
+                        return finis(ix)
 
     def rgamma(self, shape: float, scale: float = 1.0) -> float:
         """R's ``rgamma(shape, scale=)`` — rgamma.c (GD for a>=1, GS for a<1)."""
@@ -914,29 +964,35 @@ class RMersenneTwister:
         return v1 / v2
 
     def rbeta(self, aa: float, bb: float) -> float:
-        """R's ``rbeta(aa, bb)`` — Cheng's BB (min > 1) / BC (min <= 1)
-        algorithm (rbeta.c) on R's uniform stream."""
+        """R's ``rbeta(aa, bb)`` — rbeta.c, Cheng's BB (``min > 1``) and BC
+        (``min <= 1``) algorithms on R's uniform stream."""
         if self._impl is not None:
             return self._impl.rbeta(float(aa), float(bb))
-        if aa < 0.0 or bb < 0.0:
-            raise ValueError("rbeta: shapes must be >= 0")
+        if math.isnan(aa) or math.isnan(bb) or aa < 0.0 or bb < 0.0:
+            return math.nan
+        if not math.isfinite(aa) and not math.isfinite(bb):
+            return 0.5
         if aa == 0.0 and bb == 0.0:
             return 0.0 if self.unif_rand() < 0.5 else 1.0
-        a = min(bb, aa)  # min(aa, bb)
-        b = max(aa, bb)  # max(aa, bb)
+        if not math.isfinite(aa) or bb == 0.0:
+            return 1.0
+        if not math.isfinite(bb) or aa == 0.0:
+            return 0.0
+        a = min(aa, bb)
+        b = max(aa, bb)
         alpha = a + b
-        if a <= 1.0:  # --- Algorithm BC ---
+        if a <= 1.0:  # Algorithm BC
             beta = 1.0 / a
             delta = 1.0 + b - a
-            k1 = delta * (0.0138889 + 0.0416667 * a) / (b * beta - 0.777778)
-            k2 = 0.25 + (0.5 + 0.25 / delta) * a
+            k1 = delta * _rfma(a, 0.0416667, 0.0138889) / _rfma(b, beta, -0.777778)
+            k2 = _rfma(0.5 + 0.25 / delta, a, 0.25)
             while True:
                 u1 = self.unif_rand()
                 u2 = self.unif_rand()
                 if u1 < 0.5:
                     y = u1 * u2
                     z = u1 * y
-                    if 0.25 * u2 + z - y >= k1:
+                    if _rfma(0.25, u2, z) - y >= k1:
                         continue
                 else:
                     z = u1 * u1 * u2
@@ -946,24 +1002,27 @@ class RMersenneTwister:
                     if z >= k2:
                         continue
                 v, w = _beta_vw(b, u1, beta)
-                if alpha * (math.log(alpha / (a + w)) + v) - 1.3862944 >= math.log(z):
+                if _rfma(alpha, math.log(alpha / (a + w)) + v, -1.3862944) >= math.log(
+                    z
+                ):
                     break
             return a / (a + w) if aa == a else w / (a + w)
-        beta = math.sqrt((alpha - 2.0) / (2.0 * a * b - alpha))
+        # Algorithm BB
+        beta = math.sqrt((alpha - 2.0) / _rfma(2.0 * a, b, -alpha))
         gamma = a + 1.0 / beta
         while True:
             u1 = self.unif_rand()
             u2 = self.unif_rand()
             v, w = _beta_vw(a, u1, beta)
             z = u1 * u1 * u2
-            r = gamma * v - 1.3862944
+            r = _rfma(gamma, v, -1.3862944)
             s = a + r - w
             if s + 2.609438 >= 5.0 * z:
                 break
             t = math.log(z)
             if s > t:
                 break
-            if r + alpha * math.log(alpha / (b + w)) >= t:
+            if _rfma(alpha, math.log(alpha / (b + w)), r) >= t:
                 break
         return b / (b + w) if aa != a else w / (b + w)
 
@@ -1182,51 +1241,11 @@ class RMersenneTwister:
                     if v <= f:
                         break
                     continue
-                deltal = 0.0078
-                deltau = 0.0034
-                y = float(ix)
-                y1 = y + 1.0
-                ym = y - m
-                yn = n1 - y + 1.0
-                yk = k - y + 1.0
-                nk = n2 - k + y1
-                r = -ym / y1
-                sq = ym / yn
-                t = ym / yk
-                e = -ym / nk
-                g = yn * yk / (y1 * nk) - 1.0
-                dg = 1.0 + g if g < 0.0 else 1.0
-                gu = g * (1.0 + g * (-0.5 + g / 3.0))
-                gl = gu - 0.25 * (g * g * g * g) / dg
-                xm = m + 0.5
-                xn = n1 - m + 0.5
-                xk = k - m + 0.5
-                nm = n2 - k + xm
-                ub = (
-                    y * gu
-                    - m * gl
-                    + deltau
-                    + xm * r * (1.0 + r * (-0.5 + r / 3.0))
-                    + xn * sq * (1.0 + sq * (-0.5 + sq / 3.0))
-                    + xk * t * (1.0 + t * (-0.5 + t / 3.0))
-                    + nm * e * (1.0 + e * (-0.5 + e / 3.0))
-                )
+                ub, lb = _h2pe_bounds(ix, m, n1, n2, k)
                 alv = math.log(v)
                 if alv > ub:  # test upper bound
                     continue
-                dr = xm * (r * r * r * r)
-                if r < 0.0:
-                    dr /= 1.0 + r
-                ds = xn * (sq * sq * sq * sq)
-                if sq < 0.0:
-                    ds /= 1.0 + sq
-                dt = xk * (t * t * t * t)
-                if t < 0.0:
-                    dt /= 1.0 + t
-                de = nm * (e * e * e * e)
-                if e < 0.0:
-                    de /= 1.0 + e
-                if alv < ub - 0.25 * (dr + ds + dt + de) + (y + m) * (gl - gu) - deltal:
+                if alv < lb:
                     break  # test lower bound
                 if alv <= (
                     a - _afc(ix) - _afc(n1 - ix) - _afc(k - ix) - _afc(n2 - k + ix)
@@ -1417,7 +1436,11 @@ class RMersenneTwister:
         npos = int(np.count_nonzero(p > 0.0))
         if npos == 0 or (not replace and k > npos):
             raise ValueError("sample: too few positive probabilities")
-        p /= float(p.sum())
+        tot = 0.0
+        for v in p.tolist():
+            if v > 0.0:
+                tot += v
+        p /= tot
         perm = np.arange(n, dtype=np.int64)
         if replace:
             if int(np.count_nonzero(n * p > 0.1)) > 200:
@@ -1503,8 +1526,10 @@ class RMersenneTwister:
         or an ``n×p`` matrix, returning ``(n, p)``. The ``p*n`` standard
         normals are drawn with bit-exact :meth:`rnorm` in R's column-major
         ``matrix(rnorm(p*n), ...)`` order, so ``set.seed(k)`` reproduces R's
-        draws. The trailing ``R @ Z`` GEMM matches R to machine precision only
-        (BLAS associativity), which downstream quantiles/rounding absorb."""
+        draws, and multiplied by the root as R's ``%*%`` does
+        (:func:`hea._rlinalg.r_matprod`)."""
+        from .._rlinalg import r_matprod
+
         V = np.asarray(V, dtype=float)
         p = V.shape[1]
         R = _mroot_chol(V)
@@ -1514,10 +1539,10 @@ class RMersenneTwister:
         if mu.ndim == 2:
             if mu.shape != (n, p):
                 raise ValueError("mu dimensions wrong")
-            return z.reshape((n, p), order="F") @ R.T + mu
+            return r_matprod(z.reshape((n, p), order="F"), R.T) + mu
         if mu.shape[0] != p:
             raise ValueError("mu dimensions wrong")
-        out = (R @ z.reshape((p, n), order="F") + mu[:, None]).T
+        out = (r_matprod(R, z.reshape((p, n), order="F")) + mu[:, None]).T
         return out.ravel() if n == 1 else out
 
 
@@ -1563,8 +1588,7 @@ class RGenerator:
 
     def normal(self, loc=0.0, scale=1.0, size=None):
         n, scalar, (loc, scale) = _rgen_resolve(size, loc, scale)
-        z = self.mt.rnorm(n)  # vectorized standard normals
-        out = loc + scale * z
+        out = self.mt.rnorm(n, loc, scale)
         return float(out[0]) if scalar else out
 
     def gamma(self, shape, scale=1.0, size=None):
@@ -1589,7 +1613,7 @@ class RGenerator:
 
     def uniform(self, low=0.0, high=1.0, size=None):
         n, scalar, (low, high) = _rgen_resolve(size, low, high)
-        out = low + (high - low) * self.mt.unif_rand(n)
+        out = self.mt.runif(n, low, high)
         return float(out[0]) if scalar else out
 
     def multivariate_normal(self, mean, cov, size=None, method=None):

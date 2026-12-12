@@ -26,19 +26,15 @@ Gaussian REML derivatives in :mod:`hea.gam`.
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 import math
 import warnings
 
 import numpy as np
 import polars as pl
-from scipy.linalg import solve_triangular
 from scipy.special import (
     expit,
-    log_ndtr,
     logit,
-    polygamma,
 )
 from scipy.special import (
     gamma as _gamma_fn,
@@ -46,12 +42,17 @@ from scipy.special import (
 
 from ._dispatch import rs_fn as _rs_fn
 from ._libm import libm_lgamma
-from ._rfma import _rfma
+from ._rfma import _mgcv_strict8_dot, _rfma, _rfma_dot, _rfma_vec
+from ._rformat import NA_REAL, r_as_character_double, r_format_num
 from ._rlinalg import (
     r_backsolve,
+    r_chol,
     r_crossprod,
     r_eigen_sym,
     r_matprod,
+    r_matprod_safe,
+    r_matvec,
+    r_may_have_nan_or_inf,
     r_norm,
     r_qr,
     r_qr_coef,
@@ -59,11 +60,25 @@ from ._rlinalg import (
     r_qr_qy,
     r_qr_qy_lapack,
     r_qr_R,
+    r_rowsums_xvx,
+    r_solve,
 )
-from ._rpow import _r_pow_scalar, _rpow, _rpow_int
-from ._rsum import r_colsums, r_mean, r_sum, r_var
+from ._rmath1 import r_asinh, r_cosh, r_exp, r_expm1, r_log1p, r_sinh, r_tanh
+from ._rpow import _rpow, _rpow_ew, _rpow_int, r_pmax
+from ._rsum import (
+    r_all_equal,
+    r_colsums,
+    r_cumsum,
+    r_mean,
+    r_rowsums,
+    r_rowsums_prod,
+    r_sum,
+    r_var,
+)
 from .R import nmath as _nmath
+from .R._shared import match_arg
 from .R.nmath import (
+    _brent_fmin,
     _dbinom_raw,
     _dpois_raw,
     _lgammafn_arr,
@@ -73,10 +88,8 @@ from .R.nmath import (
 
 
 def _polygamma(deriv, x):
-    """``scipy.special.polygamma``-signature shim over R's ``dpsifn``
-    (nmath/polygamma.c) — mgcv-faithful and rust-accelerated. scipy's
-    Hurwitz-zeta ``polygamma`` is ~2.2x slower than R's ``psigamma`` for
-    deriv>=1 (its digamma is faster, so deriv 0 stays on scipy)."""
+    """R's ``psigamma(x, deriv)`` (nmath ``dpsifn``, polygamma.c) with
+    ``scipy.special.polygamma``'s argument order."""
     return _nmath.psigamma_vec(x, deriv)
 
 
@@ -103,42 +116,8 @@ _rs_cox_l = _rs_fn("cox_l")
 _rs_cox_lpl0 = _rs_fn("cox_lpl0")
 _rs_cox_lpl_d1 = _rs_fn("cox_lpl_d1")
 _rs_cox_d2h = _rs_fn("cox_d2h")
-# gamlss.gH Hessian block crossprod (gamlss.r:653-660), the deterministic,
-# row/col-consistent `crossprod(X_i, WX_j)` used only under `deterministic_xwx()`
-# (gam.fit5's rank check) — where numpy `@`'s BLAS GEMM can give a rank-deficient
-# duplicate column an asymmetric Hessian row that flips the QR rank-check drop
-# platform-dependently. ~1.5x the `np.einsum` fallback; einsum is the HEA_NO_RS
-# oracle (also row/col-consistent). None when the extension is absent.
-_rs_gamlss_xwx = _rs_fn("gamlss_xwx")
-
-_GAMLSS_XWX_DETERMINISTIC = False
-
-
-@contextlib.contextmanager
-def deterministic_xwx():
-    """Within this block, gamlss_gH's Hessian-block crossprod uses the
-    row/col-consistent `_xwx` reduction (rust, else einsum) rather than the
-    alignment-sensitive numpy `@`. gam.fit5 wraps its rank-check Hessian
-    recompute in it so the dropped unidentifiable column is platform-stable."""
-    global _GAMLSS_XWX_DETERMINISTIC
-    prev = _GAMLSS_XWX_DETERMINISTIC
-    _GAMLSS_XWX_DETERMINISTIC = True
-    try:
-        yield
-    finally:
-        _GAMLSS_XWX_DETERMINISTIC = prev
-
-
-def _xwx(xi, wxj):
-    """`crossprod(xi, wxj) = Σ_k xi[k,r]·wxj[k,c]` via a fixed per-entry
-    reduction (identical output rows/cols for identical input columns): rust
-    `gamlss_xwx`, else `np.einsum`. Both are within ~n·eps of `@` but
-    construction-deterministic, unlike `@`."""
-    if _rs_gamlss_xwx is not None:
-        return np.asarray(
-            _rs_gamlss_xwx(np.ascontiguousarray(xi), np.ascontiguousarray(wxj))
-        )
-    return np.einsum("kr,kc->rc", xi, wxj)
+# mgcv coxpp (coxph.c:61): the baseline hazard pieces cox.ph's postproc forms
+_rs_cox_pp = _rs_fn("cox_pp")
 
 
 def _dbinom_raw_disp(x, n, p, q, give_log=True):
@@ -257,10 +236,10 @@ class LogLink(Link):
             return np.log(np.asarray(mu, dtype=float))
 
     def linkinv(self, eta):
-        return np.maximum(np.exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
+        return np.maximum(r_exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
 
     def mu_eta(self, eta):
-        return np.maximum(np.exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
+        return np.maximum(r_exp(np.asarray(eta, dtype=float)), np.finfo(float).eps)
 
     def d2link(self, mu):
         return -1.0 / _rpow_int(np.asarray(mu, dtype=float), 2)
@@ -374,19 +353,20 @@ class SqrtLink(Link):
 
 
 class PowerLink(Link):
-    """R's ``power(λ)`` link for 0 < λ ≠ 1: ``g(μ) = μ^λ``.
+    """R's ``power(λ)`` link for 0 < λ ≠ 1: ``g(μ) = μ^λ``, named
+    ``paste0("mu^", round(λ, 3))``.
 
     Use the :func:`power` factory, which mirrors R exactly — ``λ ≤ 0``
     returns the log link and ``λ = 1`` the identity, so only genuine
     powers reach this class. ``linkinv``/``mu_eta`` carry R's
-    ``.Machine$double.eps`` floor; the d2link..d4link table is
-    fix.family.link's power branch (gam.fit3.r:2329-2335 quasi
-    vector-link form ≡ the "mu^" name branch :2415-2421).
+    ``.Machine$double.eps`` floor; d2link..d4link are fix.family.link's
+    ``"mu^"`` branch (gam.fit3.r:2415-2421), which every family with a
+    power link reaches, with ``λ`` as ``power`` stored it.
     """
 
     def __init__(self, lam: float):
         self.lam = float(lam)
-        self.name = f"mu^{round(self.lam, 3):g}"
+        self.name = "mu^" + r_as_character_double(_nmath.fround(self.lam, 3))
 
     def link(self, mu):
         return _rpow(np.asarray(mu, dtype=float), self.lam)
@@ -402,37 +382,20 @@ class PowerLink(Link):
             (1.0 / lam) * _rpow(np.asarray(eta, dtype=float), 1.0 / lam - 1.0), eps
         )
 
-    def _fix_lambda(self) -> float:
-        """fix.family.link's power: ``log(linkfun(exp(1)))``."""
-        return math.log(float(_rpow(np.array([math.exp(1.0)]), self.lam)[0]))
-
     def d2link(self, mu):
-        lam = self._fix_lambda()
-        if lam <= 0:
-            return -1.0 / _rpow(np.asarray(mu, dtype=float), 2.0)
-        return lam * (lam - 1.0) * _rpow(np.asarray(mu, dtype=float), lam - 2.0)
+        lam = self.lam
+        return (lam * (lam - 1.0)) * _rpow(np.asarray(mu, dtype=float), lam - 2.0)
 
     def d3link(self, mu):
-        lam = self._fix_lambda()
-        if lam <= 0:
-            return 2.0 / _rpow(np.asarray(mu, dtype=float), 3.0)
-        return (
-            (lam - 2.0)
-            * (lam - 1.0)
-            * lam
-            * _rpow(np.asarray(mu, dtype=float), lam - 3.0)
+        lam = self.lam
+        return (lam * (lam - 1.0) * (lam - 2.0)) * _rpow(
+            np.asarray(mu, dtype=float), lam - 3.0
         )
 
     def d4link(self, mu):
-        lam = self._fix_lambda()
-        if lam <= 0:
-            return -6.0 / _rpow(np.asarray(mu, dtype=float), 4.0)
-        return (
-            (lam - 3.0)
-            * (lam - 2.0)
-            * (lam - 1.0)
-            * lam
-            * _rpow(np.asarray(mu, dtype=float), lam - 4.0)
+        lam = self.lam
+        return (lam * (lam - 1.0) * (lam - 2.0) * (lam - 3.0)) * _rpow(
+            np.asarray(mu, dtype=float), lam - 4.0
         )
 
     def valideta(self, eta):
@@ -464,7 +427,14 @@ class LogitLink(Link):
     name = "logit"
 
     def link(self, mu):
+        # stats C ``logit_link`` (family.c:59-71): ``x_d_omx`` stops at the
+        # first value outside [0, 1]; NaN passes through.
         mu = np.asarray(mu, dtype=float)
+        bad = (mu < 0.0) | (mu > 1.0)
+        if bad.any():
+            raise ValueError(
+                f"Value {float(mu.ravel()[bad.ravel()][0]):g} out of range (0, 1)"
+            )
         return np.log(mu / (1.0 - mu))
 
     def linkinv(self, eta):
@@ -658,27 +628,27 @@ class CloglogLink(Link):
     def linkinv(self, eta):
         eps = np.finfo(float).eps
         eta = np.asarray(eta, dtype=float)
-        return np.clip(-np.expm1(-np.exp(eta)), eps, 1.0 - eps)
+        return np.clip(-r_expm1(-r_exp(eta)), eps, 1.0 - eps)
 
     def mu_eta(self, eta):
         eps = np.finfo(float).eps
         eta = np.minimum(np.asarray(eta, dtype=float), 700.0)
-        return np.maximum(np.exp(eta) * np.exp(-np.exp(eta)), eps)
+        return np.maximum(r_exp(eta) * r_exp(-r_exp(eta)), eps)
 
     def d2link(self, mu):
         mu = np.asarray(mu, dtype=float)
-        l1m = np.log1p(-mu)
+        l1m = r_log1p(-mu)
         return -1.0 / ((1.0 - mu) ** 2 * l1m) * (1.0 + 1.0 / l1m)
 
     def d3link(self, mu):
         mu = np.asarray(mu, dtype=float)
-        l1m = np.log1p(-mu)
+        l1m = r_log1p(-mu)
         mu3 = _rpow_int(1.0 - mu, 3)
         return (-2.0 - 3.0 * l1m - 2.0 * _rpow_int(l1m, 2)) / mu3 / _rpow_int(l1m, 3)
 
     def d4link(self, mu):
         mu = np.asarray(mu, dtype=float)
-        l1m = np.log1p(-mu)
+        l1m = r_log1p(-mu)
         mu4 = _rpow_int(1.0 - mu, 4)
         return (
             (-12.0 - 11.0 * l1m - 6.0 * _rpow_int(l1m, 2) - 6.0 / l1m)
@@ -690,15 +660,15 @@ class CloglogLink(Link):
     # g'=−1/(l1m·(1−μ)) ⇒ g2g=−l1m−1, g3g=l1m(2·l1m+3)+2,
     # g4g=−l1m(l1m(6·l1m+11)+12)−6.
     def g2g(self, mu):
-        l1m = np.log1p(-np.asarray(mu, dtype=float))
+        l1m = r_log1p(-np.asarray(mu, dtype=float))
         return -l1m - 1.0
 
     def g3g(self, mu):
-        l1m = np.log1p(-np.asarray(mu, dtype=float))
+        l1m = r_log1p(-np.asarray(mu, dtype=float))
         return l1m * (2.0 * l1m + 3.0) + 2.0
 
     def g4g(self, mu):
-        l1m = np.log1p(-np.asarray(mu, dtype=float))
+        l1m = r_log1p(-np.asarray(mu, dtype=float))
         return -l1m * (l1m * (6.0 * l1m + 11.0) + 12.0) - 6.0
 
 
@@ -758,7 +728,7 @@ class SoftplusLink(Link):
 
     def link(self, mu):
         mu = np.maximum(np.asarray(mu, dtype=float), np.finfo(float).eps)
-        return np.log(np.expm1(mu))
+        return np.log(r_expm1(mu))
 
     def linkinv(self, eta):
         return np.maximum(
@@ -770,8 +740,8 @@ class SoftplusLink(Link):
 
     def _u_s(self, mu):
         mu = np.maximum(np.asarray(mu, dtype=float), np.finfo(float).eps)
-        u = np.exp(-mu)
-        s = -np.expm1(-mu)  # 1 − e^{−μ}, accurate as μ→0⁺
+        u = r_exp(-mu)
+        s = -r_expm1(-mu)  # 1 − e^{−μ}, accurate as μ→0⁺
         return u, s
 
     def d2link(self, mu):
@@ -828,74 +798,6 @@ def _resolve_link(link, default: str) -> Link:
     raise ValueError(f"unknown link {link!r}")
 
 
-def _brent_fmin(f, ax: float, bx: float, tol: float) -> tuple[float, float]:
-    """R's ``Brent_fmin`` (src/library/stats/src/optimize.c) — the exact
-    golden-section + successive-parabolic-interpolation loop behind
-    ``stats::optimize``, ported operation-for-operation so mgcv code
-    built on ``optimize`` (``find.null.dev``) reproduces R's stop points.
-    Returns ``(x_min, f(x_min))``.
-    """
-    c = (3.0 - np.sqrt(5.0)) * 0.5
-    eps = np.sqrt(np.finfo(float).eps)
-    a, b = ax, bx
-    v = a + c * (b - a)
-    w = x = v
-    d = e = 0.0
-    fx = f(x)
-    fv = fw = fx
-    tol3 = tol / 3.0
-    while True:
-        xm = (a + b) * 0.5
-        tol1 = eps * abs(x) + tol3
-        t2 = tol1 * 2.0
-        if abs(x - xm) <= t2 - (b - a) * 0.5:
-            break
-        p = q = r = 0.0
-        if abs(e) > tol1:  # fit parabola
-            r = (x - w) * (fx - fv)
-            q = (x - v) * (fx - fw)
-            p = (x - v) * q - (x - w) * r
-            q = (q - r) * 2.0
-            if q > 0.0:
-                p = -p
-            else:
-                q = -q
-            r = e
-            e = d
-        if abs(p) >= abs(q * 0.5 * r) or p <= q * (a - x) or p >= q * (b - x):
-            e = (b - x) if x < xm else (a - x)
-            d = c * e
-        else:
-            d = p / q
-            u = x + d
-            if u - a < t2 or b - u < t2:
-                d = tol1 if x < xm else -tol1
-        if abs(d) >= tol1:
-            u = x + d
-        else:
-            u = x + (tol1 if d > 0.0 else -tol1)
-        fu = f(u)
-        if fu <= fx:
-            if u < x:
-                b = x
-            else:
-                a = x
-            v, fv = w, fw
-            w, fw = x, fx
-            x, fx = u, fu
-        else:
-            if u < x:
-                a = u
-            else:
-                b = u
-            if fu <= fw or w == x:
-                v, fv = w, fw
-                w, fw = u, fu
-            elif fu <= fv or v == x or v == w:
-                v, fv = u, fu
-    return x, fx
-
-
 def find_null_dev(family: Family, y, eta, offset, weights) -> float:
     """mgcv ``find.null.dev`` (efam.r:98-117): the null deviance of an
     extended family — deviance of the best single-constant model on the
@@ -934,12 +836,28 @@ def find_null_dev(family: Family, y, eta, offset, weights) -> float:
         deta *= 2.0
 
 
+def _paste_round(values, digits) -> str:
+    """``paste(round(values, digits), collapse = ",")``, as mgcv builds its
+    family labels: nmath's ``fround`` (skipped when ``digits`` is ``None``,
+    for values already rounded), then R's 15-significant-digit
+    ``as.character``."""
+    v = np.atleast_1d(np.asarray(values, dtype=float))
+    if digits is not None:
+        v = _nmath.fround_vec(v, digits)
+    return ",".join(r_as_character_double(float(t)) for t in v)
+
+
 class Family:
     """Base class for GLM families."""
 
     name: str
     canonical_link_name: str
     scale_known: bool
+    # R's ``family$dispersion``: 1 for ``binomial`` and ``poisson``, NA for
+    # stats' other families, absent (``None``) for every other package's.
+    # ``summary.glm`` and ``logLik.glm`` read it to tell a fixed dispersion
+    # from an estimated one.
+    dispersion: float | None = None
     n_theta: int = 0
     is_extended: bool = False
     estimate_theta_callback: bool = False
@@ -1021,7 +939,7 @@ class Family:
             "and implement Dd() to use the extended-family Newton path."
         )
 
-    def dDeta(self, y, mu, wt, theta, level: int = 0, dd: dict | None = None) -> dict:
+    def dDeta(self, y, mu, wt, theta, level: int = 0) -> dict:
         """Convert ``Dd`` (μ-space derivatives) to η-space via the link
         chain rule. Mirrors mgcv ``dDeta`` (R/efam.r). For identity link
         it copies ``Dmu → Deta``, ``Dmu2 → Deta2``, ...; for non-identity
@@ -1031,12 +949,8 @@ class Family:
         Returns a dict with at minimum ``Deta``, ``Deta2``, ``EDeta2``
         (level 0). ``Deta.Deta2 = Dmu/(Dmu2·μ_η - Dmu·g2g)`` is the
         Newton-step working-response numerator that bam's PIRLS reads.
-
-        ``dd`` lets a caller pass a precomputed ``Dd`` table (≥ ``level``) to
-        share the per-obs deviance derivatives with raw-``Dd`` consumers (the
-        gam.fit4 ``_Dd``/``_dDeta`` caches) instead of recomputing them.
         """
-        r = dd if dd is not None else self.Dd(y, mu, theta, wt, level=level)
+        r = self.Dd(y, mu, theta, wt, level=level)
         link = self.link
         if link.name == "identity":
             # Unguarded divisions as in mgcv (gam.fit4.r:17-19): vanishing
@@ -1218,6 +1132,12 @@ class Family:
         """
         return np.asarray(y, dtype=float).copy()
 
+    def initialize_y(self, y, wt, n=None) -> np.ndarray:
+        """The response as R's ``initialize`` leaves it in the fitting
+        routine's frame, where the fit then uses it and returns it as
+        ``object$y``: unchanged here."""
+        return y
+
     def gam_initialize(self, y, wt, n=None) -> np.ndarray:
         """Starting μ̂ for gam/bam PIRLS — mgcv patches some families'
         ``initialize`` before fitting (``fix.family``, gam.fit3.r:2550),
@@ -1281,6 +1201,7 @@ class Gaussian(Family):
     name = "gaussian"
     canonical_link_name = "identity"
     scale_known = False
+    dispersion = math.nan
 
     def variance(self, mu):
         return np.ones_like(np.asarray(mu, dtype=float))
@@ -1356,6 +1277,7 @@ class Gamma(Family):
     name = "Gamma"
     canonical_link_name = "inverse"
     scale_known = False
+    dispersion = math.nan
 
     def variance(self, mu):
         mu = np.asarray(mu, dtype=float)
@@ -1445,6 +1367,7 @@ class Poisson(Family):
     name = "poisson"
     canonical_link_name = "log"
     scale_known = True
+    dispersion = 1.0
 
     def variance(self, mu):
         return np.asarray(mu, dtype=float).copy()
@@ -1521,6 +1444,7 @@ class Binomial(Family):
     name = "binomial"
     canonical_link_name = "logit"
     scale_known = True
+    dispersion = 1.0
 
     def variance(self, mu):
         mu = np.asarray(mu, dtype=float)
@@ -1548,14 +1472,22 @@ class Binomial(Family):
 
         return 2.0 * wt * (yly(y, mu) + yly(1.0 - y, 1.0 - mu))
 
+    def initialize_y(self, y, wt, n=None):
+        """``binomInitialize``'s ``y[weights == 0] <- 0`` for a response
+        vector, or ``y[n == 0] <- 0`` for a two-column one (``y`` its
+        proportions, ``n`` its trials)."""
+        y = np.array(y, dtype=float)
+        y[np.asarray(wt if n is None else n) == 0] = 0.0
+        return y
+
     def initialize(self, y, wt, n=None, warn_non_integer=True):
-        y = np.asarray(y, dtype=float)
+        y = self.initialize_y(y, wt, n)
         wt = np.asarray(wt, dtype=float)
-        if np.any(y < 0) or np.any(y > 1):
-            raise ValueError("y values must be 0 <= y <= 1 for the 'binomial' family")
         if n is not None:
             n = np.asarray(n, dtype=float)
             return (n * y + 0.5) / (n + 1.0)
+        if np.any(y < 0) or np.any(y > 1):
+            raise ValueError("y values must be 0 <= y <= 1")
         if warn_non_integer:
             m = wt * y
             if np.any(np.abs(m - np.rint(m)) > 0.001):
@@ -1569,33 +1501,22 @@ class Binomial(Family):
         return bool(np.all(np.isfinite(mu)) and np.all(mu > 0) and np.all(mu < 1))
 
     def aic(self, y, mu, dev, wt, n, theta=None):
+        # binomial()$aic (family.R): m the trials when any exceeds 1, else
+        # the weights; -2*sum(ifelse(m > 0, wt/m, 0) * dbinom(round(m*y),
+        # round(m), mu, log = TRUE)). ``n`` is the trials only as a vector
+        # matching ``y``; callers that pass the observation count have none.
+        from .R.distributions import dbinom
+
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
         n_arr = None if n is None else np.asarray(n, dtype=float)
-        if (
-            n_arr is not None
-            and n_arr.ndim == 1
-            and n_arr.shape == y.shape
-            and np.any(n_arr > 1.0)
-        ):
-            good = n_arr > 0
-            weight = np.where(good, wt / np.where(good, n_arr, 1.0), 0.0)
-            s_arr = np.rint(np.where(good, n_arr * y, 0.0))
-            size = np.rint(n_arr)
-            logp = _dbinom_raw_disp(s_arr, size, mu, 1.0 - mu, True)
-            terms = np.where(good & np.isfinite(logp), weight * logp, 0.0)
-            return -2.0 * float(np.cumsum(terms)[-1])
-        m = np.rint(wt)
-        good = m > 0
-        if not np.any(good):
-            return 0.0
-        s_arr = np.rint(np.where(good, m * y, 0.0))
-        weight = np.where(good, wt / np.where(good, m, 1.0), 0.0)
-        logp = _dbinom_raw_disp(s_arr, m, mu, 1.0 - mu, True)
-        terms = weight * logp
-        terms = np.where(good & np.isfinite(logp), terms, 0.0)
-        return -2.0 * float(np.cumsum(terms)[-1])
+        trials = n_arr is not None and n_arr.ndim == 1 and n_arr.shape == y.shape
+        m = n_arr if trials and np.any(n_arr > 1.0) else wt
+        with np.errstate(divide="ignore", invalid="ignore"):
+            weight = np.where(np.isnan(m), np.nan, np.where(m > 0, wt / m, 0.0))
+        logp = np.asarray(dbinom(np.rint(m * y), np.rint(m), mu, log=True))
+        return -2.0 * r_sum(weight * logp)
 
     def ls(self, y, wt, scale, n=None):
         # mgcv: ls = -binomial$aic(y, n, y, w, 0) / 2; scale-known.
@@ -1630,14 +1551,15 @@ class InverseGaussian(Family):
     name = "inverse.gaussian"
     canonical_link_name = "1/mu^2"
     scale_known = False
+    dispersion = math.nan
 
     def variance(self, mu):
-        mu = np.asarray(mu, dtype=float)
-        return mu**3
+        return _rpow_int(mu, 3)
 
     def dvar(self, mu):
+        # fix.family.var: 3*mu^2
         mu = np.asarray(mu, dtype=float)
-        return 3.0 * mu * mu
+        return 3.0 * (mu * mu)
 
     def d2var(self, mu):
         return 6.0 * np.asarray(mu, dtype=float)
@@ -1649,7 +1571,7 @@ class InverseGaussian(Family):
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
-        return wt * (y - mu) ** 2 / (y * mu * mu)
+        return wt * (y - mu) ** 2 / (y * (mu * mu))
 
     def initialize(self, y, wt):
         y = np.asarray(y, dtype=float)
@@ -1736,6 +1658,7 @@ class Quasi(Family):
     name = "quasi"
     canonical_link_name = "identity"  # R's quasi() default, regardless of variance
     scale_known = False
+    dispersion = math.nan
     # fix.family.link's table fallback (gam.fit3.r:2322): plain quasi →
     # "none"; quasipoisson/quasibinomial override with log/logit.
     _newton_canonical = "none"
@@ -1792,7 +1715,8 @@ class Quasi(Family):
         return bool(np.all(mu > 0))
 
     def aic(self, y, mu, dev, wt, n, theta=None):
-        return float("nan")
+        # quasi()$aic is ``function(y, n, mu, wt, dev) NA``
+        return NA_REAL
 
     def ls(self, y, wt, scale, n=None):
         # ``n`` (trials, quasibinomial cbind responses) accepted and
@@ -1869,6 +1793,9 @@ class QuasiBinomial(Quasi):
 
     def initialize(self, y, wt, n=None):
         return self._shadow.initialize(y, wt, n=n, warn_non_integer=False)
+
+    def initialize_y(self, y, wt, n=None):
+        return self._shadow.initialize_y(y, wt, n)
 
     __repr__ = Family.__repr__
 
@@ -2169,23 +2096,14 @@ def _tweedious_work_pv(y, th, rho, a, b):
     return _tweedious_work_pv_py(y, th, rho, float(a), float(b))
 
 
-def _rpow_v(x, e):
-    """R's elementwise ``x ^ e`` for an exponent vector the length of ``x``."""
-    x = np.asarray(x, dtype=float)
-    e = np.asarray(e, dtype=float)
-    if e.size == 0 or np.all(e == e.flat[0]):
-        return _rpow(x, float(e.flat[0]) if e.size else 1.0)
-    return np.array(
-        [_r_pow_scalar(float(u), float(v)) for u, v in zip(x.ravel(), e.ravel())]
-    ).reshape(x.shape)
-
-
 def _ld_tweedie_pphi(y, mu, p, phi, a: float = 1.001, b: float = 1.999):
     """mgcv ``ldTweedie(y, mu, p, phi)`` (gam.fit3.r:2838-3035) with ``p``
-    and ``phi`` given, for ``1 < p < 2``: the log Tweedie density and its
-    derivatives in φ and p, columns ``(l, dφ, dφ², dp, dp², dφdp)``. The
-    working ``theta = log((p-a)/(b-p))`` (with ``a``/``b`` moved inside a
-    ``p`` beyond them) drives mgcv's C series, whose working-parameter
+    and ``phi`` given, ``1 <= p <= 2``: the log Tweedie density and its
+    derivatives in φ and p, columns ``(l, dφ, dφ², dp, dp², dφdp)``. At
+    ``p = 2`` it is the Gamma density and at ``p = 1`` the Poisson-like
+    one, each with its φ derivatives and no p derivatives (NA). Inside,
+    the working ``theta = log((p-a)/(b-p))`` (with ``a``/``b`` moved inside
+    a ``p`` beyond them) drives mgcv's C series, whose working-parameter
     derivatives are taken back to φ and p before the saddle part is added;
     a single ``p`` and ``phi`` use the buffered ``tweedious`` at the first
     row's ``theta`` and ``log(phi)``."""
@@ -2198,45 +2116,88 @@ def _ld_tweedie_pphi(y, mu, p, phi, a: float = 1.001, b: float = 1.999):
     if not (p_arg.min() >= 1.0 and p_arg.max() <= 2.0):
         raise ValueError("p must be in [1,2]")
     ind = (p_arg > 1.0) & (p_arg < 2.0)
-    if not np.all(ind):
-        raise NotImplementedError("ldTweedie with p == 1 or p == 2")
-    p_ind = p_arg[ind]
-    if p_ind.min() <= a:
-        a = (1.0 + p_ind.min()) / 2.0
-    if p_ind.max() >= b:
-        b = (2.0 + p_ind.max()) / 2.0
-    pabp = (p_ind - a) / (b - p_ind)
-    theta = np.log((p_ind - a) / (b - p_ind))
-    dthp1 = (1.0 + pabp) / (p_ind - a)
-    pa = p_ind - a
-    dthp2 = (pabp + 1.0) / (pa * (b - p_ind)) - (pabp + 1.0) / (pa * pa)
+    theta_v = dthp1_v = dthp2_v = None
+    if np.any(ind):
+        p_ind = p_arg[ind]
+        if p_ind.min() <= a:
+            a = (1.0 + p_ind.min()) / 2.0
+        if p_ind.max() >= b:
+            b = (2.0 + p_ind.max()) / 2.0
+        pabp = (p_ind - a) / (b - p_ind)
+        pa = p_ind - a
+        # rep(0, n) filled at ind; a single p fills every row
+        sel = np.broadcast_to(ind, y.shape)
+        theta_v, dthp1_v, dthp2_v = np.zeros(n), np.zeros(n), np.zeros(n)
+        theta_v[sel] = np.log((p_ind - a) / (b - p_ind))
+        dthp1_v[sel] = (1.0 + pabp) / pa
+        dthp2_v[sel] = (pabp + 1.0) / (pa * (b - p_ind)) - (pabp + 1.0) / (pa * pa)
     p = np.ascontiguousarray(np.broadcast_to(p_arg, y.shape), dtype=float)
     phi = np.ascontiguousarray(np.broadcast_to(phi_arg, y.shape), dtype=float)
     mu = np.ascontiguousarray(
         np.broadcast_to(np.asarray(mu, dtype=float), y.shape), dtype=float
     )
-    theta_v = np.broadcast_to(theta, y.shape)
     rho_v = np.broadcast_to(rho, y.shape)
-    dthp1_v = np.broadcast_to(dthp1, y.shape)
-    dthp2_v = np.broadcast_to(dthp2, y.shape)
 
     ld = np.empty((n, 6))
     ld[:, :3] = y[:, None]
     ld[:, 3:] = np.nan
-    zero = y == 0.0
+    g = p == 2.0
+    if np.any(g):
+        # the Gamma density (gam.fit3.r:2885-2891)
+        yg, mug, phig = y[g], mu[g], phi[g]
+        if np.any(yg <= 0.0):
+            raise ValueError("y must be strictly positive for a Gamma density")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            # dgamma(y, shape = 1/phi, rate = 1/(phi*mu)): scale = 1/rate
+            ld[g, 0] = _nmath._disp(
+                "dgamma",
+                _nmath.dgamma,
+                [yg, 1.0 / phig, 1.0 / (1.0 / (phig * mug))],
+                (True,),
+            )
+            ld[g, 1] = (
+                _r_digamma(1.0 / phig)
+                + np.log(phig)
+                - 1.0
+                + yg / mug
+                - np.log(yg / mug)
+            ) / (phig * phig)
+            ld[g, 2] = -2.0 * ld[g, 1] / phig + (
+                1.0 - _nmath.psigamma_vec(1.0 / phig, 1) / phig
+            ) / _rpow(phig, 3.0)
+    q = p == 1.0
+    if np.any(q):
+        # the Poisson-like density of y/phi (gam.fit3.r:2894-2907)
+        yq, muq, phiq = y[q], mu[q], phi[q]
+        yphi = yq / phiq
+        if not r_all_equal(yphi, np.round(yphi)):
+            raise ValueError("y must be an integer multiple of phi for Tweedie(p=1)")
+        # y*log(mu/phi) - mu, 0 where y = mu = 0
+        indi = (yq != 0.0) | (muq != 0.0)
+        bkt = yq * 0.0
+        with np.errstate(divide="ignore", invalid="ignore"):
+            bkt[indi] = yq[indi] * np.log((muq / phiq)[indi]) - muq[indi]
+            dig = _r_digamma(yphi + 1.0)
+            trig = _nmath.psigamma_vec(yphi + 1.0, 1)
+            ld[q, 0] = bkt / phiq - _r_lgamma(yphi + 1.0)
+            ld[q, 1] = (-bkt - yq + dig * yq) / (phiq * phiq)
+            ld[q, 2] = (
+                2.0 * bkt + 3.0 * yq - 2.0 * dig * yq - trig * (yq * yq) / phiq
+            ) / _rpow(phiq, 3.0)
+    zero = (y == 0.0) & (p > 1.0) & (p < 2.0)
     ld[zero] = 0.0
     zm = zero & (mu > 0.0)
     if np.any(zm):
         mu_z, p_z, phi_z = mu[zm], p[zm], phi[zm]
         lmu = np.log(mu_z)
-        l0 = -_rpow_v(mu_z, 2.0 - p_z) / (phi_z * (2.0 - p_z))
+        l0 = -_rpow_ew(mu_z, 2.0 - p_z) / (phi_z * (2.0 - p_z))
         ld[zm, 0] = l0
         ld[zm, 1] = -l0 / phi_z
         ld[zm, 2] = -2.0 * ld[zm, 1] / phi_z
         ld[zm, 3] = -l0 * (lmu - 1.0 / (2.0 - p_z))
         ld[zm, 4] = 2.0 * ld[zm, 3] / (2.0 - p_z) + l0 * (lmu * lmu)
         ld[zm, 5] = -ld[zm, 3] / phi_z
-    pos = y > 0.0
+    pos = (y > 0.0) & (p > 1.0) & (p < 2.0)
     if np.any(pos):
         y_i, mu_i, p_i, phii = y[pos], mu[pos], p[pos], phi[pos]
         if buffer:
@@ -2264,7 +2225,7 @@ def _ld_tweedie_pphi(y, mu, p, phi, a: float = 1.001, b: float = 1.999):
         log_mu = np.log(mu_i)
         onep = 1.0 - p_i
         twop = 2.0 - p_i
-        mu1p = _rpow_v(mu_i, onep)
+        mu1p = _rpow_ew(mu_i, onep)
         k_theta = mu_i * mu1p / twop
         theta_s = mu1p / onep
         a1 = y_i / onep - mu_i / twop
@@ -2315,7 +2276,7 @@ def _ld_tweedie_work(
     # p(θ) and its θ-derivatives, the ±θ-stable branches
     # (gam.fit3.r:2849-2858)
     pos = theta > 0
-    eth = np.exp(-np.abs(theta))
+    eth = r_exp(-np.abs(theta))
     p = np.where(pos, (b + a * eth) / (1.0 + eth), (b * eth + a) / (eth + 1.0))
     d1eth = 1.0 + eth
     d3 = d1eth * d1eth * d1eth
@@ -2326,7 +2287,7 @@ def _ld_tweedie_work(
         ((a - b) * eth + (b - a) * (eth * eth)) / d3,
         ((a - b) * (eth * eth) + (b - a) * eth) / d3,
     )
-    phi = np.exp(rho)
+    phi = r_exp(rho)
 
     ld = np.zeros((n, 10))
 
@@ -2337,13 +2298,13 @@ def _ld_tweedie_work(
         p_z = p[zm]
         phi_z = phi[zm]
         lmu_z = np.log(mu_z)
-        ld[zm, 0] = -(mu_z ** (2.0 - p_z)) / (phi_z * (2.0 - p_z))
+        ld[zm, 0] = -_rpow_ew(mu_z, 2.0 - p_z) / (phi_z * (2.0 - p_z))
         ld[zm, 1] = -ld[zm, 0] / phi_z
         ld[zm, 2] = -2.0 * ld[zm, 1] / phi_z
         ld[zm, 3] = -ld[zm, 0] * (lmu_z - 1.0 / (2.0 - p_z))
         ld[zm, 4] = 2.0 * ld[zm, 3] / (2.0 - p_z) + ld[zm, 0] * lmu_z**2
         ld[zm, 5] = -ld[zm, 3] / phi_z
-        mup = mu_z**p_z
+        mup = _rpow_ew(mu_z, p_z)
         ld[zm, 6] = -mu_z / (mup * phi_z)
         ld[zm, 7] = -(1.0 - p_z) / (mup * phi_z)
         ld[zm, 8] = lmu_z * mu_z / (mup * phi_z)
@@ -2360,7 +2321,7 @@ def _ld_tweedie_work(
         log_mu = np.log(mu_i)
         onep = 1.0 - p_i
         twop = 2.0 - p_i
-        mu1p = mu_i**onep
+        mu1p = _rpow_ew(mu_i, onep)
         k_theta = mu_i * mu1p / twop  # mu^(2-p)/(2-p)
         theta_s = mu1p / onep  # mu^(1-p)/(1-p)
         a1 = y_i / onep - mu_i / twop
@@ -2461,9 +2422,7 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
     ones = np.ones_like(y)
 
     def _ld_sums(t):
-        ld = _ld_tweedie_work(
-            y, np.exp(t[0]) * ones, t[1] * ones, t[2] * ones, a=a, b=b
-        )
+        ld = _ld_tweedie_work(y, r_exp(t[0]) * ones, t[1] * ones, t[2] * ones, a=a, b=b)
         return r_colsums(ld)
 
     lds = _ld_sums(th)
@@ -2481,7 +2440,7 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
         else:
             n_stall = 0
         gmag_prev = gmag
-        g[0] = g[0] * np.exp(th[0])  # work on log scale for mu
+        g[0] = g[0] * r_exp(th[0])  # work on log scale for mu
         H = np.zeros((3, 3))  # mu, th, rh
         H[0, 0] = lds[7]
         H[1, 1] = lds[4]
@@ -2489,8 +2448,8 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
         H[0, 1] = H[1, 0] = lds[8]
         H[0, 2] = H[2, 0] = lds[9]
         H[1, 2] = H[2, 1] = lds[5]
-        H[:, 0] = H[:, 0] * np.exp(th[0])
-        H[0, 1:] = H[0, 1:] * np.exp(th[0])
+        H[:, 0] = H[:, 0] * r_exp(th[0])
+        H[0, 1:] = H[0, 1:] * r_exp(th[0])
         ev, V = r_eigen_sym(H)
         tol = float(np.max(np.abs(ev))) * 1e-7
         ev[ev > -tol] = -tol
@@ -2516,10 +2475,10 @@ def _tw_null_fit(y, a: float = 1.001, b: float = 1.999):
             break
     t2 = th[1]
     if t2 > 0:
-        p = (b + a * np.exp(-t2)) / (1.0 + np.exp(-t2))
+        p = (b + a * r_exp(-t2)) / (1.0 + r_exp(-t2))
     else:
-        p = (b * np.exp(t2) + a) / (np.exp(t2) + 1.0)
-    return float(np.exp(th[0])), float(p), float(np.exp(th[2]))
+        p = (b * r_exp(t2) + a) / (r_exp(t2) + 1.0)
+    return float(r_exp(th[0])), float(p), float(r_exp(th[2]))
 
 
 def _shash_log1pexp(x):
@@ -2532,9 +2491,9 @@ def _shash_log1pexp(x):
     m1 = x <= -37.0
     m2 = (x > -37.0) & (x <= 18.0)
     m3 = (x > 18.0) & (x <= 33.3)
-    out[m1] = np.exp(x[m1])
-    out[m2] = np.log1p(np.exp(x[m2]))
-    out[m3] = x[m3] + np.exp(-x[m3])
+    out[m1] = r_exp(x[m1])
+    out[m2] = r_log1p(r_exp(x[m2]))
+    out[m3] = x[m3] + r_exp(-x[m3])
     return out
 
 
@@ -2568,86 +2527,79 @@ def _ax2m1_div_x2m2_sq(x, m1, m2, a=1.0):
 
 
 def _sech(x):
-    return 1.0 / np.cosh(x)
+    return 1.0 / r_cosh(x)
 
 
 def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
-    """shash log-density and packed parameter-space derivatives —
-    mgcv's shash ``ll`` body (gamlss.r:3487-3950) up to the etamu
-    hand-off. Returns ``(l0, L1, L2, L3, L4)`` with the (μ, τ, ε, φ)
-    packing; L3/L4 are None below the requesting deriv level. The
-    third/fourth-derivative blocks are mechanical transcriptions of
-    mgcv's auto-generated maxima code (sequencing and groupings kept
-    line-for-line; only `del`→`delta` renamed).
+    """shash log-density and packed parameter-space derivatives — mgcv's
+    shash ``ll`` body (gamlss.r:3487-3956) up to the etamu hand-off, the
+    code statement for statement (``del`` is ``delta``, ``phiPen``
+    ``phi_pen``) with R's arithmetic: ``x^2`` is ``x*x``, ``x^3`` and
+    ``x^4`` R_pow's products, and any other power — ``exp1^(...)`` with
+    ``exp1 <- exp(1)`` included — R_pow element by element. A power the
+    code takes more than once is computed once, as a ``pw_`` temporary.
+    Returns ``(l0, L1, L2, L3, L4)`` with the (μ, τ, ε, φ) packing; L3/L4
+    are None below the requesting deriv level.
     """
     y = np.asarray(y, dtype=float)
-    sig = np.exp(tau)
-    delta = np.exp(phi)
+    sig = r_exp(tau)
+    delta = r_exp(phi)
     z = (y - mu) / (sig * delta)
-    dTasMe = delta * np.arcsinh(z) - eps
+    dTasMe = delta * r_asinh(z) - eps
     g = -dTasMe
-    CC = np.cosh(dTasMe)
-    SS = np.sinh(dTasMe)
-    with np.errstate(divide="ignore"):
-        log_abs_z2 = 2.0 * np.log(np.abs(z))
+    CC = r_cosh(dTasMe)
+    SS = r_sinh(dTasMe)
     l0 = (
         -tau
-        - 0.5 * np.log(2.0 * np.pi)
+        - 0.5 * np.log(2.0 * math.pi)
         + np.log(CC)
-        - 0.5 * _shash_log1pexp(log_abs_z2)
+        - 0.5 * _shash_log1pexp(2.0 * np.log(np.abs(z)))
         - 0.5 * SS**2
         - phi_pen * phi**2
     )
-    L1 = L2 = L3 = L4 = None
-    if deriv >= 1:
-        zsd = z * sig * delta
-        sSp1 = _sqrt_x2pm(z, 1.0)  # sqrt(z² + 1)
-        asinhZ = np.arcsinh(z)
-
-        # first derivatives (gamlss.r:3513-3519)
-        De = np.tanh(g) - 0.5 * np.sinh(2.0 * g)
-        Dm = 1.0 / (delta * sig * sSp1) * (delta * De + z / sSp1)
-        Dt = zsd * Dm - 1.0
-        Dp = Dt + 1.0 - delta * asinhZ * De - 2.0 * phi_pen * phi
-        L1 = np.column_stack([Dm, Dt, De, Dp])
-
-        # second derivatives, packed mm,mt,me,mp,tt,te,tp,ee,ep,pp
-        # (gamlss.r:3522-3535)
-        Dme = (_sech(g) ** 2 - np.cosh(2.0 * g)) / (sig * sSp1)
-        Dte = zsd * Dme
-        Dmm = (
-            Dme / (sig * sSp1)
-            + z * De / (sig**2 * delta * sSp1**3)
-            + _ax2m1_div_x2m2_sq(z, -1.0, 1.0) / (delta * sig * delta * sig)
-        )
-        Dmt = zsd * Dmm - Dm
-        Dee = -2.0 * np.cosh(g) ** 2 + _sech(g) ** 2 + 1.0
-        Dtt = zsd * Dmt
-        Dep = Dte - delta * asinhZ * Dee
-        Dmp = Dmt + De / (sig * sSp1) - delta * asinhZ * Dme
-        Dtp = zsd * Dmp
-        Dpp = (
-            Dtp
-            - delta * asinhZ * Dep
-            + delta * (z / sSp1 - asinhZ) * De
-            - 2.0 * phi_pen
-        )
-        L2 = np.column_stack([Dmm, Dmt, Dme, Dmp, Dtt, Dte, Dtp, Dee, Dep, Dpp])
+    if deriv == 0:
+        return l0, None, None, None, None
+    zsd = z * sig * delta
+    sSp1 = _sqrt_x2pm(z, 1.0)
+    asinhZ = r_asinh(z)
+    De = r_tanh(g) - 0.5 * r_sinh(2.0 * g)
+    Dm = 1.0 / (delta * sig * sSp1) * (delta * (De) + z / sSp1)
+    Dt = zsd * Dm - 1.0
+    Dp = Dt + 1.0 - delta * asinhZ * De - 2.0 * phi_pen * phi
+    L1 = np.column_stack([Dm, Dt, De, Dp])
+    Dme = (_sech(g) ** 2 - r_cosh(2.0 * g)) / (sig * sSp1)
+    Dte = zsd * Dme
+    pw_sSp1_3 = _rpow_int(sSp1, 3)
+    Dmm = (
+        Dme / (sig * sSp1)
+        + z * De / (sig**2 * delta * pw_sSp1_3)
+        + _ax2m1_div_x2m2_sq(z, -1.0, 1.0) / (delta * sig * delta * sig)
+    )
+    Dmt = zsd * Dmm - Dm
+    Dee = -2.0 * r_cosh(g) ** 2 + _sech(g) ** 2 + 1.0
+    Dtt = zsd * Dmt
+    Dep = Dte - delta * asinhZ * Dee
+    Dmp = Dmt + De / (sig * sSp1) - delta * asinhZ * Dme
+    Dtp = zsd * Dmp
+    Dpp = Dtp - delta * asinhZ * Dep + delta * (z / sSp1 - asinhZ) * De - 2.0 * phi_pen
+    L2 = np.column_stack([Dmm, Dmt, Dme, Dmp, Dtt, Dte, Dtp, Dee, Dep, Dpp])
+    L3 = L4 = None
     if deriv > 1:
-        # third derivatives (gamlss.r:3545-3567)
-        Deee = -2 * (np.sinh(2 * g) + _sech(g) ** 2 * np.tanh(g))
+        Deee = -2.0 * (r_sinh(2.0 * g) + _sech(g) ** 2 * r_tanh(g))
         Dmee = Deee / (sig * sSp1)
-        Dmme = Dmee / (sig * sSp1) + z * Dee / (sig * sig * delta * sSp1**3)
+        Dmme = Dmee / (sig * sSp1) + z * Dee / (sig * sig * delta * pw_sSp1_3)
         Dmmm = (
-            2 * z * Dme / (sig * sig * delta * sSp1**3)
+            2.0 * z * Dme / (sig * sig * delta * pw_sSp1_3)
             + Dmme / (sig * sSp1)
-            + _ax2m1_div_x2m2_sq(z, -1, 1, 2) * De / (sig**3 * delta**2 * sSp1)
-            + 2
+            + _ax2m1_div_x2m2_sq(z, -1.0, 1.0, 2.0)
+            * De
+            / (_rpow_int(sig, 3) * delta**2 * sSp1)
+            + 2.0
             * (z / sSp1)
-            * _ax2m1_div_x2m2_sq(z, -3, 1)
-            / ((sig * delta) ** 3 * sSp1)
+            * _ax2m1_div_x2m2_sq(z, -3.0, 1.0)
+            / (_rpow_int((sig * delta), 3) * sSp1)
         )
-        Dmmt = zsd * Dmmm - 2 * Dmm
+        Dmmt = zsd * Dmmm - 2.0 * Dmm
         Dtee = zsd * Dmee
         Dmte = zsd * Dmme - Dme
         Dtte = zsd * Dmte
@@ -2659,8 +2611,8 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         Depp = Dtep - delta * asinhZ * Deep + delta * (z / sSp1 - asinhZ) * Dee
         Dmmp = (
             Dmmt
-            + 2 * Dme / (sig * sSp1)
-            + z * De / (delta * sig * sig * sSp1**3)
+            + 2.0 * Dme / (sig * sSp1)
+            + z * De / (delta * sig * sig * pw_sSp1_3)
             - delta * asinhZ * Dmme
         )
         Dmtp = zsd * Dmmp - Dmp
@@ -2668,7 +2620,7 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         Dmpp = (
             Dmtp
             + Dep / (sig * sSp1)
-            + z**2 * De / (sig * sSp1**3)
+            + z**2 * De / (sig * pw_sSp1_3)
             - delta * asinhZ * Dmep
             + delta * Dme * (z / sSp1 - asinhZ)
         )
@@ -2676,10 +2628,9 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
         Dppp = (
             Dtpp
             - delta * asinhZ * Depp
-            + delta * (z / sSp1 - asinhZ) * (2 * Dep + De)
-            + delta * (z / sSp1) ** 3 * De
+            + delta * (z / sSp1 - asinhZ) * (2.0 * Dep + De)
+            + delta * _rpow_int((z / sSp1), 3) * De
         )
-
         L3 = np.column_stack(
             [
                 Dmmm,
@@ -2705,1025 +2656,1051 @@ def _shash_derivs(y, mu, tau, eps, phi, phi_pen, deriv):
             ]
         )
     if deriv > 3:
-        # fourth derivatives — mgcv's auto-generated block
-        # (gamlss.r:3586-3941); 35 columns in the packed order
-        # mmmm..pppp listed at gamlss.r:3579-3582
         m = mu
         t = tau
         p = phi
         e = eps
-        exp1 = np.e
+        exp1 = r_exp(1.0)
         aaa1 = -t
         aaa2 = y - m
-        aaa3 = exp1**p * np.asinh(exp1 ** (aaa1 - p) * aaa2) - e
-        abb8 = np.cosh(aaa3)
-        abb9 = np.sinh(aaa3)
-        abb1 = exp1 ** ((-2 * t) - 2 * p)
+        pw_exp1_p = _rpow_ew(exp1, p)
+        aaa3 = pw_exp1_p * r_asinh(_rpow_ew(exp1, (aaa1 - p)) * aaa2) - e
+        abb8 = r_cosh(aaa3)
+        abb9 = r_sinh(aaa3)
+        abb1 = _rpow_ew(exp1, ((-2.0 * t) - 2.0 * p))
         abb3 = aaa2**2
-        abb4 = 1 / exp1**t
+        pw_exp1_t = _rpow_ew(exp1, t)
+        abb4 = 1.0 / pw_exp1_t
         abb5 = -t - p
-        abb7 = exp1 ** (2 * abb5) * abb3 + 1
-        abb6 = 1 / np.sqrt(abb7)
+        pw_exp1_2abb5 = _rpow_ew(exp1, (2.0 * abb5))
+        abb7 = pw_exp1_2abb5 * abb3 + 1.0
+        abb6 = 1.0 / np.sqrt(abb7)
         aee5 = aaa3 + e
-        aff04 = abb1 * abb3 + 1
+        aff04 = abb1 * abb3 + 1.0
         aff05 = abb4**2
-        aff08 = 2 * abb5
-        aff10 = 1 / abb7
+        aff08 = 2.0 * abb5
+        aff10 = 1.0 / abb7
         aff13 = abb8**2
-        aff14 = exp1 ** (aaa1 + aff08)
-        aff15 = abb6**3
+        pw_exp1_aaa1paff08 = _rpow_ew(exp1, (aaa1 + aff08))
+        aff14 = pw_exp1_aaa1paff08
+        pw_abb6_3 = _rpow_int(abb6, 3)
+        aff15 = pw_abb6_3
         aff17 = abb9**2
-        agg15 = 1 / abb6
-        agg17 = 1 / abb8
+        agg15 = 1.0 / abb6
+        agg17 = 1.0 / abb8
         aii11 = aaa3 + e
         aii12 = aii11 - abb4 * aaa2 * abb6
-        aii17 = abb6**3
-        ajj15 = aaa2**3
-        ann05 = exp1**p
-        ann06 = np.asinh(exp1**abb5 * aaa2)
-        aoo09 = -aaa2 / (exp1**t * agg15)
-        app02 = -2 * t
-        app04 = exp1 ** (app02 - 2 * p) * abb3 + 1
-        app08 = exp1 ** (app02 + aff08)
-        app10 = 1 / abb7**2
-        app14 = exp1 ** (aaa1 + 4 * abb5)
-        app16 = 1 / agg15**5
-        app21 = 1 / exp1 ** (3 * t)
-        aqq03 = exp1 ** (app02 - 2 * p)
-        aqq05 = aqq03 * abb3 + 1
-        aqq27 = 1 / aff13
-        arr06 = exp1**aff08 * aaa2**2 + 1
-        arr07 = 1 / np.sqrt(arr06) ** 3
-        arr12 = 1 / arr06
-        ass16 = aii11 - aaa2 / (exp1**t * agg15)
-        ass23 = 1 / abb8
-        ass28 = 1 / aff13
-        att19 = aaa2**4
+        aii17 = pw_abb6_3
+        pw_aaa2_3 = _rpow_int(aaa2, 3)
+        ajj15 = pw_aaa2_3
+        ann05 = pw_exp1_p
+        ann06 = r_asinh(_rpow_ew(exp1, abb5) * aaa2)
+        aoo09 = -aaa2 / (pw_exp1_t * agg15)
+        app02 = -2.0 * t
+        pw_exp1_app02m2p = _rpow_ew(exp1, (app02 - 2.0 * p))
+        app04 = pw_exp1_app02m2p * abb3 + 1.0
+        app08 = _rpow_ew(exp1, (app02 + aff08))
+        app10 = 1.0 / abb7**2
+        app14 = _rpow_ew(exp1, (aaa1 + 4.0 * abb5))
+        app16 = 1.0 / _rpow(agg15, 5.0)
+        app21 = 1.0 / _rpow_ew(exp1, (3.0 * t))
+        aqq03 = pw_exp1_app02m2p
+        aqq05 = aqq03 * abb3 + 1.0
+        aqq27 = 1.0 / aff13
+        pw_exp1_aff08 = _rpow_ew(exp1, aff08)
+        arr06 = pw_exp1_aff08 * aaa2**2 + 1.0
+        arr07 = 1.0 / _rpow_int(np.sqrt(arr06), 3)
+        arr12 = 1.0 / arr06
+        ass16 = aii11 - aaa2 / (pw_exp1_t * agg15)
+        ass23 = 1.0 / abb8
+        ass28 = 1.0 / aff13
+        pw_aaa2_4 = _rpow_int(aaa2, 4)
+        att19 = pw_aaa2_4
         avv19 = aii11 - abb4 * aaa2 * abb6
         ayy14 = -abb4 * aaa2 * abb6
         ayy16 = aii11 + ayy14
         ayy17 = aii11 + ayy14 - aff14 * ajj15 * aii17
         ayy24 = ayy16**2
-        azz19 = aaa2**5
-        bdd07 = np.sqrt(exp1**aff08 * aaa2**2 + 1)
-        bdd08 = 1 / bdd07**3
-        bdd14 = 1 / bdd07
+        azz19 = _rpow(aaa2, 5.0)
+        bdd07 = np.sqrt(pw_exp1_aff08 * aaa2**2 + 1.0)
+        pw_bdd07_3 = _rpow_int(bdd07, 3)
+        bdd08 = 1.0 / pw_bdd07_3
+        bdd14 = 1.0 / bdd07
         bdd15 = aii11 - abb4 * aaa2 * bdd14
-        bgg4 = aee5 - aaa2 / (exp1**t * np.sqrt(exp1 ** (2 * abb5) * aaa2**2 + 1))
+        bgg4 = aee5 - aaa2 / (pw_exp1_t * np.sqrt(pw_exp1_2abb5 * aaa2**2 + 1.0))
         bhh13 = -abb4 * aaa2 * bdd14
         bhh14 = ann05 * ann06
         bii11 = aii11 + aoo09
         bii15 = aii11 + aoo09 - aff14 * ajj15 * aii17
-        bjj07 = 4 * abb5
-        bjj08 = exp1 ** (app02 + bjj07)
-        bjj11 = 1 / abb7**3
-        bjj14 = 1 / exp1 ** (4 * t)
-        bjj18 = exp1 ** (aaa1 + 6 * abb5)
-        bjj21 = 1 / agg15**7
-        bjj24 = exp1 ** (aff08 - 3 * t)
-        bjj26 = exp1 ** (aaa1 + bjj07)
+        bjj07 = 4.0 * abb5
+        bjj08 = _rpow_ew(exp1, (app02 + bjj07))
+        bjj11 = 1.0 / _rpow_int(abb7, 3)
+        bjj14 = 1.0 / _rpow_ew(exp1, (4.0 * t))
+        pw_exp1_aaa1p6abb5 = _rpow_ew(exp1, (aaa1 + 6.0 * abb5))
+        bjj18 = pw_exp1_aaa1p6abb5
+        bjj21 = 1.0 / _rpow(agg15, 7.0)
+        bjj24 = _rpow_ew(exp1, (aff08 - 3.0 * t))
+        bjj26 = _rpow_ew(exp1, (aaa1 + bjj07))
+        pw_abb9_4 = _rpow_int(abb9, 4)
+        pw_abb8_4 = _rpow_int(abb8, 4)
+        pw_abb9_3 = _rpow_int(abb9, 3)
+        pw_abb8_3 = _rpow_int(abb8, 3)
+        pw_app04_3 = _rpow_int(app04, 3)
+        pw_app04_4 = _rpow_int(app04, 4)
+        pw_exp1_n4tm4p = _rpow_ew(exp1, ((-4.0 * t) - 4.0 * p))
+        pw_exp1_n6tm6p = _rpow_ew(exp1, ((-6.0 * t) - 6.0 * p))
+        pw_exp1_n8tm8p = _rpow_ew(exp1, ((-8.0 * t) - 8.0 * p))
         j2 = (
-            (-(6 * bjj14 * app10 * abb9**4) / abb8**4)
-            - (12 * bjj24 * aaa2 * app16 * abb9**3) / abb8**3
-            + 8 * bjj14 * app10 * aqq27 * aff17
-            + 4 * app08 * app10 * aqq27 * aff17
-            - 15 * bjj08 * abb3 * bjj11 * aqq27 * aff17
-            - 4 * bjj14 * app10 * aff17
-            + 4 * app08 * app10 * aff17
-            - 15 * bjj08 * abb3 * bjj11 * aff17
-            - 9 * bjj26 * aaa2 * app16 * abb8 * abb9
-            + 24 * bjj24 * aaa2 * app16 * abb8 * abb9
-            + 15 * bjj18 * ajj15 * bjj21 * abb8 * abb9
-            + 9 * bjj26 * aaa2 * app16 * agg17 * abb9
-            + 12 * bjj24 * aaa2 * app16 * agg17 * abb9
-            - 15 * bjj18 * ajj15 * bjj21 * agg17 * abb9
-            - 4 * bjj14 * app10 * aff13
-            + 4 * app08 * app10 * aff13
-            - 15 * bjj08 * abb3 * bjj11 * aff13
-            - 2 * bjj14 * app10
-            - 4 * app08 * app10
-            + 15 * bjj08 * abb3 * bjj11
-            + (6 * exp1 ** ((-4 * t) - 4 * p)) / app04**2
-            - (48 * exp1 ** ((-6 * t) - 6 * p) * abb3) / app04**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**4) / app04**4
+            (-(6.0 * bjj14 * app10 * pw_abb9_4) / pw_abb8_4)
+            - (12.0 * bjj24 * aaa2 * app16 * pw_abb9_3) / pw_abb8_3
+            + 8.0 * bjj14 * app10 * aqq27 * aff17
+            + 4.0 * app08 * app10 * aqq27 * aff17
+            - 15.0 * bjj08 * abb3 * bjj11 * aqq27 * aff17
+            - 4.0 * bjj14 * app10 * aff17
+            + 4.0 * app08 * app10 * aff17
+            - 15.0 * bjj08 * abb3 * bjj11 * aff17
+            - 9.0 * bjj26 * aaa2 * app16 * abb8 * abb9
+            + 24.0 * bjj24 * aaa2 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * ajj15 * bjj21 * abb8 * abb9
+            + 9.0 * bjj26 * aaa2 * app16 * agg17 * abb9
+            + 12.0 * bjj24 * aaa2 * app16 * agg17 * abb9
+            - 15.0 * bjj18 * ajj15 * bjj21 * agg17 * abb9
+            - 4.0 * bjj14 * app10 * aff13
+            + 4.0 * app08 * app10 * aff13
+            - 15.0 * bjj08 * abb3 * bjj11 * aff13
+            - 2.0 * bjj14 * app10
+            - 4.0 * app08 * app10
+            + 15.0 * bjj08 * abb3 * bjj11
+            + (6.0 * pw_exp1_n4tm4p) / app04**2
+            - (48.0 * pw_exp1_n6tm6p * abb3) / pw_app04_3
+            + (48.0 * pw_exp1_n8tm8p * pw_aaa2_4) / pw_app04_4
         )
-        bkk33 = 1 / abb8**3
-        bkk34 = abb9**3
+        bkk33 = 1.0 / pw_abb8_3
+        bkk34 = pw_abb9_3
         k2 = (
-            (-(6 * bjj14 * aaa2 * app10 * abb9**4) / abb8**4)
-            + 6 * app21 * aff15 * bkk33 * bkk34
-            - 12 * bjj24 * abb3 * app16 * bkk33 * bkk34
-            + 8 * bjj14 * aaa2 * app10 * aqq27 * aff17
-            + 13 * app08 * aaa2 * app10 * aqq27 * aff17
-            - 15 * bjj08 * ajj15 * bjj11 * aqq27 * aff17
-            - 4 * bjj14 * aaa2 * app10 * aff17
-            + 13 * app08 * aaa2 * app10 * aff17
-            - 15 * bjj08 * ajj15 * bjj11 * aff17
-            - 12 * app21 * aff15 * abb8 * abb9
-            + 3 * aff14 * aff15 * abb8 * abb9
-            - 18 * bjj26 * abb3 * app16 * abb8 * abb9
-            + 24 * bjj24 * abb3 * app16 * abb8 * abb9
-            + 15 * bjj18 * att19 * bjj21 * abb8 * abb9
-            - 6 * app21 * aff15 * agg17 * abb9
-            - 3 * aff14 * aff15 * agg17 * abb9
-            + 18 * bjj26 * abb3 * app16 * agg17 * abb9
-            + 12 * bjj24 * abb3 * app16 * agg17 * abb9
-            - 15 * bjj18 * att19 * bjj21 * agg17 * abb9
-            - 4 * bjj14 * aaa2 * app10 * aff13
-            + 13 * app08 * aaa2 * app10 * aff13
-            - 15 * bjj08 * ajj15 * bjj11 * aff13
-            - 2 * bjj14 * aaa2 * app10
-            - 13 * app08 * aaa2 * app10
-            + 15 * bjj08 * ajj15 * bjj11
-            + (24 * exp1 ** ((-4 * t) - 4 * p) * aaa2) / app04**2
-            - (72 * exp1 ** ((-6 * t) - 6 * p) * ajj15) / app04**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**5) / app04**4
+            (-(6.0 * bjj14 * aaa2 * app10 * pw_abb9_4) / pw_abb8_4)
+            + 6.0 * app21 * aff15 * bkk33 * bkk34
+            - 12.0 * bjj24 * abb3 * app16 * bkk33 * bkk34
+            + 8.0 * bjj14 * aaa2 * app10 * aqq27 * aff17
+            + 13.0 * app08 * aaa2 * app10 * aqq27 * aff17
+            - 15.0 * bjj08 * ajj15 * bjj11 * aqq27 * aff17
+            - 4.0 * bjj14 * aaa2 * app10 * aff17
+            + 13.0 * app08 * aaa2 * app10 * aff17
+            - 15.0 * bjj08 * ajj15 * bjj11 * aff17
+            - 12.0 * app21 * aff15 * abb8 * abb9
+            + 3.0 * aff14 * aff15 * abb8 * abb9
+            - 18.0 * bjj26 * abb3 * app16 * abb8 * abb9
+            + 24.0 * bjj24 * abb3 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * att19 * bjj21 * abb8 * abb9
+            - 6.0 * app21 * aff15 * agg17 * abb9
+            - 3.0 * aff14 * aff15 * agg17 * abb9
+            + 18.0 * bjj26 * abb3 * app16 * agg17 * abb9
+            + 12.0 * bjj24 * abb3 * app16 * agg17 * abb9
+            - 15.0 * bjj18 * att19 * bjj21 * agg17 * abb9
+            - 4.0 * bjj14 * aaa2 * app10 * aff13
+            + 13.0 * app08 * aaa2 * app10 * aff13
+            - 15.0 * bjj08 * ajj15 * bjj11 * aff13
+            - 2.0 * bjj14 * aaa2 * app10
+            - 13.0 * app08 * aaa2 * app10
+            + 15.0 * bjj08 * ajj15 * bjj11
+            + (24.0 * pw_exp1_n4tm4p * aaa2) / app04**2
+            - (72.0 * pw_exp1_n6tm6p * ajj15) / pw_app04_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 5.0)) / pw_app04_4
         )
-        bll16 = exp1 ** (aff08 - 2 * t)
+        bll16 = _rpow_ew(exp1, (aff08 - 2.0 * t))
         l2 = (
-            (-(6 * app21 * aff15 * abb9**4) / abb8**4)
-            - (6 * bll16 * aaa2 * app10 * abb9**3) / abb8**3
-            + 8 * app21 * aff15 * aqq27 * aff17
+            (-(6.0 * app21 * aff15 * pw_abb9_4) / pw_abb8_4)
+            - (6.0 * bll16 * aaa2 * app10 * pw_abb9_3) / pw_abb8_3
+            + 8.0 * app21 * aff15 * aqq27 * aff17
             + aff14 * aff15 * aqq27 * aff17
-            - 3 * app14 * abb3 * app16 * aqq27 * aff17
-            - 4 * app21 * aff15 * aff17
+            - 3.0 * app14 * abb3 * app16 * aqq27 * aff17
+            - 4.0 * app21 * aff15 * aff17
             + aff14 * aff15 * aff17
-            - 3 * app14 * abb3 * app16 * aff17
-            + 12 * bll16 * aaa2 * app10 * abb8 * abb9
-            + (6 * bll16 * aaa2 * app10 * abb9) / abb8
-            - 4 * app21 * aff15 * aff13
+            - 3.0 * app14 * abb3 * app16 * aff17
+            + 12.0 * bll16 * aaa2 * app10 * abb8 * abb9
+            + (6.0 * bll16 * aaa2 * app10 * abb9) / abb8
+            - 4.0 * app21 * aff15 * aff13
             + aff14 * aff15 * aff13
-            - 3 * app14 * abb3 * app16 * aff13
-            - 2 * app21 * aff15
+            - 3.0 * app14 * abb3 * app16 * aff13
+            - 2.0 * app21 * aff15
             - aff14 * aff15
-            + 3 * app14 * abb3 * app16
+            + 3.0 * app14 * abb3 * app16
         )
-        bmm34 = 1 / abb8**3
-        bmm35 = abb9**3
+        bmm34 = 1.0 / pw_abb8_3
+        bmm35 = pw_abb9_3
         m2 = (
-            (6 * app21 * aff15 * ass16 * abb9**4) / abb8**4
-            + 6 * app08 * aaa2 * app10 * ass16 * bmm34 * bmm35
-            - 6 * bjj24 * abb3 * app16 * bmm34 * bmm35
-            - 8 * app21 * aff15 * ass16 * ass28 * aff17
+            (6.0 * app21 * aff15 * ass16 * pw_abb9_4) / pw_abb8_4
+            + 6.0 * app08 * aaa2 * app10 * ass16 * bmm34 * bmm35
+            - 6.0 * bjj24 * abb3 * app16 * bmm34 * bmm35
+            - 8.0 * app21 * aff15 * ass16 * ass28 * aff17
             - aff14 * aff15 * ass16 * ass28 * aff17
-            + 3 * bjj26 * abb3 * app16 * ass16 * ass28 * aff17
-            + 6 * app08 * aaa2 * app10 * ass28 * aff17
-            - 12 * bjj08 * ajj15 * bjj11 * ass28 * aff17
-            + 4 * app21 * aff15 * ass16 * aff17
+            + 3.0 * bjj26 * abb3 * app16 * ass16 * ass28 * aff17
+            + 6.0 * app08 * aaa2 * app10 * ass28 * aff17
+            - 12.0 * bjj08 * ajj15 * bjj11 * ass28 * aff17
+            + 4.0 * app21 * aff15 * ass16 * aff17
             - aff14 * aff15 * ass16 * aff17
-            + 3 * bjj26 * abb3 * app16 * ass16 * aff17
-            + 6 * app08 * aaa2 * app10 * aff17
-            - 12 * bjj08 * ajj15 * bjj11 * aff17
-            - 12 * app08 * aaa2 * app10 * ass16 * abb8 * abb9
-            + 2 * aff14 * aff15 * abb8 * abb9
-            - 15 * bjj26 * abb3 * app16 * abb8 * abb9
-            + 12 * bjj24 * abb3 * app16 * abb8 * abb9
-            + 15 * bjj18 * att19 * bjj21 * abb8 * abb9
-            - 6 * app08 * aaa2 * app10 * ass16 * ass23 * abb9
-            - 2 * aff14 * aff15 * ass23 * abb9
-            + 15 * bjj26 * abb3 * app16 * ass23 * abb9
-            + 6 * bjj24 * abb3 * app16 * ass23 * abb9
-            - 15 * bjj18 * att19 * bjj21 * ass23 * abb9
-            + 4 * app21 * aff15 * ass16 * aff13
+            + 3.0 * bjj26 * abb3 * app16 * ass16 * aff17
+            + 6.0 * app08 * aaa2 * app10 * aff17
+            - 12.0 * bjj08 * ajj15 * bjj11 * aff17
+            - 12.0 * app08 * aaa2 * app10 * ass16 * abb8 * abb9
+            + 2.0 * aff14 * aff15 * abb8 * abb9
+            - 15.0 * bjj26 * abb3 * app16 * abb8 * abb9
+            + 12.0 * bjj24 * abb3 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * att19 * bjj21 * abb8 * abb9
+            - 6.0 * app08 * aaa2 * app10 * ass16 * ass23 * abb9
+            - 2.0 * aff14 * aff15 * ass23 * abb9
+            + 15.0 * bjj26 * abb3 * app16 * ass23 * abb9
+            + 6.0 * bjj24 * abb3 * app16 * ass23 * abb9
+            - 15.0 * bjj18 * att19 * bjj21 * ass23 * abb9
+            + 4.0 * app21 * aff15 * ass16 * aff13
             - aff14 * aff15 * ass16 * aff13
-            + 3 * bjj26 * abb3 * app16 * ass16 * aff13
-            + 6 * app08 * aaa2 * app10 * aff13
-            - 12 * bjj08 * ajj15 * bjj11 * aff13
-            + 2 * app21 * aff15 * ass16
+            + 3.0 * bjj26 * abb3 * app16 * ass16 * aff13
+            + 6.0 * app08 * aaa2 * app10 * aff13
+            - 12.0 * bjj08 * ajj15 * bjj11 * aff13
+            + 2.0 * app21 * aff15 * ass16
             + aff14 * aff15 * ass16
-            - 3 * bjj26 * abb3 * app16 * ass16
-            - 6 * app08 * aaa2 * app10
-            + 12 * bjj08 * ajj15 * bjj11
-            + (24 * exp1 ** ((-4 * t) - 4 * p) * aaa2) / app04**2
-            - (72 * exp1 ** ((-6 * t) - 6 * p) * ajj15) / app04**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**5) / app04**4
+            - 3.0 * bjj26 * abb3 * app16 * ass16
+            - 6.0 * app08 * aaa2 * app10
+            + 12.0 * bjj08 * ajj15 * bjj11
+            + (24.0 * pw_exp1_n4tm4p * aaa2) / app04**2
+            - (72.0 * pw_exp1_n6tm6p * ajj15) / pw_app04_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 5.0)) / pw_app04_4
         )
+        pw_aqq05_3 = _rpow_int(aqq05, 3)
+        pw_aqq05_4 = _rpow_int(aqq05, 4)
         n2 = (
-            (-(6 * bjj14 * abb3 * app10 * abb9**4) / abb8**4)
-            + 10 * app21 * aaa2 * aff15 * bkk33 * bkk34
-            - 12 * bjj24 * ajj15 * app16 * bkk33 * bkk34
-            - 4 * aff05 * aff10 * aqq27 * aff17
-            + 8 * bjj14 * abb3 * app10 * aqq27 * aff17
-            + 19 * app08 * abb3 * app10 * aqq27 * aff17
-            - 15 * bjj08 * att19 * bjj11 * aqq27 * aff17
-            - 4 * aff05 * aff10 * aff17
-            - 4 * bjj14 * abb3 * app10 * aff17
-            + 19 * app08 * abb3 * app10 * aff17
-            - 15 * bjj08 * att19 * bjj11 * aff17
-            - 20 * app21 * aaa2 * aff15 * abb8 * abb9
-            + 9 * aff14 * aaa2 * aff15 * abb8 * abb9
-            - 24 * bjj26 * ajj15 * app16 * abb8 * abb9
-            + 24 * bjj24 * ajj15 * app16 * abb8 * abb9
-            + 15 * bjj18 * azz19 * bjj21 * abb8 * abb9
-            - 10 * app21 * aaa2 * aff15 * agg17 * abb9
-            - 9 * aff14 * aaa2 * aff15 * agg17 * abb9
-            + 24 * bjj26 * ajj15 * app16 * agg17 * abb9
-            + 12 * bjj24 * ajj15 * app16 * agg17 * abb9
-            - 15 * bjj18 * azz19 * bjj21 * agg17 * abb9
-            - 4 * aff05 * aff10 * aff13
-            - 4 * bjj14 * abb3 * app10 * aff13
-            + 19 * app08 * abb3 * app10 * aff13
-            - 15 * bjj08 * att19 * bjj11 * aff13
-            + 4 * aff05 * aff10
-            - 2 * bjj14 * abb3 * app10
-            - 19 * app08 * abb3 * app10
-            + 15 * bjj08 * att19 * bjj11
-            - (4 * aqq03) / aqq05
-            + (44 * exp1 ** ((-4 * t) - 4 * p) * abb3) / aqq05**2
-            - (88 * exp1 ** ((-6 * t) - 6 * p) * att19) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**6) / aqq05**4
+            (-(6.0 * bjj14 * abb3 * app10 * pw_abb9_4) / pw_abb8_4)
+            + 10.0 * app21 * aaa2 * aff15 * bkk33 * bkk34
+            - 12.0 * bjj24 * ajj15 * app16 * bkk33 * bkk34
+            - 4.0 * aff05 * aff10 * aqq27 * aff17
+            + 8.0 * bjj14 * abb3 * app10 * aqq27 * aff17
+            + 19.0 * app08 * abb3 * app10 * aqq27 * aff17
+            - 15.0 * bjj08 * att19 * bjj11 * aqq27 * aff17
+            - 4.0 * aff05 * aff10 * aff17
+            - 4.0 * bjj14 * abb3 * app10 * aff17
+            + 19.0 * app08 * abb3 * app10 * aff17
+            - 15.0 * bjj08 * att19 * bjj11 * aff17
+            - 20.0 * app21 * aaa2 * aff15 * abb8 * abb9
+            + 9.0 * aff14 * aaa2 * aff15 * abb8 * abb9
+            - 24.0 * bjj26 * ajj15 * app16 * abb8 * abb9
+            + 24.0 * bjj24 * ajj15 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * azz19 * bjj21 * abb8 * abb9
+            - 10.0 * app21 * aaa2 * aff15 * agg17 * abb9
+            - 9.0 * aff14 * aaa2 * aff15 * agg17 * abb9
+            + 24.0 * bjj26 * ajj15 * app16 * agg17 * abb9
+            + 12.0 * bjj24 * ajj15 * app16 * agg17 * abb9
+            - 15.0 * bjj18 * azz19 * bjj21 * agg17 * abb9
+            - 4.0 * aff05 * aff10 * aff13
+            - 4.0 * bjj14 * abb3 * app10 * aff13
+            + 19.0 * app08 * abb3 * app10 * aff13
+            - 15.0 * bjj08 * att19 * bjj11 * aff13
+            + 4.0 * aff05 * aff10
+            - 2.0 * bjj14 * abb3 * app10
+            - 19.0 * app08 * abb3 * app10
+            + 15.0 * bjj08 * att19 * bjj11
+            - (4.0 * aqq03) / aqq05
+            + (44.0 * pw_exp1_n4tm4p * abb3) / aqq05**2
+            - (88.0 * pw_exp1_n6tm6p * att19) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 6.0)) / pw_aqq05_4
         )
         o2 = (
-            (-(6 * app21 * aaa2 * aff15 * abb9**4) / abb8**4)
-            + 4 * aff05 * aff10 * bkk33 * bkk34
-            - 6 * bll16 * abb3 * app10 * bkk33 * bkk34
-            + 8 * app21 * aaa2 * aff15 * aqq27 * aff17
-            + 3 * aff14 * aaa2 * aff15 * aqq27 * aff17
-            - 3 * app14 * ajj15 * app16 * aqq27 * aff17
-            - 4 * app21 * aaa2 * aff15 * aff17
-            + 3 * aff14 * aaa2 * aff15 * aff17
-            - 3 * app14 * ajj15 * app16 * aff17
-            - 8 * aff05 * aff10 * abb8 * abb9
-            + 12 * bll16 * abb3 * app10 * abb8 * abb9
-            - 4 * aff05 * aff10 * agg17 * abb9
-            + 6 * bll16 * abb3 * app10 * agg17 * abb9
-            - 4 * app21 * aaa2 * aff15 * aff13
-            + 3 * aff14 * aaa2 * aff15 * aff13
-            - 3 * app14 * ajj15 * app16 * aff13
-            - 2 * app21 * aaa2 * aff15
-            - 3 * aff14 * aaa2 * aff15
-            + 3 * app14 * ajj15 * app16
+            (-(6.0 * app21 * aaa2 * aff15 * pw_abb9_4) / pw_abb8_4)
+            + 4.0 * aff05 * aff10 * bkk33 * bkk34
+            - 6.0 * bll16 * abb3 * app10 * bkk33 * bkk34
+            + 8.0 * app21 * aaa2 * aff15 * aqq27 * aff17
+            + 3.0 * aff14 * aaa2 * aff15 * aqq27 * aff17
+            - 3.0 * app14 * ajj15 * app16 * aqq27 * aff17
+            - 4.0 * app21 * aaa2 * aff15 * aff17
+            + 3.0 * aff14 * aaa2 * aff15 * aff17
+            - 3.0 * app14 * ajj15 * app16 * aff17
+            - 8.0 * aff05 * aff10 * abb8 * abb9
+            + 12.0 * bll16 * abb3 * app10 * abb8 * abb9
+            - 4.0 * aff05 * aff10 * agg17 * abb9
+            + 6.0 * bll16 * abb3 * app10 * agg17 * abb9
+            - 4.0 * app21 * aaa2 * aff15 * aff13
+            + 3.0 * aff14 * aaa2 * aff15 * aff13
+            - 3.0 * app14 * ajj15 * app16 * aff13
+            - 2.0 * app21 * aaa2 * aff15
+            - 3.0 * aff14 * aaa2 * aff15
+            + 3.0 * app14 * ajj15 * app16
         )
         p2 = (
-            (6 * app21 * aaa2 * aff15 * ass16 * abb9**4) / abb8**4
-            - 4 * aff05 * aff10 * ass16 * bmm34 * bmm35
-            + 6 * app08 * abb3 * app10 * ass16 * bmm34 * bmm35
-            - 6 * bjj24 * ajj15 * app16 * bmm34 * bmm35
-            - 8 * app21 * aaa2 * aff15 * ass16 * ass28 * aff17
-            - 3 * aff14 * aaa2 * aff15 * ass16 * ass28 * aff17
-            + 3 * bjj26 * ajj15 * app16 * ass16 * ass28 * aff17
-            + 10 * app08 * abb3 * app10 * ass28 * aff17
-            - 12 * bjj08 * att19 * bjj11 * ass28 * aff17
-            + 4 * app21 * aaa2 * aff15 * ass16 * aff17
-            - 3 * aff14 * aaa2 * aff15 * ass16 * aff17
-            + 3 * bjj26 * ajj15 * app16 * ass16 * aff17
-            + 10 * app08 * abb3 * app10 * aff17
-            - 12 * bjj08 * att19 * bjj11 * aff17
-            + 8 * aff05 * aff10 * ass16 * abb8 * abb9
-            - 12 * app08 * abb3 * app10 * ass16 * abb8 * abb9
-            + 6 * aff14 * aaa2 * aff15 * abb8 * abb9
-            - 21 * bjj26 * ajj15 * app16 * abb8 * abb9
-            + 12 * bjj24 * ajj15 * app16 * abb8 * abb9
-            + 15 * bjj18 * azz19 * bjj21 * abb8 * abb9
-            + 4 * aff05 * aff10 * ass16 * ass23 * abb9
-            - 6 * app08 * abb3 * app10 * ass16 * ass23 * abb9
-            - 6 * aff14 * aaa2 * aff15 * ass23 * abb9
-            + 21 * bjj26 * ajj15 * app16 * ass23 * abb9
-            + 6 * bjj24 * ajj15 * app16 * ass23 * abb9
-            - 15 * bjj18 * azz19 * bjj21 * ass23 * abb9
-            + 4 * app21 * aaa2 * aff15 * ass16 * aff13
-            - 3 * aff14 * aaa2 * aff15 * ass16 * aff13
-            + 3 * bjj26 * ajj15 * app16 * ass16 * aff13
-            + 10 * app08 * abb3 * app10 * aff13
-            - 12 * bjj08 * att19 * bjj11 * aff13
-            + 2 * app21 * aaa2 * aff15 * ass16
-            + 3 * aff14 * aaa2 * aff15 * ass16
-            - 3 * bjj26 * ajj15 * app16 * ass16
-            - 10 * app08 * abb3 * app10
-            + 12 * bjj08 * att19 * bjj11
-            - (4 * aqq03) / aqq05
-            + (44 * exp1 ** ((-4 * t) - 4 * p) * abb3) / aqq05**2
-            - (88 * exp1 ** ((-6 * t) - 6 * p) * att19) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**6) / aqq05**4
+            (6.0 * app21 * aaa2 * aff15 * ass16 * pw_abb9_4) / pw_abb8_4
+            - 4.0 * aff05 * aff10 * ass16 * bmm34 * bmm35
+            + 6.0 * app08 * abb3 * app10 * ass16 * bmm34 * bmm35
+            - 6.0 * bjj24 * ajj15 * app16 * bmm34 * bmm35
+            - 8.0 * app21 * aaa2 * aff15 * ass16 * ass28 * aff17
+            - 3.0 * aff14 * aaa2 * aff15 * ass16 * ass28 * aff17
+            + 3.0 * bjj26 * ajj15 * app16 * ass16 * ass28 * aff17
+            + 10.0 * app08 * abb3 * app10 * ass28 * aff17
+            - 12.0 * bjj08 * att19 * bjj11 * ass28 * aff17
+            + 4.0 * app21 * aaa2 * aff15 * ass16 * aff17
+            - 3.0 * aff14 * aaa2 * aff15 * ass16 * aff17
+            + 3.0 * bjj26 * ajj15 * app16 * ass16 * aff17
+            + 10.0 * app08 * abb3 * app10 * aff17
+            - 12.0 * bjj08 * att19 * bjj11 * aff17
+            + 8.0 * aff05 * aff10 * ass16 * abb8 * abb9
+            - 12.0 * app08 * abb3 * app10 * ass16 * abb8 * abb9
+            + 6.0 * aff14 * aaa2 * aff15 * abb8 * abb9
+            - 21.0 * bjj26 * ajj15 * app16 * abb8 * abb9
+            + 12.0 * bjj24 * ajj15 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * azz19 * bjj21 * abb8 * abb9
+            + 4.0 * aff05 * aff10 * ass16 * ass23 * abb9
+            - 6.0 * app08 * abb3 * app10 * ass16 * ass23 * abb9
+            - 6.0 * aff14 * aaa2 * aff15 * ass23 * abb9
+            + 21.0 * bjj26 * ajj15 * app16 * ass23 * abb9
+            + 6.0 * bjj24 * ajj15 * app16 * ass23 * abb9
+            - 15.0 * bjj18 * azz19 * bjj21 * ass23 * abb9
+            + 4.0 * app21 * aaa2 * aff15 * ass16 * aff13
+            - 3.0 * aff14 * aaa2 * aff15 * ass16 * aff13
+            + 3.0 * bjj26 * ajj15 * app16 * ass16 * aff13
+            + 10.0 * app08 * abb3 * app10 * aff13
+            - 12.0 * bjj08 * att19 * bjj11 * aff13
+            + 2.0 * app21 * aaa2 * aff15 * ass16
+            + 3.0 * aff14 * aaa2 * aff15 * ass16
+            - 3.0 * bjj26 * ajj15 * app16 * ass16
+            - 10.0 * app08 * abb3 * app10
+            + 12.0 * bjj08 * att19 * bjj11
+            - (4.0 * aqq03) / aqq05
+            + (44.0 * pw_exp1_n4tm4p * abb3) / aqq05**2
+            - (88.0 * pw_exp1_n6tm6p * att19) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 6.0)) / pw_aqq05_4
         )
         q2 = (
-            (-(6 * aff05 * arr12 * abb9**4) / abb8**4)
-            - (2 * aff14 * aaa2 * arr07 * abb9**3) / abb8**3
-            + (8 * aff05 * arr12 * aff17) / aff13
-            - 4 * aff05 * arr12 * aff17
-            + 4 * aff14 * aaa2 * arr07 * abb8 * abb9
-            + (2 * aff14 * aaa2 * arr07 * abb9) / abb8
-            - 4 * aff05 * arr12 * aff13
-            - 2 * aff05 * arr12
+            (-(6.0 * aff05 * arr12 * pw_abb9_4) / pw_abb8_4)
+            - (2.0 * aff14 * aaa2 * arr07 * pw_abb9_3) / pw_abb8_3
+            + (8.0 * aff05 * arr12 * aff17) / aff13
+            - 4.0 * aff05 * arr12 * aff17
+            + 4.0 * aff14 * aaa2 * arr07 * abb8 * abb9
+            + (2.0 * aff14 * aaa2 * arr07 * abb9) / abb8
+            - 4.0 * aff05 * arr12 * aff13
+            - 2.0 * aff05 * arr12
         )
         r2 = (
-            (6 * aff05 * aff10 * ass16 * abb9**4) / abb8**4
-            + 2 * aff14 * aaa2 * aff15 * ass16 * bmm34 * bmm35
-            - 4 * bll16 * abb3 * app10 * bmm34 * bmm35
-            - 8 * aff05 * aff10 * ass16 * ass28 * aff17
-            + 2 * aff14 * aaa2 * aff15 * ass28 * aff17
-            - 3 * app14 * ajj15 * app16 * ass28 * aff17
-            + 4 * aff05 * aff10 * ass16 * aff17
-            + 2 * aff14 * aaa2 * aff15 * aff17
-            - 3 * app14 * ajj15 * app16 * aff17
-            - 4 * aff14 * aaa2 * aff15 * ass16 * abb8 * abb9
-            + 8 * bll16 * abb3 * app10 * abb8 * abb9
-            - 2 * aff14 * aaa2 * aff15 * ass16 * ass23 * abb9
-            + 4 * bll16 * abb3 * app10 * ass23 * abb9
-            + 4 * aff05 * aff10 * ass16 * aff13
-            + 2 * aff14 * aaa2 * aff15 * aff13
-            - 3 * app14 * ajj15 * app16 * aff13
-            + 2 * aff05 * aff10 * ass16
-            - 2 * aff14 * aaa2 * aff15
-            + 3 * app14 * ajj15 * app16
+            (6.0 * aff05 * aff10 * ass16 * pw_abb9_4) / pw_abb8_4
+            + 2.0 * aff14 * aaa2 * aff15 * ass16 * bmm34 * bmm35
+            - 4.0 * bll16 * abb3 * app10 * bmm34 * bmm35
+            - 8.0 * aff05 * aff10 * ass16 * ass28 * aff17
+            + 2.0 * aff14 * aaa2 * aff15 * ass28 * aff17
+            - 3.0 * app14 * ajj15 * app16 * ass28 * aff17
+            + 4.0 * aff05 * aff10 * ass16 * aff17
+            + 2.0 * aff14 * aaa2 * aff15 * aff17
+            - 3.0 * app14 * ajj15 * app16 * aff17
+            - 4.0 * aff14 * aaa2 * aff15 * ass16 * abb8 * abb9
+            + 8.0 * bll16 * abb3 * app10 * abb8 * abb9
+            - 2.0 * aff14 * aaa2 * aff15 * ass16 * ass23 * abb9
+            + 4.0 * bll16 * abb3 * app10 * ass23 * abb9
+            + 4.0 * aff05 * aff10 * ass16 * aff13
+            + 2.0 * aff14 * aaa2 * aff15 * aff13
+            - 3.0 * app14 * ajj15 * app16 * aff13
+            + 2.0 * aff05 * aff10 * ass16
+            - 2.0 * aff14 * aaa2 * aff15
+            + 3.0 * app14 * ajj15 * app16
         )
-        bss21 = 2 * aff14 * abb3 * aff15 - 3 * bjj26 * att19 * app16
+        bss21 = 2.0 * aff14 * abb3 * aff15 - 3.0 * bjj26 * att19 * app16
         bss23 = -abb4 * aaa2 * abb6
         bss25 = aii11 + bss23
         bss26 = aii11 + bss23 - aff14 * ajj15 * aff15
         bss29 = bss25**2
         bss33 = (
-            (-4 * aff14 * aaa2 * aff15)
-            + 18 * bjj26 * ajj15 * app16
-            - (15 * exp1 ** (aaa1 + 6 * abb5) * aaa2**5) / agg15**7
+            (-4.0 * aff14 * aaa2 * aff15)
+            + 18.0 * bjj26 * ajj15 * app16
+            - (15.0 * pw_exp1_aaa1p6abb5 * _rpow(aaa2, 5.0)) / _rpow(agg15, 7.0)
         )
         s2 = (
-            (-(6 * aff05 * aff10 * bss29 * abb9**4) / abb8**4)
-            - 2 * aff14 * aaa2 * aff15 * bss29 * bmm34 * bmm35
-            + 2 * aff05 * aff10 * bss26 * bmm34 * bmm35
-            + 8 * app08 * abb3 * app10 * bss25 * bmm34 * bmm35
-            + 8 * aff05 * aff10 * bss29 * ass28 * aff17
+            (-(6.0 * aff05 * aff10 * bss29 * pw_abb9_4) / pw_abb8_4)
+            - 2.0 * aff14 * aaa2 * aff15 * bss29 * bmm34 * bmm35
+            + 2.0 * aff05 * aff10 * bss26 * bmm34 * bmm35
+            + 8.0 * app08 * abb3 * app10 * bss25 * bmm34 * bmm35
+            + 8.0 * aff05 * aff10 * bss29 * ass28 * aff17
             + aff14 * aaa2 * aff15 * bss26 * ass28 * aff17
-            - 4 * aff14 * aaa2 * aff15 * bss25 * ass28 * aff17
-            + 6 * bjj26 * ajj15 * app16 * bss25 * ass28 * aff17
-            + 2 * abb4 * abb6 * bss21 * ass28 * aff17
-            - 2 * bjj08 * att19 * bjj11 * ass28 * aff17
-            - 4 * aff05 * aff10 * bss29 * aff17
+            - 4.0 * aff14 * aaa2 * aff15 * bss25 * ass28 * aff17
+            + 6.0 * bjj26 * ajj15 * app16 * bss25 * ass28 * aff17
+            + 2.0 * abb4 * abb6 * bss21 * ass28 * aff17
+            - 2.0 * bjj08 * att19 * bjj11 * ass28 * aff17
+            - 4.0 * aff05 * aff10 * bss29 * aff17
             + aff14 * aaa2 * aff15 * bss26 * aff17
-            - 4 * aff14 * aaa2 * aff15 * bss25 * aff17
-            + 6 * bjj26 * ajj15 * app16 * bss25 * aff17
-            + 2 * abb4 * abb6 * bss21 * aff17
-            - 2 * bjj08 * att19 * bjj11 * aff17
-            + 4 * aff14 * aaa2 * aff15 * bss29 * abb8 * abb9
-            - 4 * aff05 * aff10 * bss26 * abb8 * abb9
-            - 16 * app08 * abb3 * app10 * bss25 * abb8 * abb9
+            - 4.0 * aff14 * aaa2 * aff15 * bss25 * aff17
+            + 6.0 * bjj26 * ajj15 * app16 * bss25 * aff17
+            + 2.0 * abb4 * abb6 * bss21 * aff17
+            - 2.0 * bjj08 * att19 * bjj11 * aff17
+            + 4.0 * aff14 * aaa2 * aff15 * bss29 * abb8 * abb9
+            - 4.0 * aff05 * aff10 * bss26 * abb8 * abb9
+            - 16.0 * app08 * abb3 * app10 * bss25 * abb8 * abb9
             - bss33 * abb8 * abb9
-            + 2 * aff14 * aaa2 * aff15 * bss29 * ass23 * abb9
-            - 2 * aff05 * aff10 * bss26 * ass23 * abb9
-            - 8 * app08 * abb3 * app10 * bss25 * ass23 * abb9
+            + 2.0 * aff14 * aaa2 * aff15 * bss29 * ass23 * abb9
+            - 2.0 * aff05 * aff10 * bss26 * ass23 * abb9
+            - 8.0 * app08 * abb3 * app10 * bss25 * ass23 * abb9
             + bss33 * ass23 * abb9
-            - 4 * aff05 * aff10 * bss29 * aff13
+            - 4.0 * aff05 * aff10 * bss29 * aff13
             + aff14 * aaa2 * aff15 * bss26 * aff13
-            - 4 * aff14 * aaa2 * aff15 * bss25 * aff13
-            + 6 * bjj26 * ajj15 * app16 * bss25 * aff13
-            + 2 * abb4 * abb6 * bss21 * aff13
-            - 2 * bjj08 * att19 * bjj11 * aff13
-            - 2 * aff05 * aff10 * bss29
+            - 4.0 * aff14 * aaa2 * aff15 * bss25 * aff13
+            + 6.0 * bjj26 * ajj15 * app16 * bss25 * aff13
+            + 2.0 * abb4 * abb6 * bss21 * aff13
+            - 2.0 * bjj08 * att19 * bjj11 * aff13
+            - 2.0 * aff05 * aff10 * bss29
             - aff14 * aaa2 * aff15 * bss26
-            + 4 * aff14 * aaa2 * aff15 * bss25
-            - 6 * bjj26 * ajj15 * app16 * bss25
-            - 2 * abb4 * abb6 * bss21
-            + 2 * bjj08 * att19 * bjj11
-            - (4 * aqq03) / aqq05
-            + (44 * exp1 ** ((-4 * t) - 4 * p) * abb3) / aqq05**2
-            - (88 * exp1 ** ((-6 * t) - 6 * p) * att19) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**6) / aqq05**4
+            + 4.0 * aff14 * aaa2 * aff15 * bss25
+            - 6.0 * bjj26 * ajj15 * app16 * bss25
+            - 2.0 * abb4 * abb6 * bss21
+            + 2.0 * bjj08 * att19 * bjj11
+            - (4.0 * aqq03) / aqq05
+            + (44.0 * pw_exp1_n4tm4p * abb3) / aqq05**2
+            - (88.0 * pw_exp1_n6tm6p * att19) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 6.0)) / pw_aqq05_4
         )
-        btt24 = aaa2**6
+        btt24 = _rpow(aaa2, 6.0)
         t2 = (
-            (-(6 * bjj14 * ajj15 * app10 * abb9**4) / abb8**4)
-            + 12 * app21 * abb3 * aff15 * bkk33 * bkk34
-            - 12 * bjj24 * att19 * app16 * bkk33 * bkk34
-            - 7 * aff05 * aaa2 * aff10 * aqq27 * aff17
-            + 8 * bjj14 * ajj15 * app10 * aqq27 * aff17
-            + 22 * app08 * ajj15 * app10 * aqq27 * aff17
-            - 15 * bjj08 * azz19 * bjj11 * aqq27 * aff17
-            - 7 * aff05 * aaa2 * aff10 * aff17
-            - 4 * bjj14 * ajj15 * app10 * aff17
-            + 22 * app08 * ajj15 * app10 * aff17
-            - 15 * bjj08 * azz19 * bjj11 * aff17
+            (-(6.0 * bjj14 * ajj15 * app10 * pw_abb9_4) / pw_abb8_4)
+            + 12.0 * app21 * abb3 * aff15 * bkk33 * bkk34
+            - 12.0 * bjj24 * att19 * app16 * bkk33 * bkk34
+            - 7.0 * aff05 * aaa2 * aff10 * aqq27 * aff17
+            + 8.0 * bjj14 * ajj15 * app10 * aqq27 * aff17
+            + 22.0 * app08 * ajj15 * app10 * aqq27 * aff17
+            - 15.0 * bjj08 * azz19 * bjj11 * aqq27 * aff17
+            - 7.0 * aff05 * aaa2 * aff10 * aff17
+            - 4.0 * bjj14 * ajj15 * app10 * aff17
+            + 22.0 * app08 * ajj15 * app10 * aff17
+            - 15.0 * bjj08 * azz19 * bjj11 * aff17
             - abb4 * abb6 * abb8 * abb9
-            - 24 * app21 * abb3 * aff15 * abb8 * abb9
-            + 13 * aff14 * abb3 * aff15 * abb8 * abb9
-            - 27 * bjj26 * att19 * app16 * abb8 * abb9
-            + 24 * bjj24 * att19 * app16 * abb8 * abb9
-            + 15 * bjj18 * btt24 * bjj21 * abb8 * abb9
+            - 24.0 * app21 * abb3 * aff15 * abb8 * abb9
+            + 13.0 * aff14 * abb3 * aff15 * abb8 * abb9
+            - 27.0 * bjj26 * att19 * app16 * abb8 * abb9
+            + 24.0 * bjj24 * att19 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * btt24 * bjj21 * abb8 * abb9
             + abb4 * abb6 * agg17 * abb9
-            - 12 * app21 * abb3 * aff15 * agg17 * abb9
-            - 13 * aff14 * abb3 * aff15 * agg17 * abb9
-            + 27 * bjj26 * att19 * app16 * agg17 * abb9
-            + 12 * bjj24 * att19 * app16 * agg17 * abb9
-            - 15 * bjj18 * btt24 * bjj21 * agg17 * abb9
-            - 7 * aff05 * aaa2 * aff10 * aff13
-            - 4 * bjj14 * ajj15 * app10 * aff13
-            + 22 * app08 * ajj15 * app10 * aff13
-            - 15 * bjj08 * azz19 * bjj11 * aff13
-            + 7 * aff05 * aaa2 * aff10
-            - 2 * bjj14 * ajj15 * app10
-            - 22 * app08 * ajj15 * app10
-            + 15 * bjj08 * azz19 * bjj11
-            - (8 * aqq03 * aaa2) / aqq05
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * ajj15) / aqq05**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * azz19) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**7) / aqq05**4
+            - 12.0 * app21 * abb3 * aff15 * agg17 * abb9
+            - 13.0 * aff14 * abb3 * aff15 * agg17 * abb9
+            + 27.0 * bjj26 * att19 * app16 * agg17 * abb9
+            + 12.0 * bjj24 * att19 * app16 * agg17 * abb9
+            - 15.0 * bjj18 * btt24 * bjj21 * agg17 * abb9
+            - 7.0 * aff05 * aaa2 * aff10 * aff13
+            - 4.0 * bjj14 * ajj15 * app10 * aff13
+            + 22.0 * app08 * ajj15 * app10 * aff13
+            - 15.0 * bjj08 * azz19 * bjj11 * aff13
+            + 7.0 * aff05 * aaa2 * aff10
+            - 2.0 * bjj14 * ajj15 * app10
+            - 22.0 * app08 * ajj15 * app10
+            + 15.0 * bjj08 * azz19 * bjj11
+            - (8.0 * aqq03 * aaa2) / aqq05
+            + (56.0 * pw_exp1_n4tm4p * ajj15) / aqq05**2
+            - (96.0 * pw_exp1_n6tm6p * azz19) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 7.0)) / pw_aqq05_4
         )
         u2 = (
-            (-(6 * app21 * abb3 * aff15 * abb9**4) / abb8**4)
-            + 6 * aff05 * aaa2 * aff10 * bkk33 * bkk34
-            - 6 * bll16 * ajj15 * app10 * bkk33 * bkk34
+            (-(6.0 * app21 * abb3 * aff15 * pw_abb9_4) / pw_abb8_4)
+            + 6.0 * aff05 * aaa2 * aff10 * bkk33 * bkk34
+            - 6.0 * bll16 * ajj15 * app10 * bkk33 * bkk34
             - abb4 * abb6 * aqq27 * aff17
-            + 8 * app21 * abb3 * aff15 * aqq27 * aff17
-            + 4 * aff14 * abb3 * aff15 * aqq27 * aff17
-            - 3 * app14 * att19 * app16 * aqq27 * aff17
+            + 8.0 * app21 * abb3 * aff15 * aqq27 * aff17
+            + 4.0 * aff14 * abb3 * aff15 * aqq27 * aff17
+            - 3.0 * app14 * att19 * app16 * aqq27 * aff17
             - abb4 * abb6 * aff17
-            - 4 * app21 * abb3 * aff15 * aff17
-            + 4 * aff14 * abb3 * aff15 * aff17
-            - 3 * app14 * att19 * app16 * aff17
-            - 12 * aff05 * aaa2 * aff10 * abb8 * abb9
-            + 12 * bll16 * ajj15 * app10 * abb8 * abb9
-            - 6 * aff05 * aaa2 * aff10 * agg17 * abb9
-            + 6 * bll16 * ajj15 * app10 * agg17 * abb9
+            - 4.0 * app21 * abb3 * aff15 * aff17
+            + 4.0 * aff14 * abb3 * aff15 * aff17
+            - 3.0 * app14 * att19 * app16 * aff17
+            - 12.0 * aff05 * aaa2 * aff10 * abb8 * abb9
+            + 12.0 * bll16 * ajj15 * app10 * abb8 * abb9
+            - 6.0 * aff05 * aaa2 * aff10 * agg17 * abb9
+            + 6.0 * bll16 * ajj15 * app10 * agg17 * abb9
             - abb4 * abb6 * aff13
-            - 4 * app21 * abb3 * aff15 * aff13
-            + 4 * aff14 * abb3 * aff15 * aff13
-            - 3 * app14 * att19 * app16 * aff13
+            - 4.0 * app21 * abb3 * aff15 * aff13
+            + 4.0 * aff14 * abb3 * aff15 * aff13
+            - 3.0 * app14 * att19 * app16 * aff13
             + abb4 * abb6
-            - 2 * app21 * abb3 * aff15
-            - 4 * aff14 * abb3 * aff15
-            + 3 * app14 * att19 * app16
+            - 2.0 * app21 * abb3 * aff15
+            - 4.0 * aff14 * abb3 * aff15
+            + 3.0 * app14 * att19 * app16
         )
         v2 = (
-            (6 * app21 * abb3 * aff15 * avv19 * abb9**4) / abb8**4
-            - 6 * aff05 * aaa2 * aff10 * avv19 * bmm34 * bmm35
-            + 6 * app08 * ajj15 * app10 * avv19 * bmm34 * bmm35
-            - 6 * bjj24 * att19 * app16 * bmm34 * bmm35
+            (6.0 * app21 * abb3 * aff15 * avv19 * pw_abb9_4) / pw_abb8_4
+            - 6.0 * aff05 * aaa2 * aff10 * avv19 * bmm34 * bmm35
+            + 6.0 * app08 * ajj15 * app10 * avv19 * bmm34 * bmm35
+            - 6.0 * bjj24 * att19 * app16 * bmm34 * bmm35
             + abb4 * abb6 * avv19 * ass28 * aff17
-            - 8 * app21 * abb3 * aff15 * avv19 * ass28 * aff17
-            - 4 * aff14 * abb3 * aff15 * avv19 * ass28 * aff17
-            + 3 * bjj26 * att19 * app16 * avv19 * ass28 * aff17
-            + 12 * app08 * ajj15 * app10 * ass28 * aff17
-            - 12 * bjj08 * azz19 * bjj11 * ass28 * aff17
+            - 8.0 * app21 * abb3 * aff15 * avv19 * ass28 * aff17
+            - 4.0 * aff14 * abb3 * aff15 * avv19 * ass28 * aff17
+            + 3.0 * bjj26 * att19 * app16 * avv19 * ass28 * aff17
+            + 12.0 * app08 * ajj15 * app10 * ass28 * aff17
+            - 12.0 * bjj08 * azz19 * bjj11 * ass28 * aff17
             + abb4 * abb6 * avv19 * aff17
-            + 4 * app21 * abb3 * aff15 * avv19 * aff17
-            - 4 * aff14 * abb3 * aff15 * avv19 * aff17
-            + 3 * bjj26 * att19 * app16 * avv19 * aff17
-            + 12 * app08 * ajj15 * app10 * aff17
-            - 12 * bjj08 * azz19 * bjj11 * aff17
-            + 12 * aff05 * aaa2 * aff10 * avv19 * abb8 * abb9
-            - 12 * app08 * ajj15 * app10 * avv19 * abb8 * abb9
-            + 9 * aff14 * abb3 * aff15 * abb8 * abb9
-            - 24 * bjj26 * att19 * app16 * abb8 * abb9
-            + 12 * bjj24 * att19 * app16 * abb8 * abb9
-            + 15 * bjj18 * btt24 * bjj21 * abb8 * abb9
-            + 6 * aff05 * aaa2 * aff10 * avv19 * ass23 * abb9
-            - 6 * app08 * ajj15 * app10 * avv19 * ass23 * abb9
-            - 9 * aff14 * abb3 * aff15 * ass23 * abb9
-            + 24 * bjj26 * att19 * app16 * ass23 * abb9
-            + 6 * bjj24 * att19 * app16 * ass23 * abb9
-            - 15 * bjj18 * btt24 * bjj21 * ass23 * abb9
+            + 4.0 * app21 * abb3 * aff15 * avv19 * aff17
+            - 4.0 * aff14 * abb3 * aff15 * avv19 * aff17
+            + 3.0 * bjj26 * att19 * app16 * avv19 * aff17
+            + 12.0 * app08 * ajj15 * app10 * aff17
+            - 12.0 * bjj08 * azz19 * bjj11 * aff17
+            + 12.0 * aff05 * aaa2 * aff10 * avv19 * abb8 * abb9
+            - 12.0 * app08 * ajj15 * app10 * avv19 * abb8 * abb9
+            + 9.0 * aff14 * abb3 * aff15 * abb8 * abb9
+            - 24.0 * bjj26 * att19 * app16 * abb8 * abb9
+            + 12.0 * bjj24 * att19 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * btt24 * bjj21 * abb8 * abb9
+            + 6.0 * aff05 * aaa2 * aff10 * avv19 * ass23 * abb9
+            - 6.0 * app08 * ajj15 * app10 * avv19 * ass23 * abb9
+            - 9.0 * aff14 * abb3 * aff15 * ass23 * abb9
+            + 24.0 * bjj26 * att19 * app16 * ass23 * abb9
+            + 6.0 * bjj24 * att19 * app16 * ass23 * abb9
+            - 15.0 * bjj18 * btt24 * bjj21 * ass23 * abb9
             + abb4 * abb6 * avv19 * aff13
-            + 4 * app21 * abb3 * aff15 * avv19 * aff13
-            - 4 * aff14 * abb3 * aff15 * avv19 * aff13
-            + 3 * bjj26 * att19 * app16 * avv19 * aff13
-            + 12 * app08 * ajj15 * app10 * aff13
-            - 12 * bjj08 * azz19 * bjj11 * aff13
+            + 4.0 * app21 * abb3 * aff15 * avv19 * aff13
+            - 4.0 * aff14 * abb3 * aff15 * avv19 * aff13
+            + 3.0 * bjj26 * att19 * app16 * avv19 * aff13
+            + 12.0 * app08 * ajj15 * app10 * aff13
+            - 12.0 * bjj08 * azz19 * bjj11 * aff13
             - abb4 * abb6 * avv19
-            + 2 * app21 * abb3 * aff15 * avv19
-            + 4 * aff14 * abb3 * aff15 * avv19
-            - 3 * bjj26 * att19 * app16 * avv19
-            - 12 * app08 * ajj15 * app10
-            + 12 * bjj08 * azz19 * bjj11
-            - (8 * aqq03 * aaa2) / aqq05
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * ajj15) / aqq05**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * azz19) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**7) / aqq05**4
+            + 2.0 * app21 * abb3 * aff15 * avv19
+            + 4.0 * aff14 * abb3 * aff15 * avv19
+            - 3.0 * bjj26 * att19 * app16 * avv19
+            - 12.0 * app08 * ajj15 * app10
+            + 12.0 * bjj08 * azz19 * bjj11
+            - (8.0 * aqq03 * aaa2) / aqq05
+            + (56.0 * pw_exp1_n4tm4p * ajj15) / aqq05**2
+            - (96.0 * pw_exp1_n6tm6p * azz19) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 7.0)) / pw_aqq05_4
         )
         w2 = (
-            (-(6 * aff05 * aaa2 * aff10 * abb9**4) / abb8**4)
-            + 2 * abb4 * abb6 * bkk33 * bkk34
-            - 2 * aff14 * abb3 * aff15 * bkk33 * bkk34
-            + (8 * aff05 * aaa2 * aff10 * aff17) / aff13
-            - 4 * aff05 * aaa2 * aff10 * aff17
-            - 4 * abb4 * abb6 * abb8 * abb9
-            + 4 * aff14 * abb3 * aff15 * abb8 * abb9
-            - 2 * abb4 * abb6 * agg17 * abb9
-            + 2 * aff14 * abb3 * aff15 * agg17 * abb9
-            - 4 * aff05 * aaa2 * aff10 * aff13
-            - 2 * aff05 * aaa2 * aff10
+            (-(6.0 * aff05 * aaa2 * aff10 * pw_abb9_4) / pw_abb8_4)
+            + 2.0 * abb4 * abb6 * bkk33 * bkk34
+            - 2.0 * aff14 * abb3 * aff15 * bkk33 * bkk34
+            + (8.0 * aff05 * aaa2 * aff10 * aff17) / aff13
+            - 4.0 * aff05 * aaa2 * aff10 * aff17
+            - 4.0 * abb4 * abb6 * abb8 * abb9
+            + 4.0 * aff14 * abb3 * aff15 * abb8 * abb9
+            - 2.0 * abb4 * abb6 * agg17 * abb9
+            + 2.0 * aff14 * abb3 * aff15 * agg17 * abb9
+            - 4.0 * aff05 * aaa2 * aff10 * aff13
+            - 2.0 * aff05 * aaa2 * aff10
         )
         x2 = (
-            (6 * aff05 * aaa2 * aff10 * avv19 * abb9**4) / abb8**4
-            - 2 * abb4 * abb6 * avv19 * bmm34 * bmm35
-            + 2 * aff14 * abb3 * aff15 * avv19 * bmm34 * bmm35
-            - 4 * bll16 * ajj15 * app10 * bmm34 * bmm35
-            - 8 * aff05 * aaa2 * aff10 * avv19 * ass28 * aff17
-            + 3 * aff14 * abb3 * aff15 * ass28 * aff17
-            - 3 * app14 * att19 * app16 * ass28 * aff17
-            + 4 * aff05 * aaa2 * aff10 * avv19 * aff17
-            + 3 * aff14 * abb3 * aff15 * aff17
-            - 3 * app14 * att19 * app16 * aff17
-            + 4 * abb4 * abb6 * avv19 * abb8 * abb9
-            - 4 * aff14 * abb3 * aff15 * avv19 * abb8 * abb9
-            + 8 * bll16 * ajj15 * app10 * abb8 * abb9
-            + 2 * abb4 * abb6 * avv19 * ass23 * abb9
-            - 2 * aff14 * abb3 * aff15 * avv19 * ass23 * abb9
-            + 4 * bll16 * ajj15 * app10 * ass23 * abb9
-            + 4 * aff05 * aaa2 * aff10 * avv19 * aff13
-            + 3 * aff14 * abb3 * aff15 * aff13
-            - 3 * app14 * att19 * app16 * aff13
-            + 2 * aff05 * aaa2 * aff10 * avv19
-            - 3 * aff14 * abb3 * aff15
-            + 3 * app14 * att19 * app16
+            (6.0 * aff05 * aaa2 * aff10 * avv19 * pw_abb9_4) / pw_abb8_4
+            - 2.0 * abb4 * abb6 * avv19 * bmm34 * bmm35
+            + 2.0 * aff14 * abb3 * aff15 * avv19 * bmm34 * bmm35
+            - 4.0 * bll16 * ajj15 * app10 * bmm34 * bmm35
+            - 8.0 * aff05 * aaa2 * aff10 * avv19 * ass28 * aff17
+            + 3.0 * aff14 * abb3 * aff15 * ass28 * aff17
+            - 3.0 * app14 * att19 * app16 * ass28 * aff17
+            + 4.0 * aff05 * aaa2 * aff10 * avv19 * aff17
+            + 3.0 * aff14 * abb3 * aff15 * aff17
+            - 3.0 * app14 * att19 * app16 * aff17
+            + 4.0 * abb4 * abb6 * avv19 * abb8 * abb9
+            - 4.0 * aff14 * abb3 * aff15 * avv19 * abb8 * abb9
+            + 8.0 * bll16 * ajj15 * app10 * abb8 * abb9
+            + 2.0 * abb4 * abb6 * avv19 * ass23 * abb9
+            - 2.0 * aff14 * abb3 * aff15 * avv19 * ass23 * abb9
+            + 4.0 * bll16 * ajj15 * app10 * ass23 * abb9
+            + 4.0 * aff05 * aaa2 * aff10 * avv19 * aff13
+            + 3.0 * aff14 * abb3 * aff15 * aff13
+            - 3.0 * app14 * att19 * app16 * aff13
+            + 2.0 * aff05 * aaa2 * aff10 * avv19
+            - 3.0 * aff14 * abb3 * aff15
+            + 3.0 * app14 * att19 * app16
         )
-        byy24 = 2 * aff14 * ajj15 * aff15 - 3 * bjj26 * azz19 * app16
+        byy24 = 2.0 * aff14 * ajj15 * aff15 - 3.0 * bjj26 * azz19 * app16
         byy35 = (
-            (-6 * aff14 * abb3 * aff15)
-            + 21 * bjj26 * att19 * app16
-            - (15 * exp1 ** (aaa1 + 6 * abb5) * aaa2**6) / agg15**7
+            (-6.0 * aff14 * abb3 * aff15)
+            + 21.0 * bjj26 * att19 * app16
+            - (15.0 * pw_exp1_aaa1p6abb5 * _rpow(aaa2, 6.0)) / _rpow(agg15, 7.0)
         )
         y2 = (
-            (-(6 * aff05 * aaa2 * aff10 * bss29 * abb9**4) / abb8**4)
-            + 2 * abb4 * abb6 * bss29 * bmm34 * bmm35
-            - 2 * aff14 * abb3 * aff15 * bss29 * bmm34 * bmm35
-            + 2 * aff05 * aaa2 * aff10 * bss26 * bmm34 * bmm35
-            + 8 * app08 * ajj15 * app10 * bss25 * bmm34 * bmm35
-            + 8 * aff05 * aaa2 * aff10 * bss29 * ass28 * aff17
+            (-(6.0 * aff05 * aaa2 * aff10 * bss29 * pw_abb9_4) / pw_abb8_4)
+            + 2.0 * abb4 * abb6 * bss29 * bmm34 * bmm35
+            - 2.0 * aff14 * abb3 * aff15 * bss29 * bmm34 * bmm35
+            + 2.0 * aff05 * aaa2 * aff10 * bss26 * bmm34 * bmm35
+            + 8.0 * app08 * ajj15 * app10 * bss25 * bmm34 * bmm35
+            + 8.0 * aff05 * aaa2 * aff10 * bss29 * ass28 * aff17
             - abb4 * abb6 * bss26 * ass28 * aff17
             + aff14 * abb3 * aff15 * bss26 * ass28 * aff17
-            - 6 * aff14 * abb3 * aff15 * bss25 * ass28 * aff17
-            + 6 * bjj26 * att19 * app16 * bss25 * ass28 * aff17
+            - 6.0 * aff14 * abb3 * aff15 * bss25 * ass28 * aff17
+            + 6.0 * bjj26 * att19 * app16 * bss25 * ass28 * aff17
             + abb4 * abb6 * byy24 * ass28 * aff17
             + abb4 * aaa2 * abb6 * bss21 * ass28 * aff17
-            - 2 * bjj08 * azz19 * bjj11 * ass28 * aff17
-            - 4 * aff05 * aaa2 * aff10 * bss29 * aff17
+            - 2.0 * bjj08 * azz19 * bjj11 * ass28 * aff17
+            - 4.0 * aff05 * aaa2 * aff10 * bss29 * aff17
             - abb4 * abb6 * bss26 * aff17
             + aff14 * abb3 * aff15 * bss26 * aff17
-            - 6 * aff14 * abb3 * aff15 * bss25 * aff17
-            + 6 * bjj26 * att19 * app16 * bss25 * aff17
+            - 6.0 * aff14 * abb3 * aff15 * bss25 * aff17
+            + 6.0 * bjj26 * att19 * app16 * bss25 * aff17
             + abb4 * abb6 * byy24 * aff17
             + abb4 * aaa2 * abb6 * bss21 * aff17
-            - 2 * bjj08 * azz19 * bjj11 * aff17
-            - 4 * abb4 * abb6 * bss29 * abb8 * abb9
-            + 4 * aff14 * abb3 * aff15 * bss29 * abb8 * abb9
-            - 4 * aff05 * aaa2 * aff10 * bss26 * abb8 * abb9
-            - 16 * app08 * ajj15 * app10 * bss25 * abb8 * abb9
+            - 2.0 * bjj08 * azz19 * bjj11 * aff17
+            - 4.0 * abb4 * abb6 * bss29 * abb8 * abb9
+            + 4.0 * aff14 * abb3 * aff15 * bss29 * abb8 * abb9
+            - 4.0 * aff05 * aaa2 * aff10 * bss26 * abb8 * abb9
+            - 16.0 * app08 * ajj15 * app10 * bss25 * abb8 * abb9
             - byy35 * abb8 * abb9
-            - 2 * abb4 * abb6 * bss29 * ass23 * abb9
-            + 2 * aff14 * abb3 * aff15 * bss29 * ass23 * abb9
-            - 2 * aff05 * aaa2 * aff10 * bss26 * ass23 * abb9
-            - 8 * app08 * ajj15 * app10 * bss25 * ass23 * abb9
+            - 2.0 * abb4 * abb6 * bss29 * ass23 * abb9
+            + 2.0 * aff14 * abb3 * aff15 * bss29 * ass23 * abb9
+            - 2.0 * aff05 * aaa2 * aff10 * bss26 * ass23 * abb9
+            - 8.0 * app08 * ajj15 * app10 * bss25 * ass23 * abb9
             + byy35 * ass23 * abb9
-            - 4 * aff05 * aaa2 * aff10 * bss29 * aff13
+            - 4.0 * aff05 * aaa2 * aff10 * bss29 * aff13
             - abb4 * abb6 * bss26 * aff13
             + aff14 * abb3 * aff15 * bss26 * aff13
-            - 6 * aff14 * abb3 * aff15 * bss25 * aff13
-            + 6 * bjj26 * att19 * app16 * bss25 * aff13
+            - 6.0 * aff14 * abb3 * aff15 * bss25 * aff13
+            + 6.0 * bjj26 * att19 * app16 * bss25 * aff13
             + abb4 * abb6 * byy24 * aff13
             + abb4 * aaa2 * abb6 * bss21 * aff13
-            - 2 * bjj08 * azz19 * bjj11 * aff13
-            - 2 * aff05 * aaa2 * aff10 * bss29
+            - 2.0 * bjj08 * azz19 * bjj11 * aff13
+            - 2.0 * aff05 * aaa2 * aff10 * bss29
             + abb4 * abb6 * bss26
             - aff14 * abb3 * aff15 * bss26
-            + 6 * aff14 * abb3 * aff15 * bss25
-            - 6 * bjj26 * att19 * app16 * bss25
+            + 6.0 * aff14 * abb3 * aff15 * bss25
+            - 6.0 * bjj26 * att19 * app16 * bss25
             - abb4 * abb6 * byy24
             - abb4 * aaa2 * abb6 * bss21
-            + 2 * bjj08 * azz19 * bjj11
-            - (8 * aqq03 * aaa2) / aqq05
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * ajj15) / aqq05**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * azz19) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**7) / aqq05**4
+            + 2.0 * bjj08 * azz19 * bjj11
+            - (8.0 * aqq03 * aaa2) / aqq05
+            + (56.0 * pw_exp1_n4tm4p * ajj15) / aqq05**2
+            - (96.0 * pw_exp1_n6tm6p * azz19) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 7.0)) / pw_aqq05_4
         )
         bzz7 = abb8**2
         bzz9 = abb9**2
         z2 = (
-            (-(6 * abb4 * abb6 * abb9**4) / abb8**4)
-            + (8 * abb4 * abb6 * bzz9) / bzz7
-            - 4 * abb4 * abb6 * bzz9
-            - 4 * abb4 * abb6 * bzz7
-            - 2 * abb4 * abb6
+            (-(6.0 * abb4 * abb6 * pw_abb9_4) / pw_abb8_4)
+            + (8.0 * abb4 * abb6 * bzz9) / bzz7
+            - 4.0 * abb4 * abb6 * bzz9
+            - 4.0 * abb4 * abb6 * bzz7
+            - 2.0 * abb4 * abb6
         )
         a3 = (
-            (6 * abb4 * abb6 * aii12 * abb9**4) / abb8**4
-            - (2 * aff14 * abb3 * aii17 * abb9**3) / abb8**3
-            - (8 * abb4 * abb6 * aii12 * aff17) / aff13
-            + 4 * abb4 * abb6 * aii12 * aff17
-            + 4 * aff14 * abb3 * aii17 * abb8 * abb9
-            + (2 * aff14 * abb3 * aii17 * abb9) / abb8
-            + 4 * abb4 * abb6 * aii12 * aff13
-            + 2 * abb4 * abb6 * aii12
+            (6.0 * abb4 * abb6 * aii12 * pw_abb9_4) / pw_abb8_4
+            - (2.0 * aff14 * abb3 * aii17 * pw_abb9_3) / pw_abb8_3
+            - (8.0 * abb4 * abb6 * aii12 * aff17) / aff13
+            + 4.0 * abb4 * abb6 * aii12 * aff17
+            + 4.0 * aff14 * abb3 * aii17 * abb8 * abb9
+            + (2.0 * aff14 * abb3 * aii17 * abb9) / abb8
+            + 4.0 * abb4 * abb6 * aii12 * aff13
+            + 2.0 * abb4 * abb6 * aii12
         )
-        cbb09 = 1 / agg15**5
-        cbb18 = 2 * aff14 * abb3 * aii17 - 3 * app14 * att19 * cbb09
-        cbb24 = aii11 + ayy14 - aff14 * aaa2**3 * aii17
+        cbb09 = 1.0 / _rpow(agg15, 5.0)
+        cbb18 = 2.0 * aff14 * abb3 * aii17 - 3.0 * app14 * att19 * cbb09
+        cbb24 = aii11 + ayy14 - aff14 * pw_aaa2_3 * aii17
         b3 = (
-            (-(6 * abb4 * abb6 * ayy24 * abb9**4) / abb8**4)
-            + 2 * abb4 * abb6 * cbb24 * bmm34 * bmm35
-            + 4 * aff14 * abb3 * aii17 * ayy16 * bmm34 * bmm35
-            + 8 * abb4 * abb6 * ayy24 * ass28 * aff17
+            (-(6.0 * abb4 * abb6 * ayy24 * pw_abb9_4) / pw_abb8_4)
+            + 2.0 * abb4 * abb6 * cbb24 * bmm34 * bmm35
+            + 4.0 * aff14 * abb3 * aii17 * ayy16 * bmm34 * bmm35
+            + 8.0 * abb4 * abb6 * ayy24 * ass28 * aff17
             + cbb18 * ass28 * aff17
-            - 4 * abb4 * abb6 * ayy24 * aff17
+            - 4.0 * abb4 * abb6 * ayy24 * aff17
             + cbb18 * aff17
-            - 4 * abb4 * abb6 * cbb24 * abb8 * abb9
-            - 8 * aff14 * abb3 * aii17 * ayy16 * abb8 * abb9
-            - 2 * abb4 * abb6 * cbb24 * ass23 * abb9
-            - 4 * aff14 * abb3 * aii17 * ayy16 * ass23 * abb9
-            - 4 * abb4 * abb6 * ayy24 * aff13
+            - 4.0 * abb4 * abb6 * cbb24 * abb8 * abb9
+            - 8.0 * aff14 * abb3 * aii17 * ayy16 * abb8 * abb9
+            - 2.0 * abb4 * abb6 * cbb24 * ass23 * abb9
+            - 4.0 * aff14 * abb3 * aii17 * ayy16 * ass23 * abb9
+            - 4.0 * abb4 * abb6 * ayy24 * aff13
             + cbb18 * aff13
-            - 2 * abb4 * abb6 * ayy24
-            - 2 * aff14 * abb3 * aii17
-            + 3 * app14 * att19 * cbb09
+            - 2.0 * abb4 * abb6 * ayy24
+            - 2.0 * aff14 * abb3 * aii17
+            + 3.0 * app14 * att19 * cbb09
         )
-        ccc23 = aii11 + ayy14 + aff14 * ajj15 * aii17 - 3 * app14 * azz19 * cbb09
-        ccc24 = ayy16**3
+        ccc23 = aii11 + ayy14 + aff14 * ajj15 * aii17 - 3.0 * app14 * azz19 * cbb09
+        ccc24 = _rpow_int(ayy16, 3)
         ccc28 = (
-            (-4 * aff14 * abb3 * aii17)
-            + 18 * app14 * att19 * cbb09
-            - (15 * exp1 ** (aaa1 + 6 * abb5) * aaa2**6) / agg15**7
+            (-4.0 * aff14 * abb3 * aii17)
+            + 18.0 * app14 * att19 * cbb09
+            - (15.0 * pw_exp1_aaa1p6abb5 * _rpow(aaa2, 6.0)) / _rpow(agg15, 7.0)
         )
+        pw_aff04_3 = _rpow_int(aff04, 3)
+        pw_aff04_4 = _rpow_int(aff04, 4)
         c3 = (
-            (6 * abb4 * abb6 * ccc24 * abb9**4) / abb8**4
-            - 6 * aff14 * abb3 * aii17 * ayy24 * bmm34 * bmm35
-            - 6 * abb4 * abb6 * ayy16 * ayy17 * bmm34 * bmm35
-            - 8 * abb4 * abb6 * ccc24 * ass28 * aff17
+            (6.0 * abb4 * abb6 * ccc24 * pw_abb9_4) / pw_abb8_4
+            - 6.0 * aff14 * abb3 * aii17 * ayy24 * bmm34 * bmm35
+            - 6.0 * abb4 * abb6 * ayy16 * ayy17 * bmm34 * bmm35
+            - 8.0 * abb4 * abb6 * ccc24 * ass28 * aff17
             + abb4 * abb6 * ccc23 * ass28 * aff17
-            + 3 * aff14 * abb3 * aii17 * ayy17 * ass28 * aff17
-            - 3 * cbb18 * ayy16 * ass28 * aff17
-            + 4 * abb4 * abb6 * ccc24 * aff17
+            + 3.0 * aff14 * abb3 * aii17 * ayy17 * ass28 * aff17
+            - 3.0 * cbb18 * ayy16 * ass28 * aff17
+            + 4.0 * abb4 * abb6 * ccc24 * aff17
             + abb4 * abb6 * ccc23 * aff17
-            + 3 * aff14 * abb3 * aii17 * ayy17 * aff17
-            - 3 * cbb18 * ayy16 * aff17
-            + 12 * aff14 * abb3 * aii17 * ayy24 * abb8 * abb9
-            + 12 * abb4 * abb6 * ayy16 * ayy17 * abb8 * abb9
+            + 3.0 * aff14 * abb3 * aii17 * ayy17 * aff17
+            - 3.0 * cbb18 * ayy16 * aff17
+            + 12.0 * aff14 * abb3 * aii17 * ayy24 * abb8 * abb9
+            + 12.0 * abb4 * abb6 * ayy16 * ayy17 * abb8 * abb9
             - ccc28 * abb8 * abb9
-            + 6 * aff14 * abb3 * aii17 * ayy24 * ass23 * abb9
-            + 6 * abb4 * abb6 * ayy16 * ayy17 * ass23 * abb9
+            + 6.0 * aff14 * abb3 * aii17 * ayy24 * ass23 * abb9
+            + 6.0 * abb4 * abb6 * ayy16 * ayy17 * ass23 * abb9
             + ccc28 * ass23 * abb9
-            + 4 * abb4 * abb6 * ccc24 * aff13
+            + 4.0 * abb4 * abb6 * ccc24 * aff13
             + abb4 * abb6 * ccc23 * aff13
-            + 3 * aff14 * abb3 * aii17 * ayy17 * aff13
-            - 3 * cbb18 * ayy16 * aff13
-            + 2 * abb4 * abb6 * ccc24
+            + 3.0 * aff14 * abb3 * aii17 * ayy17 * aff13
+            - 3.0 * cbb18 * ayy16 * aff13
+            + 2.0 * abb4 * abb6 * ccc24
             - abb4 * abb6 * ccc23
-            - 3 * aff14 * abb3 * aii17 * ayy17
-            + 3 * cbb18 * ayy16
-            - (8 * abb1 * aaa2) / aff04
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * ajj15) / aff04**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * azz19) / aff04**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**7) / aff04**4
+            - 3.0 * aff14 * abb3 * aii17 * ayy17
+            + 3.0 * cbb18 * ayy16
+            - (8.0 * abb1 * aaa2) / aff04
+            + (56.0 * pw_exp1_n4tm4p * ajj15) / aff04**2
+            - (96.0 * pw_exp1_n6tm6p * azz19) / pw_aff04_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 7.0)) / pw_aff04_4
         )
-        cdd24 = aaa2**7
+        cdd24 = _rpow(aaa2, 7.0)
         d3 = (
-            (-(6 * bjj14 * att19 * app10 * abb9**4) / abb8**4)
-            + 12 * app21 * ajj15 * aff15 * bkk33 * bkk34
-            - 12 * bjj24 * azz19 * app16 * bkk33 * bkk34
-            - 7 * aff05 * abb3 * aff10 * aqq27 * aff17
-            + 8 * bjj14 * att19 * app10 * aqq27 * aff17
-            + 22 * app08 * att19 * app10 * aqq27 * aff17
-            - 15 * bjj08 * btt24 * bjj11 * aqq27 * aff17
-            - 7 * aff05 * abb3 * aff10 * aff17
-            - 4 * bjj14 * att19 * app10 * aff17
-            + 22 * app08 * att19 * app10 * aff17
-            - 15 * bjj08 * btt24 * bjj11 * aff17
+            (-(6.0 * bjj14 * att19 * app10 * pw_abb9_4) / pw_abb8_4)
+            + 12.0 * app21 * ajj15 * aff15 * bkk33 * bkk34
+            - 12.0 * bjj24 * azz19 * app16 * bkk33 * bkk34
+            - 7.0 * aff05 * abb3 * aff10 * aqq27 * aff17
+            + 8.0 * bjj14 * att19 * app10 * aqq27 * aff17
+            + 22.0 * app08 * att19 * app10 * aqq27 * aff17
+            - 15.0 * bjj08 * btt24 * bjj11 * aqq27 * aff17
+            - 7.0 * aff05 * abb3 * aff10 * aff17
+            - 4.0 * bjj14 * att19 * app10 * aff17
+            + 22.0 * app08 * att19 * app10 * aff17
+            - 15.0 * bjj08 * btt24 * bjj11 * aff17
             - abb4 * aaa2 * abb6 * abb8 * abb9
-            - 24 * app21 * ajj15 * aff15 * abb8 * abb9
-            + 13 * aff14 * ajj15 * aff15 * abb8 * abb9
-            - 27 * bjj26 * azz19 * app16 * abb8 * abb9
-            + 24 * bjj24 * azz19 * app16 * abb8 * abb9
-            + 15 * bjj18 * cdd24 * bjj21 * abb8 * abb9
+            - 24.0 * app21 * ajj15 * aff15 * abb8 * abb9
+            + 13.0 * aff14 * ajj15 * aff15 * abb8 * abb9
+            - 27.0 * bjj26 * azz19 * app16 * abb8 * abb9
+            + 24.0 * bjj24 * azz19 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * cdd24 * bjj21 * abb8 * abb9
             + abb4 * aaa2 * abb6 * agg17 * abb9
-            - 12 * app21 * ajj15 * aff15 * agg17 * abb9
-            - 13 * aff14 * ajj15 * aff15 * agg17 * abb9
-            + 27 * bjj26 * azz19 * app16 * agg17 * abb9
-            + 12 * bjj24 * azz19 * app16 * agg17 * abb9
-            - 15 * bjj18 * cdd24 * bjj21 * agg17 * abb9
-            - 7 * aff05 * abb3 * aff10 * aff13
-            - 4 * bjj14 * att19 * app10 * aff13
-            + 22 * app08 * att19 * app10 * aff13
-            - 15 * bjj08 * btt24 * bjj11 * aff13
-            + 7 * aff05 * abb3 * aff10
-            - 2 * bjj14 * att19 * app10
-            - 22 * app08 * att19 * app10
-            + 15 * bjj08 * btt24 * bjj11
-            - (8 * aqq03 * abb3) / aqq05
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * att19) / aqq05**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * btt24) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**8) / aqq05**4
+            - 12.0 * app21 * ajj15 * aff15 * agg17 * abb9
+            - 13.0 * aff14 * ajj15 * aff15 * agg17 * abb9
+            + 27.0 * bjj26 * azz19 * app16 * agg17 * abb9
+            + 12.0 * bjj24 * azz19 * app16 * agg17 * abb9
+            - 15.0 * bjj18 * cdd24 * bjj21 * agg17 * abb9
+            - 7.0 * aff05 * abb3 * aff10 * aff13
+            - 4.0 * bjj14 * att19 * app10 * aff13
+            + 22.0 * app08 * att19 * app10 * aff13
+            - 15.0 * bjj08 * btt24 * bjj11 * aff13
+            + 7.0 * aff05 * abb3 * aff10
+            - 2.0 * bjj14 * att19 * app10
+            - 22.0 * app08 * att19 * app10
+            + 15.0 * bjj08 * btt24 * bjj11
+            - (8.0 * aqq03 * abb3) / aqq05
+            + (56.0 * pw_exp1_n4tm4p * att19) / aqq05**2
+            - (96.0 * pw_exp1_n6tm6p * btt24) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 8.0)) / pw_aqq05_4
         )
         e3 = (
-            (-(6 * app21 * ajj15 * aff15 * abb9**4) / abb8**4)
-            + 6 * aff05 * abb3 * aff10 * bkk33 * bkk34
-            - 6 * bll16 * att19 * app10 * bkk33 * bkk34
+            (-(6.0 * app21 * ajj15 * aff15 * pw_abb9_4) / pw_abb8_4)
+            + 6.0 * aff05 * abb3 * aff10 * bkk33 * bkk34
+            - 6.0 * bll16 * att19 * app10 * bkk33 * bkk34
             - abb4 * aaa2 * abb6 * aqq27 * aff17
-            + 8 * app21 * ajj15 * aff15 * aqq27 * aff17
-            + 4 * aff14 * ajj15 * aff15 * aqq27 * aff17
-            - 3 * app14 * azz19 * app16 * aqq27 * aff17
+            + 8.0 * app21 * ajj15 * aff15 * aqq27 * aff17
+            + 4.0 * aff14 * ajj15 * aff15 * aqq27 * aff17
+            - 3.0 * app14 * azz19 * app16 * aqq27 * aff17
             - abb4 * aaa2 * abb6 * aff17
-            - 4 * app21 * ajj15 * aff15 * aff17
-            + 4 * aff14 * ajj15 * aff15 * aff17
-            - 3 * app14 * azz19 * app16 * aff17
-            - 12 * aff05 * abb3 * aff10 * abb8 * abb9
-            + 12 * bll16 * att19 * app10 * abb8 * abb9
-            - 6 * aff05 * abb3 * aff10 * agg17 * abb9
-            + 6 * bll16 * att19 * app10 * agg17 * abb9
+            - 4.0 * app21 * ajj15 * aff15 * aff17
+            + 4.0 * aff14 * ajj15 * aff15 * aff17
+            - 3.0 * app14 * azz19 * app16 * aff17
+            - 12.0 * aff05 * abb3 * aff10 * abb8 * abb9
+            + 12.0 * bll16 * att19 * app10 * abb8 * abb9
+            - 6.0 * aff05 * abb3 * aff10 * agg17 * abb9
+            + 6.0 * bll16 * att19 * app10 * agg17 * abb9
             - abb4 * aaa2 * abb6 * aff13
-            - 4 * app21 * ajj15 * aff15 * aff13
-            + 4 * aff14 * ajj15 * aff15 * aff13
-            - 3 * app14 * azz19 * app16 * aff13
+            - 4.0 * app21 * ajj15 * aff15 * aff13
+            + 4.0 * aff14 * ajj15 * aff15 * aff13
+            - 3.0 * app14 * azz19 * app16 * aff13
             + abb4 * aaa2 * abb6
-            - 2 * app21 * ajj15 * aff15
-            - 4 * aff14 * ajj15 * aff15
-            + 3 * app14 * azz19 * app16
+            - 2.0 * app21 * ajj15 * aff15
+            - 4.0 * aff14 * ajj15 * aff15
+            + 3.0 * app14 * azz19 * app16
         )
         f3 = (
-            (6 * app21 * ajj15 * aff15 * avv19 * abb9**4) / abb8**4
-            - 6 * aff05 * abb3 * aff10 * avv19 * bmm34 * bmm35
-            + 6 * app08 * att19 * app10 * avv19 * bmm34 * bmm35
-            - 6 * bjj24 * azz19 * app16 * bmm34 * bmm35
+            (6.0 * app21 * ajj15 * aff15 * avv19 * pw_abb9_4) / pw_abb8_4
+            - 6.0 * aff05 * abb3 * aff10 * avv19 * bmm34 * bmm35
+            + 6.0 * app08 * att19 * app10 * avv19 * bmm34 * bmm35
+            - 6.0 * bjj24 * azz19 * app16 * bmm34 * bmm35
             + abb4 * aaa2 * abb6 * avv19 * ass28 * aff17
-            - 8 * app21 * ajj15 * aff15 * avv19 * ass28 * aff17
-            - 4 * aff14 * ajj15 * aff15 * avv19 * ass28 * aff17
-            + 3 * bjj26 * azz19 * app16 * avv19 * ass28 * aff17
-            + 12 * app08 * att19 * app10 * ass28 * aff17
-            - 12 * bjj08 * btt24 * bjj11 * ass28 * aff17
+            - 8.0 * app21 * ajj15 * aff15 * avv19 * ass28 * aff17
+            - 4.0 * aff14 * ajj15 * aff15 * avv19 * ass28 * aff17
+            + 3.0 * bjj26 * azz19 * app16 * avv19 * ass28 * aff17
+            + 12.0 * app08 * att19 * app10 * ass28 * aff17
+            - 12.0 * bjj08 * btt24 * bjj11 * ass28 * aff17
             + abb4 * aaa2 * abb6 * avv19 * aff17
-            + 4 * app21 * ajj15 * aff15 * avv19 * aff17
-            - 4 * aff14 * ajj15 * aff15 * avv19 * aff17
-            + 3 * bjj26 * azz19 * app16 * avv19 * aff17
-            + 12 * app08 * att19 * app10 * aff17
-            - 12 * bjj08 * btt24 * bjj11 * aff17
-            + 12 * aff05 * abb3 * aff10 * avv19 * abb8 * abb9
-            - 12 * app08 * att19 * app10 * avv19 * abb8 * abb9
-            + 9 * aff14 * ajj15 * aff15 * abb8 * abb9
-            - 24 * bjj26 * azz19 * app16 * abb8 * abb9
-            + 12 * bjj24 * azz19 * app16 * abb8 * abb9
-            + 15 * bjj18 * cdd24 * bjj21 * abb8 * abb9
-            + 6 * aff05 * abb3 * aff10 * avv19 * ass23 * abb9
-            - 6 * app08 * att19 * app10 * avv19 * ass23 * abb9
-            - 9 * aff14 * ajj15 * aff15 * ass23 * abb9
-            + 24 * bjj26 * azz19 * app16 * ass23 * abb9
-            + 6 * bjj24 * azz19 * app16 * ass23 * abb9
-            - 15 * bjj18 * cdd24 * bjj21 * ass23 * abb9
+            + 4.0 * app21 * ajj15 * aff15 * avv19 * aff17
+            - 4.0 * aff14 * ajj15 * aff15 * avv19 * aff17
+            + 3.0 * bjj26 * azz19 * app16 * avv19 * aff17
+            + 12.0 * app08 * att19 * app10 * aff17
+            - 12.0 * bjj08 * btt24 * bjj11 * aff17
+            + 12.0 * aff05 * abb3 * aff10 * avv19 * abb8 * abb9
+            - 12.0 * app08 * att19 * app10 * avv19 * abb8 * abb9
+            + 9.0 * aff14 * ajj15 * aff15 * abb8 * abb9
+            - 24.0 * bjj26 * azz19 * app16 * abb8 * abb9
+            + 12.0 * bjj24 * azz19 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * cdd24 * bjj21 * abb8 * abb9
+            + 6.0 * aff05 * abb3 * aff10 * avv19 * ass23 * abb9
+            - 6.0 * app08 * att19 * app10 * avv19 * ass23 * abb9
+            - 9.0 * aff14 * ajj15 * aff15 * ass23 * abb9
+            + 24.0 * bjj26 * azz19 * app16 * ass23 * abb9
+            + 6.0 * bjj24 * azz19 * app16 * ass23 * abb9
+            - 15.0 * bjj18 * cdd24 * bjj21 * ass23 * abb9
             + abb4 * aaa2 * abb6 * avv19 * aff13
-            + 4 * app21 * ajj15 * aff15 * avv19 * aff13
-            - 4 * aff14 * ajj15 * aff15 * avv19 * aff13
-            + 3 * bjj26 * azz19 * app16 * avv19 * aff13
-            + 12 * app08 * att19 * app10 * aff13
-            - 12 * bjj08 * btt24 * bjj11 * aff13
+            + 4.0 * app21 * ajj15 * aff15 * avv19 * aff13
+            - 4.0 * aff14 * ajj15 * aff15 * avv19 * aff13
+            + 3.0 * bjj26 * azz19 * app16 * avv19 * aff13
+            + 12.0 * app08 * att19 * app10 * aff13
+            - 12.0 * bjj08 * btt24 * bjj11 * aff13
             - abb4 * aaa2 * abb6 * avv19
-            + 2 * app21 * ajj15 * aff15 * avv19
-            + 4 * aff14 * ajj15 * aff15 * avv19
-            - 3 * bjj26 * azz19 * app16 * avv19
-            - 12 * app08 * att19 * app10
-            + 12 * bjj08 * btt24 * bjj11
-            - (8 * aqq03 * abb3) / aqq05
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * att19) / aqq05**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * btt24) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**8) / aqq05**4
+            + 2.0 * app21 * ajj15 * aff15 * avv19
+            + 4.0 * aff14 * ajj15 * aff15 * avv19
+            - 3.0 * bjj26 * azz19 * app16 * avv19
+            - 12.0 * app08 * att19 * app10
+            + 12.0 * bjj08 * btt24 * bjj11
+            - (8.0 * aqq03 * abb3) / aqq05
+            + (56.0 * pw_exp1_n4tm4p * att19) / aqq05**2
+            - (96.0 * pw_exp1_n6tm6p * btt24) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 8.0)) / pw_aqq05_4
         )
         g3 = (
-            (-(6 * aff05 * abb3 * aff10 * abb9**4) / abb8**4)
-            + 2 * abb4 * aaa2 * abb6 * bkk33 * bkk34
-            - 2 * aff14 * ajj15 * aff15 * bkk33 * bkk34
-            + (8 * aff05 * abb3 * aff10 * aff17) / aff13
-            - 4 * aff05 * abb3 * aff10 * aff17
-            - 4 * abb4 * aaa2 * abb6 * abb8 * abb9
-            + 4 * aff14 * ajj15 * aff15 * abb8 * abb9
-            - 2 * abb4 * aaa2 * abb6 * agg17 * abb9
-            + 2 * aff14 * ajj15 * aff15 * agg17 * abb9
-            - 4 * aff05 * abb3 * aff10 * aff13
-            - 2 * aff05 * abb3 * aff10
+            (-(6.0 * aff05 * abb3 * aff10 * pw_abb9_4) / pw_abb8_4)
+            + 2.0 * abb4 * aaa2 * abb6 * bkk33 * bkk34
+            - 2.0 * aff14 * ajj15 * aff15 * bkk33 * bkk34
+            + (8.0 * aff05 * abb3 * aff10 * aff17) / aff13
+            - 4.0 * aff05 * abb3 * aff10 * aff17
+            - 4.0 * abb4 * aaa2 * abb6 * abb8 * abb9
+            + 4.0 * aff14 * ajj15 * aff15 * abb8 * abb9
+            - 2.0 * abb4 * aaa2 * abb6 * agg17 * abb9
+            + 2.0 * aff14 * ajj15 * aff15 * agg17 * abb9
+            - 4.0 * aff05 * abb3 * aff10 * aff13
+            - 2.0 * aff05 * abb3 * aff10
         )
         h3 = (
-            (6 * aff05 * abb3 * aff10 * avv19 * abb9**4) / abb8**4
-            - 2 * abb4 * aaa2 * abb6 * avv19 * bmm34 * bmm35
-            + 2 * aff14 * ajj15 * aff15 * avv19 * bmm34 * bmm35
-            - 4 * bll16 * att19 * app10 * bmm34 * bmm35
-            - 8 * aff05 * abb3 * aff10 * avv19 * ass28 * aff17
-            + 3 * aff14 * ajj15 * aff15 * ass28 * aff17
-            - 3 * app14 * azz19 * app16 * ass28 * aff17
-            + 4 * aff05 * abb3 * aff10 * avv19 * aff17
-            + 3 * aff14 * ajj15 * aff15 * aff17
-            - 3 * app14 * azz19 * app16 * aff17
-            + 4 * abb4 * aaa2 * abb6 * avv19 * abb8 * abb9
-            - 4 * aff14 * ajj15 * aff15 * avv19 * abb8 * abb9
-            + 8 * bll16 * att19 * app10 * abb8 * abb9
-            + 2 * abb4 * aaa2 * abb6 * avv19 * ass23 * abb9
-            - 2 * aff14 * ajj15 * aff15 * avv19 * ass23 * abb9
-            + 4 * bll16 * att19 * app10 * ass23 * abb9
-            + 4 * aff05 * abb3 * aff10 * avv19 * aff13
-            + 3 * aff14 * ajj15 * aff15 * aff13
-            - 3 * app14 * azz19 * app16 * aff13
-            + 2 * aff05 * abb3 * aff10 * avv19
-            - 3 * aff14 * ajj15 * aff15
-            + 3 * app14 * azz19 * app16
+            (6.0 * aff05 * abb3 * aff10 * avv19 * pw_abb9_4) / pw_abb8_4
+            - 2.0 * abb4 * aaa2 * abb6 * avv19 * bmm34 * bmm35
+            + 2.0 * aff14 * ajj15 * aff15 * avv19 * bmm34 * bmm35
+            - 4.0 * bll16 * att19 * app10 * bmm34 * bmm35
+            - 8.0 * aff05 * abb3 * aff10 * avv19 * ass28 * aff17
+            + 3.0 * aff14 * ajj15 * aff15 * ass28 * aff17
+            - 3.0 * app14 * azz19 * app16 * ass28 * aff17
+            + 4.0 * aff05 * abb3 * aff10 * avv19 * aff17
+            + 3.0 * aff14 * ajj15 * aff15 * aff17
+            - 3.0 * app14 * azz19 * app16 * aff17
+            + 4.0 * abb4 * aaa2 * abb6 * avv19 * abb8 * abb9
+            - 4.0 * aff14 * ajj15 * aff15 * avv19 * abb8 * abb9
+            + 8.0 * bll16 * att19 * app10 * abb8 * abb9
+            + 2.0 * abb4 * aaa2 * abb6 * avv19 * ass23 * abb9
+            - 2.0 * aff14 * ajj15 * aff15 * avv19 * ass23 * abb9
+            + 4.0 * bll16 * att19 * app10 * ass23 * abb9
+            + 4.0 * aff05 * abb3 * aff10 * avv19 * aff13
+            + 3.0 * aff14 * ajj15 * aff15 * aff13
+            - 3.0 * app14 * azz19 * app16 * aff13
+            + 2.0 * aff05 * abb3 * aff10 * avv19
+            - 3.0 * aff14 * ajj15 * aff15
+            + 3.0 * app14 * azz19 * app16
         )
         i3 = (
-            (-(6 * aff05 * abb3 * aff10 * bss29 * abb9**4) / abb8**4)
-            + 2 * abb4 * aaa2 * abb6 * bss29 * bmm34 * bmm35
-            - 2 * aff14 * ajj15 * aff15 * bss29 * bmm34 * bmm35
-            + 2 * aff05 * abb3 * aff10 * bss26 * bmm34 * bmm35
-            + 8 * app08 * att19 * app10 * bss25 * bmm34 * bmm35
-            + 8 * aff05 * abb3 * aff10 * bss29 * ass28 * aff17
+            (-(6.0 * aff05 * abb3 * aff10 * bss29 * pw_abb9_4) / pw_abb8_4)
+            + 2.0 * abb4 * aaa2 * abb6 * bss29 * bmm34 * bmm35
+            - 2.0 * aff14 * ajj15 * aff15 * bss29 * bmm34 * bmm35
+            + 2.0 * aff05 * abb3 * aff10 * bss26 * bmm34 * bmm35
+            + 8.0 * app08 * att19 * app10 * bss25 * bmm34 * bmm35
+            + 8.0 * aff05 * abb3 * aff10 * bss29 * ass28 * aff17
             - abb4 * aaa2 * abb6 * bss26 * ass28 * aff17
             + aff14 * ajj15 * aff15 * bss26 * ass28 * aff17
-            - 6 * aff14 * ajj15 * aff15 * bss25 * ass28 * aff17
-            + 6 * bjj26 * azz19 * app16 * bss25 * ass28 * aff17
-            + 4 * app08 * att19 * app10 * ass28 * aff17
-            - 8 * bjj08 * btt24 * bjj11 * ass28 * aff17
-            - 4 * aff05 * abb3 * aff10 * bss29 * aff17
+            - 6.0 * aff14 * ajj15 * aff15 * bss25 * ass28 * aff17
+            + 6.0 * bjj26 * azz19 * app16 * bss25 * ass28 * aff17
+            + 4.0 * app08 * att19 * app10 * ass28 * aff17
+            - 8.0 * bjj08 * btt24 * bjj11 * ass28 * aff17
+            - 4.0 * aff05 * abb3 * aff10 * bss29 * aff17
             - abb4 * aaa2 * abb6 * bss26 * aff17
             + aff14 * ajj15 * aff15 * bss26 * aff17
-            - 6 * aff14 * ajj15 * aff15 * bss25 * aff17
-            + 6 * bjj26 * azz19 * app16 * bss25 * aff17
-            + 4 * app08 * att19 * app10 * aff17
-            - 8 * bjj08 * btt24 * bjj11 * aff17
-            - 4 * abb4 * aaa2 * abb6 * bss29 * abb8 * abb9
-            + 4 * aff14 * ajj15 * aff15 * bss29 * abb8 * abb9
-            - 4 * aff05 * abb3 * aff10 * bss26 * abb8 * abb9
-            - 16 * app08 * att19 * app10 * bss25 * abb8 * abb9
-            + 6 * aff14 * ajj15 * aff15 * abb8 * abb9
-            - 21 * bjj26 * azz19 * app16 * abb8 * abb9
-            + 15 * bjj18 * cdd24 * bjj21 * abb8 * abb9
-            - 2 * abb4 * aaa2 * abb6 * bss29 * ass23 * abb9
-            + 2 * aff14 * ajj15 * aff15 * bss29 * ass23 * abb9
-            - 2 * aff05 * abb3 * aff10 * bss26 * ass23 * abb9
-            - 8 * app08 * att19 * app10 * bss25 * ass23 * abb9
-            - 6 * aff14 * ajj15 * aff15 * ass23 * abb9
-            + 21 * bjj26 * azz19 * app16 * ass23 * abb9
-            - 15 * bjj18 * cdd24 * bjj21 * ass23 * abb9
-            - 4 * aff05 * abb3 * aff10 * bss29 * aff13
+            - 6.0 * aff14 * ajj15 * aff15 * bss25 * aff17
+            + 6.0 * bjj26 * azz19 * app16 * bss25 * aff17
+            + 4.0 * app08 * att19 * app10 * aff17
+            - 8.0 * bjj08 * btt24 * bjj11 * aff17
+            - 4.0 * abb4 * aaa2 * abb6 * bss29 * abb8 * abb9
+            + 4.0 * aff14 * ajj15 * aff15 * bss29 * abb8 * abb9
+            - 4.0 * aff05 * abb3 * aff10 * bss26 * abb8 * abb9
+            - 16.0 * app08 * att19 * app10 * bss25 * abb8 * abb9
+            + 6.0 * aff14 * ajj15 * aff15 * abb8 * abb9
+            - 21.0 * bjj26 * azz19 * app16 * abb8 * abb9
+            + 15.0 * bjj18 * cdd24 * bjj21 * abb8 * abb9
+            - 2.0 * abb4 * aaa2 * abb6 * bss29 * ass23 * abb9
+            + 2.0 * aff14 * ajj15 * aff15 * bss29 * ass23 * abb9
+            - 2.0 * aff05 * abb3 * aff10 * bss26 * ass23 * abb9
+            - 8.0 * app08 * att19 * app10 * bss25 * ass23 * abb9
+            - 6.0 * aff14 * ajj15 * aff15 * ass23 * abb9
+            + 21.0 * bjj26 * azz19 * app16 * ass23 * abb9
+            - 15.0 * bjj18 * cdd24 * bjj21 * ass23 * abb9
+            - 4.0 * aff05 * abb3 * aff10 * bss29 * aff13
             - abb4 * aaa2 * abb6 * bss26 * aff13
             + aff14 * ajj15 * aff15 * bss26 * aff13
-            - 6 * aff14 * ajj15 * aff15 * bss25 * aff13
-            + 6 * bjj26 * azz19 * app16 * bss25 * aff13
-            + 4 * app08 * att19 * app10 * aff13
-            - 8 * bjj08 * btt24 * bjj11 * aff13
-            - 2 * aff05 * abb3 * aff10 * bss29
+            - 6.0 * aff14 * ajj15 * aff15 * bss25 * aff13
+            + 6.0 * bjj26 * azz19 * app16 * bss25 * aff13
+            + 4.0 * app08 * att19 * app10 * aff13
+            - 8.0 * bjj08 * btt24 * bjj11 * aff13
+            - 2.0 * aff05 * abb3 * aff10 * bss29
             + abb4 * aaa2 * abb6 * bss26
             - aff14 * ajj15 * aff15 * bss26
-            + 6 * aff14 * ajj15 * aff15 * bss25
-            - 6 * bjj26 * azz19 * app16 * bss25
-            - 4 * app08 * att19 * app10
-            + 8 * bjj08 * btt24 * bjj11
-            - (8 * aqq03 * abb3) / aqq05
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * att19) / aqq05**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * btt24) / aqq05**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**8) / aqq05**4
+            + 6.0 * aff14 * ajj15 * aff15 * bss25
+            - 6.0 * bjj26 * azz19 * app16 * bss25
+            - 4.0 * app08 * att19 * app10
+            + 8.0 * bjj08 * btt24 * bjj11
+            - (8.0 * aqq03 * abb3) / aqq05
+            + (56.0 * pw_exp1_n4tm4p * att19) / aqq05**2
+            - (96.0 * pw_exp1_n6tm6p * btt24) / pw_aqq05_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 8.0)) / pw_aqq05_4
         )
         j3 = (
-            (-(6 * abb4 * aaa2 * abb6 * abb9**4) / abb8**4)
-            + (8 * abb4 * aaa2 * abb6 * bzz9) / bzz7
-            - 4 * abb4 * aaa2 * abb6 * bzz9
-            - 4 * abb4 * aaa2 * abb6 * bzz7
-            - 2 * abb4 * aaa2 * abb6
+            (-(6.0 * abb4 * aaa2 * abb6 * pw_abb9_4) / pw_abb8_4)
+            + (8.0 * abb4 * aaa2 * abb6 * bzz9) / bzz7
+            - 4.0 * abb4 * aaa2 * abb6 * bzz9
+            - 4.0 * abb4 * aaa2 * abb6 * bzz7
+            - 2.0 * abb4 * aaa2 * abb6
         )
         k3 = (
-            (6 * abb4 * aaa2 * bdd14 * bdd15 * abb9**4) / abb8**4
-            - (2 * aff14 * ajj15 * bdd08 * abb9**3) / abb8**3
-            - (8 * abb4 * aaa2 * bdd14 * bdd15 * aff17) / aff13
-            + 4 * abb4 * aaa2 * bdd14 * bdd15 * aff17
-            + 4 * aff14 * ajj15 * bdd08 * abb8 * abb9
-            + (2 * aff14 * ajj15 * bdd08 * abb9) / abb8
-            + 4 * abb4 * aaa2 * bdd14 * bdd15 * aff13
-            + 2 * abb4 * aaa2 * bdd14 * bdd15
+            (6.0 * abb4 * aaa2 * bdd14 * bdd15 * pw_abb9_4) / pw_abb8_4
+            - (2.0 * aff14 * ajj15 * bdd08 * pw_abb9_3) / pw_abb8_3
+            - (8.0 * abb4 * aaa2 * bdd14 * bdd15 * aff17) / aff13
+            + 4.0 * abb4 * aaa2 * bdd14 * bdd15 * aff17
+            + 4.0 * aff14 * ajj15 * bdd08 * abb8 * abb9
+            + (2.0 * aff14 * ajj15 * bdd08 * abb9) / abb8
+            + 4.0 * abb4 * aaa2 * bdd14 * bdd15 * aff13
+            + 2.0 * abb4 * aaa2 * bdd14 * bdd15
         )
-        cll08 = 1 / bdd07**5
+        cll08 = 1.0 / _rpow(bdd07, 5.0)
         cll16 = aii11 + bhh13
         cll17 = cll16**2
-        cll18 = 2 * aff14 * ajj15 * bdd08 - 3 * app14 * azz19 * cll08
+        cll18 = 2.0 * aff14 * ajj15 * bdd08 - 3.0 * app14 * azz19 * cll08
         cll24 = aii11 + bhh13 - aff14 * ajj15 * bdd08
         l3 = (
-            (-(6 * abb4 * aaa2 * bdd14 * cll17 * abb9**4) / abb8**4)
-            + 2 * abb4 * aaa2 * bdd14 * cll24 * bmm34 * bmm35
-            + 4 * aff14 * ajj15 * bdd08 * cll16 * bmm34 * bmm35
-            + 8 * abb4 * aaa2 * bdd14 * cll17 * ass28 * aff17
+            (-(6.0 * abb4 * aaa2 * bdd14 * cll17 * pw_abb9_4) / pw_abb8_4)
+            + 2.0 * abb4 * aaa2 * bdd14 * cll24 * bmm34 * bmm35
+            + 4.0 * aff14 * ajj15 * bdd08 * cll16 * bmm34 * bmm35
+            + 8.0 * abb4 * aaa2 * bdd14 * cll17 * ass28 * aff17
             + cll18 * ass28 * aff17
-            - 4 * abb4 * aaa2 * bdd14 * cll17 * aff17
+            - 4.0 * abb4 * aaa2 * bdd14 * cll17 * aff17
             + cll18 * aff17
-            - 4 * abb4 * aaa2 * bdd14 * cll24 * abb8 * abb9
-            - 8 * aff14 * ajj15 * bdd08 * cll16 * abb8 * abb9
-            - 2 * abb4 * aaa2 * bdd14 * cll24 * ass23 * abb9
-            - 4 * aff14 * ajj15 * bdd08 * cll16 * ass23 * abb9
-            - 4 * abb4 * aaa2 * bdd14 * cll17 * aff13
+            - 4.0 * abb4 * aaa2 * bdd14 * cll24 * abb8 * abb9
+            - 8.0 * aff14 * ajj15 * bdd08 * cll16 * abb8 * abb9
+            - 2.0 * abb4 * aaa2 * bdd14 * cll24 * ass23 * abb9
+            - 4.0 * aff14 * ajj15 * bdd08 * cll16 * ass23 * abb9
+            - 4.0 * abb4 * aaa2 * bdd14 * cll17 * aff13
             + cll18 * aff13
-            - 2 * abb4 * aaa2 * bdd14 * cll17
-            - 2 * aff14 * ajj15 * bdd08
-            + 3 * app14 * azz19 * cll08
+            - 2.0 * abb4 * aaa2 * bdd14 * cll17
+            - 2.0 * aff14 * ajj15 * bdd08
+            + 3.0 * app14 * azz19 * cll08
         )
-        cmm12 = -3 * app14 * azz19 * cbb09
-        cmm16 = 2 * aff14 * ajj15 * aii17 + cmm12
+        cmm12 = -3.0 * app14 * azz19 * cbb09
+        cmm16 = 2.0 * aff14 * ajj15 * aii17 + cmm12
         cmm23 = aii11 + ayy14 + aff14 * ajj15 * aii17 + cmm12
         cmm28 = (
-            (-4 * aff14 * ajj15 * aii17)
-            + 18 * app14 * azz19 * cbb09
-            - (15 * exp1 ** (aaa1 + 6 * abb5) * aaa2**7) / agg15**7
+            (-4.0 * aff14 * ajj15 * aii17)
+            + 18.0 * app14 * azz19 * cbb09
+            - (15.0 * pw_exp1_aaa1p6abb5 * _rpow(aaa2, 7.0)) / _rpow(agg15, 7.0)
         )
         m3 = (
-            (6 * abb4 * aaa2 * abb6 * ccc24 * abb9**4) / abb8**4
-            - 6 * aff14 * ajj15 * aii17 * ayy24 * bmm34 * bmm35
-            - 6 * abb4 * aaa2 * abb6 * ayy16 * ayy17 * bmm34 * bmm35
-            - 8 * abb4 * aaa2 * abb6 * ccc24 * ass28 * aff17
+            (6.0 * abb4 * aaa2 * abb6 * ccc24 * pw_abb9_4) / pw_abb8_4
+            - 6.0 * aff14 * ajj15 * aii17 * ayy24 * bmm34 * bmm35
+            - 6.0 * abb4 * aaa2 * abb6 * ayy16 * ayy17 * bmm34 * bmm35
+            - 8.0 * abb4 * aaa2 * abb6 * ccc24 * ass28 * aff17
             + abb4 * aaa2 * abb6 * cmm23 * ass28 * aff17
-            + 3 * aff14 * ajj15 * aii17 * ayy17 * ass28 * aff17
-            - 3 * cmm16 * ayy16 * ass28 * aff17
-            + 4 * abb4 * aaa2 * abb6 * ccc24 * aff17
+            + 3.0 * aff14 * ajj15 * aii17 * ayy17 * ass28 * aff17
+            - 3.0 * cmm16 * ayy16 * ass28 * aff17
+            + 4.0 * abb4 * aaa2 * abb6 * ccc24 * aff17
             + abb4 * aaa2 * abb6 * cmm23 * aff17
-            + 3 * aff14 * ajj15 * aii17 * ayy17 * aff17
-            - 3 * cmm16 * ayy16 * aff17
-            + 12 * aff14 * ajj15 * aii17 * ayy24 * abb8 * abb9
-            + 12 * abb4 * aaa2 * abb6 * ayy16 * ayy17 * abb8 * abb9
+            + 3.0 * aff14 * ajj15 * aii17 * ayy17 * aff17
+            - 3.0 * cmm16 * ayy16 * aff17
+            + 12.0 * aff14 * ajj15 * aii17 * ayy24 * abb8 * abb9
+            + 12.0 * abb4 * aaa2 * abb6 * ayy16 * ayy17 * abb8 * abb9
             - cmm28 * abb8 * abb9
-            + 6 * aff14 * ajj15 * aii17 * ayy24 * ass23 * abb9
-            + 6 * abb4 * aaa2 * abb6 * ayy16 * ayy17 * ass23 * abb9
+            + 6.0 * aff14 * ajj15 * aii17 * ayy24 * ass23 * abb9
+            + 6.0 * abb4 * aaa2 * abb6 * ayy16 * ayy17 * ass23 * abb9
             + cmm28 * ass23 * abb9
-            + 4 * abb4 * aaa2 * abb6 * ccc24 * aff13
+            + 4.0 * abb4 * aaa2 * abb6 * ccc24 * aff13
             + abb4 * aaa2 * abb6 * cmm23 * aff13
-            + 3 * aff14 * ajj15 * aii17 * ayy17 * aff13
-            - 3 * cmm16 * ayy16 * aff13
-            + 2 * abb4 * aaa2 * abb6 * ccc24
+            + 3.0 * aff14 * ajj15 * aii17 * ayy17 * aff13
+            - 3.0 * cmm16 * ayy16 * aff13
+            + 2.0 * abb4 * aaa2 * abb6 * ccc24
             - abb4 * aaa2 * abb6 * cmm23
-            - 3 * aff14 * ajj15 * aii17 * ayy17
-            + 3 * cmm16 * ayy16
-            - (8 * abb1 * abb3) / aff04
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * aaa2**4) / aff04**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * aaa2**6) / aff04**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**8) / aff04**4
+            - 3.0 * aff14 * ajj15 * aii17 * ayy17
+            + 3.0 * cmm16 * ayy16
+            - (8.0 * abb1 * abb3) / aff04
+            + (56.0 * pw_exp1_n4tm4p * pw_aaa2_4) / aff04**2
+            - (96.0 * pw_exp1_n6tm6p * _rpow(aaa2, 6.0)) / pw_aff04_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 8.0)) / pw_aff04_4
         )
         cnn3 = abb8**2
         cnn5 = abb9**2
-        n3 = (-(6 * abb9**4) / abb8**4) + (8 * cnn5) / cnn3 - 4 * cnn5 - 4 * cnn3 - 2
+        n3 = (
+            (-(6.0 * pw_abb9_4) / pw_abb8_4)
+            + (8.0 * cnn5) / cnn3
+            - 4.0 * cnn5
+            - 4.0 * cnn3
+            - 2.0
+        )
         coo7 = abb8**2
         coo9 = abb9**2
         o3 = (
-            (6 * bgg4 * abb9**4) / abb8**4
-            - (8 * bgg4 * coo9) / coo7
-            + 4 * bgg4 * coo9
-            + 4 * bgg4 * coo7
-            + 2 * bgg4
+            (6.0 * bgg4 * pw_abb9_4) / pw_abb8_4
+            - (8.0 * bgg4 * coo9) / coo7
+            + 4.0 * bgg4 * coo9
+            + 4.0 * bgg4 * coo7
+            + 2.0 * bgg4
         )
-        cpp06 = -aaa2 / (exp1**t * bdd07)
+        cpp06 = -aaa2 / (pw_exp1_t * bdd07)
         cpp08 = (cpp06 + aii11) ** 2
-        cpp12 = aii11 + cpp06 - (exp1 ** (aaa1 + aff08) * aaa2**3) / bdd07**3
+        cpp12 = aii11 + cpp06 - (pw_exp1_aaa1paff08 * pw_aaa2_3) / pw_bdd07_3
         p3 = (
-            (-(6 * cpp08 * abb9**4) / abb8**4)
-            + (2 * cpp12 * abb9**3) / abb8**3
-            + (8 * cpp08 * aff17) / aff13
-            - 4 * cpp08 * aff17
-            - 4 * cpp12 * abb8 * abb9
-            - (2 * cpp12 * abb9) / abb8
-            - 4 * cpp08 * aff13
-            - 2 * cpp08
+            (-(6.0 * cpp08 * pw_abb9_4) / pw_abb8_4)
+            + (2.0 * cpp12 * pw_abb9_3) / pw_abb8_3
+            + (8.0 * cpp08 * aff17) / aff13
+            - 4.0 * cpp08 * aff17
+            - 4.0 * cpp12 * abb8 * abb9
+            - (2.0 * cpp12 * abb9) / abb8
+            - 4.0 * cpp08 * aff13
+            - 2.0 * cpp08
         )
         cqq12 = -aff14 * ajj15 * bdd08
         cqq19 = bhh14 + bhh13
-        cqq20 = cqq19**3
-        cqq21 = bhh14 + bhh13 + aff14 * ajj15 * bdd08 - 3 * app14 * azz19 * cll08
+        cqq20 = _rpow_int(cqq19, 3)
+        cqq21 = bhh14 + bhh13 + aff14 * ajj15 * bdd08 - 3.0 * app14 * azz19 * cll08
         cqq25 = bhh14 + bhh13 + cqq12
-        cqq28 = 1 / aff13
+        cqq28 = 1.0 / aff13
         q3 = (
-            (6 * cqq20 * abb9**4) / abb8**4
-            - (6 * cqq19 * cqq25 * abb9**3) / abb8**3
-            - 8 * cqq20 * cqq28 * aff17
+            (6.0 * cqq20 * pw_abb9_4) / pw_abb8_4
+            - (6.0 * cqq19 * cqq25 * pw_abb9_3) / pw_abb8_3
+            - 8.0 * cqq20 * cqq28 * aff17
             + cqq21 * cqq28 * aff17
-            + 4 * cqq20 * aff17
+            + 4.0 * cqq20 * aff17
             + cqq21 * aff17
-            + 12 * cqq19 * cqq25 * abb8 * abb9
-            + (6 * cqq19 * cqq25 * abb9) / abb8
-            + 4 * cqq20 * aff13
+            + 12.0 * cqq19 * cqq25 * abb8 * abb9
+            + (6.0 * cqq19 * cqq25 * abb9) / abb8
+            + 4.0 * cqq20 * aff13
             + cqq21 * aff13
-            + 2 * cqq20
+            + 2.0 * cqq20
             - ann05 * ann06
             + abb4 * aaa2 * bdd14
             + cqq12
-            + 3 * app14 * azz19 * cll08
+            + 3.0 * app14 * azz19 * cll08
         )
-        crr18 = aii11 + aoo09 + aff14 * ajj15 * aii17 - 3 * app14 * azz19 * cbb09
-        crr19 = bii11**4
+        crr18 = aii11 + aoo09 + aff14 * ajj15 * aii17 - 3.0 * app14 * azz19 * cbb09
+        crr19 = _rpow_int(bii11, 4)
         crr21 = bii15**2
         crr25 = (
             aii11
             + aoo09
-            - 3 * aff14 * ajj15 * aii17
-            + 15 * app14 * azz19 * cbb09
-            - (15 * exp1 ** (aaa1 + 6 * abb5) * aaa2**7) / agg15**7
+            - 3.0 * aff14 * ajj15 * aii17
+            + 15.0 * app14 * azz19 * cbb09
+            - (15.0 * pw_exp1_aaa1p6abb5 * _rpow(aaa2, 7.0)) / _rpow(agg15, 7.0)
         )
         crr28 = bii11**2
         r3 = (
-            (-(6 * crr19 * abb9**4) / abb8**4)
-            + (12 * crr28 * bii15 * abb9**3) / abb8**3
-            - 3 * crr21 * ass28 * aff17
-            + 8 * crr19 * ass28 * aff17
-            - 4 * bii11 * crr18 * ass28 * aff17
-            - 3 * crr21 * aff17
-            - 4 * crr19 * aff17
-            - 4 * bii11 * crr18 * aff17
-            - 24 * crr28 * bii15 * abb8 * abb9
+            (-(6.0 * crr19 * pw_abb9_4) / pw_abb8_4)
+            + (12.0 * crr28 * bii15 * pw_abb9_3) / pw_abb8_3
+            - 3.0 * crr21 * ass28 * aff17
+            + 8.0 * crr19 * ass28 * aff17
+            - 4.0 * bii11 * crr18 * ass28 * aff17
+            - 3.0 * crr21 * aff17
+            - 4.0 * crr19 * aff17
+            - 4.0 * bii11 * crr18 * aff17
+            - 24.0 * crr28 * bii15 * abb8 * abb9
             - crr25 * abb8 * abb9
-            - 12 * crr28 * bii15 * ass23 * abb9
+            - 12.0 * crr28 * bii15 * ass23 * abb9
             + crr25 * ass23 * abb9
-            - 3 * crr21 * aff13
-            - 4 * crr19 * aff13
-            - 4 * bii11 * crr18 * aff13
-            + 3 * crr21
-            - 2 * crr19
-            + 4 * bii11 * crr18
-            - (8 * abb1 * abb3) / aff04
-            + (56 * exp1 ** ((-4 * t) - 4 * p) * aaa2**4) / aff04**2
-            - (96 * exp1 ** ((-6 * t) - 6 * p) * aaa2**6) / aff04**3
-            + (48 * exp1 ** ((-8 * t) - 8 * p) * aaa2**8) / aff04**4
+            - 3.0 * crr21 * aff13
+            - 4.0 * crr19 * aff13
+            - 4.0 * bii11 * crr18 * aff13
+            + 3.0 * crr21
+            - 2.0 * crr19
+            + 4.0 * bii11 * crr18
+            - (8.0 * abb1 * abb3) / aff04
+            + (56.0 * pw_exp1_n4tm4p * pw_aaa2_4) / aff04**2
+            - (96.0 * pw_exp1_n6tm6p * _rpow(aaa2, 6.0)) / pw_aff04_3
+            + (48.0 * pw_exp1_n8tm8p * _rpow(aaa2, 8.0)) / pw_aff04_4
         )
-
         L4 = np.column_stack(
             [
                 j2,
@@ -3780,9 +3757,9 @@ def _r_tweedie(rng, mu, p: float, phi: float) -> np.ndarray:
         raise ValueError("mean, mu, must be non negative")
     if phi <= 0:
         raise ValueError("scale parameter must be positive")
-    lam = mu ** (2.0 - p) / ((2.0 - p) * phi)
+    lam = _rpow(mu, 2.0 - p) / ((2.0 - p) * phi)
     shape = (2.0 - p) / (p - 1.0)
-    scale = phi * (p - 1.0) * mu ** (p - 1.0)
+    scale = phi * (p - 1.0) * _rpow(mu, p - 1.0)
     n = mu.shape[0]
     N = np.asarray(rng.poisson(lam)).astype(np.int64)  # n Poisson jump counts
     gs = np.repeat(scale, N)  # scale_i repeated N_i×
@@ -3793,17 +3770,18 @@ def _r_tweedie(rng, mu, p: float, phi: float) -> np.ndarray:
 
 
 class Tweedie(Family):
-    """Tweedie EDF with fixed power ``p ∈ (1, 2)`` — compound Poisson-Gamma.
+    """mgcv's ``Tweedie(p)``: the Tweedie EDF with a fixed power
+    ``1 < p <= 2``, compound Poisson-Gamma below 2 and the Gamma at 2.
 
-    Mean ``μ``, variance ``φ·μ^p``. The density mixes an exact point mass at
-    ``y = 0`` with a continuous part on ``y > 0``; ``ls`` and ``aic`` evaluate
-    it with mgcv's ``ldTweedie`` (the Dunn-Smyth series). For joint
-    estimation of ``p`` with the smoothing parameters, use :class:`tw`.
+    Mean ``μ``, variance ``φ·μ^p``. Below ``p = 2`` the density mixes an
+    exact point mass at ``y = 0`` with a continuous part on ``y > 0``;
+    ``ls`` and ``aic`` evaluate it with mgcv's ``ldTweedie`` (the
+    Dunn-Smyth series, the Gamma density at 2). For joint estimation of
+    ``p`` with the smoothing parameters, use :class:`tw`.
 
     Default link is ``log``. Scale ``φ`` is unknown (Pearson/REML estimated).
     """
 
-    name = "Tweedie"
     canonical_link_name = "log"  # mgcv's default; no canonical link in the strict
     # EDF sense for non-integer p.
     # mgcv sets canonical="none" explicitly (gam.fit3.r:3105; tw
@@ -3812,40 +3790,53 @@ class Tweedie(Family):
     scale_known = False
 
     def __init__(self, p: float, link=None):
-        if not (1.0 < p < 2.0):
-            raise ValueError(f"Tweedie requires 1 < p < 2; got p={p!r}")
+        if p <= 1.0 or p > 2.0:
+            raise ValueError("Only 1<p<=2 supported")
         self.p = float(p)
         super().__init__(link=link)
 
+    @property
+    def name(self) -> str:
+        """``paste("Tweedie(", p, ")", sep = "")`` (gam.fit3.r:3102)."""
+        return f"Tweedie({r_as_character_double(self.p)})"
+
     def variance(self, mu):
-        return np.asarray(mu, dtype=float) ** self.p
+        return _rpow(mu, self.p)
 
     def dvar(self, mu):
-        return self.p * np.asarray(mu, dtype=float) ** (self.p - 1.0)
+        return self.p * _rpow(mu, self.p - 1.0)
 
     def d2var(self, mu):
-        return self.p * (self.p - 1.0) * np.asarray(mu, dtype=float) ** (self.p - 2.0)
+        if self.p == 1.0:
+            return 0.0 * np.asarray(mu, dtype=float)
+        return self.p * (self.p - 1.0) * _rpow(mu, self.p - 2.0)
 
     def d3var(self, mu):
-        return (
-            self.p
-            * (self.p - 1.0)
-            * (self.p - 2.0)
-            * np.asarray(mu, dtype=float) ** (self.p - 3.0)
-        )
+        if self.p == 1.0 or self.p == 2.0:
+            return 0.0 * np.asarray(mu, dtype=float)
+        return self.p * (self.p - 1.0) * (self.p - 2.0) * _rpow(mu, self.p - 3.0)
 
     def dev_resids(self, y, mu, wt, theta=None):
+        """mgcv Tweedie ``dev.resids`` (gam.fit3.r:3066-3074):
+        ``pmax(2*wt*(y*theta - kappa), 0)`` with ``y1 = y + (y == 0)``,
+        ``theta = (y1^(1-p) - mu^(1-p))/(1-p)`` (``log(y1/mu)`` at ``p =
+        1``) and ``kappa = (y^(2-p) - mu^(2-p))/(2-p)`` (``log(y1/mu)`` at
+        ``p = 2``)."""
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
         p = self.p
-        om1 = 1.0 - p
-        tm = 2.0 - p
-        zero = y == 0.0
-        y_safe = np.where(zero, 1.0, y)
-        d_pos = 2.0 * (y * (y_safe**om1 - mu**om1) / om1 - (y_safe**tm - mu**tm) / tm)
-        d_zero = 2.0 * mu**tm / tm
-        return wt * np.where(zero, d_zero, d_pos)
+        y1 = y + (y == 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if p == 1.0:
+                th = np.log(y1 / mu)
+            else:
+                th = (_rpow(y1, 1.0 - p) - _rpow(mu, 1.0 - p)) / (1.0 - p)
+            if p == 2.0:
+                kappa = np.log(y1 / mu)
+            else:
+                kappa = (_rpow(y, 2.0 - p) - _rpow(mu, 2.0 - p)) / (2.0 - p)
+        return r_pmax(2.0 * wt * (y * th - kappa), 0.0)
 
     def initialize(self, y, wt):
         y = np.asarray(y, dtype=float)
@@ -3856,15 +3847,18 @@ class Tweedie(Family):
         return y + 0.1 * (y == 0.0)
 
     def validmu(self, mu):
-        mu = np.asarray(mu)
-        return bool(np.all(np.isfinite(mu)) and np.all(mu > 0))
+        """``all(mu >= 0)`` (gam.fit3.r:3064); a NaN, which makes R's
+        ``all`` NA and its fitter stop, counts as invalid."""
+        return bool(np.all(np.asarray(mu, dtype=float) >= 0.0))
 
     def rd(self, rng, mu, wt, scale):
-        # Tweedie rd (gam.fit3.r:3097-3099) / tw rd (efam.r:3245-3254,
-        # inherited): rTweedie(mu, p, phi=scale). ``wt`` is in mgcv's
-        # signature but unread — prior weights don't enter, bug-for-bug.
-        # (mgcv's p==2 rgamma branch is unreachable here: hea requires
-        # 1 < p < 2.)
+        # Tweedie rd (gam.fit3.r:3092-3100) / tw rd (efam.r:3245-3254):
+        # rgamma(mu, shape = 1/scale, scale = mu*scale) at p = 2, else
+        # rTweedie(mu, p, phi = scale). ``wt`` is in mgcv's signature but
+        # unread: prior weights do not enter.
+        if self.p == 2.0:
+            mu = np.asarray(mu, dtype=float)
+            return rng.gamma(shape=1.0 / scale, scale=mu * scale)
         return _r_tweedie(rng, mu, self.p, float(scale))
 
     def _log_density(self, y, mu, phi, p=None):
@@ -3899,49 +3893,6 @@ class Tweedie(Family):
         LS = self.ls_phi(y, wt, scale)
         sc = float(scale)
         return np.array([LS[0], LS[1] * sc, LS[2] * (sc * sc) + LS[1] * sc])
-
-    def dvar_dp(self, mu):
-        """``∂V(μ)/∂p = log(μ)·μ^p`` (since V = μ^p ⇒ log V = p·log μ)."""
-        mu = np.asarray(mu, dtype=float)
-        return np.log(mu) * mu**self.p
-
-    def dD_dp(self, y, mu, wt):
-        """Σ_i wt_i · ∂d_i/∂p at fixed (y, μ). Used by the joint outer
-        Newton when ``family.n_theta > 0`` to evaluate ``∂Dp/∂p`` (the
-        envelope theorem at PIRLS-converged β̂ kills the β-coupled chain).
-
-        For y > 0:
-            d_i = 2·[y·u/om1 - v/tm]   with u = y^om1 - μ^om1, v = y^tm - μ^tm,
-                                            om1 = 1-p, tm = 2-p.
-            ∂d_i/∂p = 2·[ y·(μ^om1·log μ - y^om1·log y)/om1 + y·u/om1²
-                         - (μ^tm·log μ - y^tm·log y)/tm - v/tm² ]
-        For y = 0:
-            d_i = 2·μ^tm/tm,  ∂d_i/∂p = 2·μ^tm·[1/tm² - log μ/tm].
-        """
-        y = np.asarray(y, dtype=float)
-        mu = np.asarray(mu, dtype=float)
-        wt = np.asarray(wt, dtype=float)
-        p = self.p
-        om1 = 1.0 - p
-        tm = 2.0 - p
-        zero = y == 0.0
-        log_mu = np.log(mu)
-        y_safe = np.where(zero, 1.0, y)
-        log_y = np.where(zero, 0.0, np.log(y_safe))
-
-        y_om1 = y_safe**om1
-        mu_om1 = mu**om1
-        y_tm = y_safe**tm
-        mu_tm = mu**tm
-        u = y_om1 - mu_om1
-        v = y_tm - mu_tm
-        dA1 = y * (mu_om1 * log_mu - y_om1 * log_y) / om1 + y * u / (om1 * om1)
-        dA2 = (mu_tm * log_mu - y_tm * log_y) / tm + v / (tm * tm)
-        d_dp_pos = 2.0 * (dA1 - dA2)
-
-        d_dp_zero = 2.0 * mu_tm * (1.0 / (tm * tm) - log_mu / tm)
-
-        return float(r_sum(wt * np.where(zero, d_dp_zero, d_dp_pos)))
 
     def __repr__(self):
         return f"Tweedie(p={self.p:.4g}, link={self.link.name})"
@@ -3996,23 +3947,23 @@ class tw(Tweedie):
                 f"available links are {self._OK_LINKS}"
             )
 
+    def validmu(self, mu):
+        """``all(mu > 0)`` (efam.r:3137); a NaN counts as invalid."""
+        return bool(np.all(np.asarray(mu, dtype=float) > 0.0))
+
     def _p_of_theta(self, theta: float) -> float:
         # mgcv's literal branch expressions (tw dev.resids/variance/Dd,
         # efam.r:3141-3149):
         #   p <- if (th>0) (b+a*exp(-th))/(1+exp(-th))
         #        else      (b*exp(th)+a)/(exp(th)+1)
-        # An earlier expit-based rewrite ("sigmoid form for stability")
-        # drifted p by an ulp, which the cancelling y^(2-p) − mu^(2-p)
-        # deviance pieces amplified to ~4e-13 vs live R — the audit-2
-        # B14 open follow-up. (The numpy-**-vs-libm-pow hypothesis
-        # recorded there was WRONG: numpy ** ≡ math.pow ≡ libm pow,
-        # 0/80k receipt.)
+        # as written: the deviance's y^(2-p) - mu^(2-p) cancels, so an ulp
+        # in p shows in it
         th = float(theta)
         a, b = self.a, self.b
         if th > 0:
-            e = math.exp(-th)
+            e = r_exp(-th)
             return (b + a * e) / (1.0 + e)
-        e = math.exp(th)
+        e = r_exp(th)
         return (b * e + a) / (e + 1.0)
 
     def dev_resids(self, y, mu, wt, theta=None):
@@ -4027,9 +3978,9 @@ class tw(Tweedie):
         y1 = y + (y == 0.0)
         om1 = 1.0 - p
         tm = 2.0 - p
-        t_term = (y1**om1 - mu**om1) / om1
-        kappa = (y**tm - mu**tm) / tm
-        return np.maximum(2.0 * (y * t_term - kappa) * wt, 0.0)
+        t_term = (_rpow(y1, om1) - _rpow(mu, om1)) / om1
+        kappa = (_rpow(y, tm) - _rpow(mu, tm)) / tm
+        return r_pmax(2.0 * (y * t_term - kappa) * wt, 0.0)
 
     def dp_dtheta(self) -> float:
         """``dp/dθ`` — mgcv's ``dpth1`` literal branches (tw Dd,
@@ -4038,10 +3989,10 @@ class tw(Tweedie):
         th = float(self.theta)
         a, b = self.a, self.b
         if th > 0:
-            e = math.exp(-th)
+            e = r_exp(-th)
             d = 1.0 + e
             return e * (b - a) / (d * d)
-        e = math.exp(th)
+        e = r_exp(th)
         d = e + 1.0
         return e * (b - a) / (d * d)
 
@@ -4051,12 +4002,12 @@ class tw(Tweedie):
         th = float(self.theta)
         a, b = self.a, self.b
         if th > 0:
-            e = math.exp(-th)
+            e = r_exp(-th)
             d = e + 1.0
-            return ((a - b) * e + (b - a) * math.exp(-2.0 * th)) / (d * d * d)
-        e = math.exp(th)
+            return ((a - b) * e + (b - a) * r_exp(-2.0 * th)) / (d * d * d)
+        e = r_exp(th)
         d = e + 1.0
-        return ((a - b) * math.exp(2.0 * th) + (b - a) * e) / (d * d * d)
+        return ((a - b) * r_exp(2.0 * th) + (b - a) * e) / (d * d * d)
 
     def set_theta(self, theta) -> None:
         """Update θ (and the implied ``p``). Accepts a scalar or a 1-element
@@ -4085,7 +4036,7 @@ class tw(Tweedie):
                 offset=offset,
                 weights=prior_weights,
             ),
-            "family_name": f"Tweedie(p={np.round(self.p, 3):g})",
+            "family_name": f"Tweedie(p={_paste_round(self.p, 3)})",
         }
 
     def aic(self, y, mu, dev, wt, n, theta=None):
@@ -4098,9 +4049,9 @@ class tw(Tweedie):
         )
         a, b = self.a, self.b
         p = (
-            (b + a * math.exp(-th)) / (1.0 + math.exp(-th))
+            (b + a * r_exp(-th)) / (1.0 + r_exp(-th))
             if th > 0
-            else (b * math.exp(th) + a) / (math.exp(th) + 1.0)
+            else (b * r_exp(th) + a) / (r_exp(th) + 1.0)
         )
         wt = np.asarray(wt, dtype=float)
         phi = float(dev) / r_sum(wt)
@@ -4116,10 +4067,9 @@ class tw(Tweedie):
 
         and ``LSTH1 = Ls[, c(4, 2)]``.
 
-        ``lsth2`` feeds the analytic θ rows/cols of the REML Hessian
-        (gam.py ``_reml_hessian``): the ``−2·lsth2/γ`` ``ls2`` block for
-        θ-θ and the ``−2·lsth2[θ,logφ]/γ`` cross for θ-log φ, matching
-        mgcv's gam.fit4.r:746,757.
+        ``lsth2`` gives gam.fit4's θ rows and columns of the REML Hessian:
+        the ``−2·lsth2/γ`` ``ls2`` block for θ-θ and the
+        ``−2·lsth2[θ,logφ]/γ`` cross for θ-log φ (gam.fit4.r:746,757).
         """
         saved = None
         if theta is not None:
@@ -4163,20 +4113,20 @@ class tw(Tweedie):
         th = float(np.asarray(theta, dtype=float).ravel()[0])
         a, b = self.a, self.b
         if th > 0:
-            p = (b + a * np.exp(-th)) / (1 + np.exp(-th))
-            d1 = 1 + np.exp(-th)
-            dpth1 = np.exp(-th) * (b - a) / (d1 * d1)
-            d2 = np.exp(-th) + 1
-            dpth2 = ((a - b) * np.exp(-th) + (b - a) * np.exp(-2 * th)) / (d2 * d2 * d2)
+            p = (b + a * r_exp(-th)) / (1 + r_exp(-th))
+            d1 = 1 + r_exp(-th)
+            dpth1 = r_exp(-th) * (b - a) / (d1 * d1)
+            d2 = r_exp(-th) + 1
+            dpth2 = ((a - b) * r_exp(-th) + (b - a) * r_exp(-2 * th)) / (d2 * d2 * d2)
         else:
-            p = (b * np.exp(th) + a) / (np.exp(th) + 1)
-            d1 = np.exp(th) + 1
-            dpth1 = np.exp(th) * (b - a) / (d1 * d1)
-            d2 = np.exp(th) + 1
-            dpth2 = ((a - b) * np.exp(2 * th) + (b - a) * np.exp(th)) / (d2 * d2 * d2)
-        mu1p = mu ** (1 - p)
-        mup = mu**p
-        mupm1 = mu ** (-1 - p)
+            p = (b * r_exp(th) + a) / (r_exp(th) + 1)
+            d1 = r_exp(th) + 1
+            dpth1 = r_exp(th) * (b - a) / (d1 * d1)
+            d2 = r_exp(th) + 1
+            dpth2 = ((a - b) * r_exp(2 * th) + (b - a) * r_exp(th)) / (d2 * d2 * d2)
+        mu1p = _rpow(mu, 1 - p)
+        mup = _rpow(mu, p)
+        mupm1 = _rpow(mu, -1 - p)
         r = {}
         ymupi = y / mup
         r["Dmu"] = 2 * wt * (mu1p - ymupi)
@@ -4187,7 +4137,7 @@ class tw(Tweedie):
             y1 = y + (y == 0)
             logmu = np.log(mu)
             logy1 = np.log(y1)
-            y2p = y ** (2 - p)
+            y2p = _rpow(y, 2 - p)
             y2plogy = y2p * logy1
             mu2p = mu * mu1p
             mup1 = mupm1
@@ -4362,7 +4312,7 @@ class Scat(Family):
         Mirrors mgcv ``getTheta(trans=)``.
         """
         if trans:
-            out = np.exp(self._theta).copy()
+            out = r_exp(self._theta).copy()
             out[0] += self._min_df
             return out
         return self._theta.copy()
@@ -4372,8 +4322,8 @@ class Scat(Family):
         return self._min_df
 
     def variance(self, mu):
-        nu = np.float64(np.exp(self._theta[0]) + self._min_df)
-        sig = np.float64(np.exp(self._theta[1]))
+        nu = np.float64(r_exp(self._theta[0]) + self._min_df)
+        sig = np.float64(r_exp(self._theta[1]))
         return np.full(np.shape(mu), sig * sig * nu / max(nu - 2.0, 1e-10), dtype=float)
 
     def dvar(self, mu):
@@ -4388,12 +4338,12 @@ class Scat(Family):
     def dev_resids(self, y, mu, wt, theta=None):
         # mgcv: wt * (ν+1) * log1p((1/ν) * ((y-μ)/σ)²)  (efam.r:3609-3614)
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        nu = np.float64(np.exp(th[0]) + self._min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + self._min_df)
+        sig = np.float64(r_exp(th[1]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
-        return wt * (nu + 1.0) * np.log1p((1.0 / nu) * ((y - mu) / sig) ** 2)
+        return wt * (nu + 1.0) * r_log1p((1.0 / nu) * ((y - mu) / sig) ** 2)
 
     def initialize(self, y, wt):
         y = np.asarray(y, dtype=float)
@@ -4411,8 +4361,8 @@ class Scat(Family):
         #                          + (ν+1)·log1p(((y-μ)/σ)²/ν)/2 ]
         # (efam.r:3690-3697)
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        nu = np.float64(np.exp(th[0]) + self._min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + self._min_df)
+        sig = np.float64(r_exp(th[1]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4420,7 +4370,7 @@ class Scat(Family):
             -_r_lgamma((nu + 1.0) / 2.0)
             + _r_lgamma(nu / 2.0)
             + np.log(sig * np.sqrt(np.pi * nu))
-            + (nu + 1.0) * np.log1p(((y - mu) / sig) ** 2 / nu) / 2.0
+            + (nu + 1.0) * r_log1p(((y - mu) / sig) ** 2 / nu) / 2.0
         )
         return 2.0 * r_sum(term * wt)
 
@@ -4443,8 +4393,8 @@ class Scat(Family):
         w = np.asarray(wt, dtype=float)
         if w.size == 1:
             w = np.full(y.shape, float(w))
-        nu = np.float64(np.exp(th[0]) + self._min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + self._min_df)
+        sig = np.float64(r_exp(th[1]))
         nu2 = nu - self._min_df  # = exp(th[0])
         nu2nu = nu2 / nu
         nu12 = (nu + 1.0) / 2.0
@@ -4488,8 +4438,8 @@ class Scat(Family):
         """
         y = np.asarray(y, dtype=float)
         wt = np.asarray(wt, dtype=float)
-        nu = np.float64(np.exp(self._theta[0]) + self._min_df)
-        sig = np.float64(np.exp(self._theta[1]))
+        nu = np.float64(r_exp(self._theta[0]) + self._min_df)
+        sig = np.float64(r_exp(self._theta[1]))
         term = (
             _nmath._lgammafn(float((nu + 1.0) / 2.0))
             - _nmath._lgammafn(float(nu / 2.0))
@@ -4503,8 +4453,8 @@ class Scat(Family):
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
         min_df = self._min_df
         th = np.asarray(theta, dtype=float)
-        nu = np.float64(np.exp(th[0]) + min_df)
-        sig = np.float64(np.exp(th[1]))
+        nu = np.float64(r_exp(th[0]) + min_df)
+        sig = np.float64(r_exp(th[1]))
         nu1 = nu + 1.0
         nu2 = nu - min_df
         y = np.asarray(y, dtype=float)
@@ -4558,7 +4508,7 @@ class Scat(Family):
             Dmu2th[:, 1] = 4.0 * w * (-nu1nusig2a + ff1 * 5.0 - 4.0 * ff1 * f1ym)
             EDmu3 = np.zeros(n, dtype=float)
             EDmu2th[:, 0] = (
-                4.0 / (sig * sig * (nu + 3.0) ** 2) * np.float64(np.exp(th[0]))
+                4.0 / (sig * sig * ((nu + 3.0) * (nu + 3.0))) * np.float64(r_exp(th[0]))
             )
             EDmu2th[:, 1] = -2.0 * oo["EDmu2"]
 
@@ -4703,12 +4653,9 @@ class Scat(Family):
         # + "Scaled t(ν,σ)" relabel, θ rounded to 3 decimals, ν > 999
         # reported as Inf.
         nu, sig = self.get_theta(trans=True)
-        nu_disp = float(np.round(nu, 3))
-        sig_disp = float(np.round(sig, 3))
-        if nu_disp > 999.0:
-            nu_disp_str = "Inf"
-        else:
-            nu_disp_str = f"{nu_disp:g}"
+        th = _nmath.fround_vec(np.array([nu, sig], dtype=float), 3)
+        if th[0] > 999.0:
+            th[0] = np.inf
         return {
             "null_deviance": find_null_dev(
                 self,
@@ -4717,7 +4664,7 @@ class Scat(Family):
                 offset=offset,
                 weights=prior_weights,
             ),
-            "family_name": f"Scaled t({nu_disp_str},{sig_disp:g})",
+            "family_name": f"Scaled t({_paste_round(th, None)})",
         }
 
     def rd(self, rng, mu, wt, scale):
@@ -4785,20 +4732,20 @@ class nb(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         if trans:
-            return np.exp(self._theta).copy()
+            return r_exp(self._theta).copy()
         return self._theta.copy()
 
     def variance(self, mu):
-        Th = float(np.exp(self._theta[0]))
+        Th = float(r_exp(self._theta[0]))
         mu = np.asarray(mu, dtype=float)
         return mu + mu * mu / Th
 
     def dvar(self, mu):
-        Th = float(np.exp(self._theta[0]))
+        Th = float(r_exp(self._theta[0]))
         return 1.0 + 2.0 * np.asarray(mu, dtype=float) / Th
 
     def d2var(self, mu):
-        Th = float(np.exp(self._theta[0]))
+        Th = float(r_exp(self._theta[0]))
         return np.full_like(np.asarray(mu, dtype=float), 2.0 / Th)
 
     def d3var(self, mu):
@@ -4808,7 +4755,7 @@ class nb(Family):
         # mgcv (efam.r:199-205): 2·wt·[y·log(max(1,y)/μ)
         #                              − (y+Θ)·log((y+Θ)/(μ+Θ))]
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        Th = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        Th = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4823,7 +4770,7 @@ class nb(Family):
 
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
         # mgcv nb()$Dd verbatim (efam.r:207-237); θ = log Θ supplied.
-        Th = float(np.exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
+        Th = float(r_exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4877,7 +4824,7 @@ class nb(Family):
         # mgcv nb()$aic (efam.r:239-246); `dev` is unused (Θ-form direct).
         # R-level lgamma is nmath lgammafn (see ls_extended note).
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        Th = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        Th = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -4896,7 +4843,7 @@ class nb(Family):
         # the single θ derivative (no scale slot).
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
         th0 = float(np.asarray(th).reshape(-1)[0])
-        Th = float(np.exp(th0))
+        Th = float(r_exp(th0))
         y = np.asarray(y, dtype=float)
         w = np.asarray(wt, dtype=float)
         cache = getattr(self, "_ls_cache", None)
@@ -4985,7 +4932,7 @@ class nb(Family):
                 offset=offset,
                 weights=prior_weights,
             ),
-            "family_name": f"Negative Binomial({np.round(Th, 3):g})",
+            "family_name": f"Negative Binomial({_paste_round(Th, 3)})",
         }
 
     def rd(self, rng, mu, wt, scale):
@@ -5044,7 +4991,7 @@ class negbin(Family):
                 "negbin theta must be positive and finite; use nb() to estimate theta"
             )
         self._theta_all = th.copy()
-        self.name = f"Negative Binomial({np.round(th[0], 3):g})"
+        self.name = f"Negative Binomial({r_format_num(_nmath.fround_vec(th, 3))[0]})"
         super().__init__(link=link)
 
     @property
@@ -5180,6 +5127,9 @@ class betar(Family):
     """
 
     name = "Beta regression"
+    # the types mgcv's own residuals function (efam.r:3493) branches on;
+    # it has no match.arg
+    residual_types = ("working", "response", "deviance", "pearson")
     canonical_link_name = "logit"
     _newton_canonical = "none"  # extended family: no Fisher shortcut.
     scale_known = True
@@ -5220,21 +5170,21 @@ class betar(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         if trans:
-            return np.exp(self._theta).copy()
+            return r_exp(self._theta).copy()
         return self._theta.copy()
 
     def variance(self, mu):
         th = float(self._theta[0])
         mu = np.asarray(mu, dtype=float)
-        return mu * (1.0 - mu) / (1.0 + np.exp(th))
+        return mu * (1.0 - mu) / (1.0 + r_exp(th))
 
     def dvar(self, mu):
         th = float(self._theta[0])
-        return (1.0 - 2.0 * np.asarray(mu, dtype=float)) / (1.0 + np.exp(th))
+        return (1.0 - 2.0 * np.asarray(mu, dtype=float)) / (1.0 + r_exp(th))
 
     def d2var(self, mu):
         th = float(self._theta[0])
-        return np.full_like(np.asarray(mu, dtype=float), -2.0 / (1.0 + np.exp(th)))
+        return np.full_like(np.asarray(mu, dtype=float), -2.0 / (1.0 + r_exp(th)))
 
     def d3var(self, mu):
         return np.zeros_like(np.asarray(mu, dtype=float))
@@ -5243,7 +5193,7 @@ class betar(Family):
         # mgcv betar dev.resids (efam.r:3316-3324): −2logLik per datum
         # (the saturated reference is added later via saturated_ll).
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        theta = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        theta = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -5255,16 +5205,16 @@ class betar(Family):
                 -_r_lgamma(theta)
                 + _r_lgamma(muth)
                 + _r_lgamma(theta - muth)
-                - muth * (np.log(y) - np.log1p(-y))
-                - theta * np.log1p(-y)
+                - muth * (np.log(y) - r_log1p(-y))
+                - theta * r_log1p(-y)
                 + np.log(y)
-                + np.log1p(-y)
+                + r_log1p(-y)
             )
         )
 
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
         # mgcv betar()$Dd verbatim (efam.r:3326-3367); θ = log φ supplied.
-        theta = float(np.exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
+        theta = float(r_exp(np.asarray(theta, dtype=float).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -5281,7 +5231,7 @@ class betar(Family):
         psi2_onemuth = _polygamma(2, onemuth)
         psi3_muth = _polygamma(3, muth)
         psi3_onemuth = _polygamma(3, onemuth)
-        log_yoney = np.log(y) - np.log1p(-y)
+        log_yoney = np.log(y) - r_log1p(-y)
         r: dict = {}
         r["Dmu"] = 2.0 * wt * theta * (psi0_muth - psi0_onemuth - log_yoney)
         r["Dmu2"] = 2.0 * wt * (theta * theta) * (psi1_muth + psi1_onemuth)
@@ -5293,7 +5243,7 @@ class betar(Family):
                 * theta
                 * (
                     -mu * log_yoney
-                    - np.log1p(-y)
+                    - r_log1p(-y)
                     + mu * psi0_muth
                     + onemu * psi0_onemuth
                     - psi0_th
@@ -5332,7 +5282,7 @@ class betar(Family):
     def aic(self, y, mu, dev, wt, n, theta=None):
         # mgcv betar()$aic (efam.r:3369-3376); `dev` unused.
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
-        theta = float(np.exp(np.asarray(th).reshape(-1)[0]))
+        theta = float(r_exp(np.asarray(th).reshape(-1)[0]))
         y = np.asarray(y, dtype=float)
         mu = np.asarray(mu, dtype=float)
         wt = np.asarray(wt, dtype=float)
@@ -5342,7 +5292,7 @@ class betar(Family):
             + _r_lgamma(muth)
             + _r_lgamma(theta - muth)
             - (muth - 1.0) * np.log(y)
-            - (theta - muth - 1.0) * np.log1p(-y)
+            - (theta - muth - 1.0) * r_log1p(-y)
         )
         return 2.0 * r_sum(term * wt)
 
@@ -5374,7 +5324,7 @@ class betar(Family):
             b = 1.0 - a
             ind = eta > 0
             expeta = np.where(
-                ind, np.exp(-np.where(ind, eta, 0.0)), np.exp(np.where(ind, 0.0, eta))
+                ind, r_exp(-np.where(ind, eta, 0.0)), r_exp(np.where(ind, 0.0, eta))
             )
             mu = np.where(
                 ind,
@@ -5388,11 +5338,11 @@ class betar(Family):
             if deriv:
                 g = (
                     phi * np.log(yy)
-                    - phi * np.log1p(-yy)
+                    - phi * r_log1p(-yy)
                     - phi * _r_digamma(mu * phi)
                     + phi * _r_digamma((1.0 - mu) * phi)
                 )
-                h = -(phi**2) * (
+                h = -(phi * phi) * (
                     _polygamma(1, mu * phi) + _polygamma(1, (1.0 - mu) * phi)
                 )
                 dmueta1 = expeta * (b - a) / (1.0 + expeta) ** 2
@@ -5497,7 +5447,7 @@ class betar(Family):
         return {
             "deviance": dev,
             "null_deviance": null_dev,
-            "family_name": f"Beta regression({np.round(theta, 3):g})",
+            "family_name": f"Beta regression({_paste_round(theta, 3)})",
         }
 
     def residuals_extended(self, y, mu, wt, type: str = "deviance"):
@@ -5512,13 +5462,11 @@ class betar(Family):
         if type == "pearson":
             return (y - mu) / np.sqrt(self.variance(mu))
         if type != "deviance":
-            raise ValueError(
-                f"betar residuals are 'deviance', 'response' or 'pearson'; got {type!r}"
-            )
+            raise ValueError("object 'res' not found")
         theta = float(self.get_theta(trans=True)[0])
         lf = self.saturated_ll(y, wt, theta)
         res = 2.0 * lf["term"] + self.dev_resids(y, mu, wt)
-        res = np.maximum(res, 0.0)
+        res = np.where(res < 0, 0.0, res)
         return np.sqrt(res) * np.sign(y - mu)
 
     def rd(self, rng, mu, wt, scale):
@@ -5573,7 +5521,7 @@ def _ocat_alpha_full(theta: np.ndarray) -> tuple[np.ndarray, int]:
     alpha[R] = np.inf
     alpha[1] = -1.0
     if R > 2:
-        alpha[2:R] = alpha[1] + np.cumsum(np.exp(th))
+        alpha[2:R] = alpha[1] + np.cumsum(r_exp(th))
     return alpha, R
 
 
@@ -5584,10 +5532,10 @@ def _ocat_Fdiff(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     b = np.asarray(b, dtype=float)
     hb = np.ones_like(b)
     hb[b > 0] = -1.0
-    eb = np.exp(b * hb)
+    eb = r_exp(b * hb)
     ha = np.ones_like(a)
     ha[a > 0] = -1.0
-    ea = np.exp(a * ha)
+    ea = r_exp(a * ha)
     out = np.empty_like(b)
     indb = b < 0
     out[indb] = eb[indb] / (1.0 + eb[indb]) - ea[indb] / (1.0 + ea[indb])
@@ -5605,7 +5553,7 @@ def _ocat_abcd(x: np.ndarray, level: int) -> tuple:
     x = np.asarray(x, dtype=float)
     h = np.ones_like(x)
     h[x > 0] = -1.0
-    ex = np.exp(x * h)
+    ex = r_exp(x * h)
     ex1 = ex + 1.0
     ex1k = ex1**2
     aj = -ex / ex1k
@@ -5670,7 +5618,7 @@ def _ocat_Dd(y1, mu, theta, wt, level: int = 0) -> dict:
         Dmuth = np.zeros((n, R - 2))
         Dmu2th = np.zeros((n, R - 2))
         for kk in range(R - 2):
-            etk = np.exp(theta[kk])
+            etk = r_exp(theta[kk])
             ind = y1 == kk + 2
             Dth[ind, kk] = wt[ind] * Da1[ind] * etk
             Dmuth[ind, kk] = wt[ind] * Dmua1[ind] * etk
@@ -5751,19 +5699,19 @@ def _ocat_Dd(y1, mu, theta, wt, level: int = 0) -> dict:
             for kk in range(jj, R - 2):
                 i += 1
                 ind = y1 >= jj + 1
-                ar_k = np.full(n, np.exp(theta[kk]))
+                ar_k = np.full(n, r_exp(theta[kk]))
                 ar1_k = ar_k.copy()
                 ar_k[(y1 == R) | (y1 <= kk + 1)] = 0.0
                 ar1_k[y1 < kk + 3] = 0.0
-                ar_j = np.full(n, np.exp(theta[jj]))
+                ar_j = np.full(n, r_exp(theta[jj]))
                 ar1_j = ar_j.copy()
                 ar_j[(y1 == R) | (y1 <= jj + 1)] = 0.0
                 ar1_j[y1 < jj + 3] = 0.0
                 ar_kj = np.zeros(n)
                 ar1_kj = np.zeros(n)
                 if kk == jj:
-                    ar_kj[(y1 > kk + 1) & (y1 < R)] = np.exp(theta[kk])
-                    ar1_kj[y1 > kk + 2] = np.exp(theta[kk])
+                    ar_kj[(y1 > kk + 1) & (y1 < R)] = r_exp(theta[kk])
+                    ar1_kj[y1 > kk + 2] = r_exp(theta[kk])
                     Dmu3th[ind, kk] = wt[ind] * (
                         Dmu3a1[ind] * ar_k[ind] + Dmu3a0[ind] * ar1_k[ind]
                     )
@@ -5844,7 +5792,14 @@ def _ocat_prob(theta, lp, se=None) -> tuple:
     dp = np.zeros((n, R + 2))
     prob[:, R + 1] = 1.0
     for i in range(R):
-        p = expit(theta[i] - lp)
+        x = theta[i] - lp
+        ind = x > 0
+        p = np.empty(n)
+        with np.errstate(over="ignore"):
+            p[ind] = 1.0 / (1.0 + r_exp(-x[ind]))
+            ex = r_exp(x[~ind])
+        with np.errstate(invalid="ignore"):
+            p[~ind] = ex / (1.0 + ex)
         prob[:, i + 1] = p
         dp[:, i + 1] = p * (p - 1.0)
     prob = np.diff(prob, axis=1)
@@ -5852,6 +5807,25 @@ def _ocat_prob(theta, lp, se=None) -> tuple:
     if se is not None:
         se = np.asarray(se, dtype=float).reshape(-1, 1) * np.abs(dp)
     return prob, se
+
+
+def _lp_off(X, beta, off) -> np.ndarray:
+    """``off + drop(X %*% beta)``, a predict hook's linear predictor; a
+    NULL offset adds ``0``."""
+    return (0.0 if off is None else np.asarray(off, dtype=float)) + r_matvec(X, beta)
+
+
+def _lp_se(X, V) -> np.ndarray:
+    """``sqrt(pmax(0, rowSums((X %*% V) * X)))``, the standard error of a
+    predict hook's linear predictor."""
+    return np.sqrt(r_pmax(0.0, r_rowsums_xvx(X, V)))
+
+
+def _lp_var(X1, V, X2) -> np.ndarray:
+    """``drop(pmax(0, rowSums((X1 %*% V) * X2)))``, the (co)variance of two
+    linear predictors as mgcv's multi-predictor hooks compute it, the
+    covariances truncated at zero with the variances."""
+    return r_pmax(0.0, r_rowsums(r_matprod(X1, V) * np.asarray(X2, dtype=float)))
 
 
 class ocat(Family):
@@ -5870,6 +5844,9 @@ class ocat(Family):
     """
 
     name = "Ordered Categorical"
+    # the types mgcv's own residuals function (efam.r:2962) branches on;
+    # it has no match.arg
+    residual_types = ("working", "response", "deviance")
     canonical_link_name = "identity"
     _newton_canonical = "none"
     scale_known = True
@@ -5922,7 +5899,7 @@ class ocat(Family):
         alpha = np.zeros(R - 1)
         alpha[0] = -1.0
         if R > 2:
-            alpha[1:] = alpha[0] + np.cumsum(np.exp(th))
+            alpha[1:] = alpha[0] + np.cumsum(r_exp(th))
         return alpha
 
     def dev_resids(self, y, mu, wt, theta=None):
@@ -5983,7 +5960,7 @@ class ocat(Family):
         alpha[0] = -2.0
         alpha[1] = -1.0
         if R > 2:
-            alpha[2:R] = alpha[1] + np.cumsum(np.exp(self._theta))
+            alpha[2:R] = alpha[1] + np.cumsum(r_exp(self._theta))
         alpha[R] = alpha[R - 1] + 1.0
         y1 = y0 + 1
         return (alpha[y1] + alpha[y1 - 1]) / 2.0
@@ -6000,7 +5977,7 @@ class ocat(Family):
         null_dev = find_null_dev(
             self, y, eta=linear_predictors, offset=offset, weights=prior_weights
         )
-        cuts = ",".join(f"{c:g}" for c in np.round(self.get_theta(True), 2))
+        cuts = _paste_round(self.get_theta(True), 2)
         return {
             "null_deviance": null_dev,
             "family_name": f"Ordered Categorical({cuts})",
@@ -6020,9 +5997,7 @@ class ocat(Family):
                 fv[(mu > alpha[i]) & (mu <= alpha[i + 1])] = i
             return y0.astype(float) - fv
         if type != "deviance":
-            raise ValueError(
-                f"ocat residuals are 'deviance' or 'response'; got {type!r}"
-            )
+            raise ValueError("object 'res' not found")
         rsd, s = _ocat_dev_signed(y0 + 1, mu, wt, self._theta)
         return np.sqrt(np.maximum(rsd, 0.0)) * s
 
@@ -6034,12 +6009,8 @@ class ocat(Family):
         delta-method SE."""
         cuts = self.get_theta(trans=True)  # finite cut points (R−1)
         if eta is None:
-            mu = X @ beta
-            if off is not None:
-                mu = mu + np.asarray(off, dtype=float)
-            se_v = None
-            if se:
-                se_v = np.sqrt(np.maximum(0.0, np.einsum("ij,jk,ik->i", X, Vb, X)))
+            mu = _lp_off(X, beta, off)
+            se_v = _lp_se(X, Vb) if se else None
             prob, sep = _ocat_prob(cuts, mu, se_v)
             return {"fit": prob, "se_fit": sep} if se else {"fit": prob}
         eta = np.asarray(eta, dtype=float)
@@ -6082,7 +6053,7 @@ def _zip_lind(mu, theta, deriv, k=0.0):
     ``p = θ₁ + (k+e^θ₂)·μ`` and its μ/θ derivatives. Linear in μ, so
     ``p_ll = p_lll = p_llll = 0``."""
     mu = np.asarray(mu, dtype=float)
-    th2 = np.exp(theta[1])
+    th2 = r_exp(theta[1])
     n = mu.shape[0]
     r = {
         "p": theta[0] + (k + th2) * mu,
@@ -6129,16 +6100,25 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
     oo: dict = {}
     oo["Dmu"] = -2.0 * wt * (l1[:, 0] + l1[:, 1] * pL)
     oo["Dmu2"] = (
-        -2.0 * wt * (l2[:, 0] + 2.0 * l2[:, 1] * pL + l2[:, 2] * pL**2 + l1[:, 1] * pll)
+        -2.0
+        * wt
+        * (
+            l2[:, 0]
+            + 2.0 * l2[:, 1] * pL
+            + l2[:, 2] * _rpow_int(pL, 2)
+            + l1[:, 1] * pll
+        )
     )
-    oo["EDmu2"] = -2.0 * wt * (El2[:, 0] + 2.0 * El2[:, 1] * pL + El2[:, 2] * pL**2)
+    oo["EDmu2"] = (
+        -2.0 * wt * (El2[:, 0] + 2.0 * El2[:, 1] * pL + El2[:, 2] * _rpow_int(pL, 2))
+    )
     if level > 0:
         l3 = z["l3"]
         pth, plth, pllth = g["p_th"], g["p_lth"], g["p_llth"]
         plll = g["p_lll"]
         c1 = l1[:, 1][:, None]
         c2g, c2e = l2[:, 1][:, None], l2[:, 2][:, None]
-        oo["Dth"] = -2.0 * w2 * (c1 * pth)
+        oo["Dth"] = -2.0 * w2 * c1 * pth
         oo["Dmuth"] = -2.0 * w2 * (c2g * pth + c2e * pL * pth + c1 * plth)
         oo["Dmu2th"] = (
             -2.0
@@ -6147,7 +6127,7 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
                 l3[:, 1][:, None] * pth
                 + 2.0 * l3[:, 2][:, None] * pL * pth
                 + 2.0 * c2g * plth
-                + l3[:, 3][:, None] * pL**2 * pth
+                + l3[:, 3][:, None] * _rpow_int(pL, 2) * pth
                 + c2e * (2.0 * pL * plth + pth * pll)
                 + c1 * pllth
             )
@@ -6158,7 +6138,7 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
             * (
                 l3[:, 0]
                 + 3.0 * l3[:, 1] * pL
-                + 3.0 * l3[:, 2] * pL**2
+                + 3.0 * l3[:, 2] * _rpow_int(pL, 2)
                 + 3.0 * l2[:, 1] * pll
                 + l3[:, 3] * _rpow_int(pL, 3)
                 + 3.0 * l2[:, 2] * pL * pll
@@ -6172,9 +6152,9 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
         pth2, plth2, pllth2 = g["p_th2"], g["p_lth2"], g["p_llth2"]
         plll, pllll = g["p_lll"], g["p_llll"]
         pthth = np.zeros((y.shape[0], 3))
-        pthth[:, 0] = pth[:, 0] ** 2
+        pthth[:, 0] = _rpow_int(pth[:, 0], 2)
         pthth[:, 1] = pth[:, 0] * pth[:, 1]
-        pthth[:, 2] = pth[:, 1] ** 2
+        pthth[:, 2] = _rpow_int(pth[:, 1], 2)
         plthth = np.zeros((y.shape[0], 3))
         plthth[:, 0] = pth[:, 0] * plth[:, 0] * 2.0
         plthth[:, 1] = pth[:, 0] * plth[:, 1] + pth[:, 1] * plth[:, 0]
@@ -6212,8 +6192,8 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
                 + 2.0 * c4[3] * pthth * pL
                 + 2.0 * c3[2] * (pth2 * pL + plthth)
                 + 2.0 * c2g * plth2
-                + c4[4] * pthth * pL**2
-                + c3[3] * (pth2 * pL**2 + 2.0 * plthth * pL + pthth * pll)
+                + c4[4] * pthth * _rpow_int(pL, 2)
+                + c3[3] * (pth2 * _rpow_int(pL, 2) + 2.0 * plthth * pL + pthth * pll)
                 + c2e * (plthlth + 2.0 * pL * plth2 + pllthth + pth2 * pll)
                 + c1 * pllth2
             )
@@ -6225,12 +6205,12 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
                 c4[1] * pth
                 + 3.0 * c4[2] * pth * pL
                 + 3.0 * c3[1] * plth
-                + 2.0 * c4[3] * pth * pL**2
+                + 2.0 * c4[3] * pth * _rpow_int(pL, 2)
                 + c3[2] * (6.0 * plth * pL + 3.0 * pth * pll)
                 + 3.0 * c2g * pllth
-                + c4[3] * pth * pL**2
+                + c4[3] * pth * _rpow_int(pL, 2)
                 + c4[4] * pth * _rpow_int(pL, 3)
-                + 3.0 * c3[3] * (pL**2 * plth + pth * pL * pll)
+                + 3.0 * c3[3] * (_rpow_int(pL, 2) * plth + pth * pL * pll)
                 + c2e * (3.0 * plth * pll + 3.0 * pL * pllth + pth * plll)
                 + c1 * plllth
             )
@@ -6241,14 +6221,14 @@ def _zip_Dd(y, mu, theta, wt, b, level: int = 0) -> dict:
             * (
                 l4[:, 0]
                 + 4.0 * l4[:, 1] * pL
-                + 6.0 * l4[:, 2] * pL**2
+                + 6.0 * l4[:, 2] * _rpow_int(pL, 2)
                 + 6.0 * l3[:, 1] * pll
                 + 4.0 * l4[:, 3] * _rpow_int(pL, 3)
                 + 12.0 * l3[:, 2] * pL * pll
                 + 4.0 * l2[:, 1] * plll
                 + l4[:, 4] * _rpow_int(pL, 4)
-                + 6.0 * l3[:, 3] * pL**2 * pll
-                + l2[:, 2] * (4.0 * pL * plll + 3.0 * pll**2)
+                + 6.0 * l3[:, 3] * _rpow_int(pL, 2) * pll
+                + l2[:, 2] * (4.0 * pL * plll + 3.0 * _rpow_int(pll, 2))
                 + l1[:, 1] * pllll
             )
         )
@@ -6271,6 +6251,9 @@ class ziP(Family):
     """
 
     name = "zero inflated Poisson"
+    # the types mgcv's own residuals function (efam.r:4070) branches on;
+    # it has no match.arg
+    residual_types = ("working", "response", "deviance")
     canonical_link_name = "identity"
     _newton_canonical = "none"
     scale_known = True
@@ -6305,11 +6288,11 @@ class ziP(Family):
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
         if trans:
-            th[1] = self._b + np.exp(th[1])
+            th[1] = self._b + r_exp(th[1])
         return th
 
     def _presence_lp(self, mu, theta):
-        return theta[0] + (self._b + np.exp(theta[1])) * np.asarray(mu, dtype=float)
+        return theta[0] + (self._b + r_exp(theta[1])) * np.asarray(mu, dtype=float)
 
     def dev_resids(self, y, mu, wt, theta=None):
         th = self._theta if theta is None else np.asarray(theta, dtype=float)
@@ -6417,12 +6400,12 @@ class ziP(Family):
         gamma = np.asarray(gamma, dtype=float)
         th = self._theta
         with np.errstate(over="ignore", invalid="ignore"):
-            eta = th[0] + (self._b + np.exp(th[1])) * gamma
-            et = np.exp(eta)
-            p = 1.0 - np.exp(-et)
-            lam = np.exp(gamma)
+            eta = th[0] + (self._b + r_exp(th[1])) * gamma
+            et = r_exp(eta)
+            p = 1.0 - r_exp(-et)
+            lam = r_exp(gamma)
             ind = gamma < np.log(np.finfo(float).eps) / 2.0
-            mu = np.where(ind, 1.0, lam / (1.0 - np.exp(-lam)))
+            mu = np.where(ind, 1.0, lam / (1.0 - r_exp(-lam)))
         return p * mu, p, mu, lam
 
     def postproc(
@@ -6442,26 +6425,26 @@ class ziP(Family):
         tol = float(np.finfo(float).eps ** 0.25)
         _, obj = _brent_fmin(fnull, meany / 5.0, meany * 3.0, tol)
         null_dev = obj - float(r_sum(lf))
-        cuts = ",".join(f"{c:g}" for c in np.round(self.get_theta(True), 3))
+        cuts = _paste_round(self.get_theta(True), 3)
         return {
             "deviance": dev,
             "null_deviance": null_dev,
             "family_name": f"Zero inflated Poisson({cuts})",
         }
 
-    def residuals_extended(self, y, mu, wt, type: str = "deviance"):
+    def residuals_extended(self, y, mu, wt, type: str = "deviance", fv=None):
         """ziP residuals (efam.r:4070-4088). ``mu`` is the linear predictor
-        γ. ``deviance``: signed √(dev_resids − saturated_ll). ``response``:
-        ``y − E(y)``."""
+        γ, ``fv`` ``predict.gam(object, type = "response")`` (``E(y)`` at
+        ``mu`` when not given). ``deviance``: √(dev_resids − saturated_ll)
+        signed by ``y − fv``; ``response``: ``y − fv``."""
         y = np.asarray(y, dtype=float)
         wt = np.asarray(wt, dtype=float)
-        fv = self._expected_y(mu)[0]
+        if fv is None:
+            fv = self._expected_y(mu)[0]
         if type == "response":
             return y - fv
         if type != "deviance":
-            raise ValueError(
-                f"ziP residuals are 'deviance' or 'response'; got {type!r}"
-            )
+            raise ValueError("object 'res' not found")
         res = self.dev_resids(y, mu, wt) - self.saturated_ll(y, wt)
         s = np.sign(y - fv)
         return np.sqrt(np.maximum(res, 0.0)) * s
@@ -6473,12 +6456,8 @@ class ziP(Family):
         returns ``E(y) = p·E(y|present)`` with optional delta-method SE."""
         th = self._theta
         if eta is None:
-            gamma = X @ beta
-            if off is not None:
-                gamma = gamma + np.asarray(off, dtype=float)
-            se_v = None
-            if se:
-                se_v = np.sqrt(np.maximum(0.0, np.einsum("ij,jk,ik->i", X, Vb, X)))
+            gamma = _lp_off(X, beta, off)
+            se_v = _lp_se(X, Vb) if se else None
         else:
             gamma = np.asarray(eta, dtype=float)
             se_v = None
@@ -6486,9 +6465,9 @@ class ziP(Family):
         if se_v is None:
             return {"fit": fv}
         with np.errstate(over="ignore", invalid="ignore"):
-            eta_p = th[0] + (self._b + np.exp(th[1])) * gamma
-            et = np.exp(eta_p)
-            dp_dg = np.exp(-et) * et * (self._b + np.exp(th[1]))
+            eta_p = th[0] + (self._b + r_exp(th[1])) * gamma
+            et = r_exp(eta_p)
+            dp_dg = r_exp(-et) * et * (self._b + r_exp(th[1]))
             dmu_dg = (lam + 1.0) * mu - mu**2
         se_fit = np.abs(dp_dg * mu + dmu_dg * p) * se_v
         return {"fit": fv, "se_fit": se_fit}
@@ -6502,15 +6481,15 @@ class ziP(Family):
         th = self._theta
         n = gamma.shape[0]
         with np.errstate(over="ignore", invalid="ignore"):
-            lam = np.exp(gamma)
+            lam = r_exp(gamma)
             finite = np.isfinite(lam)
             mlam = max(
                 float(np.max(lam[finite])) if np.any(finite) else 0.0,
                 np.finfo(float).eps ** 0.2,
             )
             lam = np.where(finite, lam, mlam)
-            eta = th[0] + (self._b + np.exp(th[1])) * gamma
-            p = 1.0 - np.exp(-np.exp(eta))
+            eta = th[0] + (self._b + r_exp(th[1])) * gamma
+            p = 1.0 - r_exp(-r_exp(eta))
         y = np.zeros(n)
         present = p > rng.uniform(size=n)
         lami = lam[present]
@@ -6546,9 +6525,8 @@ _LOG2PI = float(np.log(2.0 * np.pi))
 
 
 def _dnorm_log(x):
-    """``dnorm(x, log=TRUE)`` — log of the standard normal density."""
-    x = np.asarray(x, dtype=float)
-    return -0.5 * x * x - 0.5 * _LOG2PI
+    """R's ``dnorm(x, log = TRUE)`` (nmath dnorm4)."""
+    return dnorm5_vec(np.asarray(x, dtype=float), give_log=True)
 
 
 def _logexm1(x):
@@ -6558,7 +6536,7 @@ def _logexm1(x):
     xt = np.log(1.0 / np.finfo(float).eps) + 1.0
     ii = x < xt
     with np.errstate(divide="ignore", invalid="ignore"):
-        x[ii] = np.log(np.expm1(x[ii]))
+        x[ii] = np.log(r_expm1(x[ii]))
     return x
 
 
@@ -6568,23 +6546,24 @@ def _cnorm_logexp1(x):
     xt = np.log(1.0 / np.finfo(float).eps) + 1.0
     ii = x < xt
     with np.errstate(over="ignore"):
-        x[ii] = np.log(np.exp(x[ii]) + 1.0)
+        x[ii] = np.log(r_exp(x[ii]) + 1.0)
     return x
 
 
-def _cnorm_dpnorm(x0, x1, log_p=True):
-    """mgcv ``dpnorm`` (misc.r:29-40): cancellation-avoiding log(Φ(x1) −
-    Φ(x0)). Both-positive pairs are reflected to the lower tail first."""
+def _dpnorm(x0, x1, log_p=True):
+    """mgcv's ``dpnorm`` (misc.r:29-40): ``log(Phi(x1) - Phi(x0))`` without
+    cancellation, on R's ``pnorm``; both-positive pairs are reflected to the
+    lower tail first."""
     x0 = np.array(x0, dtype=float, copy=True)
     x1 = np.array(x1, dtype=float, copy=True)
     ii = (x1 > 0) & (x0 > 0)
     d = x0[ii].copy()
     x0[ii] = -x1[ii]
     x1[ii] = -d
-    p0 = log_ndtr(x0)
-    p1 = log_ndtr(x1)
+    p0 = pnorm5_vec(x0, log_p=True)
+    p1 = pnorm5_vec(x1, log_p=True)
     dp = p0 + _logexm1(p1 - p0)
-    return dp if log_p else np.exp(dp)
+    return dp if log_p else r_exp(dp)
 
 
 def _cnorm_ddnorm(x0, x1, a0=0.0, a1=0.0, s0=1.0, s1=1.0):
@@ -6650,27 +6629,28 @@ def _cnorm_dev_resids(y, mu, wt, theta, censor):
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
     d = np.zeros(y.shape[0])
     if iu.size:
-        d[iu] = (y[iu] - mu[iu]) ** 2 * np.exp(-2.0 * th[iu])
+        d[iu] = (y[iu] - mu[iu]) ** 2 * r_exp(-2.0 * th[iu])
     if ii.size:
         y1 = np.maximum(yat[ii], y[ii])
         y0 = np.minimum(yat[ii], y[ii])
-        ethi = np.exp(-th[ii])
+        ethi = r_exp(-th[ii])
         zz = (y1 - y0) * ethi / 2.0
-        d[ii] = 2.0 * _cnorm_dpnorm(-zz, zz, log_p=True) - 2.0 * _cnorm_dpnorm(
+        d[ii] = 2.0 * _dpnorm(-zz, zz, log_p=True) - 2.0 * _dpnorm(
             (y0 - mu[ii]) * ethi, (y1 - mu[ii]) * ethi, log_p=True
         )
     if il.size:
-        d[il] = -2.0 * log_ndtr((y[il] - mu[il]) * np.exp(-th[il]))
+        d[il] = -2.0 * pnorm5_vec((y[il] - mu[il]) * r_exp(-th[il]), log_p=True)
     if ir.size:
-        d[ir] = -2.0 * log_ndtr(-(y[ir] - mu[ir]) * np.exp(-th[ir]))
+        d[ir] = -2.0 * pnorm5_vec(-(y[ir] - mu[ir]) * r_exp(-th[ir]), log_p=True)
     return d
 
 
 def _cnorm_aic(y, mu, wt, theta, censor):
     """mgcv cnorm ``aic`` (efam.r:1068-1089): −2·logLik (no saturated
-    reference). NOTE mgcv's left-censor selector here is ``yat <= 0`` (not
-    ``yat == −∞`` as in dev.resids) — replicated verbatim so hea's AIC
-    matches mgcv's, quirk and all."""
+    reference). Left-censored means ``yat == -Inf``, as in ``dev.resids``
+    and ``Dd``; mgcv's ``aic`` selects ``yat <= 0`` (bcg's left censoring at
+    0), which takes uncensored and interval-censored responses at or below 0
+    as left-censored."""
     y = np.asarray(y, dtype=float)
     mu = np.asarray(mu, dtype=float)
     wt = np.asarray(wt, dtype=float)
@@ -6679,21 +6659,19 @@ def _cnorm_aic(y, mu, wt, theta, censor):
     d = np.zeros(y.shape[0])
     iu = np.where(yat == y)[0]
     if iu.size:
-        d[iu] = -2.0 * _dnorm_log((y[iu] - mu[iu]) * np.exp(-th[iu]))
+        d[iu] = -2.0 * _dnorm_log((y[iu] - mu[iu]) * r_exp(-th[iu]))
     ii = np.where(np.isfinite(yat) & (yat != y))[0]
     if ii.size:
         y1 = np.maximum(yat[ii], y[ii])
         y0 = np.minimum(yat[ii], y[ii])
-        ethi = np.exp(-th[ii])
-        d[ii] = -2.0 * _cnorm_dpnorm(
-            (y0 - mu[ii]) * ethi, (y1 - mu[ii]) * ethi, log_p=True
-        )
-    il = np.where(yat <= 0)[0]
+        ethi = r_exp(-th[ii])
+        d[ii] = -2.0 * _dpnorm((y0 - mu[ii]) * ethi, (y1 - mu[ii]) * ethi, log_p=True)
+    il = np.where(yat == -np.inf)[0]
     if il.size:
-        d[il] = -2.0 * log_ndtr((y[il] - mu[il]) * np.exp(-th[il]))
+        d[il] = -2.0 * pnorm5_vec((y[il] - mu[il]) * r_exp(-th[il]), log_p=True)
     ir = np.where(yat == np.inf)[0]
     if ir.size:
-        d[ir] = -2.0 * log_ndtr(-(y[ir] - mu[ir]) * np.exp(-th[ir]))
+        d[ir] = -2.0 * pnorm5_vec(-(y[ir] - mu[ir]) * r_exp(-th[ir]), log_p=True)
     return float(r_sum(d))
 
 
@@ -6711,8 +6689,8 @@ def _cnorm_ls_val(y, wt, theta, censor):
     if ii.size:
         y1 = np.maximum(yat[ii], y[ii])
         y0 = np.minimum(yat[ii], y[ii])
-        zz = (y1 - y0) * np.exp(-th[ii]) / 2.0
-        ls += float(r_sum(_cnorm_dpnorm(-zz, zz, log_p=True)))
+        zz = (y1 - y0) * r_exp(-th[ii]) / 2.0
+        ls += float(r_sum(_dpnorm(-zz, zz, log_p=True)))
     return ls
 
 
@@ -6720,14 +6698,14 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
     """mgcv cnorm ``Dd`` (efam.r:791-1066): derivatives of the cnorm
     deviance w.r.t. μ and the log-scale θ, by censoring case. Verbatim port
     (1-based R → 0-based numpy index sets); cancellation handled by
-    :func:`_cnorm_dpnorm` / :func:`_cnorm_ddnorm`."""
+    :func:`_dpnorm` / :func:`_cnorm_ddnorm`."""
     y = np.asarray(y, dtype=float)
     mu = np.asarray(mu, dtype=float)
     wt = np.asarray(wt, dtype=float)
     theta = float(np.asarray(theta, dtype=float).reshape(-1)[0])
     th = theta - np.log(wt) / 2.0
     th3 = 3.0 * th
-    eth = np.exp(-th)
+    eth = r_exp(-th)
     e2th = eth * eth
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
 
@@ -6776,13 +6754,13 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
         z0 = (y0 - muu) * ethi
         z1 = (y1 - muu) * ethi
         with np.errstate(**_es):
-            ldp = _cnorm_dpnorm(z0, z1, log_p=True)
+            ldp = _dpnorm(z0, z1, log_p=True)
             ldd, sdd = _cnorm_ddnorm(z0, z1)
             ldzdz, szdz = _cnorm_ddnorm(
                 z0, z1, np.log(np.abs(z0)), np.log(np.abs(z1)), np.sign(z0), np.sign(z1)
             )
-            Dmui = 2.0 * sdd * np.exp(-thi + ldd - ldp)
-            Dt = 2.0 * szdz * np.exp(ldzdz - ldp)
+            Dmui = 2.0 * sdd * r_exp(-thi + ldd - ldp)
+            Dt = 2.0 * szdz * r_exp(ldzdz - ldp)
             Dmu2i = Dmui**2 / 2.0 + e2thi * Dt
             Dmu[ii] = Dmui
             Dmu2[ii] = Dmu2i
@@ -6791,8 +6769,8 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 ldz3, sz3 = _cnorm_ddnorm(
                     z0,
                     z1,
-                    np.log(np.abs(z0**3)),
-                    np.log(np.abs(z1**3)),
+                    np.log(np.abs(_rpow_int(z0, 3))),
+                    np.log(np.abs(_rpow_int(z1, 3))),
                     np.sign(z0),
                     np.sign(z1),
                 )
@@ -6802,9 +6780,9 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi
-                ) + 2.0 * sz2 * np.exp(ldz2 - ldp - th3i)
-                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * np.exp(ldz2 - ldp - thi)
-                Dtt = Dt**2 / 2.0 - Dt + 2.0 * sz3 * np.exp(ldz3 - ldp)
+                ) + 2.0 * sz2 * r_exp(ldz2 - ldp - th3i)
+                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * r_exp(ldz2 - ldp - thi)
+                Dtt = Dt**2 / 2.0 - Dt + 2.0 * sz3 * r_exp(ldz3 - ldp)
                 Dmu2thi = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
                 Dth[ii] = Dt
                 Dmuth[ii] = Dmt
@@ -6826,22 +6804,24 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     Dmu4[ii] = (
                         Dmu2i * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi)
                         + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                        + sa1 * np.exp(lda1 - ldp - th3i)
+                        + sa1 * r_exp(lda1 - ldp - th3i)
                     )
-                    ldz4, sz4 = _cnorm_ddnorm(z0, z1, np.log(z0**4), np.log(z1**4))
+                    ldz4, sz4 = _cnorm_ddnorm(
+                        z0, z1, np.log(_rpow_int(z0, 4)), np.log(_rpow_int(z1, 4))
+                    )
                     Dmu3th[ii] = (
                         Dmt * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0)
                         + Dmui * (3.0 * Dmu2thi - Dmui * Dmt) / 2.0
                         + e2thi * (2.0 * Dmui - Dmt)
-                        + (Dt - 10.0) * sz2 * np.exp(ldz2 - ldp - th3i)
-                        + 2.0 * sz4 * np.exp(ldz4 - ldp - th3i)
+                        + (Dt - 10.0) * sz2 * r_exp(ldz2 - ldp - th3i)
+                        + 2.0 * sz4 * r_exp(ldz4 - ldp - th3i)
                     )
                     Dth2[ii] = Dtt
                     Dmtt = (
                         (Dmt * Dt + Dmui * Dtt) / 2.0
                         - Dmt
-                        + (Dt - 6.0) * sz2 * np.exp(ldz2 - ldp - thi)
-                        + 2.0 * sz4 * np.exp(ldz4 - ldp - thi)
+                        + (Dt - 6.0) * sz2 * r_exp(ldz2 - ldp - thi)
+                        + 2.0 * sz4 * r_exp(ldz4 - ldp - thi)
                     )
                     Dmuth2[ii] = Dmtt
                     a1b = z13 * (z12 - 3.0)
@@ -6856,8 +6836,8 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     )
                     Dttt = (
                         Dtt * (Dt - 1.0)
-                        + Dt * sz3 * np.exp(ldz3 - ldp)
-                        + 2.0 * sa6 * np.exp(lda6 - ldp)
+                        + Dt * sz3 * r_exp(ldz3 - ldp)
+                        + 2.0 * sa6 * r_exp(lda6 - ldp)
                     )
                     Dmu2th2[ii] = (
                         Dmt**2 + Dmui * Dmtt + e2thi * (Dttt - 4.0 * Dtt + 4.0 * Dt)
@@ -6870,10 +6850,10 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
         th3i = th3[il]
         z1 = (y[il] - mu[il]) * ethi
         with np.errstate(**_es):
-            ldp = log_ndtr(z1)
+            ldp = pnorm5_vec(z1, log_p=True)
             ldn = _dnorm_log(z1)
-            Dmui = 2.0 * np.exp(-thi + ldn - ldp)
-            Dt = 2.0 * np.sign(z1) * np.exp(ldn + np.log(np.abs(z1)) - ldp)
+            Dmui = 2.0 * r_exp(-thi + ldn - ldp)
+            Dt = 2.0 * np.sign(z1) * r_exp(ldn + np.log(np.abs(z1)) - ldp)
             Dmu2i = Dmui**2 / 2.0 + e2thi * Dt
             Dmu[il] = Dmui
             Dmu2[il] = Dmu2i
@@ -6882,16 +6862,16 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 z13 = z12 * z1
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi
-                ) + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
+                ) + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - thi)
+                    + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - thi)
                 )
                 Dtt = (
                     Dt**2 / 2.0
                     - Dt
-                    + 2.0 * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
+                    + 2.0 * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
                 )
                 Dmu2thi = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
                 Dth[il] = Dt
@@ -6904,30 +6884,30 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     Dmu4[il] = (
                         Dmu2i * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi)
                         + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                        + np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                        + np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                     )
                     Dmu3th[il] = (
                         Dmt * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0)
                         + Dmui * (3.0 * Dmu2thi - Dmui * Dmt) / 2.0
                         + e2thi * (2.0 * Dmui - Dmt)
-                        + (Dt - 10.0) * np.exp(ldn + np.log(z12) - ldp - th3i)
-                        + 2.0 * np.exp(ldn + np.log(z14) - ldp - th3i)
+                        + (Dt - 10.0) * r_exp(ldn + np.log(z12) - ldp - th3i)
+                        + 2.0 * r_exp(ldn + np.log(z14) - ldp - th3i)
                     )
                     Dth2[il] = Dtt
                     Dmtt = (
                         (Dmt * Dt + Dmui * Dtt) / 2.0
                         - Dmt
-                        + (Dt - 6.0) * np.exp(ldn + np.log(z12) - ldp - thi)
+                        + (Dt - 6.0) * r_exp(ldn + np.log(z12) - ldp - thi)
                         + 2.0
                         * np.sign(z14)
-                        * np.exp(ldn + np.log(np.abs(z14)) - ldp - thi)
+                        * r_exp(ldn + np.log(np.abs(z14)) - ldp - thi)
                     )
                     Dmuth2[il] = Dmtt
                     a1b = z13 * (z12 - 3.0)
                     Dttt = (
                         Dtt * (Dt - 1.0)
-                        + Dt * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
-                        + 2.0 * np.sign(a1b) * np.exp(ldn + np.log(np.abs(a1b)) - ldp)
+                        + Dt * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
+                        + 2.0 * np.sign(a1b) * r_exp(ldn + np.log(np.abs(a1b)) - ldp)
                     )
                     Dmu2th2[il] = (
                         Dmt**2 + Dmui * Dmtt + e2thi * (Dttt - 4.0 * Dtt + 4.0 * Dt)
@@ -6940,10 +6920,10 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
         th3i = th3[ir]
         z0 = (y[ir] - mu[ir]) * ethi
         with np.errstate(**_es):
-            ldp = log_ndtr(-z0)
+            ldp = pnorm5_vec(-z0, log_p=True)
             ldn = _dnorm_log(z0)
-            Dmui = -2.0 * np.exp(-thi + ldn - ldp)
-            Dt = -2.0 * np.sign(z0) * np.exp(ldn + np.log(np.abs(z0)) - ldp)
+            Dmui = -2.0 * r_exp(-thi + ldn - ldp)
+            Dt = -2.0 * np.sign(z0) * r_exp(ldn + np.log(np.abs(z0)) - ldp)
             Dmu2i = Dmui**2 / 2.0 + e2thi * Dt
             Dmu[ir] = Dmui
             Dmu2[ir] = Dmu2i
@@ -6952,16 +6932,16 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi
-                ) - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
+                ) - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - thi)
+                    - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - thi)
                 )
                 Dtt = (
                     Dt**2 / 2.0
                     - Dt
-                    - 2.0 * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
+                    - 2.0 * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
                 )
                 Dmu2thi = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
                 Dth[ir] = Dt
@@ -6974,28 +6954,28 @@ def _cnorm_Dd(y, mu, theta, wt, censor, level=0):
                     Dmu4[ir] = (
                         Dmu2i * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0 - e2thi)
                         + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                        - np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                        - np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                     )
                     Dmu3th[ir] = (
                         Dmt * (3.0 * Dmu2i / 2.0 - Dmui**2 / 4.0)
                         + Dmui * (3.0 * Dmu2thi - Dmui * Dmt) / 2.0
                         + e2thi * (2.0 * Dmui - Dmt)
-                        - (Dt - 10.0) * np.exp(ldn + np.log(z02) - ldp - th3i)
-                        - 2.0 * np.exp(ldn + np.log(z04) - ldp - th3i)
+                        - (Dt - 10.0) * r_exp(ldn + np.log(z02) - ldp - th3i)
+                        - 2.0 * r_exp(ldn + np.log(z04) - ldp - th3i)
                     )
                     Dth2[ir] = Dtt
                     Dmtt = (
                         (Dmt * Dt + Dmui * Dtt) / 2.0
                         - Dmt
-                        - (Dt - 6.0) * np.exp(ldn + np.log(z02) - ldp - thi)
-                        - 2.0 * np.exp(ldn + np.log(z04) - ldp - thi)
+                        - (Dt - 6.0) * r_exp(ldn + np.log(z02) - ldp - thi)
+                        - 2.0 * r_exp(ldn + np.log(z04) - ldp - thi)
                     )
                     Dmuth2[ir] = Dmtt
                     a1b = z03 * (z02 - 3.0)
                     Dttt = (
                         Dtt * (Dt - 1.0)
-                        - Dt * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
-                        - 2.0 * np.sign(a1b) * np.exp(ldn + np.log(np.abs(a1b)) - ldp)
+                        - Dt * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
+                        - 2.0 * np.sign(a1b) * r_exp(ldn + np.log(np.abs(a1b)) - ldp)
                     )
                     Dmu2th2[ir] = (
                         Dmt**2 + Dmui * Dmtt + e2thi * (Dttt - 4.0 * Dtt + 4.0 * Dt)
@@ -7082,7 +7062,7 @@ class cnorm(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
-        return np.exp(th) if trans else th
+        return r_exp(th) if trans else th
 
     def set_censor(self, censor) -> None:
         """Stash the censoring bound (column 1 of the ``cbind(y, yat)``
@@ -7170,7 +7150,7 @@ class cnorm(Family):
         null_dev = find_null_dev(
             self, y, eta=linear_predictors, offset=offset, weights=prior_weights
         )
-        sig = ",".join(f"{c:g}" for c in np.round(self.get_theta(True), 3))
+        sig = _paste_round(self.get_theta(True), 3)
         return {"null_deviance": null_dev, "family_name": f"cnorm({sig})"}
 
     def __repr__(self):
@@ -7192,13 +7172,19 @@ class cnorm(Family):
 # ---------------------------------------------------------------------------
 
 
+_rs_sum_inorder = _rs_fn("sum_inorder")
+
+
 def _rsum(a):
     """R's ``sum()`` over a double vector as compiled on arm64 (LDOUBLE ==
-    double there, R's src/main/arithmetic.c-style strict left-to-right
-    accumulation): numpy's pairwise ``np.sum`` rounds differently in the
-    last ulp; ``cumsum`` accumulates sequentially like R."""
+    double there): ``s = 0.0; s += x[k]`` left to right in double, where
+    numpy's pairwise ``np.sum`` rounds differently in the last ulp. The
+    extension's ``sum_inorder`` runs the loop; without it, ``cumsum`` from
+    0.0 does."""
     a = np.asarray(a, dtype=float).ravel()
-    return float(np.cumsum(a)[-1]) if a.size else 0.0
+    if _rs_sum_inorder is not None:
+        return _rs_sum_inorder(a)
+    return float(np.cumsum(np.r_[0.0, a])[-1])
 
 
 def _cpois_dpois_log(x, lam):
@@ -7252,7 +7238,7 @@ def _dppois(y0, y1, mu, log_p=True):
         p[ii] = p1[ii]
         free[ii] = False
         ii = ~i1 & (y0 < 0) & free  # y0 prob is zero, y1 upper tail
-        p[ii] = np.log(1.0 - np.exp(p1[ii]))
+        p[ii] = np.log(1.0 - r_exp(p1[ii]))
         free[ii] = False
         ii = i1 & i0 & free  # both lower tail
         p[ii] = p0[ii] + _logexm1(p1[ii] - p0[ii])
@@ -7261,8 +7247,8 @@ def _dppois(y0, y1, mu, log_p=True):
         p[ii] = p1[ii] + _logexm1(p0[ii] - p1[ii])
         free[ii] = False
         ii = ~i1 & i0 & free  # p1 upper p0 lower (converse impossible)
-        p[ii] = np.log(1.0 - np.exp(p1[ii]) - np.exp(p0[ii]))
-    return p if log_p else np.exp(p)
+        p[ii] = np.log(1.0 - r_exp(p1[ii]) - r_exp(p0[ii]))
+    return p if log_p else r_exp(p)
 
 
 def _cpois_dev_resids(y, mu, censor):
@@ -7285,7 +7271,7 @@ def _cpois_dev_resids(y, mu, censor):
             y0 = np.minimum(yat[ii], y[ii])
             fy1 = np.floor(y1)
             fy0 = np.floor(y0)
-            musat = np.exp(
+            musat = r_exp(
                 (_lgammafn_arr(fy1 + 1.0) - _lgammafn_arr(fy0 + 1.0)) / (fy1 - fy0)
             )
             d[ii] = 2.0 * (_dppois(y0, y1, musat) - _dppois(y0, y1, mu[ii]))
@@ -7325,12 +7311,12 @@ def _cpois_Dd(y, mu, censor, level=0):
         miu = mu[iu]
         with np.errstate(**_es):
             lf = _cpois_dpois_log(yiu, miu)
-            f1[iu] = np.exp(_cpois_dpois_log(yiu - 1.0, miu) - lf)
-            f2[iu] = np.exp(_cpois_dpois_log(yiu - 2.0, miu) - lf)
+            f1[iu] = r_exp(_cpois_dpois_log(yiu - 1.0, miu) - lf)
+            f2[iu] = r_exp(_cpois_dpois_log(yiu - 2.0, miu) - lf)
             if level > 0:
-                f3[iu] = np.exp(_cpois_dpois_log(yiu - 3.0, miu) - lf)
+                f3[iu] = r_exp(_cpois_dpois_log(yiu - 3.0, miu) - lf)
             if level > 1:
-                f4[iu] = np.exp(_cpois_dpois_log(yiu - 4.0, miu) - lf)
+                f4[iu] = r_exp(_cpois_dpois_log(yiu - 4.0, miu) - lf)
 
     if ii.size:  # interval censored
         y0 = np.minimum(y[ii], yat[ii])
@@ -7338,12 +7324,12 @@ def _cpois_Dd(y, mu, censor, level=0):
         mii = mu[ii]
         with np.errstate(**_es):
             lg = _dppois(y0, y1, mii)
-            f1[ii] = np.exp(_dppois(y0 - 1.0, y1 - 1.0, mii) - lg)
-            f2[ii] = np.exp(_dppois(y0 - 2.0, y1 - 2.0, mii) - lg)
+            f1[ii] = r_exp(_dppois(y0 - 1.0, y1 - 1.0, mii) - lg)
+            f2[ii] = r_exp(_dppois(y0 - 2.0, y1 - 2.0, mii) - lg)
             if level > 0:
-                f3[ii] = np.exp(_dppois(y0 - 3.0, y1 - 3.0, mii) - lg)
+                f3[ii] = r_exp(_dppois(y0 - 3.0, y1 - 3.0, mii) - lg)
             if level > 1:
-                f4[ii] = np.exp(_dppois(y0 - 4.0, y1 - 4.0, mii) - lg)
+                f4[ii] = r_exp(_dppois(y0 - 4.0, y1 - 4.0, mii) - lg)
 
     for lt in (True, False):  # do left then right censoring...
         idx = il if lt else ir
@@ -7352,12 +7338,12 @@ def _cpois_Dd(y, mu, censor, level=0):
             mil = mu[idx]
             with np.errstate(**_es):
                 lf = _cpois_ppois_log(yil, mil, lt)
-                f1[idx] = np.exp(_cpois_ppois_log(yil - 1.0, mil, lt) - lf)
-                f2[idx] = np.exp(_cpois_ppois_log(yil - 2.0, mil, lt) - lf)
+                f1[idx] = r_exp(_cpois_ppois_log(yil - 1.0, mil, lt) - lf)
+                f2[idx] = r_exp(_cpois_ppois_log(yil - 2.0, mil, lt) - lf)
                 if level > 0:
-                    f3[idx] = np.exp(_cpois_ppois_log(yil - 3.0, mil, lt) - lf)
+                    f3[idx] = r_exp(_cpois_ppois_log(yil - 3.0, mil, lt) - lf)
                 if level > 1:
-                    f4[idx] = np.exp(_cpois_ppois_log(yil - 4.0, mil, lt) - lf)
+                    f4[idx] = r_exp(_cpois_ppois_log(yil - 4.0, mil, lt) - lf)
 
     r = {"Dmu": -2.0 * (f1 - 1.0), "Dmu2": -2.0 * (f2 - _rpow_int(f1, 2))}
     r["EDmu2"] = r["Dmu2"]
@@ -7415,7 +7401,7 @@ def _cpois_ls_val(y, censor):
         fy1 = np.floor(y1)
         fy0 = np.floor(y0)
         with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            mus = np.exp(
+            mus = r_exp(
                 (_lgammafn_arr(fy1 + 1.0) - _lgammafn_arr(fy0 + 1.0)) / (fy1 - fy0)
             )
         d[ii] = _dppois(y0, y1, mus)
@@ -7577,11 +7563,11 @@ def _clog_log1pexp(x):
     result = x.copy()
     with np.errstate(over="ignore"):
         ii = x <= 37.0
-        result[ii] = np.exp(x[ii])
+        result[ii] = r_exp(x[ii])
         ii = (-37.0 < x) & (x <= 18.0)
-        result[ii] = np.log1p(np.exp(x[ii]))
+        result[ii] = r_log1p(r_exp(x[ii]))
         ii = (18.0 < x) & (x <= 33.3)
-        result[ii] = x[ii] + np.exp(-x[ii])
+        result[ii] = x[ii] + r_exp(-x[ii])
     return result
 
 
@@ -7593,9 +7579,9 @@ def _clog_log1mexp(a):
     result = np.zeros(a.shape)
     with np.errstate(divide="ignore"):
         ii = (0.0 < a) & (a <= _M_LN2_CLOG)
-        result[ii] = np.log(-np.expm1(-a[ii]))
+        result[ii] = np.log(-r_expm1(-a[ii]))
         ii = a > _M_LN2_CLOG
-        result[ii] = np.log1p(-np.exp(-a[ii]))
+        result[ii] = r_log1p(-r_exp(-a[ii]))
     return result
 
 
@@ -7609,7 +7595,7 @@ def _clog_dev_resids(y, mu, wt, theta, censor):
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
     d = np.zeros(y.shape[0])
     if iu.size:  # uncensored
-        si = np.exp(theta) / np.sqrt(wt[iu])
+        si = r_exp(theta) / np.sqrt(wt[iu])
         mui = mu[iu]
         yi = y[iu]
         d[iu] = 2.0 * (
@@ -7618,7 +7604,7 @@ def _clog_dev_resids(y, mu, wt, theta, censor):
             + 2.0 * _clog_log1pexp(-(yi - mui) / si)
         )
     if ii.size:  # interval censored
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         mui = mu[ii]
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
@@ -7634,13 +7620,13 @@ def _clog_dev_resids(y, mu, wt, theta, censor):
         )
         d[ii] = 2.0 * (lm - line)
     if il.size:  # left censored
-        si = np.exp(theta) / np.sqrt(wt[il])
+        si = r_exp(theta) / np.sqrt(wt[il])
         mui = mu[il]
         yr = y[il]
         line = -_clog_log1pexp(-(yr - mui) / si)
         d[il] = 2.0 * (0.0 - line)
     if ir.size:  # right censored
-        si = np.exp(theta) / np.sqrt(wt[ir])
+        si = r_exp(theta) / np.sqrt(wt[ir])
         mui = mu[ir]
         yl = y[ir]
         line = (-(yl - mui) / si) - _clog_log1pexp(-(yl - mui) / si)
@@ -7682,11 +7668,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
     _es = {"divide": "ignore", "invalid": "ignore", "over": "ignore"}
 
     if iu.size:  # uncensored
-        si = np.exp(theta) / np.sqrt(wt[iu])
+        si = r_exp(theta) / np.sqrt(wt[iu])
         yi = y[iu]
         mui = mu[iu]
         with np.errstate(**_es):
-            alphai = 1.0 / (2.0 + np.expm1((yi - mui) / si))
+            alphai = 1.0 / (2.0 + r_expm1((yi - mui) / si))
             Dmui = 2.0 / si * (2.0 * alphai - 1.0)
             Dmu[iu] = Dmui
             Dmu2i = 4.0 / _rpow_int(si, 2) * alphai * (1.0 - alphai)
@@ -7711,11 +7697,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
     if ii.size:  # interval censored
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         mui = mu[ii]
         with np.errstate(**_es):
-            alphai = 1.0 / (2.0 + np.expm1(-(yr - mui) / si))
-            betai = 1.0 / (2.0 + np.expm1(-(yl - mui) / si))
+            alphai = 1.0 / (2.0 + r_expm1(-(yr - mui) / si))
+            betai = 1.0 / (2.0 + r_expm1(-(yl - mui) / si))
             Dmui = 2.0 / si * (1.0 - alphai - betai)
             Dmu[ii] = Dmui
             Dmu2i = (
@@ -7736,15 +7722,15 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                     * (
                         1.0
                         / (
-                            np.expm1(-(yr - yl) / (2.0 * si))
-                            - np.expm1((yr - yl) / (2.0 * si))
+                            r_expm1(-(yr - yl) / (2.0 * si))
+                            - r_expm1((yr - yl) / (2.0 * si))
                         )
                     )
                 )
                 lth = (1.0 / si) * (
-                    -(yr - yl) * (1.0 / np.expm1((yr - yl) / si))
-                    + (yl - mui) * (1.0 / (np.expm1((mui - yl) / si) + 2.0))
-                    - (yr - mui) * (1.0 / (np.expm1((yr - mui) / si) + 2.0))
+                    -(yr - yl) * (1.0 / r_expm1((yr - yl) / si))
+                    + (yl - mui) * (1.0 / (r_expm1((mui - yl) / si) + 2.0))
+                    - (yr - mui) * (1.0 / (r_expm1((yr - mui) / si) + 2.0))
                 )
                 Dth[ii] = 2.0 * (lmth - lth)
                 Dmu3i = (
@@ -7776,25 +7762,25 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                 ) * _rpow_int(
                     1.0
                     / (
-                        np.expm1(-(yr - yl) / (2.0 * si))
-                        + -np.expm1((yr - yl) / (2.0 * si))
+                        r_expm1(-(yr - yl) / (2.0 * si))
+                        + -r_expm1((yr - yl) / (2.0 * si))
                     ),
                     2,
                 ) * (
                     2.0
-                    + np.expm1(-(yr - yl) / (2.0 * si))
-                    + np.expm1((yr - yl) / (2.0 * si))
+                    + r_expm1(-(yr - yl) / (2.0 * si))
+                    + r_expm1((yr - yl) / (2.0 * si))
                 )
                 lth2 = -lth - (1.0 / _rpow_int(si, 2)) * (
                     _rpow_int(yr - yl, 2)
-                    * (1.0 / np.expm1((yr - yl) / si))
-                    * (1.0 / -np.expm1(-(yr - yl) / si))
+                    * (1.0 / r_expm1((yr - yl) / si))
+                    * (1.0 / -r_expm1(-(yr - yl) / si))
                     + _rpow_int(yl - mui, 2)
-                    * (1.0 / (np.expm1((mui - yl) / si) + 2.0))
-                    * (1.0 / (np.expm1((yl - mui) / si) + 2.0))
+                    * (1.0 / (r_expm1((mui - yl) / si) + 2.0))
+                    * (1.0 / (r_expm1((yl - mui) / si) + 2.0))
                     + _rpow_int(yr - mui, 2)
-                    * (1.0 / (np.expm1((yr - mui) / si) + 2.0))
-                    * (1.0 / (np.expm1((mui - yr) / si) + 2.0))
+                    * (1.0 / (r_expm1((yr - mui) / si) + 2.0))
+                    * (1.0 / (r_expm1((mui - yr) / si) + 2.0))
                 )
                 Dth2[ii] = 2.0 * (lmth2 - lth2)
                 Dmuth2i = (
@@ -7845,11 +7831,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                 )
 
     if il.size:  # left censored
-        si = np.exp(theta) / np.sqrt(wt[il])
+        si = r_exp(theta) / np.sqrt(wt[il])
         yr = y[il]
         mui = mu[il]
         with np.errstate(**_es):
-            alphai = 1.0 / (2.0 + np.expm1(-(yr - mui) / si))
+            alphai = 1.0 / (2.0 + r_expm1(-(yr - mui) / si))
             Dmui = 2.0 / si * (1.0 - alphai)
             Dmu[il] = Dmui
             Dmu2i = 2.0 / _rpow_int(si, 2) * (alphai - _rpow_int(alphai, 2))
@@ -7881,11 +7867,11 @@ def _clog_Dd(y, mu, theta, wt, censor, level=0):
                 )
 
     if ir.size:  # right censored
-        si = np.exp(theta) / np.sqrt(wt[ir])
+        si = r_exp(theta) / np.sqrt(wt[ir])
         yl = y[ir]
         mui = mu[ir]
         with np.errstate(**_es):
-            betai = 1.0 / (2.0 + np.expm1(-(yl - mui) / si))
+            betai = 1.0 / (2.0 + r_expm1(-(yl - mui) / si))
             Dmui = -(2.0 / si) * betai
             Dmu[ir] = Dmui
             Dmu2i = 2.0 / _rpow_int(si, 2) * (betai - _rpow_int(betai, 2))
@@ -7945,11 +7931,11 @@ def _clog_aic(y, wt, theta, censor):
     yat, iu, ii, il, ir = _cnorm_cases(y, censor)
     a = np.zeros(y.shape[0])
     if iu.size:
-        si = np.exp(theta) / np.sqrt(wt[iu])
-        lm = -np.log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
+        si = r_exp(theta) / np.sqrt(wt[iu])
+        lm = -r_log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
         a[iu] = -2.0 * lm + 2.0 * th[iu]
     if ii.size:
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
         lm = (
@@ -7978,11 +7964,11 @@ def _clog_ls(y, wt, theta, censor):
     l1 = np.zeros(n)
     l2 = np.zeros(n)
     if iu.size:
-        si = np.exp(theta) / np.sqrt(wt[iu])
-        l0[iu] = -np.log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
+        si = r_exp(theta) / np.sqrt(wt[iu])
+        l0[iu] = -r_log1p(si - 1.0) - 2.0 * _M_LN2_CLOG
         l1[iu] = -1.0
     if ii.size:
-        si = np.exp(theta) / np.sqrt(wt[ii])
+        si = r_exp(theta) / np.sqrt(wt[ii])
         yl = np.minimum(y[ii], yat[ii])
         yr = np.maximum(y[ii], yat[ii])
         l0[ii] = (
@@ -7995,17 +7981,16 @@ def _clog_ls(y, wt, theta, censor):
             * (1.0 / si)
             * (
                 1.0
-                / (np.expm1(-(yr - yl) / (2.0 * si)) - np.expm1((yr - yl) / (2.0 * si)))
+                / (r_expm1(-(yr - yl) / (2.0 * si)) - r_expm1((yr - yl) / (2.0 * si)))
             )
         )
         l1[ii] = lmth
         lmth2 = -lmth - (1.0 / 2.0) * _rpow_int(yr - yl, 2) * (
             1.0 / _rpow_int(si, 2)
         ) * _rpow_int(
-            1.0
-            / (np.expm1(-(yr - yl) / (2.0 * si)) + -np.expm1((yr - yl) / (2.0 * si))),
+            1.0 / (r_expm1(-(yr - yl) / (2.0 * si)) + -r_expm1((yr - yl) / (2.0 * si))),
             2,
-        ) * (2.0 + np.expm1(-(yr - yl) / (2.0 * si)) + np.expm1((yr - yl) / (2.0 * si)))
+        ) * (2.0 + r_expm1(-(yr - yl) / (2.0 * si)) + r_expm1((yr - yl) / (2.0 * si)))
         l2[ii] = lmth2
     return (_rsum(l0), _rsum(l1), l1, _rsum(l2))
 
@@ -8071,7 +8056,7 @@ class clog(Family):
 
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
-        return np.exp(th) if trans else th
+        return r_exp(th) if trans else th
 
     def set_censor(self, censor) -> None:
         """Stash the censoring bound (column 1 of the ``cbind(y, yat)``
@@ -8151,7 +8136,7 @@ class clog(Family):
         null_dev = find_null_dev(
             self, y, eta=linear_predictors, offset=offset, weights=prior_weights
         )
-        sig = f"{float(np.round(self.get_theta(True)[0], 3)):g}"
+        sig = _paste_round(self.get_theta(True)[0], 3)
         return {"null_deviance": null_dev, "family_name": f"clog({sig})"}
 
     def __repr__(self):
@@ -8177,8 +8162,7 @@ class clog(Family):
 #   assignment) — those rows keep the main-branch value;
 # * dev.resids carries mgcv's ``attr(d,"sign") = sign(bc(y,λ)−μ)`` —
 #   surfaced through ``residuals_extended`` (residuals.gam's reader).
-# pnorm/dnorm/dpnorm ride the bit-exact nmath ports (pnorm5_vec/
-# dnorm5_vec), NOT scipy's log_ndtr.
+# pnorm/dnorm/dpnorm are R's nmath ports (pnorm5_vec/dnorm5_vec).
 # ---------------------------------------------------------------------------
 
 
@@ -8257,21 +8241,6 @@ def _bcg_bc(y, la, deriv=0):
     return z, z1, z2
 
 
-def _bcg_dpnorm(x0, x1, log_p=True):
-    """misc.r ``dpnorm`` on the bit-exact nmath pnorm port (bcg's live
-    call sites; cnorm's own copy predates and keeps scipy's log_ndtr)."""
-    x0 = np.array(x0, dtype=float, copy=True)
-    x1 = np.array(x1, dtype=float, copy=True)
-    ii = (x1 > 0) & (x0 > 0)
-    d = x0[ii].copy()
-    x0[ii] = -x1[ii]
-    x1[ii] = -d
-    p0 = pnorm5_vec(x0, log_p=True)
-    p1 = pnorm5_vec(x1, log_p=True)
-    dp = p0 + _logexm1(p1 - p0)
-    return dp if log_p else np.exp(dp)
-
-
 def _bcg_ddnorm(x0, x1, a0=0.0, a1=0.0, s0=1.0, s1=1.0):
     """bcg's local ``ddnorm`` (efam.r:1577-1594): log|s1·e^{a1}·φ(x1) −
     s0·e^{a0}·φ(x0)| and its sign. UNLIKE cnorm's ddnorm there is no
@@ -8336,24 +8305,24 @@ def _bcg_dev_resids(y, mu, wt, theta, censor):
     d = np.zeros(y.shape[0])
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         if iu.size:
-            d[iu] = _rpow_int(_bcg_bc_z(y[iu], la) - mu[iu], 2) * np.exp(-2.0 * th[iu])
+            d[iu] = _rpow_int(_bcg_bc_z(y[iu], la) - mu[iu], 2) * r_exp(-2.0 * th[iu])
         if ii.size:
             y1 = np.maximum(yat[ii], y[ii])
             y0 = np.minimum(yat[ii], y[ii])
-            ethi = np.exp(-th[ii])
+            ethi = r_exp(-th[ii])
             zz = (_bcg_bc_z(y1, la) - _bcg_bc_z(y0, la)) * ethi / 2.0
-            d[ii] = 2.0 * _bcg_dpnorm(-zz, zz, log_p=True) - 2.0 * _bcg_dpnorm(
+            d[ii] = 2.0 * _dpnorm(-zz, zz, log_p=True) - 2.0 * _dpnorm(
                 (_bcg_bc_z(y0, la) - mu[ii]) * ethi,
                 (_bcg_bc_z(y1, la) - mu[ii]) * ethi,
                 log_p=True,
             )
         if il.size:
             d[il] = -2.0 * pnorm5_vec(
-                (_bcg_bc_z(y[il], la) - mu[il]) * np.exp(-th[il]), log_p=True
+                (_bcg_bc_z(y[il], la) - mu[il]) * r_exp(-th[il]), log_p=True
             )
         if ir.size:
             d[ir] = -2.0 * pnorm5_vec(
-                -(_bcg_bc_z(y[ir], la) - mu[ir]) * np.exp(-th[ir]), log_p=True
+                -(_bcg_bc_z(y[ir], la) - mu[ir]) * r_exp(-th[ir]), log_p=True
             )
         sgn = np.sign(_bcg_bc_z(y, la) - mu)
     return d, sgn
@@ -8373,24 +8342,24 @@ def _bcg_aic(y, mu, wt, theta, censor):
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         if iu.size:
             d[iu] = -2.0 * dnorm5_vec(
-                (_bcg_bc_z(y[iu], la) - mu[iu]) * np.exp(-th[iu]), give_log=True
+                (_bcg_bc_z(y[iu], la) - mu[iu]) * r_exp(-th[iu]), give_log=True
             )
         if ii.size:
             y1 = np.maximum(yat[ii], y[ii])
             y0 = np.minimum(yat[ii], y[ii])
-            ethi = np.exp(-th[ii])
-            d[ii] = -2.0 * _bcg_dpnorm(
+            ethi = r_exp(-th[ii])
+            d[ii] = -2.0 * _dpnorm(
                 (_bcg_bc_z(y0, la) - mu[ii]) * ethi,
                 (_bcg_bc_z(y1, la) - mu[ii]) * ethi,
                 log_p=True,
             )
         if il.size:
             d[il] = -2.0 * pnorm5_vec(
-                (_bcg_bc_z(y[il], la) - mu[il]) * np.exp(-th[il]), log_p=True
+                (_bcg_bc_z(y[il], la) - mu[il]) * r_exp(-th[il]), log_p=True
             )
         if ir.size:
             d[ir] = -2.0 * pnorm5_vec(
-                -(_bcg_bc_z(y[ir], la) - mu[ir]) * np.exp(-th[ir]), log_p=True
+                -(_bcg_bc_z(y[ir], la) - mu[ir]) * r_exp(-th[ir]), log_p=True
             )
     return _rsum(d)
 
@@ -8418,10 +8387,10 @@ def _bcg_ls(y, wt, theta, censor):
                     _bcg_bc_z(y1, la, ls_variant=True)
                     - _bcg_bc_z(y0, la, ls_variant=True)
                 )
-                * np.exp(-th[ii])
+                * r_exp(-th[ii])
                 / 2.0
             )
-            ls = ls + _rsum(_bcg_dpnorm(-zz, zz, log_p=True))
+            ls = ls + _rsum(_dpnorm(-zz, zz, log_p=True))
     return ls
 
 
@@ -8431,7 +8400,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
     θ-matrix layout is mgcv's — D*th (n,2) columns [λ, t], D*th2 (n,3)
     columns [λλ, λt, tt] (= hea's packed upper-triangle for nt=2).
     ``^`` sites ride :func:`_rpow_int`; cancellation control through
-    :func:`_bcg_ddnorm` / :func:`_bcg_dpnorm`."""
+    :func:`_bcg_ddnorm` / :func:`_dpnorm`."""
     y = np.asarray(y, dtype=float)
     mu = np.asarray(mu, dtype=float)
     wt = np.asarray(wt, dtype=float)
@@ -8440,7 +8409,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
     th2 = 2.0 * th
     th3 = 3.0 * th
     la = float(theta[0])
-    eth = np.exp(-th)
+    eth = r_exp(-th)
     e2th = eth * eth
     yat, iu, ii, il, ir = _bcg_cases(y, censor)
 
@@ -8508,14 +8477,14 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
             bz1, bly1, blly1 = _bcg_bc(y1, la, level)
             z1 = (bz1 - mu[ii]) * ethi
 
-            ldp = _bcg_dpnorm(z0, z1, log_p=True)
+            ldp = _dpnorm(z0, z1, log_p=True)
             ldd, sdd = _bcg_ddnorm(z0, z1)
             ldzdz, szdz = _bcg_ddnorm(
                 z0, z1, np.log(np.abs(z0)), np.log(np.abs(z1)), np.sign(z0), np.sign(z1)
             )
-            Dmui = 2.0 * sdd * np.exp(-thi + ldd - ldp)
+            Dmui = 2.0 * sdd * r_exp(-thi + ldd - ldp)
             Dmu[ii] = Dmui
-            Dt = 2.0 * szdz * np.exp(ldzdz - ldp)
+            Dt = 2.0 * szdz * r_exp(ldzdz - ldp)
             Dmu2i = _rpow_int(Dmui, 2) / 2.0 + e2thi * Dt
             Dmu2[ii] = Dmu2i
             if level > 0:
@@ -8561,17 +8530,17 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi
-                ) + 2.0 * sz2 * np.exp(ldz2 - ldp - th3i)
+                ) + 2.0 * sz2 * r_exp(ldz2 - ldp - th3i)
                 Dmu3[ii] = Dmu3i
-                Dl = -2.0 * sb * np.exp(ldb - ldp - thi)
+                Dl = -2.0 * sb * r_exp(ldb - ldp - thi)
                 Dth[ii, 0] = Dl
                 Dth[ii, 1] = Dt
-                Dml = Dl * Dmui / 2.0 - 2.0 * sbz * np.exp(ldbz - ldp - th2i)
+                Dml = Dl * Dmui / 2.0 - 2.0 * sbz * r_exp(ldbz - ldp - th2i)
                 Dmuth[ii, 0] = Dml
-                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * np.exp(ldz2 - ldp - thi)
+                Dmt = Dmui * Dt / 2.0 - Dmui + 2.0 * sz2 * r_exp(ldz2 - ldp - thi)
                 Dmuth[ii, 1] = Dmt
-                Dtt = _rpow_int(Dt, 2) / 2.0 - Dt + 2.0 * sz3 * np.exp(ldz3 - ldp)
-                Dlt = Dl * Dt / 2.0 - Dl - 2.0 * sbz2 * np.exp(ldbz2 - ldp - thi)
+                Dtt = _rpow_int(Dt, 2) / 2.0 - Dt + 2.0 * sz3 * r_exp(ldz3 - ldp)
+                Dlt = Dl * Dt / 2.0 - Dl - 2.0 * sbz2 * r_exp(ldbz2 - ldp - thi)
                 Dmu2th[ii, 0] = Dmui * Dml + e2thi * Dlt
                 Dmu2th[ii, 1] = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
             if level > 1:
@@ -8593,7 +8562,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dmu4[ii] = (
                     Dmu2i * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi)
                     + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                    + sa1 * np.exp(lda1 - ldp - th3i)
+                    + sa1 * r_exp(lda1 - ldp - th3i)
                 )
                 a1 = bly1 * z1 * (2.0 - z12)
                 a0 = bly0 * z0 * (2.0 - z02)
@@ -8609,8 +8578,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     Dml * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2l - Dmui * Dml) / 2.0
                     - e2thi * Dml
-                    + Dl * sz2 * np.exp(ldz2 - ldp - th3i)
-                    + 2.0 * sa2 * np.exp(lda2 - ldp - th4i)
+                    + Dl * sz2 * r_exp(ldz2 - ldp - th3i)
+                    + 2.0 * sa2 * r_exp(lda2 - ldp - th4i)
                 )
                 ldz4, sz4 = _bcg_ddnorm(
                     z0, z1, np.log(_rpow_int(z0, 4)), np.log(_rpow_int(z1, 4))
@@ -8619,8 +8588,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     Dmt * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2t - Dmui * Dmt) / 2.0
                     + e2thi * (2.0 * Dmui - Dmt)
-                    + (Dt - 10.0) * sz2 * np.exp(ldz2 - ldp - th3i)
-                    + 2.0 * sz4 * np.exp(ldz4 - ldp - th3i)
+                    + (Dt - 10.0) * sz2 * r_exp(ldz2 - ldp - th3i)
+                    + 2.0 * sz4 * r_exp(ldz4 - ldp - th3i)
                 )
                 a1 = _rpow_int(bly1, 2) * z1 * ethi - blly1
                 a0 = _rpow_int(bly0, 2) * z0 * ethi - blly0
@@ -8632,7 +8601,7 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     np.sign(a0),
                     np.sign(a1),
                 )
-                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * sa3 * np.exp(lda3 - ldp - thi)
+                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * sa3 * r_exp(lda3 - ldp - thi)
                 Dth2[ii, 0] = Dll
                 Dth2[ii, 1] = Dlt
                 Dth2[ii, 2] = Dtt
@@ -8648,8 +8617,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 )
                 Dmll = (
                     (Dl * Dml + Dmui * Dll) / 2.0
-                    - Dl * sbz * np.exp(ldbz - ldp - th2i)
-                    + 2.0 * sa4 * np.exp(lda4 - ldp - th2i)
+                    - Dl * sbz * r_exp(ldbz - ldp - th2i)
+                    + 2.0 * sa4 * r_exp(lda4 - ldp - th2i)
                 )
                 Dmuth2[ii, 0] = Dmll
                 ldbz3, sbz3 = _bcg_ddnorm(
@@ -8662,15 +8631,15 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 )
                 Dmlt = (
                     (Dl * Dmt + Dmui * Dlt) / 2.0
-                    + (6.0 - Dt) * sbz * np.exp(ldbz - ldp - th2i)
-                    - 2.0 * sbz3 * np.exp(ldbz3 - ldp - th2i)
+                    + (6.0 - Dt) * sbz * r_exp(ldbz - ldp - th2i)
+                    - 2.0 * sbz3 * r_exp(ldbz3 - ldp - th2i)
                 )
                 Dmuth2[ii, 1] = Dmlt
                 Dmtt = (
                     (Dmt * Dt + Dmui * Dtt) / 2.0
                     - Dmt
-                    + (Dt - 6.0) * sz2 * np.exp(ldz2 - ldp - thi)
-                    + 2.0 * sz4 * np.exp(ldz4 - ldp - thi)
+                    + (Dt - 6.0) * sz2 * r_exp(ldz2 - ldp - thi)
+                    + 2.0 * sz4 * r_exp(ldz4 - ldp - thi)
                 )
                 Dmuth2[ii, 2] = Dmtt
                 a1 = z1 * (_rpow_int(bly1, 2) * (z12 - 2.0) * ethi - blly1 * z1)
@@ -8686,8 +8655,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dllt = (
                     (Dl * Dlt + Dt * Dll) / 2.0
                     - Dll
-                    - Dl * sbz2 * np.exp(ldbz2 - ldp - thi)
-                    + 2.0 * sa5 * np.exp(lda5 - ldp - thi)
+                    - Dl * sbz2 * r_exp(ldbz2 - ldp - thi)
+                    + 2.0 * sa5 * r_exp(lda5 - ldp - thi)
                 )
                 ldbz4, sbz4 = _bcg_ddnorm(
                     z0,
@@ -8700,8 +8669,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dltt = (
                     (Dl * Dtt + Dt * Dlt) / 2.0
                     - Dlt
-                    + (6.0 - Dt) * sbz2 * np.exp(ldbz2 - ldp - thi)
-                    - 2.0 * sbz4 * np.exp(ldbz4 - ldp - thi)
+                    + (6.0 - Dt) * sbz2 * r_exp(ldbz2 - ldp - thi)
+                    - 2.0 * sbz4 * r_exp(ldbz4 - ldp - thi)
                 )
                 a1 = z13 * (z12 - 3.0)
                 a0 = z03 * (z02 - 3.0)
@@ -8715,8 +8684,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 )
                 Dttt = (
                     Dtt * (Dt - 1.0)
-                    + Dt * sz3 * np.exp(ldz3 - ldp)
-                    + 2.0 * sa6 * np.exp(lda6 - ldp)
+                    + Dt * sz3 * r_exp(ldz3 - ldp)
+                    + 2.0 * sa6 * r_exp(lda6 - ldp)
                 )
                 Dmu2th2[ii, 0] = _rpow_int(Dml, 2) + Dmui * Dmll + e2thi * Dllt
                 Dmu2th2[ii, 1] = Dml * Dmt + Dmui * Dmlt + e2thi * (Dltt - 2.0 * Dlt)
@@ -8738,9 +8707,9 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
             z1 = (bz1 - mu[il]) * ethi
             ldp = pnorm5_vec(z1, log_p=True)
             ldn = dnorm5_vec(z1, give_log=True)
-            Dmui = 2.0 * np.exp(-thi + ldn - ldp)
+            Dmui = 2.0 * r_exp(-thi + ldn - ldp)
             Dmu[il] = Dmui
-            Dt = 2.0 * np.sign(z1) * np.exp(ldn + np.log(np.abs(z1)) - ldp)
+            Dt = 2.0 * np.sign(z1) * r_exp(ldn + np.log(np.abs(z1)) - ldp)
             Dmu2i = _rpow_int(Dmui, 2) / 2.0 + e2thi * Dt
             Dmu2[il] = Dmu2i
             if level > 0:
@@ -8748,36 +8717,34 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 z13 = z12 * z1
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi
-                ) + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
+                ) + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
                 Dmu3[il] = Dmu3i
                 Dl = (
-                    -2.0
-                    * np.sign(bly1)
-                    * np.exp(ldn + np.log(np.abs(bly1)) - ldp - thi)
+                    -2.0 * np.sign(bly1) * r_exp(ldn + np.log(np.abs(bly1)) - ldp - thi)
                 )
                 Dth[il, 0] = Dl
                 Dth[il, 1] = Dt
                 a1 = bly1 * z1
-                Dml = Dl * Dmui / 2.0 - 2.0 * np.sign(a1) * np.exp(
+                Dml = Dl * Dmui / 2.0 - 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - th2i
                 )
                 Dmuth[il, 0] = Dml
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    + 2.0 * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - thi)
+                    + 2.0 * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - thi)
                 )
                 Dmuth[il, 1] = Dmt
                 Dtt = (
                     _rpow_int(Dt, 2) / 2.0
                     - Dt
-                    + 2.0 * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
+                    + 2.0 * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
                 )
                 a1 = bly1 * z12
                 Dlt = (
                     Dl * Dt / 2.0
                     - Dl
-                    - 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    - 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
                 )
                 Dmu2th[il, 0] = Dmui * Dml + e2thi * Dlt
                 Dmu2th[il, 1] = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
@@ -8790,25 +8757,25 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dmu4[il] = (
                     Dmu2i * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi)
                     + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                    + np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                    + np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                 )
                 a1 = bly1 * z1 * (2.0 - z12)
                 Dmu3th[il, 0] = (
                     Dml * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2l - Dmui * Dml) / 2.0
                     - e2thi * Dml
-                    + Dl * np.sign(z12) * np.exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
-                    + 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
+                    + Dl * np.sign(z12) * r_exp(ldn + np.log(np.abs(z12)) - ldp - th3i)
+                    + 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
                 )
                 Dmu3th[il, 1] = (
                     Dmt * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2t - Dmui * Dmt) / 2.0
                     + e2thi * (2.0 * Dmui - Dmt)
-                    + (Dt - 10.0) * np.exp(ldn + np.log(z12) - ldp - th3i)
-                    + 2.0 * np.exp(ldn + np.log(z14) - ldp - th3i)
+                    + (Dt - 10.0) * r_exp(ldn + np.log(z12) - ldp - th3i)
+                    + 2.0 * r_exp(ldn + np.log(z14) - ldp - th3i)
                 )
                 a1 = _rpow_int(bly1, 2) * z1 * ethi - blly1
-                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * np.sign(a1) * np.exp(
+                Dll = _rpow_int(Dl, 2) / 2.0 + 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - thi
                 )
                 Dth2[il, 0] = Dll
@@ -8818,8 +8785,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 a1 = bly1 * z1
                 Dmll = (
                     (Dl * Dml + Dmui * Dll) / 2.0
-                    - Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    - Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[il, 0] = Dmll
                 a2 = bly1 * z13
@@ -8827,15 +8794,15 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     (Dl * Dmt + Dmui * Dlt) / 2.0
                     + (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[il, 1] = Dmlt
                 Dmtt = (
                     (Dmt * Dt + Dmui * Dtt) / 2.0
                     - Dmt
-                    + (Dt - 6.0) * np.exp(ldn + np.log(z12) - ldp - thi)
-                    + 2.0 * np.sign(z14) * np.exp(ldn + np.log(np.abs(z14)) - ldp - thi)
+                    + (Dt - 6.0) * r_exp(ldn + np.log(z12) - ldp - thi)
+                    + 2.0 * np.sign(z14) * r_exp(ldn + np.log(np.abs(z14)) - ldp - thi)
                 )
                 Dmuth2[il, 2] = Dmtt
                 a2 = z1 * (_rpow_int(bly1, 2) * (z12 - 2.0) * ethi - blly1 * z1)
@@ -8843,8 +8810,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dllt = (
                     (Dl * Dlt + Dt * Dll) / 2.0
                     - Dll
-                    - Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    - Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a1 = bly1 * z12
                 a2 = bly1 * z14
@@ -8853,14 +8820,14 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     - Dlt
                     + (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a1 = z13 * (z12 - 3.0)
                 Dttt = (
                     Dtt * (Dt - 1.0)
-                    + Dt * np.sign(z13) * np.exp(ldn + np.log(np.abs(z13)) - ldp)
-                    + 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp)
+                    + Dt * np.sign(z13) * r_exp(ldn + np.log(np.abs(z13)) - ldp)
+                    + 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp)
                 )
                 Dmu2th2[il, 0] = _rpow_int(Dml, 2) + Dmui * Dmll + e2thi * Dllt
                 Dmu2th2[il, 1] = Dml * Dmt + Dmui * Dmlt + e2thi * (Dltt - 2.0 * Dlt)
@@ -8882,9 +8849,9 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
             z0 = (bz0 - mu[ir]) * ethi
             ldp = pnorm5_vec(-z0, log_p=True)
             ldn = dnorm5_vec(z0, give_log=True)
-            Dmui = -2.0 * np.exp(-thi + ldn - ldp)
+            Dmui = -2.0 * r_exp(-thi + ldn - ldp)
             Dmu[ir] = Dmui
-            Dt = -2.0 * np.sign(z0) * np.exp(ldn + np.log(np.abs(z0)) - ldp)
+            Dt = -2.0 * np.sign(z0) * r_exp(ldn + np.log(np.abs(z0)) - ldp)
             Dmu2i = _rpow_int(Dmui, 2) / 2.0 + e2thi * Dt
             Dmu2[ir] = Dmu2i
             if level > 0:
@@ -8892,34 +8859,32 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 z03 = z02 * z0
                 Dmu3i = Dmui * (
                     3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi
-                ) - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
+                ) - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
                 Dmu3[ir] = Dmu3i
-                Dl = (
-                    2.0 * np.sign(bly0) * np.exp(ldn + np.log(np.abs(bly0)) - ldp - thi)
-                )
+                Dl = 2.0 * np.sign(bly0) * r_exp(ldn + np.log(np.abs(bly0)) - ldp - thi)
                 Dth[ir, 0] = Dl
                 Dth[ir, 1] = Dt
                 a1 = bly0 * z0
-                Dml = Dl * Dmui / 2.0 + 2.0 * np.sign(a1) * np.exp(
+                Dml = Dl * Dmui / 2.0 + 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - th2i
                 )
                 Dmuth[ir, 0] = Dml
                 Dmt = (
                     Dmui * Dt / 2.0
                     - Dmui
-                    - 2.0 * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - thi)
+                    - 2.0 * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - thi)
                 )
                 Dmuth[ir, 1] = Dmt
                 Dtt = (
                     _rpow_int(Dt, 2) / 2.0
                     - Dt
-                    - 2.0 * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
+                    - 2.0 * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
                 )
                 a1 = bly0 * z02
                 Dlt = (
                     Dl * Dt / 2.0
                     - Dl
-                    + 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    + 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
                 )
                 Dmu2th[ir, 0] = Dmui * Dml + e2thi * Dlt
                 Dmu2th[ir, 1] = Dmui * Dmt + e2thi * (Dtt - 2.0 * Dt)
@@ -8932,25 +8897,25 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dmu4[ir] = (
                     Dmu2i * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0 - e2thi)
                     + Dmui * (3.0 * Dmu3i - Dmui * Dmu2i) / 2.0
-                    - np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
+                    - np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th3i)
                 )
                 a1 = bly0 * z0 * (2.0 - z02)
                 Dmu3th[ir, 0] = (
                     Dml * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2l - Dmui * Dml) / 2.0
                     - e2thi * Dml
-                    - Dl * np.sign(z02) * np.exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
-                    - 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
+                    - Dl * np.sign(z02) * r_exp(ldn + np.log(np.abs(z02)) - ldp - th3i)
+                    - 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th4i)
                 )
                 Dmu3th[ir, 1] = (
                     Dmt * (3.0 * Dmu2i / 2.0 - _rpow_int(Dmui, 2) / 4.0)
                     + Dmui * (3.0 * Dmu2t - Dmui * Dmt) / 2.0
                     + e2thi * (2.0 * Dmui - Dmt)
-                    - (Dt - 10.0) * np.exp(ldn + np.log(z02) - ldp - th3i)
-                    - 2.0 * np.exp(ldn + np.log(z04) - ldp - th3i)
+                    - (Dt - 10.0) * r_exp(ldn + np.log(z02) - ldp - th3i)
+                    - 2.0 * r_exp(ldn + np.log(z04) - ldp - th3i)
                 )
                 a1 = _rpow_int(bly0, 2) * z0 * ethi - blly0
-                Dll = _rpow_int(Dl, 2) / 2.0 - 2.0 * np.sign(a1) * np.exp(
+                Dll = _rpow_int(Dl, 2) / 2.0 - 2.0 * np.sign(a1) * r_exp(
                     ldn + np.log(np.abs(a1)) - ldp - thi
                 )
                 Dth2[ir, 0] = Dll
@@ -8960,8 +8925,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 a1 = bly0 * z0
                 Dmll = (
                     (Dl * Dml + Dmui * Dll) / 2.0
-                    + Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    + Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[ir, 0] = Dmll
                 a2 = bly0 * z03
@@ -8969,15 +8934,15 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     (Dl * Dmt + Dmui * Dlt) / 2.0
                     - (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - th2i)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - th2i)
                 )
                 Dmuth2[ir, 1] = Dmlt
                 Dmtt = (
                     (Dmt * Dt + Dmui * Dtt) / 2.0
                     - Dmt
-                    - (Dt - 6.0) * np.exp(ldn + np.log(z02) - ldp - thi)
-                    - 2.0 * np.exp(ldn + np.log(z04) - ldp - thi)
+                    - (Dt - 6.0) * r_exp(ldn + np.log(z02) - ldp - thi)
+                    - 2.0 * r_exp(ldn + np.log(z04) - ldp - thi)
                 )
                 Dmuth2[ir, 2] = Dmtt
                 a2 = z0 * (_rpow_int(bly0, 2) * (z02 - 2.0) * ethi - blly0 * z0)
@@ -8985,8 +8950,8 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                 Dllt = (
                     (Dl * Dlt + Dt * Dll) / 2.0
                     - Dll
-                    + Dl * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    - 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    + Dl * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    - 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a2 = bly0 * z04
                 Dltt = (
@@ -8994,14 +8959,14 @@ def _bcg_Dd(y, mu, theta, wt, censor, level=0):
                     - Dlt
                     - (6.0 - Dt)
                     * np.sign(a1)
-                    * np.exp(ldn + np.log(np.abs(a1)) - ldp - thi)
-                    + 2.0 * np.sign(a2) * np.exp(ldn + np.log(np.abs(a2)) - ldp - thi)
+                    * r_exp(ldn + np.log(np.abs(a1)) - ldp - thi)
+                    + 2.0 * np.sign(a2) * r_exp(ldn + np.log(np.abs(a2)) - ldp - thi)
                 )
                 a1 = z03 * (z02 - 3.0)
                 Dttt = (
                     Dtt * (Dt - 1.0)
-                    - Dt * np.sign(z03) * np.exp(ldn + np.log(np.abs(z03)) - ldp)
-                    - 2.0 * np.sign(a1) * np.exp(ldn + np.log(np.abs(a1)) - ldp)
+                    - Dt * np.sign(z03) * r_exp(ldn + np.log(np.abs(z03)) - ldp)
+                    - 2.0 * np.sign(a1) * r_exp(ldn + np.log(np.abs(a1)) - ldp)
                 )
                 Dmu2th2[ir, 0] = _rpow_int(Dml, 2) + Dmui * Dmll + e2thi * Dllt
                 Dmu2th2[ir, 1] = Dml * Dmt + Dmui * Dmlt + e2thi * (Dltt - 2.0 * Dlt)
@@ -9092,7 +9057,7 @@ class bcg(Family):
     def get_theta(self, trans: bool = False) -> np.ndarray:
         th = self._theta.copy()
         if trans:
-            th[1] = np.exp(th[1])
+            th[1] = r_exp(th[1])
         return th
 
     def set_censor(self, censor) -> None:
@@ -9186,7 +9151,7 @@ class bcg(Family):
         null_dev = find_null_dev(
             self, y, eta=linear_predictors, offset=offset, weights=prior_weights
         )
-        lab = ",".join(f"{v:g}" for v in np.round(self.get_theta(True), 3))
+        lab = _paste_round(self.get_theta(True), 3)
         return {"null_deviance": null_dev, "family_name": f"bcg({lab})"}
 
     def __repr__(self):
@@ -9447,10 +9412,7 @@ class gfam(Family):
                 if scale < 0:
                     n_theta += 1
                     theta_parts.append(np.zeros(1))
-            if (
-                getattr(f, "residuals", None) is not None
-                or getattr(f, "residuals_extended", None) is not None
-            ):
+            if getattr(f, "residual_types", None) is not None:
                 need_rsd = True
         self._fl = fl
         self.name = "gfam{" + ",".join(names) + "}"
@@ -9474,9 +9436,9 @@ class gfam(Family):
         self._fi: np.ndarray | None = None
         self._fifull: np.ndarray | None = None
         self.link = _GfamLink(self)
-        # gfam.r:460: the residuals slot exists only when a member has
-        # one (need.rsd); None keeps the engine's standard residuals.
-        self.residuals = self._residuals_gfam if need_rsd else None
+        # gfam.r:51,460: gfam has its own residuals only when a member has
+        # them (ocat, betar, ziP); the model computes them per member
+        self.need_rsd = need_rsd
 
     @staticmethod
     def _member_scale(f: Family) -> float:
@@ -9577,7 +9539,7 @@ class gfam(Family):
             else:
                 r[ii] = f.dev_resids(y[ii], mu[ii], wt[ii])
             if scale < 0:
-                r[ii] = r[ii] / math.exp(theta[i0 + nth])
+                r[ii] = r[ii] / r_exp(theta[i0 + nth])
         return r
 
     def Dd(self, y, mu, theta, wt, level: int = 0) -> dict:
@@ -9612,7 +9574,7 @@ class gfam(Family):
                 its = np.concatenate([ith, [isc]]) if nth else np.array([isc])
             else:
                 rho = 0.0
-            scale = math.exp(rho)
+            scale = r_exp(rho)
             if _gfam_is_ext(f):
                 ri = f.Dd(y[ii], mu[ii], th, wt[ii], level=level)
                 r["Dmu"][ii] = ri["Dmu"] / scale
@@ -9725,7 +9687,7 @@ class gfam(Family):
         for f, ii, nth, fscale, i0 in self._blocks(y.shape[0]):
             if _gfam_is_ext(f):
                 th = theta[i0 : i0 + nth] if nth > 0 else 0.0
-                sca = math.exp(theta[i0 + nth]) if fscale < 0 else 1.0
+                sca = r_exp(theta[i0 + nth]) if fscale < 0 else 1.0
                 li = f.ls_extended(y[ii], wt[ii], theta=th, scale=sca)
                 ls0 += float(li["ls"])
                 nth1 = nth + 1 if fscale < 0 else nth
@@ -9740,7 +9702,7 @@ class gfam(Family):
                     ).reshape(nth1, nth1)
             else:
                 if fscale < 0:
-                    sca = math.exp(theta[i0])
+                    sca = r_exp(theta[i0])
                 else:
                     sca = 1.0
                 li = _gfam_exp_ls(f, y[ii], wt[ii], sca)
@@ -9883,40 +9845,6 @@ class gfam(Family):
             out["deviance"] = dev
         return out
 
-    # ----- residuals (gfam.r:460-482, defined only when need.rsd) ----------
-
-    def _residuals_gfam(self, y, fitted, type: str = "deviance", prior_weights=None):
-        y = np.asarray(y, dtype=float)
-        fitted = np.asarray(fitted, dtype=float)
-        wt = (
-            np.ones(y.shape[0])
-            if prior_weights is None
-            else np.asarray(prior_weights, dtype=float)
-        )
-        if type == "working":
-            eta = self.link.link(fitted)
-            return (y - fitted) / self.link.mu_eta(eta)
-        rsd = y.copy()
-        for f, ii, nth, fscale, i0 in self._blocks(y.shape[0]):
-            # residuals.gam recursion on the member sub-object
-            # (gfam.r:470-478): member residuals hook if present, else
-            # the standard formulas with the member family.
-            ext = getattr(f, "residuals_extended", None)
-            if ext is not None:
-                rsd[ii] = ext(y[ii], fitted[ii], wt[ii], type)
-            elif type == "deviance":
-                d = np.maximum(f.dev_resids(y[ii], fitted[ii], wt[ii]), 0.0)
-                rsd[ii] = np.sign(y[ii] - fitted[ii]) * np.sqrt(d)
-            elif type == "response":
-                rsd[ii] = y[ii] - fitted[ii]
-            elif type == "pearson":
-                rsd[ii] = (y[ii] - fitted[ii]) * np.sqrt(
-                    wt[ii] / f.variance(fitted[ii])
-                )
-            else:
-                raise ValueError(f"residual type {type!r} not available")
-        return rsd
-
     # ----- prediction (gfam.r:484-544) --------------------------------------
 
     def predict(
@@ -9965,11 +9893,9 @@ class gfam(Family):
                 continue
             f_pred = getattr(f, "predict", None)
             if f_pred is None:
-                fit[ii] = off[ii] + X[ii] @ beta
+                fit[ii] = _lp_off(X[ii], beta, off[ii])
                 if se:
-                    se_fit[ii] = np.sqrt(
-                        np.maximum(0.0, np.einsum("ij,jk,ik->i", X[ii], Vb, X[ii]))
-                    )
+                    se_fit[ii] = _lp_se(X[ii], Vb)
                     se_fit[ii] = se_fit[ii] * np.abs(f.link.mu_eta(fit[ii]))
                 fit[ii] = f.link.linkinv(fit[ii])
             elif se:
@@ -9991,7 +9917,7 @@ class gfam(Family):
                 se_fit[ii] = np.asarray(pr["se_fit"], dtype=float)
                 fit[ii] = pf
             else:
-                fit[ii] = off[ii] + X[ii] @ beta
+                fit[ii] = _lp_off(X[ii], beta, off[ii])
                 pr = f_pred(se=False, eta=fit[ii])
                 pf = np.asarray(pr["fit"])
                 if pf.ndim > 1:
@@ -10451,12 +10377,13 @@ class _DiscreteLPSolve:
 
     def solve(self, Xty):
         """``startji[piv] <- backsolve(R, forwardsolve(t(R), Xty[piv]))``
-        on the truncated factor (:1041-1045); the caller applies (or,
-        where mgcv omits it, skips) the non-finite→0 guard."""
+        on the truncated factor (:1041-1045), each solve R's ``dtrsm``
+        (``forwardsolve(t(R), .)`` on the transpose R forms); the caller
+        applies (or, where mgcv omits it, skips) the non-finite→0 guard."""
 
         startji = np.zeros(self._p)
-        z = solve_triangular(self._U, Xty[self._piv], lower=False, trans="T")
-        startji[self._piv] = solve_triangular(self._U, z, lower=False)
+        z = r_backsolve(np.ascontiguousarray(self._U.T), Xty[self._piv], upper=False)
+        startji[self._piv] = r_backsolve(self._U, z)
         return startji
 
     def solve_target(self, target):
@@ -10540,18 +10467,12 @@ def gamlss_gH(
             for j in range(i, K):
                 l2[:, i2[i, j]] = l1[:, i] * l1[:, j]
 
-    # crossprod(X_i, (w·l2)·X_j) per LP block. The hot path is numpy `@`
-    # (Accelerate/BLAS GEMM, ~peak FLOPS — mgcv uses the same). But an optimized
-    # GEMM tiles its output rows independently AND picks its micro-kernel by
-    # array alignment, so two bit-identical input columns (a rank-deficient
-    # duplicate covariate) can get output rows differing by ~1e-13 — enough to
-    # flip gam.fit5's end-stage QR rank-check pivot tie (gam.fit4.r:1172) →
-    # a different unidentifiable column dropped, platform-dependently. That only
-    # matters AT the rank check, so gam.fit5 recomputes this Hessian under
-    # `deterministic_xwx()` there (and only there): `_xwx` is a fixed-order
-    # reduction (rust gamlss_xwx, else einsum) — construction-identical across
-    # rows for identical columns, as mgcv's reference-BLAS crossprod is.
-    det = _GAMLSS_XWX_DETERMINISTIC
+    # crossprod(X_i, (w·l2)·X_j) per LP block, R's crossprod (gamlss.r:653-660);
+    # each LP's columns are taken once, column-major as the BLAS reads them,
+    # and one test of X passes R's operand test for every subset of them
+    if not discrete:
+        Xj = [np.asfortranarray(X[:, jj[i]]) for i in range(K)]
+        x_ok = r_matprod_safe(X)
     lbb = np.zeros((p, p))
     for i in range(K):
         for j in range(i, K):
@@ -10561,9 +10482,7 @@ def gamlss_gH(
                 # |jj[i]| × |jj[j]| block in coefficient order.
                 A = _XWXd(design, l2[:, i2[i, j]], lt=lpid[i], rt=lpid[j])
             else:
-                Xi = X[:, jj[i]]
-                WXj = l2[:, i2[i, j]][:, None] * X[:, jj[j]]
-                A = _xwx(Xi, WXj) if det else Xi.T @ WXj
+                A = r_crossprod(Xj[i], l2[:, i2[i, j]][:, None] * Xj[j], x_finite=x_ok)
             lbb[np.ix_(jj[i], jj[j])] += A
             if j > i:
                 lbb[np.ix_(jj[j], jj[i])] += A.T
@@ -10606,7 +10525,7 @@ def gamlss_gH(
             for i in range(K):
                 for j in range(i, K):
                     Hpi = fh[np.ix_(jj[i], jj[j])]
-                    a = np.einsum("ij,ij->i", X[:, jj[i]] @ Hpi, X[:, jj[j]])
+                    a = r_rowsums_prod(r_matprod(X[:, jj[i]], Hpi), X[:, jj[j]])
                     mult = 1.0 if i == j else 2.0
                     for ll_ in range(m):
                         v = np.zeros(n)
@@ -10630,7 +10549,7 @@ def gamlss_gH(
                     v = np.zeros(n)
                     for q in range(K):
                         v += l3[:, i3[i, j, q]] * d1eta[q * n : (q + 1) * n, ll_]
-                    A = r_crossprod(X[:, jj[i]], v[:, None] * X[:, jj[j]])
+                    A = r_crossprod(Xj[i], v[:, None] * Xj[j], x_finite=x_ok)
                     Hl[np.ix_(jj[i], jj[j])] += A
                     if j > i:
                         Hl[np.ix_(jj[j], jj[i])] += A.T
@@ -10787,10 +10706,10 @@ class LogbLink(Link):
         return np.log(1.0 / np.asarray(mu, dtype=float) - self.b)
 
     def linkinv(self, eta):
-        return 1.0 / (np.exp(np.asarray(eta, dtype=float)) + self.b)
+        return 1.0 / (r_exp(np.asarray(eta, dtype=float)) + self.b)
 
     def mu_eta(self, eta):
-        ee = np.exp(np.asarray(eta, dtype=float))
+        ee = r_exp(np.asarray(eta, dtype=float))
         return -ee / (ee + self.b) ** 2
 
     def _mub(self, mu):
@@ -10898,6 +10817,13 @@ class GeneralFamily(Family):
     n_lp: int = 2
     available_derivs: int = 2
     canonical_link_name = "none"
+
+    @property
+    def r_link(self) -> list[str]:
+        """The family list's ``link``, the words ``print.gam`` writes after
+        "Link function:": the links' names."""
+        return [lk.name for lk in self.links]
+
     # mgcv ``family$discrete.ok`` (gamlss.r:1102/1409/2444/2978/3327 —
     # set on gaulss/multinom/gevlss/gammals/gumbls and consumed nowhere
     # in mgcv itself; hea's discrete general-family bam is the first
@@ -10973,6 +10899,13 @@ class GeneralFamily(Family):
         if l4 is not None:
             l4 = l4 * w
         return l1, l2, l3, l4
+
+    def initialize_x_attributes(self, x_attr: dict, rp: list) -> dict:
+        """What gam.fit5's ``eval(family$initialize)`` (gam.fit4.r:983) does
+        to the attributes the family's ``preinitialize`` attached to the
+        model matrix, once gam.fit5 has applied ldetS's reparameterization
+        ``rp`` to it: nothing here."""
+        return x_attr
 
     def initialize_coef(
         self, y, X, lpi, E=None, offset=None, use_unscaled: bool = False
@@ -11233,11 +11166,7 @@ class gaulss(GeneralFamily):
         """gaulss residuals (gamlss.r:903-908): response = y − μ̂;
         deviance/pearson = (y − μ̂)·τ̂ = (y − μ̂)/σ̂. ``fitted`` is the
         (n, 2) matrix of (μ̂, τ̂)."""
-        if type not in ("deviance", "pearson", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'pearson', 'response' "
-                f"for gaulss residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "pearson", "response"))
         fitted = np.asarray(fitted, dtype=float)
         rsd = np.asarray(y, dtype=float) - fitted[:, 0]
         if type == "response":
@@ -11304,7 +11233,7 @@ class twlss(GeneralFamily):
     def _p_of_theta(self, theta):
         """p(θ) with the ±θ-stable branches (gamlss.r:2528-2532)."""
         theta = np.asarray(theta, dtype=float)
-        eth = np.exp(-np.abs(theta))
+        eth = r_exp(-np.abs(theta))
         return np.where(
             theta > 0,
             (self.b + self.a * eth) / (1.0 + eth),
@@ -11440,9 +11369,9 @@ class twlss(GeneralFamily):
         fitted = np.asarray(fitted, dtype=float)
         mu0, p0, _phi0 = _tw_null_fit(y)
         y1 = y + (y == 0.0)
-        th0 = (y1 ** (1.0 - p0) - mu0 ** (1.0 - p0)) / (1.0 - p0)
-        ka0 = (y ** (2.0 - p0) - mu0 ** (2.0 - p0)) / (2.0 - p0)
-        nd = r_sum(np.maximum(2.0 * (y * th0 - ka0) * pw / np.exp(fitted[:, 2]), 0.0))
+        th0 = (_rpow(y1, 1.0 - p0) - _rpow(mu0, 1.0 - p0)) / (1.0 - p0)
+        ka0 = (_rpow(y, 2.0 - p0) - _rpow(mu0, 2.0 - p0)) / (2.0 - p0)
+        nd = r_sum(r_pmax(2.0 * (y * th0 - ka0) * pw / r_exp(fitted[:, 2]), 0.0))
         return {"null_deviance": float(nd)}
 
     def residuals(
@@ -11452,18 +11381,14 @@ class twlss(GeneralFamily):
         (n, 3) matrix (μ, θ, ρ). Deviance residuals carry mgcv's
         ``object$prior.weights`` — the engine passes them through the
         optional ``prior_weights`` keyword."""
-        if type not in ("deviance", "pearson", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'pearson', 'response' "
-                f"for twlss residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "pearson", "response"))
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mu = fitted[:, 0]
         p = self._p_of_theta(fitted[:, 1])
-        phi = np.exp(fitted[:, 2])
+        phi = r_exp(fitted[:, 2])
         if type == "pearson":
-            return (y - mu) / np.sqrt(phi * mu**p)
+            return (y - mu) / np.sqrt(phi * _rpow_ew(mu, p))
         if type == "response":
             return y - mu
         pw = (
@@ -11472,11 +11397,9 @@ class twlss(GeneralFamily):
             else np.asarray(prior_weights, dtype=float)
         )
         y1 = y + (y == 0.0)
-        th = (y1 ** (1.0 - p) - mu ** (1.0 - p)) / (1.0 - p)
-        ka = (y ** (2.0 - p) - mu ** (2.0 - p)) / (2.0 - p)
-        return np.sign(y - mu) * np.sqrt(
-            np.maximum(2.0 * (y * th - ka) * pw / phi, 0.0)
-        )
+        th = (_rpow_ew(y1, 1.0 - p) - _rpow_ew(mu, 1.0 - p)) / (1.0 - p)
+        ka = (_rpow_ew(y, 2.0 - p) - _rpow_ew(mu, 2.0 - p)) / (2.0 - p)
+        return np.sign(y - mu) * np.sqrt(r_pmax(2.0 * (y * th - ka) * pw / phi, 0.0))
 
     def __repr__(self):
         return (
@@ -11487,38 +11410,41 @@ class twlss(GeneralFamily):
 
 class LogebLink(Link):
     """shash's ``logeb`` link for τ = log σ (gamlss.r:3356-3371):
-    η = log(e^τ − b), τ = log(e^η + b) — keeps σ = e^τ > b > 0."""
+    η = log(e^τ − b), τ = log(e^η + b) — keeps σ = e^τ > b > 0. mgcv
+    writes ``b`` into each function's source with ``paste`` and parses it
+    back, so the ``b`` they use is ``as.character(b)``'s 15 significant
+    digits read as a double."""
 
     name = "logeb"
 
     def __init__(self, b: float = 1e-2):
-        self.b = float(b)
+        self.b = float(r_as_character_double(float(b)))
 
     def link(self, mu):
-        return np.log(np.exp(np.asarray(mu, dtype=float)) - self.b)
+        return np.log(r_exp(np.asarray(mu, dtype=float)) - self.b)
 
     def linkinv(self, eta):
-        return np.log(np.exp(np.asarray(eta, dtype=float)) + self.b)
+        return np.log(r_exp(np.asarray(eta, dtype=float)) + self.b)
 
     def mu_eta(self, eta):
-        ee = np.exp(np.asarray(eta, dtype=float))
+        ee = r_exp(np.asarray(eta, dtype=float))
         return ee / (ee + self.b)
 
     def d2link(self, mu):
-        em = np.exp(np.asarray(mu, dtype=float))
+        em = r_exp(np.asarray(mu, dtype=float))
         fr = em / (em - self.b)
         return fr * (1.0 - fr)
 
     def d3link(self, mu):
-        em = np.exp(np.asarray(mu, dtype=float))
+        em = r_exp(np.asarray(mu, dtype=float))
         fr = em / (em - self.b)
         oo = fr * (1.0 - fr)
         return oo - 2.0 * oo * fr
 
     def d4link(self, mu):
-        em = np.exp(np.asarray(mu, dtype=float))
+        em = r_exp(np.asarray(mu, dtype=float))
         b = self.b
-        return -b * em * (b**2 + 4.0 * b * em + em**2) / (em - b) ** 4
+        return -b * em * (b * b + 4.0 * b * em + em * em) / _rpow_int(em - b, 4)
 
 
 class shash(GeneralFamily):
@@ -11681,24 +11607,20 @@ class shash(GeneralFamily):
         sinh-arcsinh mean (Bessel-K form); deviance residuals use the
         plain log-likelihood against a zero saturated reference
         (mgcv sets ls = 0 — no phiPen term here)."""
-        if type not in ("deviance", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'response' for shash "
-                f"residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "response"))
         from scipy.special import kv
 
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mu, tau, eps, phi = (fitted[:, 0], fitted[:, 1], fitted[:, 2], fitted[:, 3])
-        sig = np.exp(tau)
-        delta = np.exp(phi)
+        sig = r_exp(tau)
+        delta = r_exp(phi)
         rsd = (
             y
             - mu
             - sig
             * delta
-            * np.exp(0.25)
+            * r_exp(0.25)
             * (
                 kv((1.0 / delta + 1.0) / 2.0, 0.25)
                 + kv((1.0 / delta - 1.0) / 2.0, 0.25)
@@ -11709,13 +11631,13 @@ class shash(GeneralFamily):
             return rsd
         sgn = np.sign(rsd)
         z = (y - mu) / (sig * delta)
-        dTasMe = delta * np.arcsinh(z) - eps
+        dTasMe = delta * r_asinh(z) - eps
         ll = (
             -tau
             - 0.5 * np.log(2.0 * np.pi)
-            + np.log(np.cosh(dTasMe))
-            - 0.5 * np.log1p(z**2)
-            - 0.5 * np.sinh(dTasMe) ** 2
+            + np.log(r_cosh(dTasMe))
+            - 0.5 * r_log1p(z**2)
+            - 0.5 * r_sinh(dTasMe) ** 2
         )
         return np.sqrt(np.maximum(0.0, 2.0 * (0.0 - ll))) * sgn
 
@@ -11728,13 +11650,13 @@ class shash(GeneralFamily):
 
         mu = np.asarray(mu, dtype=float)
         mu_e = mu[:, 0]
-        sig_e = np.exp(mu[:, 1])
+        sig_e = r_exp(mu[:, 1])
         eps_e = mu[:, 2]
-        del_e = np.exp(mu[:, 3])
+        del_e = r_exp(mu[:, 3])
         n = mu_e.shape[0]
         u = np.array([_qnorm5(float(v)) for v in rng.uniform(size=n)])
-        return mu_e + (del_e * sig_e) * np.sinh(
-            (1.0 / del_e) * np.arcsinh(u) + eps_e / del_e
+        return mu_e + (del_e * sig_e) * r_sinh(
+            (1.0 / del_e) * r_asinh(u) + eps_e / del_e
         )
 
     def qf(self, p, mu, wt, scale):
@@ -11742,11 +11664,11 @@ class shash(GeneralFamily):
         mu = np.asarray(mu, dtype=float)
         p = np.asarray(p, dtype=float)
         mu_e = mu[:, 0]
-        sig_e = np.exp(mu[:, 1])
+        sig_e = r_exp(mu[:, 1])
         eps_e = mu[:, 2]
-        del_e = np.exp(mu[:, 3])
-        return mu_e + (del_e * sig_e) * np.sinh(
-            (1.0 / del_e) * np.arcsinh(_nmath.qnorm5_vec(p)) + eps_e / del_e
+        del_e = r_exp(mu[:, 3])
+        return mu_e + (del_e * sig_e) * r_sinh(
+            (1.0 / del_e) * r_asinh(_nmath.qnorm5_vec(p)) + eps_e / del_e
         )
 
     def cdf(self, q, mu, wt, scale, logp: bool = False):
@@ -11755,10 +11677,10 @@ class shash(GeneralFamily):
         mu = np.asarray(mu, dtype=float)
         q = np.asarray(q, dtype=float)
         mu_e = mu[:, 0]
-        sig_e = np.exp(mu[:, 1])
+        sig_e = r_exp(mu[:, 1])
         eps_e = mu[:, 2]
-        del_e = np.exp(mu[:, 3])
-        s = np.sinh((np.arcsinh((q - mu_e) / (del_e * sig_e)) - eps_e / del_e) * del_e)
+        del_e = r_exp(mu[:, 3])
+        s = r_sinh((r_asinh((q - mu_e) / (del_e * sig_e)) - eps_e / del_e) * del_e)
         return _nmath.pnorm5_vec(s, log_p=True) if logp else _nmath.pnorm5_vec(s)
 
     def __repr__(self):
@@ -11802,39 +11724,45 @@ class BoundedLogLink(Link):
         jj = mub > -np.log(eps)
         eta[jj] = mub[jj] + self.b
         kk = ~jj & ~ii
-        eta[kk] = np.log(np.expm1(mub[kk])) + self.b
+        eta[kk] = np.log(r_exp(mub[kk]) - 1.0) + self.b
         return eta
 
     def linkinv(self, eta):
         eta = np.asarray(eta, dtype=float)
         mu = eta.copy()
         ii = eta - self.b < -np.log(np.finfo(float).eps)
-        mu[ii] = self.b + np.log1p(np.exp(eta[ii] - self.b))
+        mu[ii] = self.b + r_log1p(r_exp(eta[ii] - self.b))
         return mu
 
     def mu_eta(self, eta):
-        # dμ/dη = σ(η − b) (gamlss.r:2697-2701, stable logistic).
-        return expit(np.asarray(eta, dtype=float) - self.b)
+        # dμ/dη = σ(η − b) as gamlss.r:2697-2701 computes it: e/(1+e) below
+        # 0, 1/(1+e) from 0, with e = exp(-|η − b|)
+        eta = np.asarray(eta, dtype=float) - self.b
+        ii = eta < 0
+        e = r_exp(-eta * np.sign(eta))
+        return np.where(ii, e / (1.0 + e), 1.0 / (1.0 + e))
 
     def d2link(self, mu):
         mu = np.asarray(mu, dtype=float)
         mub = mu - self.b
-        mub = np.exp(-mub * np.sign(mub))
+        mub = r_exp(-mub * np.sign(mub))
         return -mub / (mub - 1.0) ** 2
 
     def d3link(self, mu):
         mu = np.asarray(mu, dtype=float)
         mub = mu - self.b
         sm = -np.sign(mub)
-        mub = np.exp(mub * sm)
-        return sm * (mub + mub**2) / (mub - 1.0) ** 3
+        mub = r_exp(mub * sm)
+        return sm * (mub + mub * mub) / _rpow_int(mub - 1.0, 3)
 
     def d4link(self, mu):
         mu = np.asarray(mu, dtype=float)
         mub = mu - self.b
         sm = -np.sign(mub)
-        mub = np.exp(mub * sm)
-        return sm * (mub + 4.0 * mub**2 + mub**3) / (mub - 1.0) ** 4
+        mub = r_exp(mub * sm)
+        return (
+            sm * (mub + 4.0 * (mub * mub) + _rpow_int(mub, 3)) / _rpow_int(mub - 1.0, 4)
+        )
 
 
 class gammals(GeneralFamily):
@@ -11921,9 +11849,9 @@ class gammals(GeneralFamily):
         mu = self.links[0].linkinv(eta)  # log mean
         th = self.links[1].linkinv(etat)  # log sigma
 
-        eth = np.exp(-th)
+        eth = r_exp(-th)
         logy = np.log(y)
-        ethmu = np.exp(-th - mu)
+        ethmu = r_exp(-th - mu)
         ethmuy = ethmu * y
         etlymt = eth * (logy - mu - th)
 
@@ -11941,7 +11869,7 @@ class gammals(GeneralFamily):
             ]
         )
         eth2 = eth * eth
-        treth = polygamma(1, eth)  # trigamma
+        treth = _polygamma(1, eth)  # trigamma
         l2 = np.column_stack(
             [
                 -ethmuy,  # lmm
@@ -11955,7 +11883,7 @@ class gammals(GeneralFamily):
         g3eth = None
         if deriv > 1:
             eth3 = eth2 * eth
-            g3eth = polygamma(2, eth)
+            g3eth = _polygamma(2, eth)
             l3 = np.column_stack(
                 [
                     ethmuy,  # lmmm
@@ -11983,7 +11911,7 @@ class gammals(GeneralFamily):
                     (
                         etlymt
                         - ethmuy
-                        - polygamma(3, eth) * eth4
+                        - _polygamma(3, eth) * eth4
                         - 6.0 * g3eth * eth3
                         - 7.0 * treth * eth2
                         - eth * digeth
@@ -12096,11 +12024,9 @@ class gammals(GeneralFamily):
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         my = float(np.mean(y))
-        nd = 2.0 * float(
-            r_sum(((y - my) / my - np.log(y / my)) * np.exp(-fitted[:, 1]))
-        )
+        nd = 2.0 * float(r_sum(((y - my) / my - np.log(y / my)) * r_exp(-fitted[:, 1])))
         new_fitted = fitted.copy()
-        new_fitted[:, 0] = np.exp(fitted[:, 0])
+        new_fitted[:, 0] = r_exp(fitted[:, 0])
         return {"null_deviance": nd, "fitted": new_fitted}
 
     def rd(self, rng, mu, wt, scale):
@@ -12109,18 +12035,14 @@ class gammals(GeneralFamily):
         (mean, log σ); the mean column is already exponentiated by
         :meth:`postproc`."""
         mu = np.asarray(mu, dtype=float)
-        phi = np.exp(mu[:, 1])
+        phi = r_exp(mu[:, 1])
         return rng.gamma(1.0 / phi, mu[:, 0] * phi)
 
     def residuals(self, y, fitted, type: str = "deviance") -> np.ndarray:
         """gammals residuals (gamlss.r:2721-2735). ``fitted`` is the
         (n, 2) matrix (mean, log σ) — col 0 already exponentiated by
         :meth:`postproc`."""
-        if type not in ("deviance", "pearson", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'pearson', 'response' "
-                f"for gammals residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "pearson", "response"))
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mu = fitted[:, 0]
@@ -12128,8 +12050,8 @@ class gammals(GeneralFamily):
         if type == "response":
             return y - mu
         if type == "pearson":
-            return (y - mu) / (np.exp(rho * 0.5) * mu)
-        rsd = 2.0 * ((y - mu) / mu - np.log(y / mu)) * np.exp(-rho)
+            return (y - mu) / (r_exp(rho * 0.5) * mu)
+        rsd = 2.0 * ((y - mu) / mu - np.log(y / mu)) * r_exp(-rho)
         return np.sqrt(np.maximum(0.0, rsd)) * np.sign(y - mu)
 
     def predict(
@@ -12158,16 +12080,15 @@ class gammals(GeneralFamily):
             for i in range(2):
                 cols = np.asarray(lpi[i], dtype=int)
                 Xi = X[:, cols]
-                eta[:, i] = Xi @ beta[cols]
+                eta[:, i] = r_matvec(Xi, beta[cols])
                 if off is not None and off[i] is not None:
                     eta[:, i] = eta[:, i] + off[i]
                 if se:
-                    Vii = Vb[np.ix_(cols, cols)]
-                    ve[:, i] = np.maximum(0.0, np.einsum("ij,jk,ik->i", Xi, Vii, Xi))
+                    ve[:, i] = _lp_var(Xi, Vb[np.ix_(cols, cols)], Xi)
         else:
             eta = np.asarray(eta, dtype=float)
             se = False
-        gamma = np.column_stack([np.exp(eta[:, 0]), self.links[1].linkinv(eta[:, 1])])
+        gamma = np.column_stack([r_exp(eta[:, 0]), self.links[1].linkinv(eta[:, 1])])
         if se:
             vp = np.column_stack(
                 [
@@ -12269,9 +12190,9 @@ class gumbls(GeneralFamily):
         mu = self.links[0].linkinv(eta)  # Gumbel location
         beta = self.links[1].linkinv(etab)  # log scale
 
-        eb = np.exp(-beta)
+        eb = r_exp(-beta)
         z = (y - mu) * eb
-        ez = np.exp(-z)
+        ez = r_exp(-z)
         wt = np.ones(y.shape[0]) if wt is None else np.asarray(wt, dtype=float).ravel()
         l0 = -beta - z - ez
         ret: dict = {"l": r_sum(wt * l0), "l0": l0}
@@ -12301,7 +12222,7 @@ class gumbls(GeneralFamily):
             zmbb = -eb
             l3 = np.column_stack(
                 [
-                    lzzz * zm**3,
+                    lzzz * _rpow_int(zm, 3),
                     lzzz * zm**2 * zb + 2.0 * lzz * zm * zmb,
                     (
                         lzzz * zb**2 * zm
@@ -12309,7 +12230,7 @@ class gumbls(GeneralFamily):
                         + lzz * zbb * zm
                         + lz * zmbb
                     ),
-                    lzzz * zb**3 + 3.0 * lzz * zb * zbb + lz * zbbb,
+                    lzzz * _rpow_int(zb, 3) + 3.0 * lzz * zb * zbb + lz * zbbb,
                 ]
             )
             g3 = np.column_stack([self.links[0].d3link(mu), self.links[1].d3link(beta)])
@@ -12319,8 +12240,8 @@ class gumbls(GeneralFamily):
             zmbbb = eb
             l4 = np.column_stack(
                 [
-                    lzzzz * zm**4,
-                    lzzzz * zm**3 * zb + 3.0 * lzzz * zm**2 * zmb,
+                    lzzzz * _rpow_int(zm, 4),
+                    lzzzz * _rpow_int(zm, 3) * zb + 3.0 * lzzz * zm**2 * zmb,
                     (
                         lzzzz * zm**2 * zb**2
                         + 4.0 * lzzz * zm * zb * zmb
@@ -12329,7 +12250,7 @@ class gumbls(GeneralFamily):
                         + 2.0 * lzz * zm * zmbb
                     ),
                     (
-                        lzzzz * zb**3 * zm
+                        lzzzz * _rpow_int(zb, 3) * zm
                         + 3.0 * lzzz * zb**2 * zmb
                         + 3.0 * lzzz * zm * zb * zbb
                         + 3.0 * lzz * zmb * zbb
@@ -12338,7 +12259,7 @@ class gumbls(GeneralFamily):
                         + lz * zmbbb
                     ),
                     (
-                        lzzzz * zb**4
+                        lzzzz * _rpow_int(zb, 4)
                         + 6.0 * lzzz * zb**2 * zbb
                         + 3.0 * lzz * zbb**2
                         + 4.0 * lzz * zb * zbbb
@@ -12409,7 +12330,7 @@ class gumbls(GeneralFamily):
         eta2 = _lp_eta(X[:, jj[1]], start[jj[1]])
         if offset is not None and len(offset) > 1 and offset[1] is not None:
             eta2 = eta2 + offset[1]
-        yt1 = yt1 - 0.57721 * np.exp(self.links[1].linkinv(eta2))
+        yt1 = yt1 - 0.57721 * r_exp(self.links[1].linkinv(eta2))
         start[jj[0]] = _reg(jj[0], yt1)
         return start
 
@@ -12452,7 +12373,7 @@ class gumbls(GeneralFamily):
         eta2 = _Xbd(design, start, lt=lpid[1])
         if offset is not None and len(offset) > 1 and offset[1] is not None:
             eta2 = eta2 + offset[1]
-        yt1 = yt1 - 0.57721 * np.exp(self.links[1].linkinv(eta2))
+        yt1 = yt1 - 0.57721 * r_exp(self.links[1].linkinv(eta2))
         startji = lp1.solve_target(yt1)
         startji[~np.isfinite(startji)] = 0.0
         start[jj[0]] = startji
@@ -12466,7 +12387,7 @@ class gumbls(GeneralFamily):
         is left undefined (NA)."""
         fitted = np.asarray(fitted, dtype=float)
         new_fitted = fitted.copy()
-        new_fitted[:, 0] = fitted[:, 0] + np.exp(fitted[:, 1]) * _EULER
+        new_fitted[:, 0] = fitted[:, 0] + r_exp(fitted[:, 1]) * _EULER
         return {"fitted": new_fitted}
 
     def rd(self, rng, mu, wt, scale):
@@ -12475,29 +12396,25 @@ class gumbls(GeneralFamily):
         ``mu[:,0]`` is the mean (post-:meth:`postproc`)."""
         mu = np.asarray(mu, dtype=float)
         u = rng.uniform(size=mu.shape[0])
-        beta = np.exp(mu[:, 1])
+        beta = r_exp(mu[:, 1])
         return mu[:, 0] - beta * (_EULER + np.log(-np.log(u)))
 
     def residuals(self, y, fitted, type: str = "deviance") -> np.ndarray:
         """gumbls residuals (gamlss.r:3043-3061). ``fitted`` is the
         (n, 2) matrix (mean, log β); the location is recovered as
         ``mean − e^{β}·γ``."""
-        if type not in ("deviance", "pearson", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'pearson', 'response' "
-                f"for gumbls residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "pearson", "response"))
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mean = fitted[:, 0]
-        beta = np.exp(fitted[:, 1])
+        beta = r_exp(fitted[:, 1])
         mu = mean - beta * _EULER
         if type == "response":
             return y - mean
         if type == "pearson":
             return (y - mean) / (np.pi * beta / np.sqrt(6.0))
         z = (y - mu) / beta
-        rsd = 2.0 * (z + np.exp(-z) - 1.0)
+        rsd = 2.0 * (z + r_exp(-z) - 1.0)
         return np.sqrt(np.maximum(0.0, rsd)) * np.sign(y - mu)
 
     def predict(
@@ -12528,12 +12445,11 @@ class gumbls(GeneralFamily):
             for i in range(2):
                 cols = np.asarray(lpi[i], dtype=int)
                 Xi = X[:, cols]
-                eta[:, i] = Xi @ beta[cols]
+                eta[:, i] = r_matvec(Xi, beta[cols])
                 if off is not None and off[i] is not None:
                     eta[:, i] = eta[:, i] + off[i]
                 if se:
-                    Vii = Vb[np.ix_(cols, cols)]
-                    ve[:, i] = np.maximum(0.0, np.einsum("ij,jk,ik->i", Xi, Vii, Xi))
+                    ve[:, i] = _lp_var(Xi, Vb[np.ix_(cols, cols)], Xi)
         else:
             eta = np.asarray(eta, dtype=float)
             se = False
@@ -12572,11 +12488,11 @@ class ShiftedLogitLink(Link):
 
     def linkinv(self, eta):
         e = self._clamp_eta(eta)
-        return 1.5 * (np.exp(e) / (1.0 + np.exp(e))) - 1.0
+        return 1.5 * (r_exp(e) / (1.0 + r_exp(e))) - 1.0
 
     def mu_eta(self, eta):
         e = self._clamp_eta(eta)
-        return np.exp(e) / (1.0 + np.exp(e)) ** 2 * 1.5
+        return r_exp(e) / (1.0 + r_exp(e)) ** 2 * 1.5
 
     def d2link(self, mu):
         m = (np.asarray(mu, dtype=float) + 1.0) / 1.5
@@ -12584,93 +12500,103 @@ class ShiftedLogitLink(Link):
 
     def d3link(self, mu):
         m = (np.asarray(mu, dtype=float) + 1.0) / 1.5
-        return (2.0 / (1.0 - m) ** 3 + 2.0 / m**3) / 1.5**3
+        return (2.0 / _rpow_int(1.0 - m, 3) + 2.0 / _rpow_int(m, 3)) / 1.5**3
 
     def d4link(self, mu):
         m = (np.asarray(mu, dtype=float) + 1.0) / 1.5
-        return (6.0 / (1.0 - m) ** 4 - 6.0 / m**4) / 1.5**4
+        return (6.0 / _rpow_int(1.0 - m, 4) - 6.0 / _rpow_int(m, 4)) / 1.5**4
 
 
 def _gevlss_derivs(y, mu, rho, xi, deriv):
     """gevlss log-density + packed parameter-space derivatives — mgcv's
-    gevlss ``ll`` body (gamlss.r:2060-2278): the auto-generated /
-    auto-simplified Maxima code transcribed VERBATIM (R ``^``→``**``,
-    ``exp1^{kρ}``→``e^{kρ}``, dotted aux names underscored; the aa/bb/…
-    auxiliaries kept to minimize transcription error). ``xi`` is
-    pre-clamped away from 0 by the caller. Returns ``(l0, l1, l2, l3,
-    l4)``; higher orders are ``None`` below the requested ``deriv``.
+    gevlss ``ll`` body (gamlss.r:2060-2278), the generated Maxima code
+    statement for statement, dotted names underscored, with R's arithmetic:
+    ``x^2`` is ``x*x``, ``x^3`` and ``x^4`` R_pow's products, and any other
+    power — ``exp1^rho`` with ``exp1 <- exp(1)`` included — R_pow element
+    by element. A power the code takes more than once is computed once, as
+    a ``pw_`` temporary. ``xi`` is pre-clamped away from 0 by the caller.
+    Returns ``(l0, l1, l2, l3, l4)``; higher orders are ``None`` below the
+    requested ``deriv``.
     """
     n = y.shape[0]
+    exp1 = r_exp(1.0)
     ymu = y - mu
-    aa0 = xi * ymu * np.exp(-rho)
-    log_aa1 = np.log1p(aa0)
+    pw_exp1_rho = _rpow_ew(exp1, rho)
+    aa0 = (xi * ymu) / pw_exp1_rho
+    log_aa1 = r_log1p(aa0)
     aa1 = aa0 + 1.0
     aa2 = 1.0 / xi
-    l0 = -aa2 * (1.0 + xi) * log_aa1 - aa1 ** (-aa2) - rho
+    l0 = (-aa2 * (1.0 + xi) * log_aa1) - 1.0 / _rpow_ew(aa1, aa2) - rho
     if deriv == 0:
         return l0, None, None, None, None
-
-    er = np.exp(rho)
     l1 = np.zeros((n, 3))
-    bb1 = 1.0 / er
+    bb1 = 1.0 / pw_exp1_rho
     bb2 = bb1 * xi * ymu + 1.0
-    l1[:, 0] = bb1 * (xi + 1.0) / bb2 - bb1 * bb2 ** ((-1.0 / xi) - 1.0)
+    l1[:, 0] = (bb1 * (xi + 1.0)) / bb2 - bb1 * _rpow_ew(bb2, ((-1.0 / xi) - 1.0))
     cc2 = ymu
     cc0 = bb1 * xi * cc2
-    log_cc3 = np.log1p(cc0)
+    log_cc3 = r_log1p(cc0)
     cc3 = cc0 + 1.0
     l1[:, 1] = (
-        -bb1 * cc2 * cc3 ** ((-1.0 / xi) - 1.0) + bb1 * (xi + 1.0) * cc2 / cc3 - 1.0
+        (-bb1 * cc2 * _rpow_ew(cc3, ((-1.0 / xi) - 1.0)))
+        + (bb1 * (xi + 1.0) * cc2) / cc3
+        - 1.0
     )
     dd3 = xi + 1.0
     dd6 = 1.0 / cc3
     dd7 = log_cc3
     dd8 = 1.0 / xi**2
+    pw_cc3_aa2 = _rpow_ew(cc3, aa2)
     l1[:, 2] = (
-        -(dd8 * dd7 - bb1 * aa2 * cc2 * dd6) / cc3**aa2
+        (-(dd8 * dd7 - bb1 * aa2 * cc2 * dd6) / pw_cc3_aa2)
         + dd8 * dd3 * dd7
         - aa2 * dd7
         - bb1 * aa2 * dd3 * cc2 * dd6
     )
-
     l2 = np.zeros((n, 6))
-    ee1 = 1.0 / er**2
+    ee1 = 1.0 / _rpow_ew(exp1, (2.0 * rho))
     ee3 = -1.0 / xi
     l2[:, 0] = (
-        ee1 * (ee3 - 1.0) * xi * aa1 ** (ee3 - 2.0) + ee1 * xi * (xi + 1.0) / aa1**2
+        ee1 * (ee3 - 1.0) * xi * _rpow_ew(aa1, (ee3 - 2.0))
+        + (ee1 * xi * (xi + 1.0)) / aa1**2
     )
     ff7 = ee3 - 1.0
+    pw_cc3_ff7 = _rpow_ew(cc3, ff7)
+    pw_cc3_ee3m2 = _rpow_ew(cc3, (ee3 - 2.0))
     l2[:, 1] = (
-        bb1 * cc3**ff7
-        + ee1 * ff7 * xi * cc2 * cc3 ** (ee3 - 2.0)
-        - bb1 * dd3 / cc3
-        + ee1 * xi * dd3 * cc2 / cc3**2
+        bb1 * pw_cc3_ff7
+        + ee1 * ff7 * xi * cc2 * pw_cc3_ee3m2
+        - (bb1 * dd3) / cc3
+        + (ee1 * xi * dd3 * cc2) / cc3**2
     )
     gg7 = -aa2
+    pw_cc3_gg7m1 = _rpow_ew(cc3, (gg7 - 1.0))
+    pw_cc3_gg7m2 = _rpow_ew(cc3, (gg7 - 2.0))
     l2[:, 2] = (
-        -bb1 * cc3 ** (gg7 - 1.0) * (log_cc3 / xi**2 - bb1 * aa2 * cc2 * dd6)
-        + ee1 * cc2 * cc3 ** (gg7 - 2.0)
+        (-bb1 * pw_cc3_gg7m1 * (log_cc3 / xi**2 - bb1 * aa2 * cc2 * dd6))
+        + ee1 * cc2 * pw_cc3_gg7m2
         + bb1 * dd6
-        - ee1 * (xi + 1.0) * cc2 / cc3**2
+        - (ee1 * (xi + 1.0) * cc2) / cc3**2
     )
     hh4 = cc2**2
     l2[:, 3] = (
-        bb1 * cc2 * cc3**ff7
-        + ee1 * ff7 * xi * hh4 * cc3 ** (ee3 - 2.0)
-        - bb1 * dd3 * cc2 / cc3
-        + ee1 * xi * dd3 * hh4 / cc3**2
+        bb1 * cc2 * pw_cc3_ff7
+        + ee1 * ff7 * xi * hh4 * pw_cc3_ee3m2
+        - (bb1 * dd3 * cc2) / cc3
+        + (ee1 * xi * dd3 * hh4) / cc3**2
     )
     l2[:, 4] = (
-        -bb1 * cc2 * cc3 ** (gg7 - 1.0) * (log_cc3 / xi**2 - bb1 * aa2 * cc2 * dd6)
-        + ee1 * hh4 * cc3 ** (gg7 - 2.0)
+        (-bb1 * cc2 * pw_cc3_gg7m1 * (log_cc3 / xi**2 - bb1 * aa2 * cc2 * dd6))
+        + ee1 * hh4 * pw_cc3_gg7m2
         + bb1 * cc2 * dd6
-        - ee1 * (xi + 1.0) * hh4 / cc3**2
+        - (ee1 * (xi + 1.0) * hh4) / cc3**2
     )
     jj08 = 1.0 / cc3**2
-    jj12 = 1.0 / xi**3
-    jj13 = 1.0 / cc3**aa2
+    pw_xi_3 = _rpow_int(xi, 3)
+    jj12 = 1.0 / pw_xi_3
+    jj13 = 1.0 / pw_cc3_aa2
     l2[:, 5] = (
-        -jj13 * (dd8 * dd7 - bb1 * aa2 * cc2 * dd6) ** 2
+        (-jj13 * (dd8 * dd7 - bb1 * aa2 * cc2 * dd6) ** 2)
         - jj13
         * (ee1 * aa2 * hh4 * jj08 + 2.0 * bb1 * dd8 * cc2 * dd6 - 2.0 * jj12 * dd7)
         - 2.0 * jj12 * dd3 * dd7
@@ -12679,81 +12605,88 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
         - 2.0 * bb1 * aa2 * cc2 * dd6
         + ee1 * aa2 * dd3 * hh4 * jj08
     )
-
     l3 = l4 = None
     if deriv > 1:
         l3 = np.zeros((n, 10))
-        kk1 = 1.0 / er**3
+        pw_exp1_3rho = _rpow_ew(exp1, (3.0 * rho))
+        kk1 = 1.0 / pw_exp1_3rho
         kk2 = xi**2
-        l3[:, 0] = 2.0 * kk1 * kk2 * (xi + 1.0) / aa1**3 - kk1 * (ee3 - 2.0) * (
-            ee3 - 1.0
-        ) * kk2 * aa1 ** (ee3 - 3.0)
-        ll5 = xi * cc2 / er + 1.0
+        l3[:, 0] = (2.0 * kk1 * kk2 * (xi + 1.0)) / _rpow_int(aa1, 3) - kk1 * (
+            ee3 - 2.0
+        ) * (ee3 - 1.0) * kk2 * _rpow_ew(aa1, (ee3 - 3.0))
+        ll5 = (xi * cc2) / pw_exp1_rho + 1.0
         ll8 = ee3 - 2.0
+        pw_ll5_3 = _rpow_int(ll5, 3)
+        pw_ll5_ll8 = _rpow_ew(ll5, ll8)
         l3[:, 1] = (
-            -2.0 * ee1 * ff7 * xi * ll5**ll8
-            - kk1 * ll8 * ff7 * kk2 * cc2 * ll5 ** (ee3 - 3.0)
-            - 2.0 * ee1 * xi * dd3 / ll5**2
-            + 2.0 * kk1 * kk2 * dd3 * cc2 / ll5**3
+            (-2.0 * ee1 * ff7 * xi * pw_ll5_ll8)
+            - kk1 * ll8 * ff7 * kk2 * cc2 * _rpow_ew(ll5, (ee3 - 3.0))
+            - (2.0 * ee1 * xi * dd3) / ll5**2
+            + (2.0 * kk1 * kk2 * dd3 * cc2) / pw_ll5_3
         )
-        mm10 = cc3 ** (gg7 - 3.0)
+        mm10 = _rpow_ew(cc3, (gg7 - 3.0))
         mm11 = gg7 - 2.0
-        mm12 = cc3**mm11
+        mm12 = _rpow_ew(cc3, mm11)
+        pw_cc3_3 = _rpow_int(cc3, 3)
         l3[:, 2] = (
-            ee1 * (gg7 - 1.0) * xi * mm12 * (log_cc3 / xi**2 - bb1 * aa2 * cc2 / cc3)
+            ee1 * (gg7 - 1.0) * xi * mm12 * (log_cc3 / xi**2 - (bb1 * aa2 * cc2) / cc3)
             - ee1 * mm12
             - kk1 * mm11 * xi * cc2 * mm10
             + kk1 * cc2 * mm10
             + ee1 * dd3 * jj08
             + ee1 * xi * jj08
-            - 2.0 * kk1 * xi * dd3 * cc2 / cc3**3
+            - (2.0 * kk1 * xi * dd3 * cc2) / pw_cc3_3
         )
+        pw_cc3_ll8 = _rpow_ew(cc3, ll8)
+        pw_cc3_ee3m3 = _rpow_ew(cc3, (ee3 - 3.0))
         l3[:, 3] = (
-            -bb1 * cc3**ff7
-            - 3.0 * ee1 * ff7 * xi * cc2 * cc3**ll8
-            - kk1 * ll8 * ff7 * kk2 * hh4 * cc3 ** (ee3 - 3.0)
-            + bb1 * dd3 / cc3
-            - 3.0 * ee1 * xi * dd3 * cc2 / cc3**2
-            + 2.0 * kk1 * kk2 * dd3 * hh4 / cc3**3
+            (-bb1 * pw_cc3_ff7)
+            - 3.0 * ee1 * ff7 * xi * cc2 * pw_cc3_ll8
+            - kk1 * ll8 * ff7 * kk2 * hh4 * pw_cc3_ee3m3
+            + (bb1 * dd3) / cc3
+            - (3.0 * ee1 * xi * dd3 * cc2) / cc3**2
+            + (2.0 * kk1 * kk2 * dd3 * hh4) / pw_cc3_3
         )
         oo10 = gg7 - 1.0
         oo13 = log_cc3 / xi**2
+        pw_cc3_oo10 = _rpow_ew(cc3, oo10)
         l3[:, 4] = (
-            bb1 * cc3**oo10 * (bb1 * oo10 * cc2 * dd6 + oo13)
+            bb1 * pw_cc3_oo10 * (bb1 * oo10 * cc2 * dd6 + oo13)
             + ee1 * oo10 * xi * cc2 * mm12 * (bb1 * mm11 * cc2 * dd6 + oo13)
             + ee1 * aa2 * cc2 * mm12
             + ee1 * oo10 * cc2 * mm12
             - bb1 * dd6
             + 2.0 * ee1 * dd3 * cc2 * jj08
             + ee1 * xi * cc2 * jj08
-            - 2.0 * xi * dd3 * cc2**2 / (er**3 * cc3**3)
+            - (2.0 * xi * dd3 * cc2**2) / (pw_exp1_3rho * pw_cc3_3)
         )
         pp07 = (-1.0 / xi) - 1.0
-        pp08 = cc3**pp07
+        pp08 = _rpow_ew(cc3, pp07)
         l3[:, 5] = (
-            -bb1 * pp08 * (bb1 * pp07 * cc2 * dd6 + dd8 * dd7) ** 2
+            (-bb1 * pp08 * (bb1 * pp07 * cc2 * dd6 + dd8 * dd7) ** 2)
             - bb1
             * pp08
             * (
-                -ee1 * pp07 * hh4 * jj08
+                (-ee1 * pp07 * hh4 * jj08)
                 + 2.0 * bb1 * dd8 * cc2 * dd6
-                - 2.0 * dd7 / xi**3
+                - (2.0 * dd7) / pw_xi_3
             )
             - 2.0 * ee1 * cc2 * jj08
-            + 2.0 * (xi + 1.0) * hh4 / (er**3 * cc3**3)
+            + (2.0 * (xi + 1.0) * hh4) / (pw_exp1_3rho * pw_cc3_3)
         )
-        qq05 = cc2**3
+        pw_cc2_3 = _rpow_int(cc2, 3)
+        qq05 = pw_cc2_3
         l3[:, 6] = (
-            -bb1 * cc2 * cc3**ff7
-            - 3.0 * ee1 * ff7 * xi * hh4 * cc3**ll8
-            - kk1 * ll8 * ff7 * kk2 * qq05 * cc3 ** (ee3 - 3.0)
-            + bb1 * dd3 * cc2 / cc3
-            - 3.0 * ee1 * xi * dd3 * hh4 / cc3**2
-            + 2.0 * kk1 * kk2 * dd3 * qq05 / cc3**3
+            (-bb1 * cc2 * pw_cc3_ff7)
+            - 3.0 * ee1 * ff7 * xi * hh4 * pw_cc3_ll8
+            - kk1 * ll8 * ff7 * kk2 * qq05 * pw_cc3_ee3m3
+            + (bb1 * dd3 * cc2) / cc3
+            - (3.0 * ee1 * xi * dd3 * hh4) / cc3**2
+            + (2.0 * kk1 * kk2 * dd3 * qq05) / pw_cc3_3
         )
         rr17 = log_cc3 / xi**2 - bb1 * aa2 * cc2 * dd6
         l3[:, 7] = (
-            bb1 * cc2 * cc3**oo10 * rr17
+            bb1 * cc2 * pw_cc3_oo10 * rr17
             + ee1 * oo10 * xi * hh4 * mm12 * rr17
             - 2.0 * ee1 * hh4 * mm12
             - kk1 * mm11 * xi * qq05 * mm10
@@ -12761,33 +12694,34 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             - bb1 * cc2 * dd6
             + 2.0 * ee1 * dd3 * hh4 * jj08
             + ee1 * xi * hh4 * jj08
-            - 2.0 * kk1 * xi * dd3 * qq05 / cc3**3
+            - (2.0 * kk1 * xi * dd3 * qq05) / pw_cc3_3
         )
         l3[:, 8] = (
-            -bb1 * cc2 * pp08 * (bb1 * pp07 * cc2 * dd6 + dd8 * dd7) ** 2
+            (-bb1 * cc2 * pp08 * (bb1 * pp07 * cc2 * dd6 + dd8 * dd7) ** 2)
             - bb1
             * cc2
             * pp08
             * (
-                -ee1 * pp07 * hh4 * jj08
+                (-ee1 * pp07 * hh4 * jj08)
                 + 2.0 * bb1 * dd8 * cc2 * dd6
-                - 2.0 * dd7 / xi**3
+                - (2.0 * dd7) / pw_xi_3
             )
             - 2.0 * ee1 * hh4 * jj08
-            + 2.0 * (xi + 1.0) * cc2**3 / (er**3 * cc3**3)
+            + (2.0 * (xi + 1.0) * pw_cc2_3) / (pw_exp1_3rho * pw_cc3_3)
         )
-        tt08 = 1.0 / cc3**3
-        tt16 = 1.0 / xi**4
+        tt08 = 1.0 / pw_cc3_3
+        pw_xi_4 = _rpow_int(xi, 4)
+        tt16 = 1.0 / pw_xi_4
         tt18 = dd8 * dd7 - bb1 * aa2 * cc2 * dd6
         l3[:, 9] = (
-            -jj13 * tt18**3
+            (-jj13 * _rpow_int(tt18, 3))
             - 3.0
             * jj13
             * (ee1 * aa2 * hh4 * jj08 + 2.0 * bb1 * dd8 * cc2 * dd6 - 2.0 * jj12 * dd7)
             * tt18
             - jj13
             * (
-                -2.0 * kk1 * aa2 * qq05 * tt08
+                (-2.0 * kk1 * aa2 * qq05 * tt08)
                 - 3.0 * ee1 * dd8 * hh4 * jj08
                 - 6.0 * bb1 * jj12 * cc2 * dd6
                 + 6.0 * tt16 * dd7
@@ -12800,27 +12734,37 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             + 3.0 * ee1 * aa2 * hh4 * jj08
             - 2.0 * kk1 * aa2 * dd3 * qq05 * tt08
         )
-
     if deriv > 3:
         l4 = np.zeros((n, 15))
-        uu1 = 1.0 / er**4
-        uu2 = xi**3
-        l4[:, 0] = (
-            uu1 * (ee3 - 3.0) * (ee3 - 2.0) * (ee3 - 1.0) * uu2 * aa1 ** (ee3 - 4.0)
-            + 6.0 * uu1 * uu2 * (xi + 1.0) / aa1**4
-        )
+        pw_exp1_4rho = _rpow_ew(exp1, (4.0 * rho))
+        uu1 = 1.0 / pw_exp1_4rho
+        uu2 = pw_xi_3
+        l4[:, 0] = uu1 * (ee3 - 3.0) * (ee3 - 2.0) * (ee3 - 1.0) * uu2 * _rpow_ew(
+            aa1, (ee3 - 4.0)
+        ) + (6.0 * uu1 * uu2 * (xi + 1.0)) / _rpow_int(aa1, 4)
         vv09 = ee3 - 3.0
+        pw_ll5_4 = _rpow_int(ll5, 4)
+        pw_ll5_vv09 = _rpow_ew(ll5, vv09)
+        pw_ll5_ee3m4 = _rpow_ew(ll5, (ee3 - 4.0))
         l4[:, 1] = (
-            3.0 * kk1 * ll8 * ff7 * kk2 * ll5**vv09
-            + uu1 * vv09 * ll8 * ff7 * uu2 * cc2 * ll5 ** (ee3 - 4.0)
-            - 6.0 * kk1 * kk2 * dd3 / ll5**3
-            + 6.0 * uu1 * uu2 * dd3 * cc2 / ll5**4
+            3.0 * kk1 * ll8 * ff7 * kk2 * pw_ll5_vv09
+            + uu1 * vv09 * ll8 * ff7 * uu2 * cc2 * pw_ll5_ee3m4
+            - (6.0 * kk1 * kk2 * dd3) / pw_ll5_3
+            + (6.0 * uu1 * uu2 * dd3 * cc2) / pw_ll5_4
         )
         ww11 = gg7 - 3.0
-        ww12 = cc3 ** (gg7 - 4.0)
-        ww15 = cc3**ww11
+        ww12 = _rpow_ew(cc3, (gg7 - 4.0))
+        ww15 = _rpow_ew(cc3, ww11)
+        pw_cc3_4 = _rpow_int(cc3, 4)
         l4[:, 2] = (
-            -kk1 * mm11 * oo10 * kk2 * ww15 * (log_cc3 / kk2 - bb1 * aa2 * cc2 / cc3)
+            (
+                -kk1
+                * mm11
+                * oo10
+                * kk2
+                * ww15
+                * (log_cc3 / kk2 - (bb1 * aa2 * cc2) / cc3)
+            )
             + 2.0 * kk1 * mm11 * xi * ww15
             - kk1 * ww15
             + uu1 * ww11 * mm11 * kk2 * cc2 * ww12
@@ -12828,19 +12772,19 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             - uu1 * ww11 * xi * cc2 * ww12
             + 2.0 * kk1 * kk2 * tt08
             + 4.0 * kk1 * xi * dd3 * tt08
-            - 6.0 * uu1 * kk2 * dd3 * cc2 / cc3**4
+            - (6.0 * uu1 * kk2 * dd3 * cc2) / pw_cc3_4
         )
         l4[:, 3] = (
-            4.0 * ee1 * ff7 * xi * ll5**ll8
-            + 5.0 * kk1 * ll8 * ff7 * kk2 * cc2 * ll5**vv09
-            + uu1 * vv09 * ll8 * ff7 * uu2 * hh4 * ll5 ** (ee3 - 4.0)
-            + 4.0 * ee1 * xi * dd3 / ll5**2
-            - 10.0 * kk1 * kk2 * dd3 * cc2 / ll5**3
-            + 6.0 * uu1 * uu2 * dd3 * hh4 / ll5**4
+            4.0 * ee1 * ff7 * xi * pw_ll5_ll8
+            + 5.0 * kk1 * ll8 * ff7 * kk2 * cc2 * pw_ll5_vv09
+            + uu1 * vv09 * ll8 * ff7 * uu2 * hh4 * pw_ll5_ee3m4
+            + (4.0 * ee1 * xi * dd3) / ll5**2
+            - (10.0 * kk1 * kk2 * dd3 * cc2) / pw_ll5_3
+            + (6.0 * uu1 * uu2 * dd3 * hh4) / pw_ll5_4
         )
         yy18 = log_cc3 / kk2
         l4[:, 4] = (
-            -2.0 * ee1 * oo10 * xi * mm12 * (bb1 * mm11 * cc2 * dd6 + yy18)
+            (-2.0 * ee1 * oo10 * xi * mm12 * (bb1 * mm11 * cc2 * dd6 + yy18))
             - kk1 * mm11 * oo10 * kk2 * cc2 * ww15 * (bb1 * ww11 * cc2 * dd6 + yy18)
             - 2.0 * ee1 * aa2 * mm12
             - 2.0 * ee1 * oo10 * mm12
@@ -12851,7 +12795,7 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             - 2.0 * ee1 * xi * jj08
             + 2.0 * kk1 * kk2 * cc2 * tt08
             + 8.0 * kk1 * xi * dd3 * cc2 * tt08
-            - 6.0 * kk2 * dd3 * cc2**2 / (er**4 * cc3**4)
+            - (6.0 * kk2 * dd3 * cc2**2) / (pw_exp1_4rho * pw_cc3_4)
         )
         l4[:, 5] = (
             ee1 * oo10 * xi * mm12 * tt18**2
@@ -12862,27 +12806,33 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             * oo10
             * xi
             * mm12
-            * (ee1 * aa2 * hh4 * jj08 + 2.0 * bb1 * dd8 * cc2 * dd6 - 2.0 * dd7 / xi**3)
+            * (
+                ee1 * aa2 * hh4 * jj08
+                + 2.0 * bb1 * dd8 * cc2 * dd6
+                - (2.0 * dd7) / pw_xi_3
+            )
             + 4.0 * kk1 * cc2 * ww15
             + 2.0 * uu1 * ww11 * xi * hh4 * ww12
             - 4.0 * uu1 * hh4 * ww12
             + 2.0 * ee1 * jj08
             - 4.0 * kk1 * dd3 * cc2 * tt08
             - 4.0 * kk1 * xi * cc2 * tt08
-            + 6.0 * uu1 * xi * dd3 * hh4 / cc3**4
+            + (6.0 * uu1 * xi * dd3 * hh4) / pw_cc3_4
         )
+        pw_cc3_vv09 = _rpow_ew(cc3, vv09)
+        pw_cc3_ee3m4 = _rpow_ew(cc3, (ee3 - 4.0))
         l4[:, 6] = (
-            bb1 * cc3**ff7
-            + 7.0 * ee1 * ff7 * xi * cc2 * cc3**ll8
-            + 6.0 * kk1 * ll8 * ff7 * kk2 * hh4 * cc3**vv09
-            + uu1 * vv09 * ll8 * ff7 * uu2 * qq05 * cc3 ** (ee3 - 4.0)
-            - bb1 * dd3 / cc3
-            + 7.0 * ee1 * xi * dd3 * cc2 / cc3**2
-            - 12.0 * kk1 * kk2 * dd3 * hh4 / cc3**3
-            + 6.0 * uu1 * uu2 * dd3 * qq05 / cc3**4
+            bb1 * pw_cc3_ff7
+            + 7.0 * ee1 * ff7 * xi * cc2 * pw_cc3_ll8
+            + 6.0 * kk1 * ll8 * ff7 * kk2 * hh4 * pw_cc3_vv09
+            + uu1 * vv09 * ll8 * ff7 * uu2 * qq05 * pw_cc3_ee3m4
+            - (bb1 * dd3) / cc3
+            + (7.0 * ee1 * xi * dd3 * cc2) / cc3**2
+            - (12.0 * kk1 * kk2 * dd3 * hh4) / pw_cc3_3
+            + (6.0 * uu1 * uu2 * dd3 * qq05) / pw_cc3_4
         )
         l4[:, 7] = (
-            -bb1 * cc3**oo10 * (bb1 * oo10 * cc2 * dd6 + yy18)
+            (-bb1 * pw_cc3_oo10 * (bb1 * oo10 * cc2 * dd6 + yy18))
             - 3.0 * ee1 * oo10 * xi * cc2 * mm12 * (bb1 * mm11 * cc2 * dd6 + yy18)
             - kk1 * mm11 * oo10 * kk2 * hh4 * ww15 * (bb1 * ww11 * cc2 * dd6 + yy18)
             - 3.0 * ee1 * aa2 * cc2 * mm12
@@ -12895,11 +12845,11 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             - 3.0 * ee1 * xi * cc2 * jj08
             + 2.0 * kk1 * kk2 * hh4 * tt08
             + 10.0 * kk1 * xi * dd3 * hh4 * tt08
-            - 6.0 * kk2 * dd3 * cc2**3 / (er**4 * cc3**4)
+            - (6.0 * kk2 * dd3 * pw_cc2_3) / (pw_exp1_4rho * pw_cc3_4)
         )
         ad17 = 2.0 * bb1 * dd8 * cc2 * dd6
-        ad19 = -2.0 * dd7 / xi**3
-        ad20 = cc3**oo10
+        ad19 = -(2.0 * dd7) / pw_xi_3
+        ad20 = pw_cc3_oo10
         ad21 = dd8 * dd7
         ad22 = ad21 + bb1 * mm11 * cc2 * dd6
         l4[:, 8] = (
@@ -12907,21 +12857,22 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             + ee1 * oo10 * xi * cc2 * mm12 * ad22**2
             + 2.0 * ee1 * aa2 * cc2 * mm12 * ad22
             + 2.0 * ee1 * oo10 * cc2 * mm12 * ad22
-            + bb1 * ad20 * (-ee1 * oo10 * hh4 * jj08 + ad17 + ad19)
-            + ee1 * oo10 * xi * cc2 * mm12 * (-ee1 * mm11 * hh4 * jj08 + ad17 + ad19)
+            + bb1 * ad20 * ((-ee1 * oo10 * hh4 * jj08) + ad17 + ad19)
+            + ee1 * oo10 * xi * cc2 * mm12 * ((-ee1 * mm11 * hh4 * jj08) + ad17 + ad19)
             + 4.0 * ee1 * cc2 * jj08
             - 6.0 * kk1 * dd3 * hh4 * tt08
             - 4.0 * kk1 * xi * hh4 * tt08
-            + 6.0 * xi * dd3 * cc2**3 / (er**4 * cc3**4)
+            + (6.0 * xi * dd3 * pw_cc2_3) / (pw_exp1_4rho * pw_cc3_4)
         )
         ae16 = dd8 * dd7 + bb1 * pp07 * cc2 * dd6
+        pw_ae16_3 = _rpow_int(ae16, 3)
         l4[:, 9] = (
-            -bb1 * pp08 * ae16**3
+            (-bb1 * pp08 * pw_ae16_3)
             - 3.0
             * bb1
             * pp08
             * (
-                -ee1 * pp07 * hh4 * jj08
+                (-ee1 * pp07 * hh4 * jj08)
                 + 2.0 * bb1 * dd8 * cc2 * dd6
                 - 2.0 * jj12 * dd7
             )
@@ -12932,25 +12883,26 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
                 2.0 * kk1 * pp07 * qq05 * tt08
                 - 3.0 * ee1 * dd8 * hh4 * jj08
                 - 6.0 * bb1 * jj12 * cc2 * dd6
-                + 6.0 * dd7 / xi**4
+                + (6.0 * dd7) / pw_xi_4
             )
             + 6.0 * kk1 * hh4 * tt08
-            - 6.0 * (xi + 1.0) * qq05 / (er**4 * cc3**4)
+            - (6.0 * (xi + 1.0) * qq05) / (pw_exp1_4rho * pw_cc3_4)
         )
-        af05 = cc2**4
+        pw_cc2_4 = _rpow_int(cc2, 4)
+        af05 = pw_cc2_4
         l4[:, 10] = (
-            bb1 * cc2 * cc3**ff7
-            + 7.0 * ee1 * ff7 * xi * hh4 * cc3**ll8
-            + 6.0 * kk1 * ll8 * ff7 * kk2 * qq05 * cc3**vv09
-            + uu1 * vv09 * ll8 * ff7 * uu2 * af05 * cc3 ** (ee3 - 4.0)
-            - bb1 * dd3 * cc2 / cc3
-            + 7.0 * ee1 * xi * dd3 * hh4 / cc3**2
-            - 12.0 * kk1 * kk2 * dd3 * qq05 / cc3**3
-            + 6.0 * uu1 * uu2 * dd3 * af05 / cc3**4
+            bb1 * cc2 * pw_cc3_ff7
+            + 7.0 * ee1 * ff7 * xi * hh4 * pw_cc3_ll8
+            + 6.0 * kk1 * ll8 * ff7 * kk2 * qq05 * pw_cc3_vv09
+            + uu1 * vv09 * ll8 * ff7 * uu2 * af05 * pw_cc3_ee3m4
+            - (bb1 * dd3 * cc2) / cc3
+            + (7.0 * ee1 * xi * dd3 * hh4) / cc3**2
+            - (12.0 * kk1 * kk2 * dd3 * qq05) / pw_cc3_3
+            + (6.0 * uu1 * uu2 * dd3 * af05) / pw_cc3_4
         )
         ag23 = log_cc3 / kk2 - bb1 * aa2 * cc2 * dd6
         l4[:, 11] = (
-            -bb1 * cc2 * cc3**oo10 * ag23
+            (-bb1 * cc2 * pw_cc3_oo10 * ag23)
             - 3.0 * ee1 * oo10 * xi * hh4 * mm12 * ag23
             - kk1 * mm11 * oo10 * kk2 * qq05 * ww15 * ag23
             + 4.0 * ee1 * hh4 * mm12
@@ -12964,9 +12916,13 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             - 3.0 * ee1 * xi * hh4 * jj08
             + 2.0 * kk1 * kk2 * qq05 * tt08
             + 10.0 * kk1 * xi * dd3 * qq05 * tt08
-            - 6.0 * uu1 * kk2 * dd3 * af05 / cc3**4
+            - (6.0 * uu1 * kk2 * dd3 * af05) / pw_cc3_4
         )
-        ah24 = -2.0 * dd7 / xi**3 + 2.0 * bb1 * dd8 * cc2 * dd6 + ee1 * aa2 * hh4 * jj08
+        ah24 = (
+            (-(2.0 * dd7) / pw_xi_3)
+            + 2.0 * bb1 * dd8 * cc2 * dd6
+            + ee1 * aa2 * hh4 * jj08
+        )
         ah27 = tt18**2
         l4[:, 12] = (
             bb1 * cc2 * ad20 * ah27
@@ -12982,16 +12938,16 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             + 4.0 * ee1 * hh4 * jj08
             - 6.0 * kk1 * dd3 * qq05 * tt08
             - 4.0 * kk1 * xi * qq05 * tt08
-            + 6.0 * uu1 * xi * dd3 * af05 / cc3**4
+            + (6.0 * uu1 * xi * dd3 * af05) / pw_cc3_4
         )
         l4[:, 13] = (
-            -bb1 * cc2 * pp08 * ae16**3
+            (-bb1 * cc2 * pp08 * pw_ae16_3)
             - 3.0
             * bb1
             * cc2
             * pp08
             * (
-                -ee1 * pp07 * hh4 * jj08
+                (-ee1 * pp07 * hh4 * jj08)
                 + 2.0 * bb1 * dd8 * cc2 * dd6
                 - 2.0 * jj12 * dd7
             )
@@ -13003,22 +12959,24 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
                 2.0 * kk1 * pp07 * qq05 * tt08
                 - 3.0 * ee1 * dd8 * hh4 * jj08
                 - 6.0 * bb1 * jj12 * cc2 * dd6
-                + 6.0 * dd7 / xi**4
+                + (6.0 * dd7) / pw_xi_4
             )
             + 6.0 * kk1 * qq05 * tt08
-            - 6.0 * (xi + 1.0) * cc2**4 / (er**4 * cc3**4)
+            - (6.0 * (xi + 1.0) * pw_cc2_4) / (pw_exp1_4rho * pw_cc3_4)
         )
-        aj08 = 1.0 / cc3**4
-        aj20 = 1.0 / xi**5
-        aj23 = -2.0 * jj12 * dd7 + 2.0 * bb1 * dd8 * cc2 * dd6 + ee1 * aa2 * hh4 * jj08
+        aj08 = 1.0 / pw_cc3_4
+        aj20 = 1.0 / _rpow(xi, 5.0)
+        aj23 = (
+            (-2.0 * jj12 * dd7) + 2.0 * bb1 * dd8 * cc2 * dd6 + ee1 * aa2 * hh4 * jj08
+        )
         l4[:, 14] = (
-            -jj13 * tt18**4
+            (-jj13 * _rpow_int(tt18, 4))
             - 6.0 * jj13 * aj23 * tt18**2
             - 3.0 * jj13 * aj23**2
             - 4.0
             * jj13
             * (
-                -2.0 * kk1 * aa2 * qq05 * tt08
+                (-2.0 * kk1 * aa2 * qq05 * tt08)
                 - 3.0 * ee1 * dd8 * hh4 * jj08
                 - 6.0 * bb1 * jj12 * cc2 * dd6
                 + 6.0 * tt16 * dd7
@@ -13042,7 +13000,6 @@ def _gevlss_derivs(y, mu, rho, xi, deriv):
             - 8.0 * kk1 * aa2 * qq05 * tt08
             + 6.0 * uu1 * aa2 * dd3 * af05 * aj08
         )
-
     return l0, l1, l2, l3, l4
 
 
@@ -13357,26 +13314,22 @@ class gevlss(GeneralFamily):
         mu = np.asarray(mu, dtype=float)
         z = rng.uniform(size=mu.shape[0])
         loc = mu[:, 0]
-        sigma = np.exp(mu[:, 1])
+        sigma = r_exp(mu[:, 1])
         xi = mu[:, 2].copy()
         xi[np.abs(xi) < 1e-8] = 1e-8
-        return loc + ((-np.log(z)) ** (-xi) - 1.0) * sigma / xi
+        return loc + (_rpow_ew(-np.log(z), -xi) - 1.0) * sigma / xi
 
     def residuals(self, y, fitted, type: str = "deviance") -> np.ndarray:
         """gevlss residuals (gamlss.r:1981-2000). ``fitted`` is the
         (n, 3) matrix (μ, ρ=log σ, ξ); the GEV mean is
         ``fv = μ + e^ρ·(Γ(1−ξ)−1)/ξ``."""
-        if type not in ("deviance", "pearson", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'pearson', 'response' "
-                f"for gevlss residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "pearson", "response"))
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         mu = fitted[:, 0]
         rho = fitted[:, 1]
         xi = fitted[:, 2].copy()
-        fv = mu + np.exp(rho) * (_gamma_fn(1.0 - xi) - 1.0) / xi
+        fv = mu + r_exp(rho) * (_gamma_fn(1.0 - xi) - 1.0) / xi
         eps = 1e-7
         xi[(xi >= 0) & (xi < eps)] = eps
         xi[(xi < 0) & (xi > -eps)] = -eps
@@ -13384,7 +13337,7 @@ class gevlss(GeneralFamily):
             return y - fv
         if type == "pearson":
             sd = (
-                np.exp(rho)
+                r_exp(rho)
                 / xi
                 * np.sqrt(
                     np.maximum(
@@ -13393,10 +13346,10 @@ class gevlss(GeneralFamily):
                 )
             )
             return (y - fv) / sd
-        ymr = (y - mu) * np.exp(-rho) * xi
+        ymr = (y - mu) * r_exp(-rho) * xi
         rsd = (
             (xi + 1.0) / xi * np.log(1.0 + ymr)
-            + (1.0 + ymr) ** (-1.0 / xi)
+            + _rpow_ew(1.0 + ymr, -1.0 / xi)
             + (1.0 + xi) * np.log(1.0 + xi)
             - (1.0 + xi)
         )
@@ -13406,255 +13359,531 @@ class gevlss(GeneralFamily):
         return f"gevlss(link={self._link_names!r})"
 
 
-_COX_SORT_CACHE: dict = {}
-
-
-def _cox_sort(X, d, time, n, p):
-    """Descending-time sort structure for ``_coxlpl`` — ``(order, r, nt, X, d)``
-    with ``r`` the 0-based unique-time group per (sorted) row, ``X``/``d`` the
-    sorted, contiguous design + event indicator. Depends only on time/X/d, which
-    are fixed across a fit's many ll calls, so it is memoized (keyed on a content
-    fingerprint, bounded). Mirrors the in-function sort the C caller does once."""
-    key = (
-        n,
-        p,
-        float(time[0]),
-        float(time[-1]),
-        float(time.sum()),
-        float(X[0, 0]),
-        float(X[-1, -1]),
-        int(np.asarray(d).sum()),
-    )
-    hit = _COX_SORT_CACHE.get(key)
-    if hit is not None:
-        return hit
-    order = np.argsort(-time, kind="stable")
-    ts = -time[order]  # ascending
+def _cox_sort(X, d, time):
+    """Descending-time sort structure for ``_coxlpl``: ``(order, r, nt, X,
+    d)`` with ``order`` R's ``order(y, decreasing = TRUE)`` (stable), or
+    ``None`` when the rows are already in that order, ``r`` the 0-based
+    unique-time group of each sorted row, and ``X``/``d`` the sorted,
+    contiguous design and event codes."""
+    time = np.asarray(time, float)
+    if time.size < 2 or bool(np.all(time[:-1] >= time[1:])):
+        order = None
+        ts = -time
+        Xc = np.ascontiguousarray(X)
+        dc = np.ascontiguousarray(np.asarray(d, np.int64))
+    else:
+        order = np.argsort(-time, kind="stable")
+        ts = -time[order]  # ascending
+        Xc = np.ascontiguousarray(X[order])
+        dc = np.ascontiguousarray(np.asarray(d, np.int64)[order])
     tr = np.unique(ts)
     nt = tr.size
     r = np.ascontiguousarray(np.searchsorted(tr, ts).astype(np.int64))
-    Xc = np.ascontiguousarray(X[order])
-    dc = np.ascontiguousarray(np.asarray(d, np.int64)[order])
-    val = (order, r, nt, Xc, dc)
-    if len(_COX_SORT_CACHE) > 16:
-        _COX_SORT_CACHE.clear()
-    _COX_SORT_CACHE[key] = val
-    return val
+    return order, r, nt, Xc, dc
 
 
-def _coxlpl(eta, X, d, time, deriv, d1b=None, d2b=None, D=None, eigen=None):
-    """mgcv's ``coxlpl`` C kernel (src/coxph.c:141-394): the Cox log
-    PARTIAL likelihood (Peto/Breslow tie handling) and its coefficient-
-    and smoothing-parameter derivatives, in pure numpy.
-    """
-    eta = np.asarray(eta, float)
-    X = np.asarray(X, float)
-    time = np.asarray(time, float)
-    d = np.asarray(d, int)
-    n, p = X.shape
-    M = 0 if d1b is None else d1b.shape[1]
-    order, r, nt, X, d = _cox_sort(X, d, time, n, p)
-    eta = np.ascontiguousarray(eta[order])
-    if _rs_cox_l is not None and deriv < 0:  # the many line-search l evals
-        return {"l": float(_rs_cox_l(eta, d, r, int(nt)))}
-    if _rs_cox_lpl0 is not None and 0 <= deriv <= 3:
-        # the per-iteration l/lb/lbb (+d1H/+trHid2H) evaluations: the C
-        # single-pass risk-set sweep, no (n,p,p[,M]) gXX/d1A_p temporaries
-        # (coxph.c:266-368). X/d/r are pre-sorted contiguous from the cache;
-        # d1b/d2b/eigen stay coefficient-/eigen-space.
-        lpl, g, H = _rs_cox_lpl0(eta, X, d, r, int(nt))
-        if deriv == 0:
-            return {"l": float(lpl), "lb": g, "lbb": H}
-        gamma = np.exp(eta)
-        if deriv <= 2:  # + ∂H/∂ρ matrices (original basis)
-            d1gamma = np.ascontiguousarray((X @ d1b) * gamma[:, None])
-            lpl, g, H, d1H = _rs_cox_lpl_d1(eta, X, d, r, int(nt), d1gamma)
-            return {"l": float(lpl), "lb": g, "lbb": H, "d1H": d1H}
-        val = np.asarray(eigen["values"], float)
-        vec = np.asarray(eigen["vectors"], float)
-        dvec = np.where(val > 0, 1.0 / np.where(val > 0, val, 1.0), 0.0)
-        Xp = X @ (D[:, None] * vec)
-        d1bp = vec.T @ (d1b / D[:, None])
-        d2bp = vec.T @ (d2b / D[:, None])
-        d1eta = Xp @ d1bp
-        d1gamma = d1eta * gamma[:, None]
-        nhh = M * (M + 1) // 2
-        pairs = [(a, b) for a in range(M) for b in range(a, M)]
-        d2eta = Xp @ d2bp
-        d2gamma = np.empty((n, nhh))
-        for off, (a, b) in enumerate(pairs):
-            d2gamma[:, off] = gamma * (d2eta[:, off] + d1eta[:, a] * d1eta[:, b])
-        d2H = _rs_cox_d2h(
-            np.ascontiguousarray(Xp),
-            d,
-            r,
-            int(nt),
-            eta,
-            np.ascontiguousarray(d1gamma),
-            np.ascontiguousarray(d2gamma),
-        )
-        trHid2H = np.sum(np.asarray(d2H) * dvec[:, None], 0)
-        return {"l": float(lpl), "lb": g, "lbb": H, "trHid2H": trHid2H}
-    gamma = np.exp(eta)
-    last = np.searchsorted(r, np.arange(nt), side="right") - 1
-    gamma_p = np.cumsum(gamma)[last]
-    ev = np.asarray(d, int) == 1
-    dr = np.zeros(nt)
-    np.add.at(dr, r[ev], 1.0)
-    eta_sum = np.zeros(nt)
-    np.add.at(eta_sum, r[ev], eta[ev])
+def _r_as_integer(x) -> np.ndarray:
+    """R's ``as.integer`` of a double vector: truncation toward zero."""
+    return np.trunc(np.asarray(x, dtype=float)).astype(np.int64)
 
-    lpl = float(np.sum(eta_sum - dr * np.log(gamma_p)))
-    if deriv < 0:  # C coxlpl: deriv<0 returns lp only, no b_p/A_p/g/H
-        return {"l": lpl}
-    b_p = np.cumsum(gamma[:, None] * X, 0)[last]
-    gXX = gamma[:, None, None] * X[:, :, None] * X[:, None, :]
-    A_p = np.cumsum(gXX, 0)[last]
-    g_ev = X[ev].sum(0) if ev.any() else np.zeros(p)
-    g = g_ev - np.sum((dr / gamma_p)[:, None] * b_p, 0)
-    H = -np.sum(
-        dr[:, None, None]
-        * (
-            A_p / gamma_p[:, None, None]
-            - b_p[:, :, None] * b_p[:, None, :] / (gamma_p**2)[:, None, None]
-        ),
-        0,
-    )
-    out = {"l": lpl, "lb": g, "lbb": H}
-    if deriv < 1:
-        return out
 
-    if deriv <= 2:  # ∂H/∂ρ matrices, original basis
-        d1eta = X @ d1b
-        d1gamma = d1eta * gamma[:, None]
-        d1b_p = np.cumsum(d1gamma[:, None, :] * X[:, :, None], 0)[last]
-        d1gamma_p = np.cumsum(d1gamma, 0)[last]
-        d1A_p = np.cumsum(
-            d1gamma[:, None, None, :] * gXX[..., None] / gamma[:, None, None, None], 0
-        )[last]
-        xx0 = dr / gamma_p
-        xx1 = xx0 / gamma_p
-        d1H = np.zeros((p, p, M))
-        for m in range(M):
-            xx = d1gamma_p[:, m] * xx0 / gamma_p
-            xx2 = xx1 * 2 * d1gamma_p[:, m] / gamma_p
-            term = (
-                xx1[:, None, None]
-                * (
-                    d1b_p[:, :, None, m] * b_p[:, None, :]
-                    + b_p[:, :, None] * d1b_p[:, None, :, m]
-                )
-                - xx2[:, None, None] * b_p[:, :, None] * b_p[:, None, :]
-                + xx[:, None, None] * A_p
-                - xx0[:, None, None] * d1A_p[:, :, :, m]
-            )
-            d1H[:, :, m] = term.sum(0)
-        out["d1H"] = d1H
-        return out
+def _r_unique(v) -> np.ndarray:
+    """R's ``unique`` of a double vector: its distinct values in order of
+    first appearance."""
+    v = np.asarray(v, dtype=float)
+    _, first = np.unique(v, return_index=True)
+    return v[np.sort(first)]
 
+
+def _r_match(x, table) -> np.ndarray:
+    """R's ``match(x, table)`` for values all present in the distinct
+    ``table``, 0-based."""
+    table = np.asarray(table, dtype=float)
+    st = np.argsort(table, kind="stable")
+    return st[np.searchsorted(table[st], np.asarray(x, dtype=float))].astype(np.int64)
+
+
+def _coxlpl_eigenbasis(Xf, d1b, d2b, D, eigen):
+    """What R's ``ll`` does before its ``deriv = 4`` ``coxlpl`` calls
+    (R/coxph.r:284-292, 336-339): the design and the coefficient
+    derivatives in the eigenbasis of the preconditioned penalized
+    Hessian, ``X %*% (ev$vectors*D)``, ``t(ev$vectors) %*% (d1b/D)`` and
+    ``t(ev$vectors) %*% (d2b/D)`` through R's matprod, and ``d``, each
+    positive eigenvalue inverted and the rest 0. ``Xf`` is the design
+    column-major."""
     val = np.asarray(eigen["values"], float)
     vec = np.asarray(eigen["vectors"], float)
+    D = np.asarray(D, float)
+    Xp = r_matprod(Xf, vec * D[:, None])
+    d1bp = r_matprod(vec.T, np.asarray(d1b, float) / D[:, None])
+    d2bp = r_matprod(vec.T, np.asarray(d2b, float) / D[:, None])
     dvec = np.where(val > 0, 1.0 / np.where(val > 0, val, 1.0), 0.0)
-    Xp = X @ (D[:, None] * vec)
-    d1bp = vec.T @ (d1b / D[:, None])
-    d2bp = vec.T @ (d2b / D[:, None])
-    gXXp = gamma[:, None, None] * Xp[:, :, None] * Xp[:, None, :]
-    b_p = np.cumsum(gamma[:, None] * Xp, 0)[last]
-    A_p = np.cumsum(gXXp, 0)[last]
-    Adiag = np.diagonal(A_p, axis1=1, axis2=2)
-    d1eta = Xp @ d1bp
-    d1gamma = d1eta * gamma[:, None]
-    d1gamma_p = np.cumsum(d1gamma, 0)[last]
-    d1b_p = np.cumsum(d1gamma[:, None, :] * Xp[:, :, None], 0)[last]
-    d1A_p = np.cumsum(
-        d1gamma[:, None, None, :] * gXXp[..., None] / gamma[:, None, None, None], 0
-    )[last]
-    d1Adiag = np.diagonal(d1A_p, axis1=1, axis2=2)  # (nt,M,p)
-    nhh = M * (M + 1) // 2
-    pairs = [(a, b) for a in range(M) for b in range(a, M)]
-    d2eta = Xp @ d2bp
-    d2gamma = np.empty((n, nhh))
-    for off, (a, b) in enumerate(pairs):
-        d2gamma[:, off] = gamma * (d2eta[:, off] + d1eta[:, a] * d1eta[:, b])
-    d2gamma_p = np.cumsum(d2gamma, 0)[last]
-    d2b_p = np.cumsum(d2gamma[:, None, :] * Xp[:, :, None], 0)[last]
-    d2ldA_p = np.cumsum(d2gamma[:, None, :] * (Xp**2)[:, :, None], 0)[last]
-    xx = dr / gamma_p
-    xx0 = xx / gamma_p
-    xx1 = xx0 / gamma_p
-    xx2 = xx1 / gamma_p
-    d2H = np.zeros((p, nhh))
-    for off, (m, k) in enumerate(pairs):
-        xx3 = -2 * xx1 * d1gamma_p[:, m]
-        contrib = (
-            xx3[:, None] * (Adiag * d1gamma_p[:, k][:, None] + 2 * d1b_p[:, :, k] * b_p)
-            + xx0[:, None]
-            * (
-                d1Adiag[:, m, :] * d1gamma_p[:, k][:, None]
-                + Adiag * d2gamma_p[:, off][:, None]
-                + d2b_p[:, :, off] * b_p
-                + 2 * d1b_p[:, :, k] * d1b_p[:, :, m]
-                + b_p * d2b_p[:, :, off]
-            )
-            + xx0[:, None] * d1gamma_p[:, m][:, None] * d1Adiag[:, k, :]
-            - xx[:, None] * d2ldA_p[:, :, off]
-            + 6
-            * xx2[:, None]
-            * d1gamma_p[:, m][:, None]
-            * b_p
-            * b_p
-            * d1gamma_p[:, k][:, None]
-            - 2
-            * xx1[:, None]
-            * (
-                2 * d1b_p[:, :, m] * b_p * d1gamma_p[:, k][:, None]
-                + b_p * b_p * d2gamma_p[:, off][:, None]
-            )
-        )
-        d2H[:, off] = contrib.sum(0)
-    out["trHid2H"] = np.sum(d2H * dvec[:, None], 0)
-    return out
+    return Xp, d1bp, d2bp, dvec
 
 
-def _coxpp(eta, X, d, time):
-    """mgcv's ``coxpp`` C kernel (src/coxph.c:61-137): baseline cumulative
-    hazard ``h``, its variance ``q``, the Kaplan-Meier hazard ``km`` and
-    the ``a`` vectors used for survival-curve standard errors. Reduces to
-    reverse-cumulative sums of the same risk-set quantities ``_coxlpl``
-    forms. Sorts internally; ``r`` is the 0-based unique-time index per
-    (original-order) row."""
-    eta = np.asarray(eta, float)
-    X = np.asarray(X, float)
-    time = np.asarray(time, float)
-    d = np.asarray(d, int)
+def _cox_l_py(eta, d, r, nt):
+    """``cox_l``'s twin, coxph.c:266-321 with ``deriv < 0``: the running
+    ``gamma_p`` back in time and each unique time's ``eta_sum - dr *
+    log(gamma_p)`` contracted, added to ``lpl``."""
+    n = eta.size
+    lpl = 0.0
+    gamma_p = 0.0
+    i = 0
+    for j in range(nt):
+        eta_sum = 0.0
+        dr = 0.0
+        while i < n and r[i] == j:
+            gamma_p += math.exp(eta[i])
+            if d[i] == 1:
+                dr += 1.0
+                eta_sum += eta[i]
+            i += 1
+        lpl += _rfma(-dr, math.log(gamma_p), eta_sum)
+    return lpl
+
+
+def _cox_sym_upper(A):
+    """Each strict lower-triangle entry of the last two axes set from its
+    upper-triangle mirror, as coxph.c:372-377 completes ``H`` and ``d1H``."""
+    il = np.tril_indices(A.shape[-1], -1)
+    A[..., il[0], il[1]] = A[..., il[1], il[0]]
+    return A
+
+
+def _cox_lpl0_py(eta, X, d, r, nt):
+    """``cox_lpl0``'s twin, coxph.c:266-327 and 372 with ``deriv = 0``:
+    ``lpl``, ``g`` and ``H`` from the running risk-set sums ``gamma_p``,
+    ``b_p`` and ``A_p``, rows in decreasing time. Each ``b_p += gamma*X``
+    and ``A_p += (gamma*X_k)*X_m`` is one contracted multiply-add, as
+    ``g += -dr/gamma_p*b_p``; ``H``'s update divides after multiplying, in
+    the C's order. Only the upper triangle is accumulated into ``H``'s
+    result; the lower is its mirror."""
     n, p = X.shape
-    order = np.argsort(-time, kind="stable")  # descending time
-    eta = eta[order]
-    X = X[order]
-    time = time[order]
-    d = d[order]
     gamma = np.exp(eta)
-    tr_neg = np.unique(-time)
-    nt = tr_neg.size
-    tr = -tr_neg
-    r_sorted = np.searchsorted(tr_neg, -time)
-    last = np.searchsorted(r_sorted, np.arange(nt), side="right") - 1
-    r = np.empty(n, int)
-    r[order] = r_sorted  # back to original row order
+    lpl = 0.0
+    gamma_p = 0.0
+    b_p = np.zeros(p)
+    A_p = np.zeros((p, p))
+    g = np.zeros(p)
+    H = np.zeros((p, p))
+    i = 0
+    for j in range(nt):
+        eta_sum = 0.0
+        dr = 0.0
+        while i < n and r[i] == j:
+            gi = gamma[i]
+            gamma_p += gi
+            xi = X[i]
+            if d[i] == 1:
+                dr += 1.0
+                eta_sum += eta[i]
+                g += xi
+            b_p = _rfma_vec(gi, xi, b_p)
+            A_p = _rfma_vec((gi * xi)[:, None], xi[None, :], A_p)
+            i += 1
+        lpl += _rfma(-dr, math.log(gamma_p), eta_sum)
+        g = _rfma_vec(-(dr / gamma_p), b_p, g)
+        H += -dr * A_p / gamma_p + dr * b_p[:, None] * b_p[None, :] / (
+            gamma_p * gamma_p
+        )
+    return lpl, g, _cox_sym_upper(H)
+
+
+def _cox_lpl_d1_py(eta, X, d, r, nt, d1gamma):
+    """``cox_lpl_d1``'s twin, coxph.c:266-340 and 372-377 with ``deriv``
+    1 or 2: :func:`_cox_lpl0_py`'s ``lpl``, ``g`` and ``H`` and the
+    derivatives ``d1H`` (p, p, M) of ``H`` from the running ``d1gamma_p``,
+    ``d1b_p`` and ``d1A_p``, each accumulated as one contracted
+    multiply-add. Each unique time's ``d1H`` term is evaluated as clang
+    contracts coxph.c:337-338 on arm64: the left product of each sum fused,
+    the right one rounded as its addend, the rest chained."""
+    n, p = X.shape
+    M = d1gamma.shape[1]
+    gamma = np.exp(eta)
+    lpl = 0.0
+    gamma_p = 0.0
+    b_p = np.zeros(p)
+    A_p = np.zeros((p, p))
+    g = np.zeros(p)
+    H = np.zeros((p, p))
+    d1gamma_p = np.zeros(M)
+    d1b_p = np.zeros((p, M))
+    d1A_p = np.zeros((M, p, p))
+    d1H = np.zeros((p, p, M))
+    i = 0
+    for j in range(nt):
+        eta_sum = 0.0
+        dr = 0.0
+        while i < n and r[i] == j:
+            gi = gamma[i]
+            gamma_p += gi
+            xi = X[i]
+            d1i = d1gamma[i]
+            if d[i] == 1:
+                dr += 1.0
+                eta_sum += eta[i]
+                g += xi
+            b_p = _rfma_vec(gi, xi, b_p)
+            A_p = _rfma_vec((gi * xi)[:, None], xi[None, :], A_p)
+            d1gamma_p += d1i
+            d1b_p = _rfma_vec(d1i[None, :], xi[:, None], d1b_p)
+            d1A_p = _rfma_vec(
+                (d1i[:, None] * xi[None, :])[:, :, None], xi[None, None, :], d1A_p
+            )
+            i += 1
+        lpl += _rfma(-dr, math.log(gamma_p), eta_sum)
+        g = _rfma_vec(-(dr / gamma_p), b_p, g)
+        H += -dr * A_p / gamma_p + dr * b_p[:, None] * b_p[None, :] / (
+            gamma_p * gamma_p
+        )
+        xx0 = dr / gamma_p
+        for m in range(M):
+            xx = d1gamma_p[m] * xx0 / gamma_p
+            xx1 = xx0 / gamma_p
+            xx2 = xx1 * 2.0 * d1gamma_p[m] / gamma_p
+            pin = _rfma_vec(
+                d1b_p[:, m][:, None], b_p[None, :], b_p[:, None] * d1b_p[:, m][None, :]
+            )
+            v = _rfma_vec(xx1, pin, -(xx2 * b_p[:, None] * b_p[None, :]))
+            v = _rfma_vec(xx, A_p, v)
+            v = _rfma_vec(-xx0, d1A_p[m], v)
+            d1H[:, :, m] += v
+    _cox_sym_upper(H)
+    _cox_sym_upper(np.moveaxis(d1H, 2, 0))
+    return lpl, g, H, d1H
+
+
+def _cox_d2h_py(X, d, r, nt, eta, d1gamma, d2gamma):
+    """``cox_d2h``'s twin, coxph.c:266-368 with ``deriv = 3``: the second
+    derivatives ``d2H`` (p, M(M+1)/2) of ``H``'s leading diagonal, from the
+    running ``b_p``, ``A_p``'s and ``d1A_p``'s diagonals, ``d1b_p``,
+    ``d2b_p`` and ``d2ldA_p``, each accumulated as one contracted
+    multiply-add. Each unique time's term is evaluated as clang contracts
+    coxph.c:351-362 on arm64."""
+    n, p = X.shape
+    M = d1gamma.shape[1]
+    nhh = d2gamma.shape[1]
+    gamma = np.exp(eta)
+    gamma_p = 0.0
+    b_p = np.zeros(p)
+    adiag = np.zeros(p)
+    d1gamma_p = np.zeros(M)
+    d1b_p = np.zeros((p, M))
+    d1adiag = np.zeros((p, M))
+    d2gamma_p = np.zeros(nhh)
+    d2b_p = np.zeros((p, nhh))
+    d2lda_p = np.zeros((p, nhh))
+    d2H = np.zeros((p, nhh))
+    i = 0
+    for j in range(nt):
+        dr = 0.0
+        while i < n and r[i] == j:
+            gi = gamma[i]
+            gamma_p += gi
+            xi = X[i]
+            d1i = d1gamma[i]
+            d2i = d2gamma[i]
+            if d[i] == 1:
+                dr += 1.0
+            b_p = _rfma_vec(gi, xi, b_p)
+            adiag = _rfma_vec(gi * xi, xi, adiag)
+            d1gamma_p += d1i
+            d1b_p = _rfma_vec(d1i[None, :], xi[:, None], d1b_p)
+            d1adiag = _rfma_vec(d1i[None, :] * xi[:, None], xi[:, None], d1adiag)
+            d2gamma_p += d2i
+            d2b_p = _rfma_vec(d2i[None, :], xi[:, None], d2b_p)
+            d2lda_p = _rfma_vec(d2i[None, :] * xi[:, None], xi[:, None], d2lda_p)
+            i += 1
+        xx = dr / gamma_p
+        xx0 = xx / gamma_p
+        xx1 = xx0 / gamma_p
+        xx2 = xx1 / gamma_p
+        bl = b_p
+        off = 0
+        for m in range(M):
+            xx3 = -2.0 * xx1 * d1gamma_p[m]
+            for k in range(m, M):
+                inner1 = _rfma_vec(adiag, d1gamma_p[k], (2.0 * d1b_p[:, k]) * bl)
+                big5 = _rfma_vec(d1adiag[:, m], d1gamma_p[k], adiag * d2gamma_p[off])
+                big5 = _rfma_vec(d2b_p[:, off], bl, big5)
+                big5 = _rfma_vec(2.0 * d1b_p[:, k], d1b_p[:, m], big5)
+                big5 = _rfma_vec(bl, d2b_p[:, off], big5)
+                inner6 = _rfma_vec(
+                    (2.0 * d1b_p[:, m]) * bl, d1gamma_p[k], (bl * bl) * d2gamma_p[off]
+                )
+                v = _rfma_vec(xx3, inner1, xx0 * big5)
+                v = _rfma_vec(xx0 * d1gamma_p[m], d1adiag[:, k], v)
+                v = _rfma_vec(-xx, d2lda_p[:, off], v)
+                t5 = (((6.0 * xx2) * d1gamma_p[m]) * bl) * bl
+                v = _rfma_vec(t5, d1gamma_p[k], v)
+                v = _rfma_vec(-(2.0 * xx1), inner6, v)
+                d2H[:, off] += v
+                off += 1
+    return d2H
+
+
+def _coxlpl_c(eta, X, Xf, d, r, nt, deriv, d1b=None, d2b=None):
+    """mgcv's ``coxlpl`` C kernel (src/coxph.c:141-394): the Cox log
+    PARTIAL likelihood (Peto/Breslow tie handling) of one stratum's rows
+    in decreasing time, and its coefficient- and smoothing-parameter
+    derivatives, on what R's ``ll`` hands the C: ``eta`` the linear
+    predictor, ``X`` the design C-contiguous and ``Xf`` the same rows
+    column-major (for ``deriv`` 3 the eigenbasis design, with ``d1b`` and
+    ``d2b`` in that basis), ``d`` the event codes, ``r`` each row's 0-based
+    unique-time group and ``nt`` the number of groups. Returns ``l``; for
+    ``deriv`` 0-2 also ``lb`` and ``lbb``, and for 1-2 ``d1H`` (p, p, M);
+    for 3 ``d2H`` (p, M(M+1)/2) alone, since the C's ``l``, ``g`` and ``H``
+    of that call, in the eigenbasis, go unread (gam.fit5 takes only
+    ``trHid2H`` from it, gam.fit4.r:1282,1374).
+
+    The products are the C's: ``d1eta = X %*% d1beta`` and ``d2eta``
+    through ``mgcv_mmult``'s dgemm, ``d1gamma = d1eta*gamma`` and
+    ``d2gamma = gamma*(d2eta + d1eta_j*d1eta_k)``, its inner multiply-add
+    contracted (coxph.c:209-238). The risk-set sweep (coxph.c:266-368) is
+    one pass back in time keeping running sums, with no (n, p, p[, M])
+    temporaries.
+    """
+    from ._rblas import dgemm
+
+    eta = np.ascontiguousarray(eta, dtype=float)
+    X = np.ascontiguousarray(X, dtype=float)
+    d = np.ascontiguousarray(d, dtype=np.int64)
+    r = np.ascontiguousarray(r, dtype=np.int64)
+    nt = int(nt)
+    if deriv < 0:  # the many line-search l evals
+        return {"l": float((_rs_cox_l or _cox_l_py)(eta, d, r, nt))}
+    if deriv == 0:
+        lpl, g, H = (_rs_cox_lpl0 or _cox_lpl0_py)(eta, X, d, r, nt)
+        return {"l": float(lpl), "lb": np.asarray(g), "lbb": np.asarray(H)}
+    gamma = np.exp(eta)
+    if Xf is None:
+        Xf = np.asfortranarray(X)
+    d1eta = dgemm(1.0, Xf, np.asarray(d1b, float))
+    d1gamma = np.ascontiguousarray(d1eta * gamma[:, None])
+    if deriv <= 2:  # with the dH/drho matrices
+        lpl, g, H, d1H = (_rs_cox_lpl_d1 or _cox_lpl_d1_py)(eta, X, d, r, nt, d1gamma)
+        return {
+            "l": float(lpl),
+            "lb": np.asarray(g),
+            "lbb": np.asarray(H),
+            "d1H": np.asarray(d1H),
+        }
+    M = d1gamma.shape[1]
+    d2eta = dgemm(1.0, Xf, np.asarray(d2b, float))
+    pairs = [(a, b) for a in range(M) for b in range(a, M)]
+    d2gamma = np.empty((eta.size, len(pairs)))
+    for off, (a, b) in enumerate(pairs):
+        d2gamma[:, off] = gamma * _rfma_vec(d1eta[:, a], d1eta[:, b], d2eta[:, off])
+    d2H = (_rs_cox_d2h or _cox_d2h_py)(
+        X, d, r, nt, eta, d1gamma, np.ascontiguousarray(d2gamma)
+    )
+    return {"d2H": np.asarray(d2H)}
+
+
+def _coxlpl(
+    eta,
+    X,
+    d,
+    time,
+    deriv,
+    d1b=None,
+    d2b=None,
+    D=None,
+    eigen=None,
+    srt=None,
+    Xf=None,
+):
+    """mgcv's ``coxlpl`` on one stratum in any row order: the rows sorted
+    by :func:`_cox_sort` (``srt`` when the caller has it, with ``Xf`` its
+    design column-major), then :func:`_coxlpl_c`; for ``deriv`` 3 the
+    design first moves to the eigenbasis ``D`` and ``eigen`` give, as
+    R's ``ll`` moves it, and ``trHid2H`` is ``colSums(d2H*d)``.
+    """
+    X = np.asarray(X, float)
+    order, r, nt, Xc, dc = (
+        _cox_sort(X, np.asarray(d, int), np.asarray(time, float))
+        if srt is None
+        else srt
+    )
+    eta = np.asarray(eta, float)
+    eta = eta if order is None else eta[order]
+    if Xf is None:
+        Xf = np.asfortranarray(Xc)
+    if deriv == 3:
+        Xp, d1bp, d2bp, dvec = _coxlpl_eigenbasis(Xf, d1b, d2b, D, eigen)
+        res = _coxlpl_c(eta, Xp, Xp, dc, r, nt, 3, d1bp, d2bp)
+        res["trHid2H"] = r_colsums(res.pop("d2H") * dvec[:, None])
+        return res
+    return _coxlpl_c(eta, Xc, Xf, dc, r, nt, deriv, d1b)
+
+
+def _coxpp(eta, X, d, r, nt):
+    """mgcv's ``coxpp`` C kernel (src/coxph.c:61-137) on rows in decreasing
+    time: ``r`` the 0-based unique-time group of each row (non-decreasing),
+    ``d`` the event codes (``as.integer(wt)``, counted per group as the C
+    counts them). Returns the cumulative hazard ``h``, its variance ``q``,
+    the Kaplan-Meier hazard ``km`` and the ``a`` vectors, one row per unique
+    time. ``gamma`` is ``exp(eta)``, or 1 when ``X`` has no columns; each
+    ``b += X*gamma`` and ``a = a_next + b*x`` is one contracted multiply-add
+    in the C's order, and ``q`` accumulates ``(dc/gamma_p)/gamma_p``."""
+    eta = np.ascontiguousarray(eta, dtype=float)
+    X = np.ascontiguousarray(X, dtype=float)
+    d = np.ascontiguousarray(d, dtype=np.int64)
+    r = np.ascontiguousarray(r, dtype=np.int64)
+    n, p = X.shape
+    nt = int(nt)
+    if _rs_cox_pp is not None:
+        h, q, km, a = _rs_cox_pp(eta, X, d, r, nt)
+        return {
+            "h": np.asarray(h),
+            "q": np.asarray(q),
+            "km": np.asarray(km),
+            "a": np.asarray(a),
+        }
+    gamma = np.exp(eta) if p > 0 else np.ones(n)
+    last = np.searchsorted(r, np.arange(nt), side="right") - 1
     gamma_p = np.cumsum(gamma)[last]
     gamma_np = (last + 1).astype(float)
-    b_p = np.cumsum(gamma[:, None] * X, 0)[last] if p else np.zeros((nt, 0))
-    dr = np.zeros(nt)
-    np.add.at(dr, r_sorted[d == 1], 1.0)  # sorted-order events
+    dc = np.zeros(nt, dtype=np.int64)
+    np.add.at(dc, r, d)
+    b = np.zeros((nt, p))
+    bj = np.zeros(p)
+    for i in range(n):
+        bj = _rfma_vec(X[i], gamma[i], bj)
+        b[r[i]] = bj
+    x = dc / gamma_p
+    h = np.cumsum(x[::-1])[::-1]
+    km = np.cumsum((dc / gamma_np)[::-1])[::-1]
+    x = x / gamma_p
+    q = np.cumsum(x[::-1])[::-1]
+    a = np.zeros((nt, p))
+    if nt:
+        a[nt - 1] = b[nt - 1] * x[nt - 1]
+        for j in range(nt - 2, -1, -1):
+            a[j] = _rfma_vec(b[j], x[j], a[j + 1])
+    return {"h": h, "q": q, "km": km, "a": a}
 
-    def _rev(a):
-        return np.cumsum(a[::-1], 0)[::-1]
 
-    h = _rev(dr / gamma_p)
-    km = _rev(dr / gamma_np)
-    q = _rev(dr / gamma_p**2)
-    a = _rev(b_p * (dr / gamma_p**2)[:, None]) if p else np.zeros((nt, 0))
-    return {"tr": tr, "h": h, "q": q, "km": km, "nt": nt, "r": r, "a": a}
+def _cox_hazard(y, X, beta, wt, offset=0.0):
+    """mgcv cox.ph's ``hazard`` (coxph.r:80-162) on rows in decreasing time
+    (with strata, by decreasing stratum and then decreasing time): ``eta
+    <- X %*% beta + offset`` and the ``coxpp`` pieces with ``d =
+    as.integer(wt)``, per stratum when ``y`` is the two-column ``cbind(time,
+    stratum)`` response. ``tr``, ``h``, ``q``, ``km`` and ``a`` run over
+    the unique times of each stratum in turn, ``tr_strat`` naming each
+    time's stratum. ``r`` is R's 0-based ``match(y, tr)``, which with
+    strata indexes the stratum's own times; ``rg`` indexes each row's time
+    in ``tr`` itself. Also returns ``eta`` and ``strat``, from which
+    :func:`_cox_residual_matrices` forms ``hazard``'s ``Rs`` and ``Rc``."""
+    y = np.asarray(y, dtype=float)
+    X = np.asarray(X, dtype=float)
+    wt = np.asarray(wt, dtype=float)
+    strat = None
+    if y.ndim == 2:
+        y, strat = y[:, 0], y[:, 1]
+    n, p = X.shape
+    if p:
+        eta = r_matvec(np.asfortranarray(X), np.asarray(beta, dtype=float))
+        eta = eta + np.broadcast_to(np.asarray(offset, dtype=float), (n,))
+    else:
+        eta = np.zeros(n)
+    d = _r_as_integer(wt)
+    if strat is None:
+        tr = _r_unique(y)
+        nt = tr.size
+        r = _r_match(y, tr)
+        out = _coxpp(eta, X, d, r, nt)
+        out.update(tr=tr, nt=nt, r=r, rg=r, eta=eta, strat=None, tr_strat=None)
+        return out
+    levs = _r_unique(strat)
+    trs = [_r_unique(y[strat == lev]) for lev in levs]
+    tr = np.concatenate(trs)
+    tr_strat = np.concatenate([np.full(t.size, lev) for lev, t in zip(levs, trs)])
+    nt = tr.size
+    h, q, km = np.zeros(nt), np.zeros(nt), np.zeros(nt)
+    a = np.zeros((nt, p))
+    r = np.zeros(n, dtype=np.int64)
+    rg = np.zeros(n, dtype=np.int64)
+    for lev in levs:
+        ind = np.flatnonzero(strat == lev)
+        trind = np.flatnonzero(tr_strat == lev)
+        r0 = _r_match(y[ind], tr[trind])
+        oo = _coxpp(eta[ind], X[ind], d[ind], r0, trind.size)
+        h[trind], q[trind], km[trind] = oo["h"], oo["q"], oo["km"]
+        a[trind] = oo["a"]
+        r[ind] = r0
+        rg[ind] = trind[r0]
+    return {
+        "tr": tr,
+        "h": h,
+        "q": q,
+        "a": a,
+        "nt": nt,
+        "r": r,
+        "rg": rg,
+        "km": km,
+        "eta": eta,
+        "strat": strat,
+        "tr_strat": tr_strat,
+    }
+
+
+def _cox_residual_block(X, gamma, wt, drift_guard):
+    """One stratum of ``hazard``'s residual matrices (coxph.r:115-125,
+    145-155): Schoenfeld ``(X - apply(gamma*X, 2, cumsum)/cumsum(gamma))
+    *wt`` and score the reverse column cumulative sums of that, less the
+    penalization drift ``drift[i]*R[1, ]``, ``drift`` the constant
+    interpolation (``approx(rule = 2)``) of ``seq(1, 0, length =
+    sum(wt != 0))`` at the rows with ``wt != 0``. With ``drift_guard`` (the
+    stratified branch) a stratum without events keeps its sums; without it
+    ``approx`` stops, as unstratified R does."""
+    cg = r_cumsum(gamma[:, None] * X, axis=0)
+    S = (X - cg / r_cumsum(gamma)[:, None]) * wt[:, None]
+    R = r_cumsum(S[::-1], axis=0)[::-1]
+    n = X.shape[0]
+    x = np.flatnonzero(wt != 0) + 1
+    m = x.size
+    if m == 0:
+        if drift_guard:
+            return S, R
+        raise ValueError("zero non-NA points")
+    # seq.default(1, 0, length.out = m): c(from, from + seq_len(m - 2) *
+    # (del/n1), to), each operation rounded as R's vector arithmetic rounds it
+    if m == 1:
+        dx = np.array([1.0])
+    else:
+        n1 = m - 1
+        dx = np.concatenate([[1.0], 1.0 + np.arange(1, n1) * (-1.0 / n1), [0.0]])
+    # approx(x, dx, xout = 1:n, method = "constant", rule = 2): dx at the
+    # last x at or below each point, dx[1] below x[1]
+    pos = np.maximum(np.searchsorted(x, np.arange(1, n + 1), side="right") - 1, 0)
+    drift = dx[pos]
+    return S, R - drift[:, None] * R[0, :][None, :]
+
+
+def _cox_residual_matrices(X, eta, wt, strat=None):
+    """The Schoenfeld and score residual matrices of mgcv cox.ph's
+    ``hazard`` (coxph.r:115-125, 145-158), on rows in decreasing time (by
+    stratum when ``strat`` is given) with ``eta`` the linear predictor:
+    :func:`_cox_residual_block` over the whole fit, or over each stratum,
+    with the Schoenfeld rows NA where ``wt == 0``. The cumulative sums are
+    R's ``cumsum``."""
+    X = np.asarray(X, dtype=float)
+    if X.shape[1] == 0:
+        return X.copy(), X.copy()
+    wt = np.asarray(wt, dtype=float)
+    gamma = r_exp(np.asarray(eta, dtype=float))
+    if strat is None:
+        S, R = _cox_residual_block(X, gamma, wt, drift_guard=False)
+    else:
+        S, R = X.copy(), X.copy()
+        for lev in _r_unique(strat):
+            ind = np.flatnonzero(strat == lev)
+            S[ind], R[ind] = _cox_residual_block(
+                X[ind], gamma[ind], wt[ind], drift_guard=True
+            )
+    S[wt == 0, :] = NA_REAL
+    return S, R
 
 
 def _coxpred(Xnew, tnew, beta, off, Vb, a, h, q, tr):
@@ -13662,27 +13891,49 @@ def _coxpred(Xnew, tnew, beta, off, Vb, a, h, q, tr):
     function and its s.e. for new ``(Xnew, tnew)`` given the fitted
     baseline-hazard pieces (``a``, ``h``, ``q``, unique times ``tr``).
     New data must arrive in DESCENDING time order (the interval pointer
-    advances monotonically); the caller sorts and unsorts."""
+    advances monotonically); the caller sorts and unsorts.
+
+    Each row's ``eta += x*beta``, ``v = a - x*h`` and ``vVv += x*v`` is
+    one contracted multiply-add as R's build compiles the C, accumulated in
+    the C's order. ``x += v*Vb`` runs over contiguous memory, so clang
+    vectorizes it: for ``p >= 8`` the first ``8 floor(p/8)`` products
+    rounded and added in order, the rest fused. The rows are independent,
+    so they run together."""
     Xnew = np.asarray(Xnew, float)
-    n = Xnew.shape[0]
+    n, p = Xnew.shape
     nt = tr.size
-    s = np.zeros(n)
-    se = np.zeros(n)
-    ir = 0
+    beta = np.asarray(beta, float)
+    Vb = np.asarray(Vb, float)
+    ir = np.empty(n, dtype=int)
+    k = 0
     for i in range(n):
-        while ir < nt and tnew[i] < tr[ir]:
-            ir += 1
-        if ir == nt:  # earlier than every fit time
-            s[i] = 1.0
-            se[i] = 0.0
-            continue
-        hi = h[ir]
-        eta = float(Xnew[i] @ beta)
-        v = a[ir] - Xnew[i] * hi
-        exp_eta = np.exp(eta + off[i])
-        s[i] = np.exp(-hi * exp_eta)
-        vVv = float(v @ Vb @ v)
-        se[i] = exp_eta * s[i] * np.sqrt(max(q[ir] + vVv, 0.0))
+        while k < nt and tnew[i] < tr[k]:
+            k += 1
+        ir[i] = k
+    s = np.ones(n)
+    se = np.zeros(n)
+    rows = np.flatnonzero(ir < nt)
+    if rows.size == 0:
+        return s, se
+    X = Xnew[rows]
+    hi = np.asarray(h, float)[ir[rows]]
+    eta = np.zeros(rows.size)
+    for j in range(p):
+        eta = _rfma_vec(X[:, j], beta[j], eta)
+    v = _rfma_vec(-X, hi[:, None], np.asarray(a, float)[ir[rows]])
+    exp_eta = np.exp(eta + np.asarray(off, float)[rows])
+    s[rows] = np.exp(-hi * exp_eta)
+    vVv = np.zeros(rows.size)
+    nv = p // 8 * 8
+    for c in range(p):
+        x = np.zeros(rows.size)
+        for r in range(nv):
+            x = x + v[:, r] * Vb[r, c]
+        for r in range(nv, p):
+            x = _rfma_vec(v[:, r], Vb[r, c], x)
+        vVv = _rfma_vec(x, v[:, c], vVv)
+    with np.errstate(invalid="ignore"):
+        se[rows] = exp_eta * s[rows] * np.sqrt(np.asarray(q, float)[ir[rows]] + vVv)
     return s, se
 
 
@@ -13690,11 +13941,13 @@ class cox_ph(GeneralFamily):
     """Cox proportional-hazards general family — mgcv ``cox.ph()``
     (coxph.r). A SINGLE linear predictor (``n_lp == 1``), the intercept
     dropped (the baseline hazard absorbs it), fit by partial likelihood
-    over risk sets. The response is the event time; the prior
-    ``weights`` are the censoring indicator (1 = event, 0 = censored).
+    over risk sets. The response is the event time, or for a stratified
+    fit ``cbind(time, stratum)`` with a numeric stratum code, each stratum
+    with its own baseline hazard; the prior ``weights`` are the censoring
+    indicator (1 = event, 0 = censored).
 
     Unlike the gamlss families the likelihood is supplied directly by
-    :func:`_coxlpl` (its own gradient/Hessian and smoothing-parameter
+    :func:`_coxlpl_c` (its own gradient/Hessian and smoothing-parameter
     derivatives), not through :func:`gamlss_gH`. ``ll`` reconstructs the
     raw penalized Hessian from gam.fit5's preconditioned Cholesky pieces
     (``fh``/``D``) at deriv 4 to match mgcv's own eigen-decomposition of
@@ -13707,6 +13960,8 @@ class cox_ph(GeneralFamily):
     n_lp = 1
     available_derivs = 2
     drop_intercept = True
+    # a cbind(time, stratum) response arrives as R's two-column G$y
+    cbind_response = True
 
     def __init__(self, link="identity"):
         if link != "identity":
@@ -13717,6 +13972,56 @@ class cox_ph(GeneralFamily):
         super().__init__([IdentityLink()])
         self._fit_ctx = None
         self._cox_data = None
+        self._ll_sort_ctx = None
+
+    def _ll_sort(self, y, strat, X, wt, d):
+        """The sort structure of this fit's rows, kept between ``ll`` calls:
+        a fit evaluates ``ll`` many times on one response and one set of
+        weights, and on each design array many times in a row. One block
+        per stratum (one for an unstratified fit): its rows ``ind`` (None
+        for all), :func:`_cox_sort` of them, and their design column-major
+        (``Xf``, formed when first needed); also the whole design
+        column-major and whether R's matprod takes its BLAS path on it. The
+        time order is formed again only for a different response, strata or
+        weights, the designs only for a different design array."""
+
+        def same(a, b):
+            if a is None or b is None:
+                return a is b
+            return a is b or np.array_equal(a, b)
+
+        c = self._ll_sort_ctx
+        if c is None or not (
+            same(c["y"], y) and same(c["strat"], strat) and same(c["wt"], wt)
+        ):
+            inds = (
+                [None]
+                if strat is None
+                else [np.flatnonzero(strat == lev) for lev in _r_unique(strat)]
+            )
+            blocks = [
+                {
+                    "ind": ind,
+                    "srt": _cox_sort(X, d, y)
+                    if ind is None
+                    else _cox_sort(X[ind], d[ind], y[ind]),
+                }
+                for ind in inds
+            ]
+            c = self._ll_sort_ctx = {"blocks": blocks, "X": None, "fresh": True}
+        c.update(y=y, strat=strat, wt=wt)
+        if c["X"] is not X:
+            fresh = c.pop("fresh", False)
+            Xf = np.asfortranarray(X)
+            for b in c["blocks"]:
+                order, r, nt, Xc, dc = b["srt"]
+                if not fresh:
+                    Xi = X if b["ind"] is None else X[b["ind"]]
+                    Xc = np.ascontiguousarray(Xi if order is None else Xi[order])
+                    b["srt"] = (order, r, nt, Xc, dc)
+                b["Xf"] = Xf if b["ind"] is None and order is None else None
+            c.update(X=X, Xf=Xf, finite=not r_may_have_nan_or_inf(Xf))
+        return c
 
     def ll(
         self,
@@ -13735,48 +14040,108 @@ class cox_ph(GeneralFamily):
         fh=None,
         D=None,
     ) -> dict:
+        """mgcv cox.ph's ``ll`` (coxph.r:247-345): the log partial
+        likelihood, summed over strata when ``y`` is the two-column
+        ``cbind(time, stratum)`` response, on rows in decreasing time
+        within each stratum. ``deriv`` 0 gives ``l``; 1 adds ``lb`` and
+        ``lbb``; 2 adds ``d1H``, ``tr(fh dH/drho_i)`` for ``fh`` the
+        inverse penalized Hessian and ``d1b`` the coefficient derivatives;
+        3 adds ``d1H`` as the matrices ``dH/drho_i``; 4 gives ``trHid2H``,
+        ``tr(Hp^-1 d2H/drho drho')``, from ``d2b`` and the
+        eigen-decomposition ``fh`` gives (or that of ``Hp``, rank
+        ``rank``) with ``D`` its preconditioning, and nothing else: R's
+        ``l``, ``lb`` and ``lbb`` there are in the eigenbasis, and gam.fit5
+        reads only ``trHid2H`` from that call."""
         y = np.asarray(y, float)
         X = np.asarray(X, float)
         coef = np.asarray(coef, float)
-        d = np.rint(np.asarray(wt, float)).astype(int)
-        eta = X @ coef
+        wt = np.asarray(wt, float)
+        strat = None
+        if y.ndim == 2:
+            y, strat = y[:, 0], y[:, 1]
+        # as.integer(wt), as coxlpl receives it (coxph.r:302)
+        d = _r_as_integer(wt)
+        c = self._ll_sort(y, strat, X, wt, d)
+        # mu <- X %*% coef + offset (coxph.r:274)
+        mu = r_matvec(c["Xf"], coef, x_finite=c["finite"])
         if offset is not None and offset[0] is not None:
-            eta = eta + offset[0]
-        if deriv == 0:
-            return {"l": _coxlpl(eta, X, d, y, -1)["l"]}
-        cderiv = deriv - 1  # C-level deriv code
-        if cderiv < 3:
-            res = _coxlpl(eta, X, d, y, cderiv, d1b=d1b)
-            out = {"l": res["l"], "lb": res["lb"], "lbb": res["lbb"]}
-            if deriv == 2:  # d1H as a TRACE vector (fh=Hp⁻¹)
-                fh = np.asarray(fh, float)
-                out["d1H"] = np.array(
-                    [
-                        float(r_sum(fh * res["d1H"][:, :, m]))
-                        for m in range(res["d1H"].shape[2])
-                    ]
-                )
-            elif deriv == 3:  # d1H as a matrix list
-                out["d1H"] = [res["d1H"][:, :, m] for m in range(res["d1H"].shape[2])]
-            return out
-        # coxph.r:285-290: the eigen-decomposition gam.fit5 may supply, or
-        # that of the preconditioned Hp with values past the rank zeroed.
-        if isinstance(fh, dict):
-            eigen = fh
-        else:
-            val, vec = r_eigen_sym(np.asarray(Hp, float))
-            if rank < X.shape[1]:
-                val[rank:] = 0.0
-            eigen = {"values": val, "vectors": vec}
-        res = _coxlpl(
-            eta, X, d, y, 3, d1b=d1b, d2b=d2b, D=np.asarray(D, float), eigen=eigen
-        )
-        return {
-            "l": res["l"],
-            "lb": res["lb"],
-            "lbb": res["lbb"],
-            "trHid2H": res["trHid2H"],
-        }
+            mu = mu + np.broadcast_to(np.asarray(offset[0], float), (mu.size,))
+        cderiv = deriv - 1
+        d1bk, d2bk = d1b, None
+        if cderiv > 2:
+            # coxph.r:284-290: the eigen-decomposition gam.fit5 may supply,
+            # or that of the preconditioned Hp with values past the rank
+            # zeroed
+            if isinstance(fh, dict):
+                eigen = fh
+            else:
+                val, vec = r_eigen_sym(np.asarray(Hp, float))
+                if rank < X.shape[1]:
+                    val[rank:] = 0.0
+                eigen = {"values": val, "vectors": vec}
+            Xp, d1bk, d2bk, dvec = _coxlpl_eigenbasis(c["Xf"], d1b, d2b, D, eigen)
+        M = 0 if d1b is None else np.shape(d1b)[1]
+        lp = lb = lbb = d1Ho = d2Ho = None
+        for j, b in enumerate(c["blocks"]):
+            ind = b["ind"]
+            order, r, nt, Xc, dc = b["srt"]
+            eta = mu if ind is None else mu[ind]
+            eta = eta if order is None else eta[order]
+            Xj_f = None
+            if cderiv > 2:
+                Xj = Xp if ind is None else Xp[ind]
+                Xj = Xj if order is None else Xj[order]
+                Xc, Xj_f = np.ascontiguousarray(Xj), np.asfortranarray(Xj)
+            elif cderiv >= 1:
+                if b["Xf"] is None:
+                    b["Xf"] = np.asfortranarray(Xc)
+                Xj_f = b["Xf"]
+            # cderiv <- if (deriv==1) 2 else deriv (coxph.r:299)
+            oo = _coxlpl_c(
+                eta, Xc, Xj_f, dc, r, nt, 2 if cderiv == 1 else cderiv, d1bk, d2bk
+            )
+            # lp <- oo$lp + lp, and likewise g and H (coxph.r:306-316)
+            if cderiv <= 2:
+                lp = oo["l"] if j == 0 else oo["l"] + lp
+            if 0 <= cderiv <= 2:
+                if j == 0:
+                    lb, lbb = oo["lb"], oo["lbb"]
+                else:
+                    lb, lbb = oo["lb"] + lb, oo["lbb"] + lbb
+            if cderiv == 1:
+                # d1Ho[i] + sum(fh*matrix(d1H, p, p)), the sum column-major
+                # (coxph.r:317-324)
+                fh_ = np.asarray(fh, float)
+                if j == 0:
+                    d1Ho = np.zeros(M)
+                for i in range(M):
+                    d1Ho[i] = d1Ho[i] + float(
+                        r_sum((fh_ * oo["d1H"][:, :, i]).ravel(order="F"))
+                    )
+            elif cderiv == 2:  # coxph.r:325-331
+                mats = [oo["d1H"][:, :, i] for i in range(M)]
+                d1Ho = mats if j == 0 else [m + o for m, o in zip(mats, d1Ho)]
+            elif cderiv > 2:  # coxph.r:332-334
+                d2Ho = oo["d2H"] if j == 0 else d2Ho + oo["d2H"]
+        if cderiv < 0:
+            return {"l": lp}
+        if cderiv > 2:
+            # trHid2H <- colSums(d2Ho*d) (coxph.r:336-340)
+            return {"trHid2H": r_colsums(d2Ho * dvec[:, None])}
+        out = {"l": lp, "lb": lb, "lbb": lbb}
+        if cderiv in (1, 2):
+            out["d1H"] = d1Ho
+        return out
+
+    def fit_row_order(self, y) -> np.ndarray:
+        """The rows the fit runs on: preinitialize's ``y.order``
+        (coxph.r:35-36), decreasing time with ties in data order, and for a
+        matrix response with the stratum in its second column, decreasing
+        stratum first."""
+        y = np.asarray(y, float)
+        if y.ndim == 2:
+            return np.lexsort((-y[:, 0], -y[:, 1]))
+        return np.argsort(-y, kind="stable")
 
     def initialize_coef(
         self, y, X, lpi, E=None, offset=None, use_unscaled: bool = False
@@ -13784,63 +14149,134 @@ class cox_ph(GeneralFamily):
         # mgcv: start <- rep(0, ncol(x))  (coxph.r:76)
         return np.zeros(np.asarray(X, float).shape[1])
 
-    def set_fit_context(self, *, X, coef, offset):
-        """Stash the converged design (original basis, original row order)
-        + coefficients so :meth:`postproc`/:meth:`predict` can form the
-        baseline hazard's ``a`` vectors, which need ``X`` (absent from the
-        6-arg postproc signature)."""
+    def set_fit_context(self, *, X, coef, offset, X_fit=None, unrepara=None):
+        """Stash what :meth:`postproc` needs beyond its arguments: the
+        model matrix ``X`` and coefficients ``coef`` (original basis, data
+        row order), the offset, the design ``X_fit`` the fit used and
+        ``unrepara``, mgcv's ``Sl.initial.repara(Sl, ., inverse = TRUE, cov
+        = FALSE, both.sides = FALSE)``, which cox.ph's postproc applies to
+        the fit's design (coxph.r:51)."""
         self._fit_ctx = {
             "X": np.asarray(X, float),
             "coef": np.asarray(coef, float),
             "offset": offset,
+            "X_fit": X_fit,
+            "unrepara": unrepara,
         }
 
     def postproc(
         self, y, prior_weights, fitted, linear_predictors, offset, intercept
     ) -> dict:
-        """cox.ph postproc (coxph.r:48-72): baseline hazard estimation,
-        the per-observation survivor function into ``fitted``, and the
-        null deviance (no-covariate baseline survival)."""
+        """cox.ph postproc (coxph.r:48-72) on the rows in preinitialize's
+        decreasing-time order (``y.order``): the baseline hazard and the
+        residual matrices from ``hazard`` on the fit's design taken back to
+        the original basis, the survivor function as the fitted values, and
+        the null deviance from the no-covariate baseline survival, summed in
+        that order. The fitted values and residual matrices come back in
+        data order."""
         eps = float(np.finfo(float).eps)
         y = np.asarray(y, float)
-        eta = np.asarray(linear_predictors, float)[:, 0]
-        d = np.rint(np.asarray(prior_weights, float)).astype(int)
-        ctx = self._fit_ctx
-        Xc = ctx["X"] if ctx is not None else np.zeros((y.size, 0))
-        hz = _coxpp(eta, Xc, d, y)
-        self._cox_data = hz
-        hz0 = _coxpp(np.zeros_like(eta), np.zeros((y.size, 0)), d, y)
-        s0 = np.exp(-hz0["h"][hz0["r"]])
-        s0 = np.minimum(s0, 1.0 - 2.0 * eps)
-        s_model = np.exp(-hz["h"][hz["r"]] * np.exp(eta))  # survivor
         w = np.asarray(prior_weights, float)
-        null_dev = 2.0 * float(r_sum(np.abs(w + np.log(s0) + w * np.log(-np.log(s0)))))
-        return {"fitted": s_model, "null_deviance": null_dev}
-
-    def residuals(self, y, fitted, type: str = "deviance", prior_weights=None):
-        """cox.ph residuals (coxph.r:165-196): martingale and deviance
-        (score/schoenfeld need the fit covariance and live on the model
-        object). ``fitted`` is the (n,) survivor function; ``prior_weights``
-        is the event indicator, passed by the engine."""
-        if type not in ("deviance", "martingale"):
-            raise NotImplementedError(
-                f"cox.ph residuals support 'deviance'/'martingale'; got "
-                f"{type!r} (score/schoenfeld need Vp and are model-level)"
+        n = y.shape[0]
+        lp = np.asarray(linear_predictors, float)
+        lp = lp[:, 0] if lp.ndim == 2 else lp
+        order = self.fit_row_order(y)
+        ctx = self._fit_ctx
+        if ctx is None:
+            Xs, coef, off = np.zeros((n, 0)), np.zeros(0), 0.0
+        else:
+            if ctx["X_fit"] is not None and ctx["unrepara"] is not None:
+                Xs = ctx["unrepara"](np.asarray(ctx["X_fit"], float)[order])
+            else:
+                Xs = ctx["X"][order]
+            coef = ctx["coef"]
+            off = 0.0 if ctx["offset"] is None else ctx["offset"]
+            off = np.broadcast_to(np.asarray(off, float), (n,))[order]
+        ys, ws = y[order], w[order]
+        hz = _cox_hazard(ys, Xs, coef, ws, off)
+        hz0 = _cox_hazard(ys, np.zeros((n, 0)), coef, ws)
+        # each row's cumulative hazard at its own time in its own stratum:
+        # R indexes h with r, which with strata counts the stratum's own
+        # times, so every stratum after the first takes the first's hazard
+        s0 = r_exp(-hz0["h"][hz0["rg"]])
+        s0[s0 >= 1] = 1.0 - 2.0 * eps
+        fit_s = r_exp(-hz["h"][hz["rg"]] * r_exp(lp[order]))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            null_dev = 2.0 * float(
+                r_sum(np.abs(ws + np.log(s0) + ws * np.log(-np.log(s0))))
             )
+        fitted_v = np.empty(n)
+        fitted_v[order] = fit_s
+        hz.update(order=order, Xs=Xs, ws=ws)
+        self._cox_data = hz
+        self._ll_sort_ctx = None
+        return {"fitted": fitted_v, "null_deviance": null_dev}
+
+    def _residual_matrices(self):
+        """``hazard``'s Schoenfeld and score residual matrices of the fit
+        (``Rs``, ``Rc``), in data order; formed on first use from the
+        sorted design and linear predictor postproc keeps."""
+        cd = self._cox_data
+        if "Rs" not in cd:
+            Rs, Rc = _cox_residual_matrices(cd["Xs"], cd["eta"], cd["ws"], cd["strat"])
+            for k, v in (("Rs", Rs), ("Rc", Rc)):
+                m = np.empty_like(v)
+                m[cd["order"]] = v
+                cd[k] = m
+        return cd["Rs"], cd["Rc"]
+
+    def residuals(
+        self, y, fitted, type: str = "deviance", prior_weights=None, model=None
+    ):
+        """cox.ph residuals (coxph.r:165-196). ``fitted`` is the (n,)
+        survivor function and ``prior_weights`` the event indicator, as the
+        engine passes them. ``"martingale"`` is ``w + log(fitted)`` and
+        ``"deviance"`` its signed square-root deviance (NaN, with R's
+        warning, where the deviance is negative). ``"score"`` and
+        ``"schoenfeld"`` are the fit's residual matrices, one column per
+        coefficient (``model`` supplies the fit): Schoenfeld NA at censored
+        rows; score with the parametric columns scaled by their standard
+        errors and each smooth's columns multiplied by ``t(chol(Vp))`` of
+        its block, so that each term's columns have identity covariance.
+        The columns of term ``k`` are R's ``attr(res, "term")[[k]]``: the
+        parametric coefficients, then each smooth's."""
+        type = match_arg(type, ("deviance", "martingale", "score", "schoenfeld"))
+        if type in ("score", "schoenfeld"):
+            if model is None or self._cox_data is None:
+                raise ValueError(f"cox.ph {type} residuals need the fitted model")
+            names = list(model.column_names)
+            Rs, Rc = self._residual_matrices()
+            if type == "schoenfeld":
+                return pl.DataFrame(dict(zip(names, Rs.T)))
+            res = np.array(Rc, dtype=float)
+            Vp = np.asarray(model.Vp, float)
+            ii = np.asarray(model._param_idx, dtype=int)
+            if ii.size:
+                sd = np.sqrt(np.diag(Vp)[ii])
+                res[:, ii] = res[:, ii] * sd[None, :]
+            for a, b in model._block_col_ranges:
+                R = r_chol(Vp[a:b, a:b])
+                res[:, a:b] = r_matprod(res[:, a:b], R.T)
+            return pl.DataFrame(dict(zip(names, res.T)))
         w = np.asarray(prior_weights, float)
         log_s = np.log(np.asarray(fitted, float))
         res = w + log_s  # martingale residuals
         if type == "martingale":
             return res
         log_s = np.minimum(log_s, -1e-50)
-        return np.sign(res) * np.sqrt(
-            np.maximum(-2.0 * (res + w * np.log(-log_s)), 0.0)
-        )
+        dev = -2.0 * (res + w * np.log(-log_s))
+        if np.any(dev < 0):
+            warnings.warn("NaNs produced", stacklevel=2)
+        with np.errstate(invalid="ignore"):
+            return np.sign(res) * np.sqrt(dev)
 
     def predict(self, *, se, y, X, beta, off, Vb, lpi, eta=None):
-        """cox.ph survivor-function prediction (coxph.r:199-245). ``y``
-        carries the NEW event times (predict.gam supplies them for
-        cox.ph). Returns survival probabilities (and their s.e.)."""
+        """cox.ph survivor-function prediction (coxph.r:199-245) at the NEW
+        event times ``y`` (predict.gam supplies them for cox.ph), or for a
+        stratified fit at ``cbind(time, stratum)``, each row from its
+        stratum's baseline hazard. Rows go to ``coxpred`` in decreasing time
+        (by decreasing stratum first), their offsets with them. Returns
+        survival probabilities (and their s.e.)."""
         if self._cox_data is None:
             raise RuntimeError("cox.ph predict needs a fitted model")
         if y is None:
@@ -13848,27 +14284,50 @@ class cox_ph(GeneralFamily):
                 "cox.ph response-scale prediction needs the event time "
                 "column in newdata"
             )
+        cd = self._cox_data
         t = np.asarray(y, float)
+        strat = None
+        if t.ndim == 2:
+            t, strat = t[:, 0], t[:, 1]
+            if cd["strat"] is None:
+                raise ValueError("something wrong with stratified prediction")
+            # order(strat, y, decreasing = TRUE)
+            order = np.lexsort((-t, -strat))
+            strat = strat[order]
+        else:
+            order = np.argsort(-t, kind="stable")
+        if np.isnan(t).any():
+            raise ValueError("NA times supplied for cox.ph prediction")
         X = np.asarray(X, float)
         n = X.shape[0]
         if isinstance(off, (list, tuple)):  # per-LP list (n_lp == 1)
             off = off[0]
         off = np.zeros(n) if off is None else np.asarray(off, float)
-        order = np.argsort(-t, kind="stable")  # descending
-        s = np.zeros(n)
-        sef = np.zeros(n)
-        cd = self._cox_data
-        s_o, se_o = _coxpred(
-            X[order],
-            t[order],
-            np.asarray(beta, float),
-            off[order],
-            np.asarray(Vb, float),
-            cd["a"],
-            cd["h"],
-            cd["q"],
-            cd["tr"],
-        )
+        off = np.broadcast_to(off, (n,))[order]
+        Xs, ts = X[order], t[order]
+        beta = np.asarray(beta, float)
+        Vb = np.asarray(Vb, float)
+        if strat is None:
+            s_o, se_o = _coxpred(
+                Xs, ts, beta, off, Vb, cd["a"], cd["h"], cd["q"], cd["tr"]
+            )
+        else:
+            s_o, se_o = np.zeros(n), np.zeros(n)
+            for lev in _r_unique(strat):
+                ind = np.flatnonzero(strat == lev)
+                trind = np.flatnonzero(cd["tr_strat"] == lev)
+                s_o[ind], se_o[ind] = _coxpred(
+                    Xs[ind],
+                    ts[ind],
+                    beta,
+                    off[ind],
+                    Vb,
+                    cd["a"][trind],
+                    cd["h"][trind],
+                    cd["q"][trind],
+                    cd["tr"][trind],
+                )
+        s, sef = np.zeros(n), np.zeros(n)
         s[order] = s_o
         sef[order] = se_o
         return {"fit": s, "se_fit": sef if se else None}
@@ -13890,11 +14349,11 @@ def _l1ee(x):
     eps = np.finfo(float).eps
     xmax = np.finfo(float).max
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        ex = np.exp(x)
-        l = np.log(1.0 - np.exp(-ex))
+        ex = r_exp(x)
+        l = np.log(1.0 - r_exp(-ex))
         ind = x < np.log(eps) / 3.0
         exi = ex[ind]
-        l[ind] = np.log(exi - exi**2 / 2.0 + exi**3 / 6.0)
+        l[ind] = np.log(exi - exi**2 / 2.0 + _rpow_int(exi, 3) / 6.0)
         ind = x < -np.log(xmax)
         l[ind] = x[ind]
     return l
@@ -13906,11 +14365,11 @@ def _lee1(x):
     eps = np.finfo(float).eps
     xmax = np.finfo(float).max
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        ex = np.exp(x)
-        l = np.log(np.exp(ex) - 1.0)
+        ex = r_exp(x)
+        l = np.log(r_exp(ex) - 1.0)
         ind = x < np.log(eps) / 3.0
         exi = ex[ind]
-        l[ind] = np.log(exi + exi**2 / 2.0 + exi**3 / 6.0)
+        l[ind] = np.log(exi + exi**2 / 2.0 + _rpow_int(exi, 3) / 6.0)
         ind = x < -np.log(xmax)
         l[ind] = x[ind]
         ind = x > np.log(np.log(xmax))
@@ -13931,8 +14390,8 @@ def _ldg(g, deriv=4):
     def alpha(gg):
         a = gg.copy()
         m = gg > lo
-        eg = np.exp(gg)
-        a[m] = eg[m] / (1.0 - np.exp(-eg[m]))
+        eg = r_exp(gg)
+        a[m] = eg[m] / (1.0 - r_exp(-eg[m]))
         nm = ~m
         a[nm] = 1.0 + eg[nm] / 2.0 + eg[nm] ** 2 / 12.0
         return a
@@ -13942,17 +14401,17 @@ def _ldg(g, deriv=4):
         ghi = np.log(np.log(xmax)) + 1.0
         ii = g > ghi
         a = alpha(g)
-        eg = np.exp(g)
+        eg = r_exp(g)
         l2 = a * (a - eg - 1.0)
         egi = eg[ind]
         b = egi * (1.0 + egi / 6.0) / 2.0
         l2[ind] = a[ind] * (b - egi)
-        l2[ii] = -np.exp(g[ii])
+        l2[ii] = -r_exp(g[ii])
         l3 = l4 = None
         if deriv > 1:
             l3 = a * (a * (-2.0 * a + 3.0 * (eg + 1.0)) - 3.0 * eg - eg**2 - 1.0)
             l3[ind] = a[ind] * (-b - 2.0 * b**2 + 3.0 * b * egi - egi**2)
-            l3[ii] = -np.exp(g[ii])
+            l3[ii] = -r_exp(g[ii])
         if deriv > 2:
             l4 = a * (
                 6.0 * _rpow_int(a, 3)
@@ -13971,14 +14430,14 @@ def _ldg(g, deriv=4):
                 - (4.0 + 3.0 * egi) * egi
                 - egi * (3.0 + 3.0 * egi + egi**2)
             )
-            l4[ii] = -np.exp(g[ii])
+            l4[ii] = -r_exp(g[ii])
         l1 = -a
         # final overflow guard: above log(xmax)/5 every order saturates to
         # -exp of that threshold (mgcv gamlss.r:1544-1548).
         ghi2 = np.log(xmax) / 5.0
         ii2 = g > ghi2
         if np.any(ii2):
-            clamp = -np.exp(ghi2)
+            clamp = -r_exp(ghi2)
             l1[ii2] = clamp
             l2[ii2] = clamp
             if l3 is not None:
@@ -13999,11 +14458,11 @@ def _lde(eta, deriv=4):
     with np.errstate(over="ignore", invalid="ignore"):
         ind = eta < lo
         ii = eta > lxmax
-        et = np.exp(eta)
+        et = r_exp(eta)
         l1 = et.copy()
         eti = et[ind]
         nm = ~ind
-        l1[nm] = et[nm] / (np.exp(et[nm]) - 1.0)
+        l1[nm] = et[nm] / (r_exp(et[nm]) - 1.0)
         b = -eti * (1.0 + eti / 6.0) / 2.0
         l1[ind] = 1.0 + b
         l1[ii] = 0.0
@@ -14061,7 +14520,7 @@ def _zipll(y, g, eta, deriv=0):
     nz = ~zind
     yp = y[nz]
     with np.errstate(over="ignore", invalid="ignore"):
-        et = np.exp(eta)
+        et = r_exp(eta)
         l = et.copy()
         l[zind] = -et[zind]
         l[nz] = _l1ee(eta[nz]) + yp * g[nz] - _lee1(g[nz]) - _r_lgamma(yp + 1.0)
@@ -14081,7 +14540,7 @@ def _zipll(y, g, eta, deriv=0):
     # Expected Hessian (mgcv El2, gamlss.r:1620-1621): E[l_gg] = p·lg2,
     # E[l_ee] = −(1−p)·e^eta + p·le2 (cols gg, ge≡0, ee). p = 1 − e^{−e^eta}.
     with np.errstate(over="ignore", invalid="ignore"):
-        p = 1.0 - np.exp(-et)
+        p = 1.0 - r_exp(-et)
         El2 = np.zeros((n, 3))
         El2[:, 0] = p * lg[1]
         El2[:, 2] = -(1.0 - p) * et + p * le[1]
@@ -14307,7 +14766,7 @@ class ziplss(GeneralFamily):
             return float(
                 r_sum(
                     ypos * np.log(lam)
-                    - np.log(np.exp(lam) - 1.0)
+                    - np.log(r_exp(lam) - 1.0)
                     - _r_lgamma(ypos + 1.0)
                 )
             )
@@ -14326,19 +14785,15 @@ class ziplss(GeneralFamily):
         sign(y−E(y))·√(2(ls−ll̂)). ``fitted`` is the (n, 2) matrix
         (gamma, presence-eta). Only ``deviance``/``response`` (mgcv's two
         types)."""
-        if type not in ("deviance", "response"):
-            raise ValueError(
-                "type must be one of 'deviance', 'response' for ziplss "
-                f"residuals; got {type!r}"
-            )
+        type = match_arg(type, ("deviance", "response"))
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         with np.errstate(over="ignore", invalid="ignore"):
-            p = 1.0 - np.exp(-np.exp(fitted[:, 1]))
-            lam = np.exp(fitted[:, 0])
+            p = 1.0 - r_exp(-r_exp(fitted[:, 1]))
+            lam = r_exp(fitted[:, 0])
             ind = lam > np.sqrt(np.finfo(float).eps)
             ey = p.copy()
-            ey[ind] = p[ind] * lam[ind] / (1.0 - np.exp(-lam[ind]))
+            ey[ind] = p[ind] * lam[ind] / (1.0 - r_exp(-lam[ind]))
         rsd = y - ey
         if type == "response":
             return rsd
@@ -14357,13 +14812,13 @@ class ziplss(GeneralFamily):
         gamma = mu[:, 0]
         eta = mu[:, 1]
         n = gamma.shape[0]
-        lam = np.exp(gamma)
-        p = 1.0 - np.exp(-np.exp(eta))
+        lam = r_exp(gamma)
+        p = 1.0 - r_exp(-r_exp(eta))
         y = np.zeros(n)
         ind = p > rng.uniform(0.0, 1.0, n)
         m = int(np.sum(ind))
         if m:
-            lo = np.exp(-lam[ind])  # dpois(0, lambda)
+            lo = r_exp(-lam[ind])  # dpois(0, lambda)
             u = rng.uniform(lo, 1.0, m)
             one_eps = 1.0 - np.finfo(float).eps ** 0.75
             u[u > one_eps] = one_eps
@@ -14396,34 +14851,27 @@ class ziplss(GeneralFamily):
             c2 = np.asarray(lpi[1], dtype=int)
             X1 = X[:, c1]
             X2 = X[:, c2]
-            gamma = X1 @ beta[c1]
-            eta_p = X2 @ beta[c2]
-            if off is not None:
-                if off[0] is not None:
-                    gamma = gamma + off[0]
-                if len(off) > 1 and off[1] is not None:
-                    eta_p = eta_p + off[1]
+            o1 = None if off is None else off[0]
+            o2 = None if off is None or len(off) < 2 else off[1]
+            gamma = r_matvec(X1, beta[c1]) + (0.0 if o1 is None else o1)
+            eta_p = r_matvec(X2, beta[c2]) + (0.0 if o2 is None else o2)
             if se:
-                v_g = np.maximum(
-                    0.0, np.einsum("ij,jk,ik->i", X1, Vb[np.ix_(c1, c1)], X1)
-                )
+                v_g = _lp_var(X1, Vb[np.ix_(c1, c1)], X1)
                 v_e = v_g  # mgcv copy-paste (gamlss.r:1718 reuses X1/lpi1)
-                v_eg = np.maximum(
-                    0.0, np.einsum("ij,jk,ik->i", X1, Vb[np.ix_(c1, c2)], X2)
-                )
+                v_eg = _lp_var(X1, Vb[np.ix_(c1, c2)], X2)
         else:
             eta = np.asarray(eta, dtype=float)
             se = False
             gamma = eta[:, 0]
             eta_p = eta[:, 1]
         with np.errstate(over="ignore", invalid="ignore"):
-            et = np.exp(eta_p)
-            p = 1.0 - np.exp(-et)
-            lam = np.exp(gamma)
+            et = r_exp(eta_p)
+            p = 1.0 - r_exp(-et)
+            lam = r_exp(gamma)
             mu = np.where(
                 gamma < np.log(np.finfo(float).eps) / 2.0,
                 1.0,
-                lam / (1.0 - np.exp(-lam)),
+                lam / (1.0 - r_exp(-lam)),
             )
             ey = p * mu
         if not se:
@@ -14431,7 +14879,7 @@ class ziplss(GeneralFamily):
         with np.errstate(over="ignore", invalid="ignore"):
             df_de = (
                 np.where(
-                    eta_p < np.log(np.finfo(float).max) / 2.0, np.exp(-et) * et, 0.0
+                    eta_p < np.log(np.finfo(float).max) / 2.0, r_exp(-et) * et, 0.0
                 )
                 * mu
             )
@@ -14458,8 +14906,8 @@ def _multinom_derivs(y, eta, tri, deriv):
     y = np.round(np.asarray(y, dtype=float)).astype(int)
     eta = np.asarray(eta, dtype=float)
     n, K = eta.shape
-    ee = np.exp(eta)  # (n, K) = exp of the real LPs
-    beta = 1.0 + ee.sum(axis=1)  # normalizer 1 + Σ exp(η_j)
+    ee = r_exp(eta)  # (n, K) = exp of the real LPs
+    beta = 1.0 + r_rowsums(ee)  # normalizer 1 + Σ exp(η_j)
     alpha = np.log(beta)
     eta_full = np.column_stack([np.ones(n), eta])
     l0 = eta_full[np.arange(n), y] - alpha
@@ -14495,7 +14943,7 @@ def _multinom_derivs(y, eta, tri, deriv):
                         l3[:, col] = (
                             l2[:, i2[i, i]]
                             + 2.0 * ee[:, i] ** 2 / b2
-                            - 2.0 * ee[:, i] ** 3 / b3
+                            - 2.0 * _rpow_int(ee[:, i], 3) / b3
                         )
                     elif i != j and j != k and i != k:
                         l3[:, col] = -2.0 * eijk / b3
@@ -14514,36 +14962,35 @@ def _multinom_derivs(y, eta, tri, deriv):
                 for k in range(j, K):
                     for m in range(k, K):
                         col = i4[i, j, k, m]
-                        eijkl = ee[:, i] * ee[:, j] * ee[:, k] * ee[:, m]
+                        # R's 6*ee[,i]*ee[,j]*ee[,k]*ee[,l]: the 6 first
+                        e6 = 6.0 * ee[:, i] * ee[:, j] * ee[:, k] * ee[:, m]
                         uni = np.unique([i, j, k, m])  # sorted (= 1st-seen)
                         nun = uni.size
                         if nun == 1:
                             l4[:, col] = (
                                 l3[:, i3[i, i, i]]
                                 + 4.0 * ee[:, i] ** 2 / b2
-                                - 10.0 * ee[:, i] ** 3 / b3
-                                + 6.0 * ee[:, i] ** 4 / b4
+                                - 10.0 * _rpow_int(ee[:, i], 3) / b3
+                                + 6.0 * _rpow_int(ee[:, i], 4) / b4
                             )
                         elif nun == 4:
-                            l4[:, col] = 6.0 * eijkl / b4
+                            l4[:, col] = e6 / b4
                         elif nun == 3:
-                            l4[:, col] = (
-                                l3[:, i3[uni[0], uni[1], uni[2]]] + 6.0 * eijkl / b4
-                            )
+                            l4[:, col] = l3[:, i3[uni[0], uni[1], uni[2]]] + e6 / b4
                         else:  # nun == 2: split 2+2 or 3+1
                             cnt0 = int(np.sum(np.array([i, j, k, m]) == uni[0]))
                             if cnt0 == 2:
                                 l4[:, col] = (
                                     l3[:, i3[uni[0], uni[1], uni[1]]]
                                     - 2.0 * ee[:, uni[0]] ** 2 * ee[:, uni[1]] / b3
-                                    + 6.0 * eijkl / b4
+                                    + e6 / b4
                                 )
                             else:  # 3 of one, 1 of the other
                                 u = uni if cnt0 == 3 else uni[::-1]
                                 l4[:, col] = (
                                     l3[:, i3[u[0], u[0], u[1]]]
                                     - 4.0 * ee[:, u[0]] ** 2 * ee[:, u[1]] / b3
-                                    + 6.0 * eijkl / b4
+                                    + e6 / b4
                                 )
         out["l4"] = l4
     return out
@@ -14565,6 +15012,8 @@ class multinom(GeneralFamily):
     :func:`gamlss_gH` (identity links ⇒ no :func:`gamlss_etamu` step)."""
 
     name = "multinom"
+    # link = NULL in the family list (gamlss.r:1401)
+    r_link = ()
     has_sandwich = True
     scale_known = True
     n_theta = 0
@@ -14705,15 +15154,18 @@ class multinom(GeneralFamily):
         self, y, prior_weights, fitted, linear_predictors, offset, intercept
     ) -> dict:
         """multinom postproc (gamlss.r:1219-1231): null deviance from the
-        class-frequency null model — solve ``(diag(n/n_j) − 1)·γ = 1`` for
-        the K non-reference categories, normalize to probabilities, then
-        ``−2·Σ_i log P̂(y_i)``."""
+        class-frequency null model — ``n_j = tabulate(y + 1)``, so ``K`` is
+        the largest class observed; R's ``solve`` of ``(diag(n/n_j) − 1)·γ
+        = 1`` for the K non-reference categories, normalize to
+        probabilities, then ``−2·Σ_i log P̂(y_i)``."""
         y = np.round(np.asarray(y, dtype=float)).astype(int)
-        K = self.n_lp
-        nj = np.bincount(y, minlength=K + 1).astype(float)
+        nbins = max(1, int(y.max()) + 1) if y.size else 1
+        nj = np.bincount(y[y >= 0], minlength=nbins).astype(float)
+        K = nj.size - 1
         ntot = float(nj.sum())
-        A = np.diag(ntot / nj[1:]) - np.ones((K, K))
-        gamma = np.concatenate([[1.0], np.linalg.solve(A, np.ones(K))])
+        with np.errstate(divide="ignore"):
+            A = np.diag(ntot / nj[1:]).reshape(K, K) - np.ones((K, K))
+        gamma = np.concatenate([[1.0], r_solve(A, np.ones(K))])
         gamma = np.log(gamma / r_sum(gamma))
         return {"null_deviance": -2.0 * float(r_sum(gamma[y]))}
 
@@ -14721,10 +15173,7 @@ class multinom(GeneralFamily):
         """multinom residuals (gamlss.r:1133-1146): deviance only, signed +
         when the most-probable category equals the observed class, − else,
         magnitude ``√(−2 log P̂(y))``. ``fitted`` is the (n, K) η matrix."""
-        if type != "deviance":
-            raise ValueError(
-                f"only 'deviance' residuals are available for multinom; got {type!r}"
-            )
+        type = match_arg(type, ("deviance",))
         y = np.round(np.asarray(y, dtype=float)).astype(int)
         p = self.predict(eta=np.asarray(fitted, dtype=float))["fit"]
         n = y.shape[0]
@@ -14739,7 +15188,7 @@ class multinom(GeneralFamily):
         ``mu`` is the (n, K) η matrix."""
         mu = np.asarray(mu, dtype=float)
         n = mu.shape[0]
-        p = np.exp(np.column_stack([np.zeros(n), mu]))
+        p = r_exp(np.column_stack([np.zeros(n), mu]))
         p = p / p.sum(axis=1, keepdims=True)
         cp = np.cumsum(p, axis=1)
         u = rng.uniform(0.0, 1.0, n)
@@ -14772,26 +15221,21 @@ class multinom(GeneralFamily):
             for i in range(K):
                 ci = np.asarray(lpi[i], dtype=int)
                 Xi = X[:, ci]
-                eta[:, i] = Xi @ beta[ci]
+                eta[:, i] = r_matvec(Xi, beta[ci])
                 if off is not None and i < len(off) and off[i] is not None:
                     eta[:, i] = eta[:, i] + off[i]
                 if se:
-                    ve[:, i] = np.maximum(
-                        0.0, np.einsum("ij,jk,ik->i", Xi, Vb[np.ix_(ci, ci)], Xi)
-                    )
+                    ve[:, i] = _lp_var(Xi, Vb[np.ix_(ci, ci)], Xi)
                     for k in range(i + 1, K):
                         ck = np.asarray(lpi[k], dtype=int)
-                        ce[:, ii] = np.maximum(
-                            0.0,
-                            np.einsum("ij,jk,ik->i", Xi, Vb[np.ix_(ci, ck)], X[:, ck]),
-                        )
+                        ce[:, ii] = _lp_var(Xi, Vb[np.ix_(ci, ck)], X[:, ck])
                         ii += 1
         else:
             eta = np.asarray(eta, dtype=float)
             se = False
         n, K = eta.shape
-        gamma = np.column_stack([np.ones(n), np.exp(eta)])
-        bb = gamma.sum(axis=1)
+        gamma = np.column_stack([np.ones(n), r_exp(eta)])
+        bb = r_rowsums(gamma)
         gamma = gamma / bb[:, None]
         if not se:
             return {"fit": gamma}
@@ -14802,7 +15246,7 @@ class multinom(GeneralFamily):
             else:
                 dp = -gamma[:, jcat : jcat + 1] * gamma[:, 1:]
                 dp[:, jcat - 1] = gamma[:, jcat] * (1.0 - gamma[:, jcat])
-            vj = (dp**2 * ve).sum(axis=1)
+            vj = r_rowsums(dp**2 * ve)
             ii = 0
             for i in range(K):
                 for k in range(i + 1, K):
@@ -14815,170 +15259,361 @@ class multinom(GeneralFamily):
         return f"multinom(K={self.n_lp})"
 
 
-def _mvn_ll(y, X, coef, lpi, m, *, deriv=0, d1b=None, fh=None) -> dict:
-    """Multivariate-normal log-likelihood + derivatives — a numpy port of
-    mgcv's C kernel ``mvn_ll`` (src/mvn.c).
-    """
-    y = np.asarray(y, dtype=float)
-    X = np.asarray(X, dtype=float)
-    coef = np.asarray(coef, dtype=float)
-    n = y.shape[0]
+_rs_mvn_ll = _rs_fn("mvn_ll")
+
+
+def _mvn_ll_c(y, X, XX, beta, n, lpi, dbeta, nsp):
+    """mgcv's C ``mvn_ll`` (mvn.c:15-268) with one thread, in the
+    arithmetic of mgcv.so on arm64: every ``x += a*b*c`` is
+    ``_rfma(a*b, c, x)``, ``x -= a*b`` is ``_rfma(-a, b, x)``, the mean
+    block's ``rip`` is ``_mgcv_strict8_dot``, and the products are mgcv's
+    BLAS calls (``dgemv`` per linear predictor, ``dgemm`` for
+    ``mgcv_pmmult``, ``dsyrk`` for ``getXXt``). ``y`` is ``t(y)``
+    (``m x n``), ``X`` the ``n``-row model matrix, ``XX`` the
+    ``ncoef x ncoef`` cross product, ``lpi`` the zero-based ends of the
+    linear predictors' column blocks, ``dbeta`` the ``nb x nsp``
+    derivatives of ``beta``. Returns ``(ll, lb, lbb, dH)``, ``dH`` a list
+    of ``nsp`` matrices."""
+    from ._rblas import dgemm, dgemv, dsyrk
+
+    m = len(lpi)
     ntheta = m * (m + 1) // 2
-    nb = coef.size
-    ncoef = nb - ntheta
-    theta = coef[ncoef:nb]
+    ncoef = int(lpi[m - 1])
+    nb = ncoef + ntheta
+    y = np.array(y, dtype=float, order="F")
+    X = np.asfortranarray(X, dtype=float)
+    XX = np.asarray(XX, dtype=float)
+
+    # the Choleski factor of the precision matrix (mvn.c:39-54)
     R = np.zeros((m, m))
-    rri = np.zeros(ntheta, int)
-    rci = np.zeros(ntheta, int)
-    dth = np.zeros(ntheta)
+    theta = beta[ncoef:]
     ldetR = 0.0
+    rri = np.zeros(ntheta, dtype=int)
+    rci = np.zeros(ntheta, dtype=int)
+    dt = np.zeros(ntheta)
     k = 0
     for i in range(m):
-        dth[k] = np.exp(theta[k])
-        R[i, i] = dth[k]
+        dt[k] = math.exp(theta[k])
+        R[i, i] = dt[k]
         ldetR += theta[k]
         rri[k] = rci[k] = i
         k += 1
         for j in range(i + 1, m):
             R[i, j] = theta[k]
-            dth[k] = 1.0
+            dt[k] = 1.0
             rri[k] = i
             rci[k] = j
             k += 1
-    jj = [np.asarray(ix, dtype=int) for ix in lpi]
-    mu = np.zeros((n, m))
+
+    def block(l):
+        c0 = 0 if l == 0 else int(lpi[l - 1])
+        return c0, int(lpi[l]) - c0
+
+    # y - mu (mvn.c:56-64)
+    mu = np.zeros(n)
     for l in range(m):
-        mu[:, l] = _r_xb(X[:, jj[l]], coef[jj[l]])
-    e = y - mu
-    Re = e @ R.T  # Re[obs,c] = Σ_d R[c,d] e[obs,d]
-    ll = -0.5 * float(r_sum(Re * Re)) + ldetR * n
-    if deriv == 0:
-        return {"l": ll}
-    P = R.T @ R  # precision
-    Xm = X[:, :ncoef]
-    XX = Xm.T @ Xm
-    din = np.zeros(ncoef, int)
-    for l in range(m):
-        din[jj[l]] = l
+        c0, pl = block(l)
+        if pl > 0:
+            mu = np.asarray(dgemv(1.0, X[:, c0 : c0 + pl], beta[c0 : c0 + pl]))
+        y[l, :] -= mu
+
+    # R(y - mu) (mvn.c:67-68)
+    Rymu = np.zeros((m, n), order="F")
+    if n > 0:
+        Rymu = np.asarray(dgemm(1.0, np.asfortranarray(R), y), order="F")
+
+    # the log likelihood (mvn.c:70-71)
+    rv = Rymu.ravel(order="F")
+    ll = _rfma(ldetR, float(n), _rfma_dot(rv, rv) * -0.5)
+
+    # the gradient: the coefficients of the linear predictors (mvn.c:75-87)
     lb = np.zeros(nb)
-    Me = e @ P
+    p = 0
     for l in range(m):
-        lb[jj[l]] = Xm[:, jj[l]].T @ Me[:, l]
-    Ree_diag = np.einsum("ij,ij->j", Re, e)
-    for kk in range(ntheta):
-        i, j = rri[kk], rci[kk]
-        lb[ncoef + kk] = (
-            n - dth[kk] * Ree_diag[i] if i == j else -float(np.dot(Re[:, i], e[:, j]))
-        )
+        c0, pl = block(l)
+        for i in range(pl):
+            a = (X[:, c0 + i, None] * R[None, : l + 1, l]).ravel()
+            lb[p] = _rfma_dot(a, Rymu[: l + 1, :].T.ravel())
+            p += 1
+    # the parameters of R (mvn.c:90-108)
+    k = 0
+    for i in range(m):
+        lb[p] += float(n)
+        lb[p] -= _rfma_dot(Rymu[i, :] * y[i, :], np.full(n, dt[k]))
+        k += 1
+        p += 1
+        for j in range(i + 1, m):
+            k += 1
+            lb[p] -= _rfma_dot(Rymu[i, :], y[j, :])
+            p += 1
+
+    # the linear predictor of each coefficient (mvn.c:112-116)
+    din = np.zeros(ncoef, dtype=int)
+    kk = 0
+    for i in range(ncoef):
+        if i == lpi[kk]:
+            kk += 1
+        din[i] = kk
+
+    # the Hessian: the mean coefficients' block (mvn.c:118-124)
     lbb = np.zeros((nb, nb))
-    lbb[:ncoef, :ncoef] = -XX * P[np.ix_(din, din)]
-    Xe = Xm.T @ e
-    XRe = Xm.T @ Re
-    for j in range(ntheta):
-        ri, rj = rri[j], rci[j]
-        col = dth[j] * ((din == rj) * XRe[:, ri] + (ri <= din) * R[ri, din] * Xe[:, rj])
-        lbb[:ncoef, ncoef + j] = col
-        lbb[ncoef + j, :ncoef] = col
-    ee = e.T @ e
-    Ree = Re.T @ e
-    for kk in range(ntheta):
-        ri, rj = rri[kk], rci[kk]
-        for ll_ in range(kk + 1):
-            ril, rjl = rri[ll_], rci[ll_]
+    for i in range(ncoef):
+        for j in range(i + 1):
+            l, k = din[i], din[j]
+            rip = _mgcv_strict8_dot(R[: k + 1, l], R[: k + 1, k])
+            lbb[i, j] = lbb[j, i] = -(XX[i, j] * rip)
+    # the mixed blocks (mvn.c:126-141)
+    for i in range(ncoef):
+        for j in range(ntheta):
+            ri, rj, l = rri[j], rci[j], din[i]
+            zz = dt[j]
+            xx = _rfma_dot(X[:, i], Rymu[ri, :]) if l == rj else 0.0
+            xx = zz * xx
+            if ri <= l:
+                yy = _rfma_dot(X[:, i], y[rj, :])
+                xx = _rfma(yy * R[ri, l], zz, xx)
+            lbb[i, j + ncoef] = lbb[j + ncoef, i] = xx
+    # the theta block (mvn.c:143-166)
+    for k in range(ntheta):
+        for l in range(k + 1):
             xx = 0.0
-            if kk == ll_ and ri == rj:
-                xx -= dth[kk] * Ree[ri, ri]
-            if ril == ri:
-                yy = ee[rjl, rj] * dth[kk]
+            if k == l and rri[k] == rci[k]:
+                ri = rri[k]
+                xx = _rfma(-_rfma_dot(Rymu[ri, :], y[ri, :]), dt[k], xx)
+            ril, rjl, rik, rjk = rri[l], rci[l], rri[k], rci[k]
+            if ril == rik:
+                yy = dt[k] * _rfma_dot(y[rjl, :], y[rjk, :])
                 if ril == rjl:
-                    yy *= dth[ll_]
-                xx -= yy
-            lbb[ncoef + kk, ncoef + ll_] = xx
-            lbb[ncoef + ll_, ncoef + kk] = xx
-    out = {"l": ll, "lb": lb, "lbb": lbb}
-    if deriv == 1:
-        return out
-    nsp = d1b.shape[1]
-    yX = Xe.T  # (m, ncoef)
-    yRX = XRe.T
-    yty = ee
-    d1H_list = []
-    for r in range(nsp):
-        db = d1b[:, r]
-        dtheta = db[ncoef:]
-        dbq = db[:ncoef]
-        dH = np.zeros((nb, nb))
-        C = np.zeros((m, m))
-        for q in range(ntheta):
-            ri_q, rj_q, w = rri[q], rci[q], dth[q] * dtheta[q]
-            C[rj_q, :] += R[ri_q, :] * w  # rj_q==l term
-            C[:, rj_q] += R[ri_q, :] * w  # rj_q==k term
-        dH[:ncoef, :ncoef] = -XX * C[np.ix_(din, din)]
-        # mixed block (mvn.c:191-228) — vectorized over the ncoef mean-coef
-        # index i. The inner q-loop is the matmuls XX @ (R[ri,din]·db) and
-        # XX @ (db·[din==rj]); the kk2-loop is ntheta-small. Bit-identical to
-        # the C triple loop up to fp summation order (~5e-16 on random inputs,
-        # ~10× faster at d=4). `din==·` masks select mgcv's `l == r*` branches.
-        for j in range(ntheta):
-            ri, rj, zz = rri[j], rci[j], dth[j]
-            Rri_din = R[ri, din]
-            termA = XX @ (Rri_din * dbq)
-            termB = XX @ (dbq * (din == rj))
-            partQ = -zz * ((din == rj) * termA + Rri_din * termB)
-            partK = np.zeros(ncoef)
-            for kk2 in range(ntheta):
-                rik, rjk = rri[kk2], rci[kk2]
-                if ri == rik:
-                    c = dth[j] * dth[kk2]
-                    z2 = (din == rj) * (yX[rjk, :] * c) + (din == rjk) * (yX[rj, :] * c)
-                    if kk2 == j and rik == rjk:
-                        z2 = z2 + (
-                            ((din == rj) | (din == rjk)) * (dth[kk2] * yRX[rj, :])
-                        )
-                    partK = partK + z2 * dtheta[kk2]
-                if kk2 == j and rik == rjk:
-                    partK = partK + (dtheta[kk2] * dth[kk2]) * (R[rj, din] * yX[rj, :])
-            col = partQ + partK
-            dH[:ncoef, ncoef + j] = col
-            dH[ncoef + j, :ncoef] = col
-        # theta block (mvn.c:230-262) — the ncoef sum is vectorized; the
-        # trailing theta×theta accumulation stays a small ntheta loop.
-        for j in range(ntheta):
-            rij, rjj = rri[j], rci[j]
-            for kk2 in range(j, ntheta):
-                rik, rjk = rri[kk2], rci[kk2]
-                contrib = np.zeros(ncoef)
-                if rij == rik:
-                    m_jj = din == rjj
-                    m_jk = din == rjk
-                    z2 = m_jj * (yX[rjk, :] * dth[j] * dth[kk2]) + m_jk * (
-                        yX[rjj, :] * dth[j] * dth[kk2]
-                    )
-                    if kk2 == j and rik == rjk:
-                        z2 = z2 + m_jj * (dth[kk2] * yRX[rjj, :])
-                    contrib = contrib + z2 * dbq
-                if kk2 == j and rij == rjj:
-                    contrib = contrib + dbq * dth[kk2] * (R[rjj, din] * yX[rjj, :])
-                xx = float(r_sum(contrib))
-                for i in range(ntheta):
-                    ri, rj = rri[i], rci[i]
-                    z2 = 0.0
-                    if j == kk2 and ri == rij and rjk == rik:
-                        z2 += dth[j] * dth[i] * yty[rjj, rj]
-                    if i == kk2 and rik == rij and rj == ri:
-                        z2 += dth[j] * dth[i] * yty[rjj, rjk]
-                    if i == j and rik == rij and rj == ri:
-                        z2 += dth[kk2] * dth[i] * yty[rj, rjk]
-                    if i == j and j == kk2 and ri == rj:
-                        z2 += dth[kk2] * Ree[ri, ri]
-                    xx += -z2 * dtheta[i]
-                dH[ncoef + kk2, ncoef + j] = xx
-                dH[ncoef + j, ncoef + kk2] = xx
-        d1H_list.append(dH)
-    if deriv == 2:
-        out["d1H"] = np.array([float(r_sum(fh * dH)) for dH in d1H_list])
+                    yy = yy * dt[l]
+                xx = xx - yy
+            lbb[k + ncoef, l + ncoef] = lbb[l + ncoef, k + ncoef] = xx
+
+    # the Hessian's derivatives in the log smoothing parameters
+    # (mvn.c:170-262)
+    dH = []
+    if nsp > 0:
+        yX = np.zeros((m, ncoef))
+        yRX = np.zeros((m, ncoef))
+        yty = np.zeros((m, m))
+        if ncoef > 0 and n > 0:
+            yX = np.asarray(dgemm(1.0, y, X[:, :ncoef]))
+            yRX = np.asarray(dgemm(1.0, Rymu, X[:, :ncoef]))
+        if n > 0:
+            yty = np.array(dsyrk(1.0, y, lower=1))
+            up = np.triu_indices(m, 1)
+            yty[up] = yty.T[up]
+        for r in range(nsp):
+            db = dbeta[:, r]
+            dtheta = db[ncoef:]
+            dh = np.zeros((nb, nb))
+            # the mean coefficients' block (mvn.c:183-196)
+            for i in range(ncoef):
+                for j in range(i + 1):
+                    l, k = din[i], din[j]
+                    xx = 0.0
+                    for q in range(ntheta):
+                        ri, rj = rri[q], rci[q]
+                        if rj == l:
+                            xx = _rfma(R[ri, k] * dt[q], dtheta[q], xx)
+                        if rj == k:
+                            xx = _rfma(R[ri, l] * dt[q], dtheta[q], xx)
+                    dh[i, j] = dh[j, i] = -(xx * XX[i, j])
+            # the mixed blocks (mvn.c:198-228)
+            for i in range(ncoef):
+                for j in range(ntheta):
+                    l = din[i]
+                    xx = 0.0
+                    ri, rj, zz = rri[j], rci[j], dt[j]
+                    for q in range(ncoef):
+                        k = din[q]
+                        if rj == l:
+                            xx = _rfma(-(R[ri, k] * zz) * XX[i, q], db[q], xx)
+                        if rj == k:
+                            xx = _rfma(-(R[ri, l] * zz) * XX[i, q], db[q], xx)
+                    rij, rjj = ri, rj
+                    for k in range(ntheta):
+                        zz = 0.0
+                        rik, rjk = rri[k], rci[k]
+                        if rij == rik and (l in (rjj, rjk)):
+                            if l == rjj:
+                                zz = _rfma(yX[rjk, i] * dt[j], dt[k], zz)
+                            if l == rjk:
+                                zz = _rfma(yX[rjj, i] * dt[j], dt[k], zz)
+                            if k == j and rik == rjk:
+                                zz = _rfma(dt[k], yRX[rjj, i], zz)
+                            xx = _rfma(zz, dtheta[k], xx)
+                        if k == j and rik == rjk:
+                            xx = _rfma(dtheta[k] * dt[k] * R[rjj, l], yX[rjj, i], xx)
+                    dh[i, j + ncoef] = dh[j + ncoef, i] = xx
+            # the theta block (mvn.c:231-260)
+            for j in range(ntheta):
+                for k in range(j, ntheta):
+                    rij, rjj, rik, rjk = rri[j], rci[j], rri[k], rci[k]
+                    xx = 0.0
+                    for i in range(ncoef):
+                        zz = 0.0
+                        l = din[i]
+                        if rij == rik and (l in (rjj, rjk)):
+                            if l == rjj:
+                                zz = _rfma(yX[rjk, i] * dt[j], dt[k], zz)
+                            if l == rjk:
+                                zz = _rfma(yX[rjj, i] * dt[j], dt[k], zz)
+                            if k == j and rik == rjk and l == rjj:
+                                zz = _rfma(dt[k], yRX[rjj, i], zz)
+                            xx = _rfma(zz, db[i], xx)
+                        if k == j and rij == rjj:
+                            xx = _rfma(db[i] * dt[k] * R[rjj, l], yX[rjj, i], xx)
+                    for i in range(ntheta):
+                        ri, rj = rri[i], rci[i]
+                        zz = 0.0
+                        if j == k and ri == rij and rjk == rik:
+                            zz = _rfma(dt[j] * dt[i], yty[rjj, rj], zz)
+                        if i == k and rik == rij and rj == ri:
+                            zz = _rfma(dt[j] * dt[i], yty[rjj, rjk], zz)
+                        if i == j and rik == rij and rj == ri:
+                            zz = _rfma(dt[k] * dt[i], yty[rj, rjk], zz)
+                        if i == j and j == k and ri == rj:
+                            zz = _rfma(dt[k], _rfma_dot(Rymu[ri, :], y[ri, :]), zz)
+                        xx = _rfma(-zz, dtheta[i], xx)
+                    dh[k + ncoef, j + ncoef] = dh[j + ncoef, k + ncoef] = xx
+            dH.append(dh)
+    return ll, lb, lbb, dH
+
+
+def _lpi_expand(X, lpi, trailing: bool = True):
+    """mgcv ``lpi.expand`` (mvam.r:4-24): with ``lpi``'s ``overlap`` set,
+    ``X`` with each linear predictor's columns as one block in turn,
+    columns shared by several repeated, any columns no linear predictor
+    holds kept at the end; returns ``(X, lpi)`` with ``lpi`` indexing the
+    blocks. Without ``overlap``, ``X`` and ``lpi`` unchanged."""
+    if not getattr(lpi, "overlap", False):
+        return X, lpi
+    ip = np.concatenate([np.asarray(ix, dtype=int) for ix in lpi])
+    if trailing and ip.max() + 1 < X.shape[1]:
+        X = np.concatenate([X[:, ip], X[:, ip.max() + 1 :]], axis=1)
     else:
-        out["d1H"] = d1H_list
+        X = X[:, ip]
+    blocks, k = [], 0
+    for ix in lpi:
+        blocks.append(np.arange(k, k + len(ix)))
+        k += len(ix)
+    return X, type(lpi)(blocks, True)
+
+
+def _lpi_contract(x, lpi, kind: str = "rc", trailing: bool = True):
+    """mgcv ``lpi.contract`` (mvam.r:26-75): the inverse of
+    :func:`_lpi_expand` on a gradient or Hessian, each block's entries
+    added onto the columns (``kind`` ``"c"``), rows (``"r"``) or both
+    (``"rc"``) its linear predictor takes, in linear-predictor order; a
+    trailing block no linear predictor holds is carried across."""
+    x = np.asarray(x, dtype=float)
+    lpi = [np.asarray(ix, dtype=int) for ix in lpi]
+    ip = np.concatenate(lpi)
+    if trailing:
+        lip = ip.size
+        nt = 0
+        if x.ndim == 2:
+            if kind == "r" and x.shape[0] > lip:
+                nt = x.shape[0] - lip
+            elif x.shape[1] > lip:
+                nt = x.shape[1] - lip
+        elif x.size > lip:
+            nt = x.size - lip
+        if nt > 0:
+            lpi.append(ip.max() + 1 + np.arange(nt))
+            ip = np.concatenate(lpi)
+    p = int(ip.max()) + 1
+    if x.ndim == 2:
+        if kind in ("c", "rc"):
+            z = np.zeros((x.shape[0], p))
+            k = 0
+            for ix in lpi:
+                z[:, ix] = z[:, ix] + x[:, k : k + ix.size]
+                k += ix.size
+            if kind == "rc":
+                x = z
+        if kind in ("r", "rc"):
+            z = np.zeros((p, x.shape[1]))
+            k = 0
+            for ix in lpi:
+                z[ix, :] = z[ix, :] + x[k : k + ix.size, :]
+                k += ix.size
+        return z
+    z = np.zeros(p)
+    k = 0
+    for ix in lpi:
+        z[ix] = z[ix] + x[k : k + ix.size]
+        k += ix.size
+    return z
+
+
+def _mvn_ll(y, X, coef, lpi, XX, *, deriv=0, d1b=None, fh=None) -> dict:
+    """The body of mgcv's mvn ``ll`` (mvam.r:168-247): the C ``mvn_ll`` at
+    ``nsp > 0`` exactly when ``deriv >= 2``, then ``d1H`` as ``tr(fh dH)``
+    for ``deriv == 2`` (``sum(fh*dH)``) or the ``dH`` matrices for
+    ``deriv == 3``. ``y`` is the ``n x m`` response, ``X`` the model
+    matrix with the covariance parameters' columns last, ``XX`` mgcv's
+    ``attr(X, "XX")``. When linear predictors share columns (``lpi``'s
+    ``overlap``) the kernel runs on the expanded model matrix, ``XX``,
+    coefficients and ``d1b``, and the gradient, Hessian and ``dH`` are
+    contracted back."""
+    y = np.asarray(y, dtype=float)
+    coef = np.asarray(coef, dtype=float)
+    m = len(lpi)
+    n = y.shape[0]
+    lpi0 = None
+    if getattr(lpi, "overlap", False):
+        ip = np.concatenate([np.asarray(ix, dtype=int) for ix in lpi])
+        XX = np.asarray(XX, dtype=float)[np.ix_(ip, ip)]
+        lpi0 = lpi
+        X, lpi = _lpi_expand(np.asarray(X, dtype=float), lpi)
+        ind = np.arange(ip.max() + 1, coef.size)
+        if ind.size != m * (m + 1) // 2:
+            raise ValueError("mvn dimension error")
+        coef = np.concatenate([coef[ip], coef[ind]])
+        if d1b is not None:
+            d1b = np.asarray(d1b, dtype=float)
+            d1b = np.concatenate([d1b[ip], d1b[ind]], axis=0)
+    # lpstart (mvam.r:206-208), zero-based
+    lp = np.array(
+        [int(lpi[i + 1][0]) for i in range(m - 1)] + [int(lpi[m - 1][-1]) + 1],
+        dtype=np.int32,
+    )
+    nb = coef.size
+    nsp = 0 if deriv < 2 else int(d1b.shape[1])
+    dbeta = (
+        np.zeros((nb, 0)) if nsp == 0 else np.asarray(d1b, dtype=float).reshape(nb, nsp)
+    )
+    if _rs_mvn_ll is not None:
+        ll, lb, lbb, dh = _rs_mvn_ll(
+            np.ascontiguousarray(y).ravel(),
+            np.asfortranarray(X, dtype=float).ravel(order="F"),
+            np.asfortranarray(XX, dtype=float).ravel(order="F"),
+            np.ascontiguousarray(coef),
+            n,
+            lp,
+            np.asfortranarray(dbeta).ravel(order="F"),
+            nsp,
+        )
+        lbb = np.asarray(lbb).reshape(nb, nb, order="F")
+        dh = np.asarray(dh)
+        dH = [
+            dh[r * nb * nb : (r + 1) * nb * nb].reshape(nb, nb, order="F")
+            for r in range(nsp)
+        ]
+    else:
+        ll, lb, lbb, dH = _mvn_ll_c(y.T, X, XX, coef, n, lp, dbeta, nsp)
+    if lpi0 is not None:
+        lb = _lpi_contract(lb, lpi0)
+        lbb = _lpi_contract(lbb, lpi0)
+        dH = [_lpi_contract(d, lpi0) for d in dH]
+    out = {"l": float(ll), "lb": np.asarray(lb), "lbb": lbb, "d1H": None}
+    if nsp > 0:
+        if deriv == 2:
+            fh = np.asarray(fh, dtype=float)
+            out["d1H"] = np.array([float(r_sum(fh * d)) for d in dH])
+        else:
+            out["d1H"] = dH
     return out
 
 
@@ -15004,6 +15639,8 @@ class mvn(GeneralFamily):
     n_theta = 0
     available_derivs = 1
     matrix_response = True
+    # the family list has no link (mvam.r:262-273)
+    r_link = ()
 
     def __init__(self, d: int = 2):
         if d < 2:
@@ -15015,8 +15652,13 @@ class mvn(GeneralFamily):
         self._ibeta = None
         super().__init__([IdentityLink() for _ in range(int(d))])
 
-    def preinitialize_general(self, *, y, X, lpi, slots) -> None:
-        """mgcv mvn ``preinitialize`` coefficient seeding (mvam.r:115-125):
+    def preinitialize_general(self, *, y, X, lpi, slots) -> dict:
+        """mgcv mvn ``preinitialize`` (mvam.r:92-131). Returns the attribute
+        it attaches to the model matrix, ``XX <- crossprod(G$X)`` taken
+        before the covariance parameters' columns are appended, which the
+        engine hands to every ``ll`` call as R hands ``attr(X, "XX")``.
+
+        The coefficient seeding (mvam.r:115-125):
         per response dimension k, ``magic(y[,k], X[,lpi[[k]]], rep(-1,·),
         S_k, off_k)`` — a GCV fit of LP k's columns with LP k's own
         penalties, all sp estimated — seeds the mean coefficients
@@ -15064,6 +15706,18 @@ class mvn(GeneralFamily):
             ibeta[ncoef + kdiag] = -0.5 * np.log(um["scale"])
             kdiag += m - kdim  # next diagonal θ slot (mvam.r:124)
         self._ibeta = ibeta
+        return {"XX": r_crossprod(X[:, :ncoef])}
+
+    def initialize_x_attributes(self, x_attr: dict, rp: list) -> dict:
+        """mvn ``initialize`` (mvam.r:155-156): ``attr(x, "XX") <-
+        Sl.repara(rp$rp, t(Sl.repara(rp$rp, attr(x, "XX"))))``, the cross
+        product in the basis gam.fit5 reparameterized ``x`` to."""
+        if not rp or x_attr.get("XX") is None:
+            return x_attr
+        from .models.gam import _sl_repara
+
+        XX = _sl_repara(rp, _sl_repara(rp, x_attr["XX"]).T)
+        return {**x_attr, "XX": XX}
 
     def ll(
         self,
@@ -15081,22 +15735,39 @@ class mvn(GeneralFamily):
         rank=0,
         fh=None,
         D=None,
+        XX=None,
+        drop=None,
     ) -> dict:
+        """mgcv mvn ``ll`` (mvam.r:168-247). ``XX`` is ``attr(X, "XX")``,
+        the cross product of the linear predictors' columns that
+        :meth:`preinitialize_general` returns and gam.fit5
+        reparameterizes; a direct call without it takes
+        ``crossprod`` of ``X``'s mean columns. ``drop`` is
+        ``attr(X, "drop")``, the zero-based columns gam.fit5 dropped as
+        unidentifiable, whose rows and columns of ``XX`` go too."""
         if offset is not None and any(
             o is not None and np.any(np.asarray(o) != 0) for o in offset
         ):
-            raise NotImplementedError("mvn does not handle offsets")
+            raise ValueError("mvn does not yet handle offsets")
         if deriv >= 4:
             raise NotImplementedError(
                 "mvn supplies ll only to deriv 3 (available_derivs=1); "
                 "the smoothing parameters are estimated by bfgs, which "
                 "never asks for trHid2H."
             )
-        return _mvn_ll(y, X, coef, lpi, self.d, deriv=deriv, d1b=d1b, fh=fh)
+        X = np.asarray(X, dtype=float)
+        if XX is None:
+            XX = r_crossprod(X[:, : X.shape[1] - self.n_extra_coef])
+        if drop is not None:
+            keep = np.setdiff1d(np.arange(XX.shape[0]), np.asarray(drop))
+            XX = XX[np.ix_(keep, keep)]
+        return _mvn_ll(y, X, coef, lpi, XX, deriv=deriv, d1b=d1b, fh=fh)
 
     def _R_from_coef(self, coef) -> np.ndarray:
-        """Rebuild the precision Choleski factor R from the trailing θ
-        coefs (mvam.r postproc: diag = exp(θ), off-diag = θ)."""
+        """The precision matrix's Choleski factor from the trailing θ
+        coefficients, as mvn's ``postproc`` builds it (mvam.r:137-142):
+        ``exp(θ)`` (R's, :func:`hea._rmath1.r_exp`) on the diagonal, ``θ``
+        above it."""
         coef = np.asarray(coef, dtype=float)
         m = self.d
         theta = coef[coef.size - self.n_extra_coef :]
@@ -15104,7 +15775,7 @@ class mvn(GeneralFamily):
         k = 0
         for i in range(m):
             for j in range(i, m):
-                R[i, j] = np.exp(theta[k]) if i == j else theta[k]
+                R[i, j] = float(r_exp(theta[k])) if i == j else theta[k]
                 k += 1
         return R
 
@@ -15153,55 +15824,61 @@ class mvn(GeneralFamily):
     def postproc(
         self, y, prior_weights, fitted, linear_predictors, offset, intercept
     ) -> dict:
-        """mvn postproc (mvam.r:134-150): deviance ``Σ‖R(y−μ̂)‖²`` and null
-        deviance ``Σ‖R(y−ȳ)‖²`` using the fitted precision factor R."""
+        """mvn postproc (mvam.r:134-150): ``sum(rsd^2)`` with ``rsd <-
+        R %*% t(y - fitted)`` for the deviance and ``rsd <- R %*% (t(y) -
+        colMeans(y))`` for the null deviance, R the fitted precision
+        matrix's Choleski factor."""
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         R = self._R if self._R is not None else self._R_from_coef(np.zeros(self.d))
-        rsd = (y - fitted) @ R.T
+        rsd = r_matprod(R, np.ascontiguousarray((y - fitted).T))
         dev = float(r_sum(rsd * rsd))
-        rsd0 = (y - np.mean(y, axis=0)) @ R.T
+        rsd0 = r_matprod(R, np.ascontiguousarray((y - r_colsums(y, mean=True)).T))
         return {"deviance": dev, "null_deviance": float(r_sum(rsd0 * rsd0))}
 
     def residuals(self, y, fitted, type: str = "deviance") -> np.ndarray:
-        """mvn residuals (mvam.r:162-167): ``response`` = ``y − μ̂``;
-        ``deviance`` = ``(y − μ̂)·Rᵀ`` (the whitened residual)."""
+        """mvn residuals (mvam.r:160-165): ``response`` = ``y − μ̂``;
+        ``deviance`` = ``res %*% t(R)`` (the whitened residual)."""
+        type = match_arg(type, ("response", "deviance"))
         y = np.asarray(y, dtype=float)
         fitted = np.asarray(fitted, dtype=float)
         res = y - fitted
         if type == "response":
             return res
-        if type != "deviance":
-            raise ValueError(
-                f"mvn residuals are 'response' or 'deviance'; got {type!r}"
-            )
         R = self._R if self._R is not None else self._R_from_coef(np.zeros(self.d))
-        return res @ R.T
+        return r_matprod(res, np.ascontiguousarray(R.T))
 
     def __repr__(self):
         return f"mvn(d={self.d})"
 
 
+def _response_levels(y_series: pl.Series) -> list | None:
+    """The levels of a factor (text) response column after the model
+    frame's ``drop.unused.levels``: an ``Enum``'s categories in their order,
+    else the sorted values, those present; ``None`` for any other type."""
+    dt = y_series.dtype
+    if not (dt == pl.String or isinstance(dt, (pl.Categorical, pl.Enum))):
+        return None
+    if isinstance(dt, pl.Enum):
+        declared = list(dt.categories)
+    else:
+        declared = sorted(y_series.drop_nulls().unique().to_list())
+    present = set(y_series.drop_nulls().unique().to_list())
+    return [lvl for lvl in declared if lvl in present]
+
+
 def _coerce_response(y_series: pl.Series, family: Family) -> np.ndarray:
     """Cast the response column to a numeric float array, with R's
-    factor-response convention for :class:`Binomial`.
+    factor-response convention for :class:`Binomial` (``binomInitialize``'s
+    ``y != levels(y)[1]``: the first level is failure, every other one
+    success).
     """
     dt = y_series.dtype
     if isinstance(family, (Binomial, QuasiBinomial)):
         if dt == pl.Boolean:
             return y_series.to_numpy().astype(float)
-        if dt == pl.String or isinstance(dt, (pl.Categorical, pl.Enum)):
-            if isinstance(dt, pl.Enum):
-                declared = list(dt.categories)
-            else:
-                declared = sorted(y_series.drop_nulls().unique().to_list())
-            present = set(y_series.drop_nulls().unique().to_list())
-            levels = [lvl for lvl in declared if lvl in present]
-            if len(levels) != 2:
-                raise ValueError(
-                    f"Binomial response factor must have 2 levels present "
-                    f"in the data; got {len(levels)}: {levels}"
-                )
+        levels = _response_levels(y_series)
+        if levels is not None:
             return (y_series.to_numpy() != levels[0]).astype(float)
     return y_series.to_numpy().astype(float).flatten()
 
@@ -15214,6 +15891,70 @@ quasi = Quasi
 quasipoisson = QuasiPoisson
 quasibinomial = QuasiBinomial
 scat = Scat  # mgcv-style lowercase alias
+
+
+def _r_family_lookup(name: str):
+    """The family function R finds under ``name``, or ``None``. hea writes
+    R's dotted names (``inverse.gaussian``, ``cox.ph``) with an underscore."""
+    import sys
+
+    mod = sys.modules[__name__]
+    for nm in (name, name.replace(".", "_")):
+        obj = None if nm.startswith("_") else getattr(mod, nm, None)
+        if callable(obj):
+            return obj
+    return None
+
+
+def _r_get_family(name: str):
+    """``get(family, mode = "function")`` (glm, lme4's glmer): the family
+    function called ``name``; R stops when there is none."""
+    fn = _r_family_lookup(name)
+    if fn is None:
+        raise ValueError(f"object '{name}' of mode 'function' was not found")
+    return fn
+
+
+def _r_eval_family(text: str):
+    """``eval(parse(text = family))`` (mgcv's gam and bam) for what a family
+    string holds: a family function's name, or a call to one with literal
+    arguments (``binomial(link = "probit")``, ``nb(theta = 3)``). A bare
+    name as an argument is the string the family's ``substitute(link)``
+    deparses it to; ``NULL`` is ``None``."""
+    from .formula import Call, Literal, Name, UnaryOp, parse
+
+    def value(a):
+        if isinstance(a, Literal):
+            return float(a.value) if a.kind == "num" else a.value
+        if (
+            isinstance(a, UnaryOp)
+            and a.op in ("-", "+")
+            and isinstance(a.operand, Literal)
+            and a.operand.kind == "num"
+        ):
+            v = float(a.operand.value)
+            return -v if a.op == "-" else v
+        if isinstance(a, Name):
+            return None if a.ident == "NULL" else a.ident
+        raise ValueError(f"family {text!r}: only literal arguments are evaluated")
+
+    node = parse(text).rhs
+    if isinstance(node, Name):
+        fn = _r_family_lookup(node.ident)
+        if fn is None:
+            raise ValueError(f"object '{node.ident}' not found")
+        return fn
+    if isinstance(node, Call):
+        fn = _r_family_lookup(node.fn)
+        if fn is None:
+            raise ValueError(f'could not find function "{node.fn}"')
+        return fn(
+            *[value(a) for a in node.args],
+            **{k: value(v) for k, v in node.kwargs.items()},
+        )
+    raise ValueError(f"family {text!r} is not a family function or a call to one")
+
+
 __all__ = [
     "Binomial",
     "BoundedLogLink",

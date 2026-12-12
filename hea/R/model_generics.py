@@ -18,7 +18,17 @@ from dataclasses import dataclass
 import numpy as np
 import polars as pl
 
-from ._shared import NamedVector, _caller_names
+from ._shared import NamedVector, _caller_names, match_arg
+
+
+def _is_mlm(model) -> bool:
+    return getattr(model, "_is_mlm", False)
+
+
+def _logLik_mlm(model) -> None:
+    """``logLik.lm``'s stop for an mlm, which ``AIC`` and ``BIC`` reach."""
+    if _is_mlm(model):
+        raise ValueError("'logLik.lm' does not support multiple responses")
 
 
 def _bhat_to_named_vector(model):
@@ -41,9 +51,15 @@ def coef(model):
     per-group coefficient frames (the fixed effects plus the matching
     random-effect BLUP at each level of every grouping factor). Use
     :func:`fixef` for the fixed effects alone.
+
+    An mlm (a ``cbind()`` response) gives R's coefficient matrix as a frame:
+    a ``term`` column, then a column per response, NaN in an aliased
+    coefficient's row.
     """
     if model.__class__.__name__ == "gmm":
         return model.coef()
+    if _is_mlm(model):
+        return model.coef
     return _bhat_to_named_vector(model)
 
 
@@ -79,8 +95,12 @@ def refitML(model):
     GLMM (``glmer`` is ML by construction, via the Laplace approximation) and
     an LMM fit with ``REML=False``. A REML LMM is refit with ``REML=False`` so
     its likelihood is comparable across models with different fixed effects
-    (the reason ``anova`` / AIC need ML).
+    (the reason ``anova`` / AIC need ML). As in lme4, the refit keeps the
+    response, offset and prior weights, and runs ``bobyqa`` from the REML θ̂
+    with derivatives computed.
     """
+    import numpy as np
+
     from ..models.gmm import gmm
 
     if not isinstance(model, gmm):
@@ -90,19 +110,32 @@ def refitML(model):
         )
     if not model.REML:
         return model  # already ML (ML-LMM or any GLMM)
-    return gmm(model.formula, model.data, family=model.family, REML=False)
+    return gmm(
+        model.formula,
+        model.data,
+        family=model.family,
+        REML=False,
+        weights=model._weights_arg,
+        offset=model._offset_arg,
+        contrasts=model._contrasts_arg,
+        start={"theta": np.asarray(model.theta, dtype=float).copy()},
+        control={"optimizer": "bobyqa", "calc.derivs": True},
+    )
 
 
-def refit(model, newresp=None):
+def refit(model, newresp=None, control=None):
     """R: ``refit()`` — refit a mixed model, optionally to a new response
     (lme4's ``refit.merMod``).
 
-    With ``newresp=None`` the same model is re-fit (a fresh run of the
-    optimizer). With a numeric ``newresp`` of length ``n`` the response column
-    is replaced and the model is refit keeping the same formula, family, REML
-    flag, and random-effect structure — the building block for parametric
-    bootstrap / ``simulate`` (Phases 10–11). The response must be a bare data
-    column (``cbind()`` / transformed LHS isn't supported yet).
+    The model is refitted as ``refit.merMod`` does
+    (:meth:`~hea.models.gmm.gmm._refit_merMod`): one ``optwrap`` from the
+    fitted θ (and a GLMM's β) with the fit's optimizer, ``control``'s
+    ``optCtrl`` (``(g)lmerControl()``'s when ``control`` is ``None``) and
+    derivatives when the fit has them; a GLMM's from a copy of its fitted
+    predictor module after PIRLS on the new response. ``newresp`` has one
+    value per observation, or for a binomial GLMM one row of (successes,
+    failures); a one-column data frame (``simulate()``'s value for
+    ``nsim = 1``) stands for its column.
     """
     from ..models.gmm import gmm
 
@@ -111,21 +144,14 @@ def refit(model, newresp=None):
             f"refit(): only mixed models (gmm) are supported; "
             f"got {model.__class__.__name__}"
         )
-    data = model.data
-    if newresp is not None:
-        resp = np.asarray(newresp, dtype=float).ravel()
-        if resp.shape != (model.n,):
+    if isinstance(newresp, pl.DataFrame):
+        if newresp.width != 1:
             raise ValueError(
-                f"refit(): newresp must have length {model.n}; got {resp.shape}"
+                "refit not implemented for 'newresp' lists of length > 1: "
+                "consider \u2018lapply(object,refit)\u2019"
             )
-        lhs = model.formula.split("~", 1)[0].strip()
-        if lhs not in data.columns:
-            raise NotImplementedError(
-                f"refit(newresp=): response {lhs!r} is not a bare data column "
-                f"(cbind() / transformed LHS not supported yet)"
-            )
-        data = data.with_columns(pl.Series(lhs, resp))
-    return gmm(model.formula, data, family=model.family, REML=model.REML)
+        newresp = newresp.to_series()
+    return model._refit_merMod(newresp, control=control)
 
 
 def resid(model, type=None, scaled=False):
@@ -133,7 +159,7 @@ def resid(model, type=None, scaled=False):
 
     For ``glm`` / ``gam`` / ``bam``, ``type`` selects among
     ``{"deviance"`` (default, matches R), ``"pearson"``, ``"working"``,
-    ``"response"}``. For ``lm`` (matching ``residuals.lm``):
+    ``"response"}``. For ``lm`` and an mlm (``n x q``; matching ``residuals.lm``):
     ``"response"`` / ``"working"`` are the raw residuals and
     ``"pearson"`` / ``"deviance"`` are the weighted residuals ``√wᵢ·rᵢ``
     (equal to raw when unweighted). ``"partial"`` returns the
@@ -143,23 +169,29 @@ def resid(model, type=None, scaled=False):
 
     For a ``gmm`` (mixed model) ``type`` selects the same four scales
     (``residuals.merMod``); the default is ``"response"`` for an LMM and
-    ``"deviance"`` for a GLMM (lme4's defaults). On the LMM path all four
-    collapse to ``y − μ``. ``scaled=True`` divides by σ̂ (lme4's
+    ``"deviance"`` for a GLMM (lme4's defaults). On the LMM path
+    ``"response"`` and ``"working"`` are ``y − μ`` and ``"deviance"`` and
+    ``"pearson"`` the weighted ``√wᵢ·(yᵢ − μᵢ)``. ``scaled=True`` divides by σ̂ (lme4's
     ``residuals(., scaled=TRUE)``) and is mixed-model only.
     """
     is_gmm = model.__class__.__name__ == "gmm"
     if scaled and not is_gmm:
         raise TypeError("resid(): scaled= is only supported for mixed models (gmm)")
+    if _is_mlm(model):
+        return model._mlm_residuals("working" if type is None else type)
     if hasattr(model, "residuals_of"):
         if type is None:
             is_glmm_fn = getattr(model, "_is_glmm", None)
             is_lmm = is_gmm and is_glmm_fn is not None and not is_glmm_fn()
             type = "response" if is_lmm else "deviance"
-        if is_gmm:
-            arr = np.asarray(model.residuals_of(type, scaled=scaled))
-            pad = getattr(model, "_na_pad", None)  # na.exclude → pad to full len
-            return pad(arr) if pad is not None else arr
-        return model.residuals_of(type)
+        arr = (
+            np.asarray(model.residuals_of(type, scaled=scaled))
+            if is_gmm
+            else model.residuals_of(type)
+        )
+        # naresid(object$na.action, .): na.exclude pads to the frame's length
+        pad = getattr(model, "_na_pad", None)
+        return pad(arr) if pad is not None else arr
     r = getattr(model, "residuals", None)
     if isinstance(r, pl.DataFrame):
         raw = r.to_series().to_numpy()
@@ -266,10 +298,21 @@ def confint(model, level=0.95, **kwargs):
       For ``gmm`` the lme4 keyword surface passes through: ``method`` ∈
       ``{"profile"(default),"Wald","boot"}``, plus ``parm``/``nsim``/
       ``boot_type``/``seed``/``FUN`` (see :meth:`hea.models.gmm.confint`).
-    * ``lm`` — exact CIs at ``alpha = 1 - level`` via ``compute_ci_bhat``.
+    * ``glm`` — R's ``confint.glm``: profile-likelihood limits
+      (:func:`hea.R.glm_profile.confint_glm`; ``parm``, ``trace`` and
+      ``test = "LRT"`` or ``"Rao"`` pass through).
+    * ``lm`` — exact CIs at ``alpha = 1 - level`` via ``compute_ci_bhat``;
+      an mlm takes the same ``confint.lm`` over every response's
+      coefficients, labelled ``response:coefficient`` (``vcov.mlm``'s names).
     * Other model types — return ``model.ci_bhat`` when ``level=0.95``;
       otherwise raise.
     """
+    if _is_mlm(model) and not kwargs:
+        return _confint_mlm(model, level)
+    if model.__class__.__name__ == "glm":
+        from .glm_profile import confint_glm
+
+        return confint_glm(model, level=level, **kwargs)
     if (
         hasattr(model, "confint")
         and not hasattr(model, "ci_bhat")
@@ -279,18 +322,168 @@ def confint(model, level=0.95, **kwargs):
     if not kwargs and level == 0.95 and hasattr(model, "ci_bhat"):
         return model.ci_bhat
     if not kwargs and hasattr(model, "compute_ci_bhat"):
-        return model.compute_ci_bhat(alpha=1 - level)
+        ci = model.compute_ci_bhat(alpha=1 - level)
+        if getattr(model, "_aliased_cols", None):  # NA rows, as confint.lm's
+            lo, hi = ci.columns[1], ci.columns[2]
+            ci = pl.DataFrame(
+                {
+                    "coef": list(model._full_names),
+                    lo: model._expand_to_full(ci[lo].to_numpy()),
+                    hi: model._expand_to_full(ci[hi].to_numpy()),
+                }
+            )
+        return ci
     raise NotImplementedError(
         f"confint(): level={level} not supported for {model.__class__.__name__}"
     )
 
 
-def profile(model, **kwargs):
-    """R: ``profile.merMod`` — profile-likelihood object for a ``gmm`` fit.
+def _confint_mlm(model, level: float) -> pl.DataFrame:
+    """``confint.lm`` of an mlm: ``cf + ses %o% fac``, ``cf`` the coefficient
+    matrix by columns, ``ses = sqrt(diag(vcov.mlm))``, ``fac = qt(c(a, 1 -
+    a), df.residual)``; the columns are labelled as a single fit's."""
+    from . import distributions as _dist
 
-    Thin delegator to :meth:`hea.models.gmm.profile`; the result's
-    ``.confint(level=)`` inverts each ζ-curve. Raises for non-``gmm`` models.
+    alpha = 1 - level
+    a = (1 - level) / 2
+    fac = np.array(
+        [
+            float(_dist.qt(a, model.df_residuals)),
+            float(_dist.qt(1 - a, model.df_residuals)),
+        ]
+    )
+    cf = np.asarray(model._coef_matrix, dtype=float).ravel(order="F")
+    with np.errstate(invalid="ignore"):
+        ses = np.sqrt(np.diag(model._mlm_vcov()))
+    ci = cf[:, None] + ses[:, None] * fac[None, :]
+    return pl.DataFrame(
+        {
+            "coef": model._mlm_vcov_names(),
+            f"CI[{alpha / 2 * 100}%]": ci[:, 0],
+            f"CI[{100 - alpha / 2 * 100}]%": ci[:, 1],
+        }
+    )
+
+
+def family(object):
+    """R's ``family`` generic. ``family.lm`` (an lm, an mlm too) is
+    ``gaussian()``; ``family.glm`` (a glm, gam or bam) the fit's family;
+    lme4's ``family.merMod`` gaussian for a linear mixed model and the
+    family of a generalized one."""
+    from ..family import Gaussian
+    from ..models.gmm import gmm as _gmm
+    from ..models.lm import lm as _lm
+
+    if isinstance(object, _gmm):
+        return object.family
+    fam = getattr(object, "family", None)
+    if fam is not None and not isinstance(fam, str):
+        return fam
+    if isinstance(object, _lm):
+        return Gaussian()
+    raise TypeError(
+        f"no applicable method for 'family' applied to an object of class "
+        f'"{type(object).__name__}"'
+    )
+
+
+_NO_QR = (
+    "lm object does not have a proper 'qr' component.\n"
+    " Rank zero or should not have used lm(.., qr=FALSE)."
+)
+
+
+def _has_qr(model) -> bool:
+    """Whether R's object keeps a ``qr``: an lm, mlm or glm with design
+    columns does; a fit of an empty model, and a gam, do not."""
+    from ..models.gam import gam as _gam
+    from ..models.glm import glm as _glm
+
+    if isinstance(model, _gam):
+        return False
+    if isinstance(model, _glm):
+        return model._fit["qr"] is not None
+    m = model._mlm_models[model._response_names[0]] if _is_mlm(model) else model
+    return bool(m._full_names)
+
+
+def qr(x, tol: float = 1e-7) -> dict:
+    """R's ``qr`` generic. Of an lm, mlm or glm fit, ``qr.lm``: the fit's
+    LINPACK QR as R's ``"qr"`` list (``qr``, ``qraux``, ``pivot`` 1-based,
+    ``tol``, ``rank``), R's error when the fit keeps none (an empty model,
+    or a gam, whose object has no ``qr``). Of a matrix, ``qr.default`` with
+    LINPACK: ``dqrdc2`` at ``tol``."""
+    from .._rlinalg import r_qr
+    from ..models.gam import gam as _gam
+    from ..models.glm import glm as _glm
+    from ..models.gmm import gmm as _gmm
+    from ..models.lm import lm as _lm
+
+    if isinstance(x, _gmm):
+        raise TypeError("cannot coerce type 'S4' to vector of type 'any'")
+    if isinstance(x, (_lm, _glm, _gam)):
+        if not _has_qr(x):
+            raise ValueError(_NO_QR)
+        m = x._mlm_models[x._response_names[0]] if _is_mlm(x) else x
+        q = m._qr_list()
+        return {
+            "qr": np.asarray(q["qr"], dtype=float),
+            "qraux": np.asarray(q["qraux"], dtype=float),
+            "pivot": np.asarray(q["pivot"], dtype=int),
+            "tol": float(q.get("tol", getattr(m, "_tol", 1e-7))),
+            "rank": int(q["rank"]),
+        }
+    a = np.asarray(x, dtype=float)
+    if a.ndim < 2:
+        a = a.reshape(-1, 1)
+    q = r_qr(a, tol)
+    return {
+        "qr": q["qr"],
+        "qraux": q["qraux"],
+        "pivot": np.asarray(q["pivot"], dtype=int),
+        "tol": float(tol),
+        "rank": q["rank"],
+    }
+
+
+def kappa(
+    z,
+    exact: bool = False,
+    norm=None,
+    method: str = "qr",
+    triangular: bool = False,
+    uplo: str = "U",
+) -> float:
+    """R's ``kappa`` generic: an estimate of the condition number. Of an
+    lm, mlm, glm or gam fit ``kappa.lm``, :func:`hea.R.linalg.kappa_qr` of
+    its QR (``exact``, ``norm`` as there), ``kappa.qr``'s ``stopifnot``
+    when the fit keeps none. Of a matrix ``kappa.default``
+    (:func:`hea.R.linalg.kappa`)."""
+    from ..models.gam import gam as _gam
+    from ..models.glm import glm as _glm
+    from ..models.lm import lm as _lm
+    from . import linalg as _la
+
+    if isinstance(z, (_lm, _glm, _gam)):
+        if not _has_qr(z):
+            raise ValueError("length(d <- dim(qr <- z$qr)) == 2L is not TRUE")
+        return _la.kappa_qr(qr(z), exact=exact, norm=norm)
+    return _la.kappa(
+        z, exact=exact, norm=norm, method=method, triangular=triangular, uplo=uplo
+    )
+
+
+def profile(model, **kwargs):
+    """R: ``profile()`` — ``profile.merMod`` for a ``gmm`` fit (thin
+    delegator to :meth:`hea.models.gmm.profile`; the result's
+    ``.confint(level=)`` inverts each ζ-curve), ``profile.glm`` for a glm
+    (:func:`hea.R.glm_profile.profile_glm`, whose result's ``.confint``
+    is ``confint.profile.glm``). Raises for other models.
     """
+    if model.__class__.__name__ == "glm":
+        from .glm_profile import profile_glm
+
+        return profile_glm(model, **kwargs)
     if not hasattr(model, "profile"):
         raise TypeError(
             f"profile(): {model.__class__.__name__} has no profile method "
@@ -312,7 +505,7 @@ def bootMer(x, FUN, **kwargs):
     return x.bootMer(FUN, **kwargs)
 
 
-def vcov(model, correlation=False, full=False, use_hessian=None):
+def vcov(model, correlation=False, full=False, use_hessian=None, complete=True):
     """R: ``vcov()`` — variance-covariance matrix of the coefficients.
 
     Return type varies by model: lm/glm return ``ndarray`` (``V_bhat``);
@@ -321,6 +514,12 @@ def vcov(model, correlation=False, full=False, use_hessian=None):
     ``correlation=True`` returns the correlation matrix and ``full=True`` the
     joint ``[b̂; β̂]`` conditional covariance (``vcov.merMod`` forms); both are
     mixed-model only.
+
+    For lm/glm, ``complete`` is R's (``.vcov.aliased``): with aliased
+    coefficients the matrix spans every coefficient, NA in the aliased
+    rows and columns; ``complete=False`` gives the estimable block only.
+    An mlm gives ``vcov.mlm``'s ``kronecker(estVar, cov.unscaled)``, its
+    rows and columns response by response (R stops on a weighted mlm).
     """
     if model.__class__.__name__ == "gmm":
         return model.vcov(correlation=correlation, full=full, use_hessian=use_hessian)
@@ -330,7 +529,26 @@ def vcov(model, correlation=False, full=False, use_hessian=None):
         )
     if hasattr(model, "Vp"):  # gam / bam (Bayesian posterior)
         return model.Vp
-    if hasattr(model, "V_bhat"):  # lm / glm
+    if _is_mlm(model):
+        return model._mlm_vcov(complete)
+    cls = model.__class__.__name__
+    if cls == "lm" and not getattr(model, "_is_mlm", False):
+        vc = np.asarray(model.V_bhat)
+        aliased = np.array([c not in model.column_names for c in model._full_names])
+        if complete and vc.shape[0] < aliased.size and aliased.any():
+            VC = np.full((aliased.size, aliased.size), np.nan)
+            j = np.flatnonzero(~aliased)
+            VC[np.ix_(j, j)] = vc
+            return VC
+        return vc
+    if cls == "glm":
+        model._summary_dispersion()
+        V = np.asarray(model.V_bhat)
+        if complete:
+            return V
+        j = np.flatnonzero(~np.isnan(model._bhat_arr))
+        return V[np.ix_(j, j)]
+    if hasattr(model, "V_bhat"):
         return model.V_bhat
     raise TypeError(f"vcov(): {model.__class__.__name__} not supported")
 
@@ -347,6 +565,7 @@ def logLik(model, REML=None):
         return model.logLik(REML=REML)
     if REML is not None:
         raise TypeError("logLik(): REML= is only meaningful for mixed models (gmm)")
+    _logLik_mlm(model)
     if hasattr(model, "loglike"):
         return float(model.loglike)
     if hasattr(model, "REML_criterion"):
@@ -420,60 +639,114 @@ def getData(model):
 
 
 def extractAIC(model, scale=0, k=2):
-    """R: ``extractAIC()`` — ``(edf, AIC)`` for a mixed model, with
-    ``AIC = -2·logLik + k·edf`` on the fit's own criterion (``extractAIC.merMod``).
-    Only mixed models are handled here (lm/glm use the Mallows-style formula
-    inside :mod:`hea.R.model_selection`)."""
-    _require_gmm(model, "extractAIC")
-    return model.extractAIC(scale=scale, k=k)
+    """R: ``extractAIC()`` — ``(edf, AIC)``. A mixed model takes
+    ``extractAIC.merMod`` (``-2·logLik + k·edf`` on the fit's own
+    criterion); a glm, gam or bam ``extractAIC.glm`` (the fit's ``aic`` plus
+    ``(k - 2)`` per residual-df-unaccounted case); an lm, an mlm too,
+    ``extractAIC.lm`` (``n log(RSS/n)``, or ``RSS/scale - n``, plus ``k``
+    per case, ``n`` counting every residual and ``RSS`` summing over every
+    response)."""
+    if model.__class__.__name__ == "gmm":
+        return model.extractAIC(scale=scale, k=k)
+    from .add import _extract_aic
+
+    return _extract_aic(model, scale, k)
 
 
 def rePCA(model):
-    """R: ``rePCA()`` — principal-component SDs of each grouping factor's
-    relative random-effect covariance (a degeneracy / over-parameterization
-    diagnostic; a near-zero component flags a singular RE term)."""
+    """R: ``rePCA()`` — lme4's principal components of each grouping
+    factor's relative random-effect covariance, a ``prcomplist`` of
+    ``prcomp`` objects (``sdev``, ``rotation``); a near-zero ``sdev``
+    flags a singular random-effects term."""
     _require_gmm(model, "rePCA")
     return model.rePCA()
 
 
-def deviance(model):
+def deviance(model, REML=None):
     """R: ``deviance()`` — model deviance.
 
-    For ``lm`` (no Gaussian deviance attribute), returns ``rss`` —
-    matches ``deviance.lm = sum(residuals^2)``.
+    For ``lm``, ``deviance.lm``: ``sum(residuals(model, "deviance")^2)``,
+    the residuals times ``sqrt(weights)`` when weighted; for an mlm,
+    ``deviance.mlm``, one per response. A ``gmm`` takes
+    ``deviance.merMod``'s ``REML``.
     """
+    if model.__class__.__name__ == "gmm":
+        return model._deviance_merMod(REML)
+    if REML is not None:
+        raise TypeError("deviance(): REML= is only meaningful for mixed models (gmm)")
+    if getattr(model, "_is_mlm", False):
+        return model._mlm_deviance()
     if hasattr(model, "deviance") and not callable(model.deviance):
         return float(model.deviance)
+    if hasattr(model, "_deviance") and not getattr(model, "_is_mlm", False):
+        return float(model._deviance())
     if hasattr(model, "rss"):  # lm
         return float(model.rss)
     raise TypeError(f"deviance(): {model.__class__.__name__} has no deviance")
 
 
-def nobs(model):
-    """R: ``nobs()`` — number of observations used to fit.
+def REMLcrit(model):
+    """R: lme4's ``REMLcrit()`` — ``devCrit(object, REML = TRUE)``: an
+    LMM's REML criterion at the fitted θ̂ (a GLMM raises)."""
+    _require_gmm(model, "REMLcrit")
+    return model._dev_crit(True)
 
-    For a weighted ``lm``, R's ``nobs.lm`` counts only non-zero-weight rows
-    (``sum(w != 0)``) — ``model._n_eff`` already holds that count (and equals
-    ``n`` when unweighted or all weights are positive). Models without an
-    ``_n_eff`` attribute fall back to the full row count ``n``.
-    """
+
+def nobs(model):
+    """R's ``nobs``: ``nobs.lm`` counts the rows of nonzero weight
+    (``model._n_eff``), ``nobs.glm`` the rows of nonzero prior weight (a gam
+    and a bam are glms by class), and lme4's ``nobs.merMod`` every row of
+    the model frame."""
+    cls = model.__class__.__name__
+    if _is_mlm(model):  # NROW(object$residuals), or the nonzero weights
+        w = model._mlm_models[model._response_names[0]].weights
+        if w is not None:
+            return int(np.count_nonzero(np.asarray(w) != 0))
+        return int(model._mlm_residual_matrix().shape[0])
+    if cls == "glm":
+        return int(np.count_nonzero(model._prior_w != 0))
+    if cls in ("gam", "bam"):
+        return int(np.count_nonzero(np.asarray(model.prior_weights) != 0))
     n_eff = getattr(model, "_n_eff", None)
     return int(n_eff if n_eff is not None else model.n)
 
 
-def weights(model):
-    """R: ``weights()`` — the prior weights used in fitting.
+def weights(model, type: str = "prior"):
+    """R: ``weights()``.
 
-    Returns the (subset / NA-aligned) weight vector as an ``ndarray``, or
-    ``None`` for an unweighted ``lm``/``gmm`` fit — matching R's
-    ``weights(m)`` (``NULL`` when no weights were supplied). For ``glm`` the
-    prior weights (ones by default) are returned.
+    A ``gmm`` takes ``weights.merMod`` (``type`` ``"prior"``, ones by
+    default, or ``"working"``). A ``glm``, ``gam`` or ``bam`` takes
+    ``weights.glm``: ``type = "prior"`` the prior weights (ones by
+    default), ``"working"`` the fitting routine's ``object$weights`` (a
+    glm's final working weights; for a gam or bam what mgcv's fitter
+    returned, ``None`` from a general family's gam.fit5, which returns
+    none), either one padded with NA under ``na.exclude`` (``naresid``).
+    Any other fit takes ``weights.default``: its weights through
+    ``napredict``, or ``None`` when it was fitted without (``type`` falls
+    into R's ``...``).
     """
-    for attr in ("weights", "_prior_w", "prior_weights"):
-        w = getattr(model, attr, None)
-        if w is not None:
-            return np.asarray(w)
-    return None
+    if model.__class__.__name__ == "gmm":
+        return model._weights_merMod(type)
+    from ..models.gam import gam as _gam
+    from ..models.glm import glm as _glm
+
+    if isinstance(model, _glm | _gam):
+        type = match_arg(type, ("prior", "working"))
+        if type == "prior":
+            res = model._prior_w if isinstance(model, _glm) else model.prior_weights
+        elif isinstance(model, _glm):
+            res = model._fit["weights"]
+        else:
+            res = model._working_weights
+            if res is None:
+                return None
+        return model._na_pad(np.asarray(res, dtype=float))
+    w = getattr(model, "weights", None)
+    if w is None:
+        return None
+    w = np.asarray(w)
+    pad = getattr(model, "_na_pad", None)
+    return pad(w) if pad is not None else w
 
 
 def effects(model):
@@ -483,13 +756,26 @@ def effects(model):
     named regression effects, the remainder the residual effects (names beyond
     the rank are ``""``, as in R). Read off the ``effects`` component the fit
     already stored (``Qᵀ(√w·y)`` on the offset-adjusted response, ``lm.wfit``).
-    lm only.
+    lm only; an mlm gives a frame, a ``term`` column then a column per
+    response.
     """
-    eff = getattr(model, "effects", None)
-    if eff is None or not hasattr(model, "column_names"):
+    if _is_mlm(model):  # the n x q matrix, by response
+        from ..tidy import DataFrame as _DF
+
+        subs = [model._mlm_models[r] for r in model._response_names]
+        n = np.asarray(subs[0].effects).size
+        names = list(model.column_names) + [""] * (n - len(model.column_names))
+        cols = {"term": names}
+        for r, sub in zip(model._response_names, subs, strict=True):
+            cols[r] = np.asarray(sub.effects, dtype=float).reshape(-1)
+        return _DF(pl.DataFrame(cols))
+    if not hasattr(model, "column_names"):
         raise TypeError(
             f"effects(): {model.__class__.__name__} has no QR/effects component"
         )
+    eff = getattr(model, "effects", None)
+    if eff is None:  # effects.lm's stop (an empty model has none)
+        raise ValueError("'object' has no 'effects' component")
     eff = np.asarray(eff, dtype=float).reshape(-1)
     pad = len(eff) - len(model.column_names)
     names = list(model.column_names) + [""] * pad
@@ -546,7 +832,18 @@ def df_residual(model):
 
 
 def formula(model):
-    """R: ``formula()`` — extract the model formula (string)."""
+    """R's ``formula``: the model formula, as a string. For an lm or glm fit
+    it is ``formula.lm``/``formula.glm``'s ``formula(x$terms)``: the
+    formula with ``.`` expanded over the data's columns."""
+    return _formula_of(model)
+
+
+def _formula_of(model) -> str:
+    if model.__class__.__name__ in ("lm", "glm"):
+        from .add import _model_formula
+        from .formula_helpers import _deparse_formula
+
+        return _deparse_formula(_model_formula(model))
     return model.formula
 
 
@@ -562,8 +859,17 @@ def model_matrix(model, data=None):
 
     Returns a polars DataFrame; columns are the named design columns
     (intercept, dummy-coded factor levels, spline bases, …). R returns
-    an unnamed numeric matrix; we keep the names attached.
+    an unnamed numeric matrix; we keep the names attached. A gam or bam
+    gives mgcv's ``model.matrix.gam``, ``predict(object, type =
+    "lpmatrix")``: every column, the smooths' too, named by the
+    coefficients.
     """
+    from ..models.gam import gam as _gam
+
+    if isinstance(model, _gam):
+        L = np.asarray(model.predict(type="lpmatrix"), dtype=float)
+        names = list(coef(model).names)
+        return pl.DataFrame({nm: L[:, j] for j, nm in enumerate(names)})
     if hasattr(model, "X"):
         return model.X
     if isinstance(model, str) and data is not None:
@@ -645,8 +951,11 @@ def case_names(model, full=False):
 
     0-based row indices (hea's convention; R uses 1-based). ``full=False``
     (default) drops zero-weight rows for a weighted fit — R parity, the rows
-    that actually entered the fit — while ``full=True`` keeps every row.
+    that actually entered the fit — while ``full=True`` keeps every row. An
+    mlm gives ``None``: R's ``names(residuals(object))`` of a matrix.
     """
+    if _is_mlm(model):
+        return None
     n = int(model.n)
     names = [str(i) for i in range(n)]
     if full:
@@ -662,28 +971,17 @@ _UPDATE_AUTO_FORWARD = ("family", "method", "weights", "REML")
 
 
 def update(model, formula=None, **kwargs):
-    """R: ``update()`` — refit with a new formula and/or different args.
+    """R's ``update.default``: the model's call evaluated again, with each
+    keyword argument replacing the call's and ``formula``, when given, as
+    the new formula: R's ``update.formula`` of the model's
+    :func:`formula`, so a ``.`` on either side stands for that side of
+    the old formula and the result is simplified as ``terms`` does
+    (``". ~ . + x3"``, ``"log(y) ~ . - x1"``).
 
-    ``formula`` is optional, matching R's ``update(object, formula. = .)``
-    default: when omitted, the original ``model.formula`` is reused
-    verbatim, so ``update(fm, REML=False)`` just refits with one knob
-    changed. When supplied, two forms are recognised:
-
-    * **Full formula** (e.g. ``"y ~ x1 + x2"``) — used verbatim.
-    * **Delta formula** with R's ``.`` placeholder (e.g.
-      ``". ~ . + x3"`` or ``"log(y) ~ . - x1"``). On each side of
-      ``~``, ``.`` is substituted with the corresponding side of the
-      original ``model.formula`` wrapped in parentheses, so terms can
-      be added or removed without retyping.
-
-    Constructor kwargs auto-forwarded (when the model class accepts the
-    name AND the model exposes a non-``None`` public attribute):
-    ``family`` (glm/gam/bam), ``method`` (lm/gam/bam), ``weights`` (lm),
-    ``REML`` (gmm). User-supplied ``**kwargs`` always override the
-    auto-forward. Anything not on this list (``offset``, ``sp``,
-    ``select``, ``control``, …) must be passed explicitly if needed —
-    forwarding ``sp`` for example would tie the new fit's smoothing
-    parameters to the old formula's smooth structure.
+    A model without a stored call is refitted on its ``data`` with the
+    ``family``, ``method``, ``weights`` and ``REML`` it has, unless given.
+    Variables the formula names that the data lacks are taken from the
+    caller's namespace when one of the data's length is bound there.
     """
     if formula is None:
         f = model.formula
@@ -691,32 +989,30 @@ def update(model, formula=None, **kwargs):
         f = formula.strip()
         if "~" not in f:
             raise ValueError(f"update(): formula must contain '~'; got {f!r}")
-        if "." in f:
-            old_lhs, old_rhs = (s.strip() for s in model.formula.split("~", 1))
-            new_lhs, new_rhs = (s.strip() for s in f.split("~", 1))
-            if new_lhs == ".":
-                new_lhs = old_lhs
-            elif "." in new_lhs:
-                new_lhs = new_lhs.replace(".", f"({old_lhs})")
-            if new_rhs == ".":
-                new_rhs = old_rhs
-            elif "." in new_rhs:
-                new_rhs = new_rhs.replace(".", f"({old_rhs})")
-            f = f"{new_lhs} ~ {new_rhs}"
+        from .formula_helpers import update_formula
+
+        f = update_formula(_formula_of(model), f)
     cls = type(model)
-    try:
-        accepted = set(inspect.signature(cls.__init__).parameters)
-    except (TypeError, ValueError):
-        accepted = set()
-    for name in _UPDATE_AUTO_FORWARD:
-        if name in kwargs or name not in accepted:
-            continue
-        v = getattr(model, name, None)
-        if v is None or callable(v):
-            continue
-        kwargs[name] = v
-    data = _merge_formula_vars_from_caller(f, model.data, inspect.currentframe().f_back)
-    return cls(f, data, **kwargs)
+    call = getattr(model, "_call", None)
+    if call is not None:
+        args = {**call, **kwargs}
+        data = args.pop("data")
+    else:
+        args = dict(kwargs)
+        data = args.pop("data", model.data)
+        try:
+            accepted = set(inspect.signature(cls.__init__).parameters)
+        except (TypeError, ValueError):
+            accepted = set()
+        for name in _UPDATE_AUTO_FORWARD:
+            if name in args or name not in accepted:
+                continue
+            v = getattr(model, name, None)
+            if v is None or callable(v):
+                continue
+            args[name] = v
+    data = _merge_formula_vars_from_caller(f, data, inspect.currentframe().f_back)
+    return cls(f, data, **args)
 
 
 def _merge_formula_vars_from_caller(
@@ -764,6 +1060,8 @@ def AIC(*models):
     """
     if not models:
         raise TypeError("AIC(): need at least one model")
+    for m in models:
+        _logLik_mlm(m)
     if len(models) == 1:
         return float(models[0].AIC)
     names = _caller_names(models, inspect.currentframe().f_back)
@@ -783,6 +1081,8 @@ def BIC(*models):
     """
     if not models:
         raise TypeError("BIC(): need at least one model")
+    for m in models:
+        _logLik_mlm(m)
     if len(models) == 1:
         return float(models[0].BIC)
     names = _caller_names(models, inspect.currentframe().f_back)

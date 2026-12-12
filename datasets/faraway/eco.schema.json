@@ -1,0 +1,6 @@
+{
+  "storage": {
+    "income": "double",
+    "pop": "double"
+  }
+}

@@ -3,6 +3,9 @@
 //! `DPOTRF2`) and, for `pivot = TRUE` and mgcv's `mgcv_chol`, the pivoted
 //! `DPSTRF` (blocked, or `DPSTF2` below the block size); and `DPOTRI`, the
 //! inverse from the factor that R's `chol2inv()` (`La_chol2inv`) asks for.
+//! `DPOTRF` with `UPLO = 'L'` is the call CHOLMOD's supernodal
+//! factorization makes on each diagonal block, which in R (the Matrix
+//! package, hence lme4) resolves to this bundled LAPACK.
 
 use super::blas::{ddot, dgemm, dgemv, dscal, dswap, dsyrk, dtrmm, dtrmv, dtrsm};
 use super::{fma, EPS};
@@ -375,6 +378,130 @@ pub(crate) unsafe fn dpotrf_u(n: i32, a: *mut f64, lda: i32) -> i32 {
                 pm!(a, lda, j, j),
                 lda,
                 pm!(a, lda, j, j + jb),
+                lda,
+            );
+        }
+        j += nb;
+    }
+    0
+}
+
+/// `DPOTRF2` with `UPLO = 'L'`: recursive Cholesky `A = L L'`, splitting
+/// the columns in half. Returns `INFO`.
+pub(crate) unsafe fn dpotrf2_l(n: i32, a: *mut f64, lda: i32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    if n == 1 {
+        // Test for non-positive-definiteness
+        if m!(a, lda, 1, 1) <= 0.0 || m!(a, lda, 1, 1).is_nan() {
+            return 1;
+        }
+        // Factor
+        m!(a, lda, 1, 1) = m!(a, lda, 1, 1).sqrt();
+        return 0;
+    }
+    let n1 = n / 2;
+    let n2 = n - n1;
+    // Factor A11
+    let iinfo = dpotrf2_l(n1, a, lda);
+    if iinfo != 0 {
+        return iinfo;
+    }
+    // Update and scale A21
+    dtrsm(
+        b'R',
+        b'L',
+        b'T',
+        b'N',
+        n2,
+        n1,
+        1.0,
+        a,
+        lda,
+        pm!(a, lda, n1 + 1, 1),
+        lda,
+    );
+    // Update and factor A22
+    dsyrk(
+        b'L',
+        b'N',
+        n2,
+        n1,
+        -1.0,
+        pm!(a, lda, n1 + 1, 1),
+        lda,
+        1.0,
+        pm!(a, lda, n1 + 1, n1 + 1),
+        lda,
+    );
+    let iinfo = dpotrf2_l(n2, pm!(a, lda, n1 + 1, n1 + 1), lda);
+    if iinfo != 0 {
+        return iinfo + n1;
+    }
+    0
+}
+
+/// `DPOTRF` with `UPLO = 'L'`: blocked Cholesky `A = L L'` (`DPOTRF2` when
+/// the block size is at least `n`). Returns `INFO`.
+pub(crate) unsafe fn dpotrf_l(n: i32, a: *mut f64, lda: i32) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let nb = POTRF_NB;
+    if nb <= 1 || nb >= n {
+        // Use unblocked code.
+        return dpotrf2_l(n, a, lda);
+    }
+    let mut j = 1;
+    while j <= n {
+        // Update and factorize the current diagonal block and test
+        // for non-positive-definiteness.
+        let jb = nb.min(n - j + 1);
+        dsyrk(
+            b'L',
+            b'N',
+            jb,
+            j - 1,
+            -1.0,
+            pm!(a, lda, j, 1),
+            lda,
+            1.0,
+            pm!(a, lda, j, j),
+            lda,
+        );
+        let info = dpotrf2_l(jb, pm!(a, lda, j, j), lda);
+        if info != 0 {
+            return info + j - 1;
+        }
+        if j + jb <= n {
+            // Compute the current block column.
+            dgemm(
+                b'N',
+                b'T',
+                n - j - jb + 1,
+                jb,
+                j - 1,
+                -1.0,
+                pm!(a, lda, j + jb, 1),
+                lda,
+                pm!(a, lda, j, 1),
+                lda,
+                1.0,
+                pm!(a, lda, j + jb, j),
+                lda,
+            );
+            dtrsm(
+                b'R',
+                b'L',
+                b'T',
+                b'N',
+                n - j - jb + 1,
+                jb,
+                1.0,
+                pm!(a, lda, j, j),
+                lda,
+                pm!(a, lda, j + jb, j),
                 lda,
             );
         }

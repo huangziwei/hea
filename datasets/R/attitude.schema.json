@@ -1,0 +1,11 @@
+{
+  "storage": {
+    "rating": "double",
+    "complaints": "double",
+    "privileges": "double",
+    "learning": "double",
+    "raises": "double",
+    "critical": "double",
+    "advance": "double"
+  }
+}

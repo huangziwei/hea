@@ -1,8 +1,9 @@
-//! `DORMQR` with `SIDE = 'L'` (blocked by `DLARFT` + `DLARFB` when the
-//! workspace allows, else `DORM2R` + `DLARF1F`): multiplication by the `Q`
-//! of a QR factorization or by its transpose, and `DORMTR` for
-//! `SIDE = 'L'`, `UPLO = 'L'`, `TRANS = 'N'` on top of it (the `Q` that
-//! `DSYTRD` reduced with).
+//! `DORMQR` (blocked by `DLARFT` + `DLARFB` when the workspace allows, else
+//! `DORM2R` + `DLARF1F`): multiplication by the `Q` of a QR factorization or
+//! by its transpose from the left, and by `Q` from the right. On top of it,
+//! `DORMTR` for `SIDE = 'L'`, `UPLO = 'L'`, `TRANS = 'N'` (the `Q` that
+//! `DSYTRD` reduced with) and `DORMHR` for `SIDE = 'R'`, `TRANS = 'N'` (the
+//! `Q` of `DGEHRD`).
 
 use super::blas::{daxpy, dcopy, dgemm, dgemv, dger, dscal, dtrmm};
 
@@ -436,6 +437,297 @@ pub(crate) unsafe fn dormtr_lln(
         pm!(a, lda, 2, 1),
         lda,
         tau,
+        pm!(c, ldc, i1, i2),
+        ldc,
+        work,
+        lwork,
+    );
+}
+
+/// `ILADLR`: the last non-zero row of the `m`-by-`n` matrix `a`.
+unsafe fn iladlr(m: i32, n: i32, a: *const f64, lda: i32) -> i32 {
+    if m == 0 {
+        return m;
+    }
+    if m!(a, lda, m, 1) != 0.0 || m!(a, lda, m, n) != 0.0 {
+        return m;
+    }
+    let mut r = 0;
+    for j in 1..=n {
+        let mut i = m;
+        while i >= 1 && m!(a, lda, i, j) == 0.0 {
+            i -= 1;
+        }
+        r = r.max(i);
+    }
+    r
+}
+
+/// `DLARF1F` with `SIDE = 'R'`: `C := C H` for `H = I - tau v v'`, `v(1)`
+/// taken as 1 and never read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dlarf1f_right(
+    m: i32,
+    n: i32,
+    v: *const f64,
+    incv: i32,
+    tau: f64,
+    c: *mut f64,
+    ldc: i32,
+    work: *mut f64,
+) {
+    let mut lastv = 1;
+    let mut lastc = 0;
+    if tau != 0.0 {
+        lastv = n;
+        let mut i = if incv > 0 { 1 + (lastv - 1) * incv } else { 1 };
+        while lastv > 1 && v!(v, i) == 0.0 {
+            lastv -= 1;
+            i -= incv;
+        }
+        lastc = iladlr(m, lastv, c, ldc);
+    }
+    if lastc == 0 {
+        return;
+    }
+    if lastv == 1 {
+        dscal(lastc, 1.0 - tau, c, 1);
+    } else {
+        dgemv(
+            b'N',
+            lastc,
+            lastv - 1,
+            1.0,
+            pm!(c, ldc, 1, 2),
+            ldc,
+            pv!(v, 1 + incv),
+            incv,
+            0.0,
+            work,
+            1,
+        );
+        daxpy(lastc, 1.0, c, 1, work, 1);
+        daxpy(lastc, -tau, work, 1, c, 1);
+        dger(
+            lastc,
+            lastv - 1,
+            -tau,
+            work,
+            1,
+            pv!(v, 1 + incv),
+            incv,
+            pm!(c, ldc, 1, 2),
+            ldc,
+        );
+    }
+}
+
+/// `DORM2R` with `SIDE = 'R'`, `TRANS = 'N'`: `C := C Q`, the reflectors
+/// applied first to last.
+#[allow(clippy::too_many_arguments)]
+unsafe fn dorm2r_rn(
+    m: i32,
+    n: i32,
+    k: i32,
+    a: *const f64,
+    lda: i32,
+    tau: *const f64,
+    c: *mut f64,
+    ldc: i32,
+    work: *mut f64,
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let mi = m;
+    let ic = 1;
+    for i in 1..=k {
+        let ni = n - i + 1;
+        let jc = i;
+        dlarf1f_right(
+            mi,
+            ni,
+            pm!(a, lda, i, i),
+            1,
+            v!(tau, i),
+            pm!(c, ldc, ic, jc),
+            ldc,
+            work,
+        );
+    }
+}
+
+/// `DLARFB` with `SIDE = 'R'`, `TRANS = 'N'`, `DIRECT = 'F'`, `STOREV =
+/// 'C'`: `C := C H` for the block reflector `H = I - V T V'`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn dlarfb_rnfc(
+    m: i32,
+    n: i32,
+    k: i32,
+    v: *const f64,
+    ldv: i32,
+    t: *const f64,
+    ldt: i32,
+    c: *mut f64,
+    ldc: i32,
+    work: *mut f64,
+    ldwork: i32,
+) {
+    if m <= 0 || n <= 0 {
+        return;
+    }
+    for j in 1..=k {
+        dcopy(m, pm!(c, ldc, 1, j), 1, pm!(work, ldwork, 1, j), 1);
+    }
+    dtrmm(b'R', b'L', b'N', b'U', m, k, 1.0, v, ldv, work, ldwork);
+    if n > k {
+        dgemm(
+            b'N',
+            b'N',
+            m,
+            k,
+            n - k,
+            1.0,
+            pm!(c, ldc, 1, k + 1),
+            ldc,
+            pm!(v, ldv, k + 1, 1),
+            ldv,
+            1.0,
+            work,
+            ldwork,
+        );
+    }
+    dtrmm(b'R', b'U', b'N', b'N', m, k, 1.0, t, ldt, work, ldwork);
+    if n > k {
+        dgemm(
+            b'N',
+            b'T',
+            m,
+            n - k,
+            k,
+            -1.0,
+            work,
+            ldwork,
+            pm!(v, ldv, k + 1, 1),
+            ldv,
+            1.0,
+            pm!(c, ldc, 1, k + 1),
+            ldc,
+        );
+    }
+    dtrmm(b'R', b'L', b'T', b'U', m, k, 1.0, v, ldv, work, ldwork);
+    for j in 1..=k {
+        for i in 1..=m {
+            m!(c, ldc, i, j) -= m!(work, ldwork, i, j);
+        }
+    }
+}
+
+/// `DORMQR` with `SIDE = 'R'`, `TRANS = 'N'` and `lwork` doubles of
+/// workspace: `C := C Q`, the blocks first to last, blocked with
+/// `NB = (lwork - TSIZE) / m` when the workspace is short of the optimal
+/// size, and unblocked when that is below `NBMIN` or not below `k`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn dormqr_rn(
+    m: i32,
+    n: i32,
+    k: i32,
+    a: *const f64,
+    lda: i32,
+    tau: *const f64,
+    c: *mut f64,
+    ldc: i32,
+    work: *mut f64,
+    lwork: i32,
+) {
+    let nq = n;
+    let nw = m.max(1);
+    let mut nb = NBMAX.min(ORMQR_NB);
+    let lwkopt = nw * nb + TSIZE;
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let mut nbmin = 2;
+    let ldwork = nw;
+    if nb > 1 && nb < k && lwork < lwkopt {
+        nb = (lwork - TSIZE) / ldwork;
+        nbmin = 2.max(ORMQR_NBMIN);
+    }
+    if nb < nbmin || nb >= k {
+        dorm2r_rn(m, n, k, a, lda, tau, c, ldc, work);
+    } else {
+        let iwt = 1 + nw * nb;
+        let mi = m;
+        let ic = 1;
+        let mut i = 1;
+        while i <= k {
+            let ib = nb.min(k - i + 1);
+            dlarft_fc(
+                nq - i + 1,
+                ib,
+                pm!(a, lda, i, i),
+                lda,
+                pv!(tau, i),
+                pv!(work, iwt),
+                LDT,
+            );
+            let ni = n - i + 1;
+            let jc = i;
+            dlarfb_rnfc(
+                mi,
+                ni,
+                ib,
+                pm!(a, lda, i, i),
+                lda,
+                pv!(work, iwt),
+                LDT,
+                pm!(c, ldc, ic, jc),
+                ldc,
+                work,
+                ldwork,
+            );
+            i += nb;
+        }
+    }
+}
+
+/// What `DORMHR('R', 'N', m, n, ilo, ihi, ...)`'s `lwork = -1` query
+/// returns: `max(1, m) NB`.
+pub(crate) fn dormhr_rn_lwork(m: i32) -> i32 {
+    m.max(1) * ORMQR_NB
+}
+
+/// `DORMHR('R', 'N', ...)`: `C := C Q` for the `Q` of `DGEHRD` on rows and
+/// columns `ilo..ihi` (`a`, `tau`), `C` being `m`-by-`n`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn dormhr_rn(
+    m: i32,
+    n: i32,
+    ilo: i32,
+    ihi: i32,
+    a: *const f64,
+    lda: i32,
+    tau: *const f64,
+    c: *mut f64,
+    ldc: i32,
+    work: *mut f64,
+    lwork: i32,
+) {
+    let nh = ihi - ilo;
+    if m == 0 || n == 0 || nh == 0 {
+        return;
+    }
+    let mi = m;
+    let ni = nh;
+    let i1 = 1;
+    let i2 = ilo + 1;
+    dormqr_rn(
+        mi,
+        ni,
+        nh,
+        pm!(a, lda, ilo + 1, ilo),
+        lda,
+        pv!(tau, ilo),
         pm!(c, ldc, i1, i2),
         ldc,
         work,

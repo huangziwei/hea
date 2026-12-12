@@ -1,4 +1,4 @@
-## R's own LAPACK results on fixed inputs, for tests/test_lapack.py: base R's
+## R's own LAPACK results on fixed inputs, for tests/test_R.py: base R's
 ## eigen(symmetric = TRUE) (LAPACK dsyevr) and mgcv's slanczos (Lanczos with
 ## LAPACK dstedc on its tridiagonal). Run from the repository root:
 ##

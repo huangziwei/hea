@@ -4,5 +4,8 @@
       "levels": ["n", "s"],
       "ordered": false
     }
+  },
+  "storage": {
+    "theft": "double"
   }
 }

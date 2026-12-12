@@ -1,0 +1,8 @@
+{
+  "storage": {
+    "odor": "double",
+    "temp": "double",
+    "gas": "double",
+    "pack": "double"
+  }
+}

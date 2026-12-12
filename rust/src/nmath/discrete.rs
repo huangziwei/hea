@@ -247,7 +247,7 @@ fn q_discrete<F: Fn(f64, bool, bool) -> f64>(
     y_max: Option<f64>,
 ) -> f64 {
     let z = qnorm5_scalar(p, 0.0, 1.0, lower_tail, log_p);
-    let mut y = round_half_even(mu + sigma * (z + gamma * (z * z - 1.0) / 6.0)) + 0.0;
+    let mut y = round_half_even(rfma(sigma, z + gamma * rfma(z, z, -1.0) / 6.0, mu));
     if let Some(ym) = y_max {
         if y > ym {
             y = ym;

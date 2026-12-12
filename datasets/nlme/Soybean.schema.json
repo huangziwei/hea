@@ -12,5 +12,8 @@
       "levels": ["1988", "1989", "1990"],
       "ordered": false
     }
+  },
+  "storage": {
+    "Time": "double"
   }
 }

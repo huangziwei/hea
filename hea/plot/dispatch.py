@@ -102,7 +102,8 @@ def plot(
 
     if len(args) == 1:
         v = a0.to_numpy() if isinstance(a0, pl.Series) else np.asarray(a0)
-        return scatter(np.arange(len(v)), v, ax=ax, **kwargs)
+        kwargs.setdefault("xlab", "Index")
+        return scatter(np.arange(1, len(v) + 1), v, ax=ax, **kwargs)
 
     raise TypeError(
         f"plot(): no dispatch for {len(args)} positional args of types "

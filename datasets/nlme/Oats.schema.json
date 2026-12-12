@@ -8,5 +8,8 @@
       "levels": ["Golden Rain", "Marvellous", "Victory"],
       "ordered": false
     }
+  },
+  "storage": {
+    "yield": "double"
   }
 }

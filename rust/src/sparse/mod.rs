@@ -36,7 +36,8 @@ pub mod ws;
 
 use std::borrow::Cow;
 
-use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
+use numpy::ndarray::Array2;
+use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -68,6 +69,37 @@ fn aat_pattern(
     let c = py.allow_threads(|| aat::aat(&a, mode));
     let (p, i) = (c.p.into_owned(), c.i.into_owned());
     Ok((p.into_pyarray(py).unbind(), i.into_pyarray(py).unbind()))
+}
+
+/// [`aat::crossprod_dense`]: Matrix's `crossprod` of the CSR matrix with
+/// `ncol` columns, as `(C, pattern)`, both `ncol` by `ncol`.
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn crossprod_dense<'py>(
+    py: Python<'py>,
+    ncol: usize,
+    indptr: PyReadonlyArray1<'py, i64>,
+    indices: PyReadonlyArray1<'py, i64>,
+    data: PyReadonlyArray1<'py, f64>,
+) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<bool>>)> {
+    let (xp, xj, xv) = (indptr.as_slice()?, indices.as_slice()?, data.as_slice()?);
+    if xj.len() != xv.len()
+        || xp.last().is_some_and(|&e| e as usize > xj.len())
+        || xj.iter().any(|&j| j < 0 || j as usize >= ncol)
+    {
+        return Err(PyValueError::new_err(
+            "crossprod_dense: inconsistent CSR arrays",
+        ));
+    }
+    let (c, seen) = py.allow_threads(|| aat::crossprod_dense(ncol, xp, xj, xv));
+    Ok((
+        Array2::from_shape_vec((ncol, ncol), c)
+            .unwrap()
+            .into_pyarray(py),
+        Array2::from_shape_vec((ncol, ncol), seen)
+            .unwrap()
+            .into_pyarray(py),
+    ))
 }
 
 #[pyfunction]
@@ -809,6 +841,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(build_info, m)?)?;
     m.add_function(wrap_pyfunction!(pattern_scatter, m)?)?;
     m.add_function(wrap_pyfunction!(aat_pattern, m)?)?;
+    m.add_function(wrap_pyfunction!(crossprod_dense, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_rect, m)?)?;
     m.add_function(wrap_pyfunction!(factorize_rect, m)?)?;
     m.add_function(wrap_pyfunction!(transpose_unsym, m)?)?;

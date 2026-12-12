@@ -94,6 +94,13 @@ pub struct SuperFactor {
     pub x: Vec<f64>,
     pub minor: usize,
     pub numeric: bool,
+    /// Issue the dense calls as R's CHOLMOD does, so that `L` and every solve
+    /// against it have lme4's bits: each `dsyrk`, `dgemm`, `dtrsm`, `dtrsv`
+    /// and `dgemv` goes to the platform BLAS whatever its size and in
+    /// upstream's single call (R's `libRblas` is that same library on
+    /// macOS), and each `dpotrf ("L")` is R's bundled reference LAPACK over
+    /// it. Without a platform BLAS this changes nothing.
+    pub r_blas: bool,
     schedule: Schedule,
 }
 
@@ -117,6 +124,7 @@ impl SuperFactor {
             sym,
             x: Vec::new(),
             numeric: false,
+            r_blas: false,
             schedule: Schedule::default(),
         }
     }
@@ -603,7 +611,7 @@ const STRIP_OVER: usize = 4;
 
 const STRIP_TASKS: usize = 16;
 
-fn strip_width(g: &Desc, nt: usize, batch_flops: f64) -> usize {
+fn strip_width(g: &Desc, nt: usize, batch_flops: f64, r_blas: bool) -> usize {
     let ndrow1 = g.ndrow1 as usize;
     /* A threaded BLAS wants upstream's whole call, and the split exists only to
      * give a one-thread-per-call kernel a shape. That is a statement about the
@@ -614,7 +622,7 @@ fn strip_width(g: &Desc, nt: usize, batch_flops: f64) -> usize {
      * `RAYON_NUM_THREADS=1`, and pinning it with `VECLIB_MAXIMUM_THREADS=1`
      * costs the 3.4M-row system 12% of its wall clock for 21% of its CPU. That
      * trade is the caller's to make, so it stays an environment variable. */
-    if nt <= 1 || cfg!(accelerate) {
+    if nt <= 1 || cfg!(accelerate) || r_blas {
         return ndrow1.max(1);
     }
     let per_col = 2.0 * g.ndrow2 as f64 * g.ndcol as f64;
@@ -633,10 +641,43 @@ fn strip_width(g: &Desc, nt: usize, batch_flops: f64) -> usize {
 }
 
 #[cfg_attr(feature = "profiling", inline(never))]
-fn update_strip(lx: &[f64], base: i64, g: &Desc, j0: usize, jn: usize, c: &mut [f64]) {
+#[allow(clippy::too_many_arguments)]
+fn update_strip(
+    lx: &[f64],
+    base: i64,
+    g: &Desc,
+    j0: usize,
+    jn: usize,
+    c: &mut [f64],
+    r_blas: bool,
+) {
     let (ndrow, ndcol) = (g.ndrow as usize, g.ndcol as usize);
     let (ndrow1, ndrow2) = (g.ndrow1 as usize, g.ndrow2 as usize);
     let pdx1 = (g.pdx1 - base) as usize;
+
+    /* R's CHOLMOD: upstream's two calls on the whole update, to the vendor
+     * at any size (`strip_width` keeps the strip whole under `r_blas`). */
+    #[cfg(vendor_blas)]
+    if r_blas {
+        debug_assert!(j0 == 0 && jn == ndrow1);
+        super::blas::syrk_ln(ndrow1, ndcol, &lx[pdx1..], ndrow, c, ndrow2);
+        if ndrow2 > ndrow1 {
+            super::blas::gemm_nt(
+                ndrow2 - ndrow1,
+                ndrow1,
+                ndcol,
+                &lx[pdx1 + ndrow1..],
+                ndrow,
+                &lx[pdx1..],
+                ndrow,
+                &mut c[ndrow1..],
+                ndrow2,
+            );
+        }
+        return;
+    }
+    #[cfg(not(vendor_blas))]
+    let _ = r_blas;
 
     /* C1 = L1*L1' */
     syrk_ln_strip(
@@ -667,8 +708,8 @@ fn update_strip(lx: &[f64], base: i64, g: &Desc, j0: usize, jn: usize, c: &mut [
 }
 
 #[cfg_attr(feature = "profiling", inline(never))]
-fn update_c(lx: &[f64], base: i64, g: &Desc, c: &mut [f64]) {
-    update_strip(lx, base, g, 0, g.ndrow1 as usize, c);
+fn update_c(lx: &[f64], base: i64, g: &Desc, c: &mut [f64], r_blas: bool) {
+    update_strip(lx, base, g, 0, g.ndrow1 as usize, c, r_blas);
 }
 
 /// `Common->chunk` (`Utility/t_cholmod_start.c:44`) — the work one thread must
@@ -820,7 +861,7 @@ fn apply_updates(
                 let mut tasks: Vec<(Desc, usize, usize, &mut [f64])> = Vec::new();
                 for (buf, g) in bufs.iter_mut().zip(batch) {
                     let (ndrow1, ndrow2) = (g.ndrow1 as usize, g.ndrow2 as usize);
-                    let width = strip_width(g, ctx.nthreads, flops);
+                    let width = strip_width(g, ctx.nthreads, flops, ctx.r_blas);
                     let mut rest = &mut buf[..ndrow1 * ndrow2];
                     let mut j0 = 0;
                     while j0 < ndrow1 {
@@ -831,9 +872,9 @@ fn apply_updates(
                         j0 += jn;
                     }
                 }
-                tasks
-                    .par_iter_mut()
-                    .for_each(|(g, j0, jn, c)| update_strip(lower, base, g, *j0, *jn, c));
+                tasks.par_iter_mut().for_each(|(g, j0, jn, c)| {
+                    update_strip(lower, base, g, *j0, *jn, c, ctx.r_blas)
+                });
             }
             ctx.counters.wide.fetch_add(batch.len(), Atomic::Relaxed);
             for (buf, g) in bufs.iter().zip(batch) {
@@ -842,7 +883,7 @@ fn apply_updates(
         } else {
             for g in batch {
                 grow_c(c, g.csize());
-                update_c(lower, base, g, c);
+                update_c(lower, base, g, c, ctx.r_blas);
                 assemble(g, c, sx, nsrow, ctx.ls, map, relative_map, ctx.nthreads);
             }
         }
@@ -870,6 +911,8 @@ struct Ctx<'a> {
     tree_flops: f64,
     threads: bool,
     nthreads: usize,
+    /// [`SuperFactor::r_blas`].
+    r_blas: bool,
     counters: &'a Counters,
 }
 
@@ -979,11 +1022,11 @@ fn node_numeric(
 
     apply_updates(ctx, descs, lower, base, own, nsrow, tw);
 
-    let mut info = potrf_l(
+    let mut info = potrf_node(
+        ctx,
         nscol2 as usize, /* N: nscol2 */
         own,
         nsrow as usize, /* A, LDA: L1, nsrow */
-        ctx.nthreads,
     );
 
     /* if the matrix is not positive definite, the supernode is repeated
@@ -1005,15 +1048,35 @@ fn node_numeric(
          * k1:k2-1), and L2 be rows k2:n-1 and columns k1:k2-1 of L.  The
          * triangular system to solve is L2*L1' = S2, where S2 is
          * overwritten with L2.  More precisely, L2 = S2 / L1' is computed. */
-        trsm_rlt(
+        trsm_node(
+            ctx,
             nsrow2 as usize, /* M: L2 is nsrow2-by-nscol2 */
             nscol2 as usize, /* N */
             own,
             nsrow as usize, /* A/B, LDA/LDB: L1 and L2, nsrow */
-            ctx.nthreads,
         );
     }
     0
+}
+
+/// The supernode's `dpotrf ("L")`: [`potrf_l`], or under
+/// [`SuperFactor::r_blas`] R's reference `DPOTRF` over the vendor BLAS.
+fn potrf_node(ctx: &Ctx, n: usize, a: &mut [f64], lda: usize) -> i64 {
+    #[cfg(vendor_blas)]
+    if ctx.r_blas {
+        return super::blas::potrf_l_reference(n, a, lda);
+    }
+    potrf_l(n, a, lda, ctx.nthreads)
+}
+
+/// The supernode's `dtrsm ("R", "L", "C", "N")`: [`trsm_rlt`], or under
+/// [`SuperFactor::r_blas`] the vendor's at any size.
+fn trsm_node(ctx: &Ctx, m: usize, n: usize, x: &mut [f64], ld: usize) {
+    #[cfg(vendor_blas)]
+    if ctx.r_blas {
+        return super::blas::trsm_rlt(m, n, x, ld);
+    }
+    trsm_rlt(m, n, x, ld, ctx.nthreads)
 }
 
 fn node(
@@ -1444,6 +1507,7 @@ pub fn super_numeric(
     counters.forked.store(0, Atomic::Relaxed);
 
     l.schedule.ensure(&l.sym, supermap);
+    let r_blas = l.r_blas;
 
     /* Inside [`numeric_pool`], so `current_num_threads` is the pool that will
      * actually run this and not the process-wide one — `ctx.nthreads` is what
@@ -1467,6 +1531,7 @@ pub fn super_numeric(
             tree_flops: *tree_flops,
             threads: rayon::current_num_threads() > 1,
             nthreads: rayon::current_num_threads(),
+            r_blas,
             counters,
         };
 
@@ -1510,7 +1575,10 @@ pub fn super_numeric(
 /// `Common->quick_return_if_not_posdef` (`t_cholmod_defaults.c:48`).
 const QUICK_RETURN_IF_NOT_POSDEF: bool = false;
 
-fn numeric_pool() -> Option<&'static rayon::ThreadPool> {
+/// The pool of performance cores the numeric factorization runs in, and the
+/// supernodal solve's column panels with it; `None` when `RAYON_NUM_THREADS`
+/// is set or the global pool is no wider.
+pub(crate) fn numeric_pool() -> Option<&'static rayon::ThreadPool> {
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         if std::env::var_os("RAYON_NUM_THREADS").is_some() {
